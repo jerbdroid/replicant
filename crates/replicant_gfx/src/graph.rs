@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cerberus::scheduler::{TaskGraph, TaskPool};
+use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
     Backend, BarrierBatch, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
     CommandEncoder, ComputePassEncoder, DepthAttachmentDesc, Device, LoadOp, RenderPassDesc,
@@ -632,6 +632,23 @@ impl CompiledRenderGraph {
         pool: &TaskPool,
         task_graph: &mut TaskGraph,
     ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
+        self.encode_parallel_with_gate(device, pool, task_graph, None)
+    }
+
+    /// Like [`encode_parallel`](Self::encode_parallel), with an optional [`ExternalGate`]
+    /// representing GPU readiness of the target `frames_in_flight` slot.
+    ///
+    /// When `submit_gate` is `Some(gate)` and `task_graph` runs at top-level, all independent
+    /// CPU pass-recording tasks execute immediately in parallel while a lightweight
+    /// `frame_slot_ready` barrier node waits on `gate`—overlapping CPU recording for frame `N`
+    /// with GPU completion of frame `N - frames_in_flight`.
+    pub fn encode_parallel_with_gate(
+        self,
+        device: &mut Device,
+        pool: &TaskPool,
+        task_graph: &mut TaskGraph,
+        submit_gate: Option<&ExternalGate>,
+    ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
         let backend = device.backend();
         let (physical_textures, physical_buffers, transients) =
             Self::materialize_resources(self.textures, self.buffers, device)?;
@@ -645,6 +662,7 @@ impl CompiledRenderGraph {
             &physical_buffers,
             pool,
             task_graph,
+            submit_gate,
         )?;
 
         Ok((cmd_buffers, transients))
@@ -775,6 +793,7 @@ fn record_parallel_commands(
     physical_buffers: &[BufferId],
     pool: &TaskPool,
     task_graph: &mut TaskGraph,
+    submit_gate: Option<&ExternalGate>,
 ) -> RhiResult<Vec<CommandBuffer>> {
     let pass_count = passes.len();
     let mut pass_outputs: Vec<Option<CommandBuffer>> = (0..pass_count).map(|_| None).collect();
@@ -821,6 +840,7 @@ fn record_parallel_commands(
     } else {
         task_graph
             .try_run(pool, |scope| {
+                let mut pass_tasks = Vec::with_capacity(pass_count);
                 for ((pass, plan), out_slot) in passes
                     .into_iter()
                     .zip(plans.into_iter())
@@ -828,11 +848,21 @@ fn record_parallel_commands(
                 {
                     let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
                     let weight = pass.weight;
-                    scope.spawn_weighted(weight, move || {
+                    let tid = scope.spawn_weighted(weight, move || {
                         let mut encoder = CommandEncoder::new(backend);
                         record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
                         *out_slot = Some(encoder.finish());
                     });
+                    pass_tasks.push(tid);
+                }
+
+                if let Some(gate) = submit_gate {
+                    let gate_task = scope.spawn_weighted(1, || {});
+                    scope.set_name(gate_task, "frame_slot_ready");
+                    scope.wait_on_gate(gate_task, gate);
+                    for pass_tid in pass_tasks {
+                        scope.before(pass_tid, gate_task);
+                    }
                 }
             })
             .map_err(|err| RhiError::ApiError {
@@ -1070,6 +1100,7 @@ mod tests {
             &[],
             &pool,
             &mut task_graph,
+            None,
         )
         .unwrap();
 
@@ -1123,6 +1154,7 @@ mod tests {
             &[],
             &pool,
             &mut task_graph,
+            None,
         )
         .unwrap();
 
@@ -1166,6 +1198,7 @@ mod tests {
                 &[],
                 &pool_for_sys,
                 &mut tg,
+                None,
             )
             .unwrap();
             assert_eq!(cbs.len(), 2);
@@ -1174,5 +1207,52 @@ mod tests {
         let mut schedule = builder.build().unwrap();
         let mut world = World::new();
         schedule.try_run(&mut world).unwrap();
+    }
+
+    #[test]
+    fn parallel_recording_overlaps_cpu_passes_with_external_gate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut graph = RenderGraph::new();
+        let t0 = graph.import_texture(TextureId::new(0, 1), ResourceState::Undefined);
+
+        let pass_recorded = Arc::new(AtomicBool::new(false));
+        let pass_recorded_flag = Arc::clone(&pass_recorded);
+        let gate = ExternalGate::new();
+        let gate_for_pass = gate.clone();
+
+        // The pass records on a worker while `gate` is still unsignaled, proving CPU
+        // pass recording overlaps with GPU fence waiting, then signals `gate` so the
+        // `frame_slot_ready` barrier node can finish.
+        graph.add_render_pass("overlap_pass", |b| {
+            b.write_color(t0, LoadOp::Clear([0.0; 4]), StoreOp::Store);
+            move |enc| {
+                assert!(!gate_for_pass.is_signaled());
+                enc.draw(3, 1, 0, 0);
+                pass_recorded_flag.store(true, Ordering::Release);
+                gate_for_pass.signal();
+            }
+        });
+
+        let compiled = graph.compile();
+        let pool = TaskPool::with_threads(2);
+        let mut tg = TaskGraph::with_name("gated_test");
+
+        let cbs = record_parallel_commands(
+            Backend::Vulkan,
+            compiled.passes,
+            compiled.plans,
+            compiled.final_texture_transitions,
+            &[TextureId::new(0, 1)],
+            &[],
+            &pool,
+            &mut tg,
+            Some(&gate),
+        )
+        .unwrap();
+
+        assert!(pass_recorded.load(Ordering::Acquire));
+        assert!(gate.is_signaled());
+        assert_eq!(cbs.len(), 1);
     }
 }

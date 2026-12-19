@@ -9,6 +9,7 @@
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
 pub mod runtime;
+pub mod trace;
 
 pub use cerberus;
 pub use replicant_gfx as gfx;
@@ -29,6 +30,7 @@ pub use runtime::{
     EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
     pump_platform_events_system,
 };
+pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 
 #[cfg(test)]
 mod tests {

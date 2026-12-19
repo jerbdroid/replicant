@@ -9,8 +9,8 @@ pub mod material;
 
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphTexture,
-    RenderGraph, RenderPassBuilder, TransferPassBuilder, VirtualBufferTransition,
-    VirtualTextureTransition,
+    RenderGraph, RenderPassBuilder, TransferPassBuilder, TransientAllocations,
+    VirtualBufferTransition, VirtualTextureTransition,
 };
 pub use material::ShaderAsset;
 pub use replicant_rhi::{
@@ -19,7 +19,7 @@ pub use replicant_rhi::{
     SlangShaderPackage, SlangTarget, StoreOp, TextureFormat,
 };
 
-use cerberus::scheduler::{TaskGraph, TaskPool};
+use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
     AcquireOutcome, Device, DeviceDesc, FenceId, Instance, InstanceDesc, PresentOutcome, RhiResult,
     SurfaceId, SwapchainDesc, SwapchainId,
@@ -106,9 +106,27 @@ pub fn select_best_adapter(adapters: &[AdapterInfo]) -> Option<&AdapterInfo> {
     })
 }
 
+/// Per-in-flight-frame slot tracking transient allocations and fence readiness.
+struct FrameSlot {
+    submitted_frame: u64,
+    transients: Option<TransientAllocations>,
+    gate: ExternalGate,
+}
+
+impl FrameSlot {
+    fn new() -> Self {
+        Self {
+            submitted_frame: 0,
+            transients: None,
+            gate: ExternalGate::signaled(),
+        }
+    }
+}
+
 /// High-level Engine Graphics runtime owning the selected RHI `Device`, `Instance`,
-/// frame timeline, and an optional shared Cerberus `TaskPool` + reusable `TaskGraph`
-/// for parallel `RenderGraph` pass recording.
+/// frame timeline, ring-buffered `frames_in_flight` transient reclamation slots,
+/// and an optional shared Cerberus `TaskPool` + reusable `TaskGraph` for parallel
+/// `RenderGraph` pass recording.
 pub struct GraphicsEngine {
     // Field drop order matters: `device` MUST drop before `instance` so `VkDevice`
     // and swapchains are destroyed prior to `VkSurfaceKHR` and `VkInstance`.
@@ -117,6 +135,7 @@ pub struct GraphicsEngine {
     frame_fence: FenceId,
     frame_number: u64,
     frames_in_flight: usize,
+    frame_slots: Vec<FrameSlot>,
     task_pool: Option<TaskPool>,
     render_task_graph: TaskGraph,
 }
@@ -146,12 +165,16 @@ impl GraphicsEngine {
         })?;
         let frame_fence = device.create_timeline_fence(0)?;
 
+        let frames_in_flight = config.frames_in_flight.max(1);
+        let frame_slots = (0..frames_in_flight).map(|_| FrameSlot::new()).collect();
+
         Ok(Self {
             device,
             instance,
             frame_fence,
             frame_number: 0,
-            frames_in_flight: config.frames_in_flight.max(1),
+            frames_in_flight,
+            frame_slots,
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
         })
@@ -207,12 +230,16 @@ impl GraphicsEngine {
         };
         let swapchain_id = device.create_swapchain(&instance, surface_id, &swapchain_desc)?;
 
+        let frames_in_flight = config.frames_in_flight.max(1);
+        let frame_slots = (0..frames_in_flight).map(|_| FrameSlot::new()).collect();
+
         let engine = Self {
             device,
             instance,
             frame_fence,
             frame_number: 0,
-            frames_in_flight: config.frames_in_flight.max(1),
+            frames_in_flight,
+            frame_slots,
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
         };
@@ -264,10 +291,11 @@ impl GraphicsEngine {
         }
     }
 
-    /// Waits for idle queues and destroys the swapchain and surface owned by `viewport`
-    /// (must be called BEFORE destroying the OS window).
+    /// Waits for idle queues, releases all in-flight transient allocations, and destroys
+    /// the swapchain and surface owned by `viewport` (must be called BEFORE destroying the OS window).
     pub fn destroy_viewport_surface(&mut self, viewport: ViewportSurface) -> RhiResult<()> {
         self.device.wait_idle()?;
+        self.release_all_frame_slots()?;
         self.device.destroy_swapchain(viewport.swapchain_id)?;
         self.instance.destroy_surface(viewport.surface_id)?;
         Ok(())
@@ -311,11 +339,89 @@ impl GraphicsEngine {
         self.device.fence_value(self.frame_fence)
     }
 
+    /// Reclaims transient allocations from all `frames_in_flight` slots whose GPU
+    /// timeline fence has completed (`submitted_frame <= completed_frame`), signaling
+    /// their [`ExternalGate`]s. Returns the number of reclaimed slots.
+    pub fn reclaim_completed_frames(&mut self) -> RhiResult<usize> {
+        let completed = self.device.fence_value(self.frame_fence)?;
+        let mut reclaimed = 0usize;
+        for slot in &mut self.frame_slots {
+            if slot.submitted_frame > 0 && completed >= slot.submitted_frame {
+                if let Some(transients) = slot.transients.take() {
+                    transients.release(&mut self.device)?;
+                }
+                slot.submitted_frame = 0;
+                slot.gate.signal();
+                reclaimed += 1;
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Returns how many `frames_in_flight` slots currently hold live transient allocations.
+    #[inline]
+    pub fn pending_transient_slot_count(&self) -> usize {
+        self.frame_slots
+            .iter()
+            .filter(|s| s.transients.is_some())
+            .count()
+    }
+
+    fn release_all_frame_slots(&mut self) -> RhiResult<()> {
+        for slot in &mut self.frame_slots {
+            if let Some(transients) = slot.transients.take() {
+                transients.release(&mut self.device)?;
+            }
+            slot.submitted_frame = 0;
+            slot.gate.signal();
+        }
+        Ok(())
+    }
+
+    fn prepare_slot_for_next_frame(&mut self) -> RhiResult<(usize, ExternalGate)> {
+        self.reclaim_completed_frames()?;
+        let slot_idx = (self.frame_number as usize) % self.frames_in_flight;
+        let slot = &mut self.frame_slots[slot_idx];
+        if slot.submitted_frame > 0 {
+            let completed = self.device.fence_value(self.frame_fence)?;
+            if completed >= slot.submitted_frame {
+                if let Some(transients) = slot.transients.take() {
+                    transients.release(&mut self.device)?;
+                }
+                slot.submitted_frame = 0;
+                slot.gate.signal();
+            }
+        }
+        Ok((slot_idx, slot.gate.clone()))
+    }
+
+    fn commit_slot(&mut self, slot_idx: usize, frame_number: u64, transients: TransientAllocations) -> RhiResult<()> {
+        let completed = self.device.fence_value(self.frame_fence)?;
+        let slot = &mut self.frame_slots[slot_idx];
+        // Release any previous slot transients if the slot was still occupied after wait.
+        if let Some(prev) = slot.transients.take() {
+            prev.release(&mut self.device)?;
+        }
+        if completed >= frame_number {
+            // Backend completed synchronously during `submit`; release immediately and keep gate signaled.
+            transients.release(&mut self.device)?;
+            slot.submitted_frame = 0;
+            slot.gate.signal();
+        } else {
+            slot.submitted_frame = frame_number;
+            slot.transients = Some(transients);
+            slot.gate.reset();
+        }
+        Ok(())
+    }
+
     /// Executes an offscreen `RenderGraph` frame without swapchain presentation.
     pub fn execute_frame<F>(&mut self, build: F) -> RhiResult<u64>
     where
         F: FnOnce(&mut RenderGraph),
     {
+        let (slot_idx, slot_gate) = self.prepare_slot_for_next_frame()?;
+
         let mut graph = RenderGraph::new();
         build(&mut graph);
 
@@ -325,8 +431,12 @@ impl GraphicsEngine {
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
         {
-            let (cmd_buffers, transients) =
-                compiled.encode_parallel(&mut self.device, pool, &mut self.render_task_graph)?;
+            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate(
+                &mut self.device,
+                pool,
+                &mut self.render_task_graph,
+                Some(&slot_gate),
+            )?;
             self.device
                 .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
             transients
@@ -336,7 +446,7 @@ impl GraphicsEngine {
                 .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
             transients
         };
-        transients.release(&mut self.device)?;
+        self.commit_slot(slot_idx, self.frame_number, transients)?;
 
         Ok(self.frame_number)
     }
@@ -365,6 +475,8 @@ impl GraphicsEngine {
             viewport.needs_reconfigure = false;
         }
 
+        let (slot_idx, slot_gate) = self.prepare_slot_for_next_frame()?;
+
         let acquired = match self
             .device
             .acquire_next_swapchain_image(viewport.swapchain_id)?
@@ -390,8 +502,12 @@ impl GraphicsEngine {
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
         {
-            let (cmd_buffers, transients) =
-                compiled.encode_parallel(&mut self.device, pool, &mut self.render_task_graph)?;
+            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate(
+                &mut self.device,
+                pool,
+                &mut self.render_task_graph,
+                Some(&slot_gate),
+            )?;
             self.device
                 .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
             transients
@@ -407,14 +523,15 @@ impl GraphicsEngine {
             viewport.needs_reconfigure = true;
         }
 
-        transients.release(&mut self.device)?;
+        self.commit_slot(slot_idx, self.frame_number, transients)?;
         Ok(SurfaceFrameStatus::Presented {
             frame_number: self.frame_number,
         })
     }
 
-    pub fn wait_idle(&self) -> RhiResult<()> {
-        self.device.wait_idle()
+    pub fn wait_idle(&mut self) -> RhiResult<()> {
+        self.device.wait_idle()?;
+        self.release_all_frame_slots()
     }
 }
 

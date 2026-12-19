@@ -6,10 +6,13 @@
 //! events, dispatching window resize/close events, and tearing down GPU
 //! surfaces before OS windows.
 
+use std::sync::Arc;
+
 use cerberus::ecs::World;
 use cerberus::events::{EventReader, EventRegistry, EventWriter};
 use cerberus::scheduler::{
     NonSendMut, Res, ResMut, Schedule, ScheduleBuilder, SystemError, SystemOutcome, TaskPool,
+    TraceSink,
 };
 use replicant_gfx::{GraphicsEngine, SurfaceFrameStatus, ViewportSurface};
 use replicant_platform::{
@@ -75,7 +78,22 @@ impl EngineRuntime {
             Some(count) => TaskPool::with_threads(count),
             None => TaskPool::new(),
         };
+        Self::with_pool(pool)
+    }
 
+    /// Creates a new `EngineRuntime` backed by a shared [`TaskPool`] with an
+    /// attached [`TraceSink`] for profiling `Schedule` and `RenderGraph` runs.
+    #[must_use]
+    pub fn with_trace_sink(threads: Option<usize>, sink: Arc<dyn TraceSink>) -> Self {
+        let count = threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+        });
+        Self::with_pool(TaskPool::with_trace_sink(count, sink))
+    }
+
+    fn with_pool(pool: TaskPool) -> Self {
         let mut world = World::new();
         let mut events = EventRegistry::new();
         events.register::<WindowEvent>(&mut world);
@@ -197,7 +215,7 @@ impl EngineRuntime {
             eng.destroy_viewport_surface(vp)
                 .map_err(|e| e.to_string())?;
         }
-        if let Some(eng) = engine.as_ref() {
+        if let Some(eng) = engine.as_mut() {
             eng.wait_idle().map_err(|e| e.to_string())?;
         }
         // Drop `GraphicsEngine` before destroying the OS window / platform.
@@ -211,7 +229,7 @@ impl EngineRuntime {
 
     /// Performs ordered headless teardown (`GraphicsEngine::wait_idle`).
     pub fn shutdown_headless(&mut self) -> Result<(), String> {
-        if let Some(engine) = self.world.remove_non_send_resource::<GraphicsEngine>() {
+        if let Some(mut engine) = self.world.remove_non_send_resource::<GraphicsEngine>() {
             engine.wait_idle().map_err(|e| e.to_string())?;
         }
         Ok(())

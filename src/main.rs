@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut, SystemOutcome};
@@ -12,6 +14,7 @@ use replicant::runtime::{
     EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
     pump_platform_events_system,
 };
+use replicant::trace::EngineTraceSink;
 
 struct CliOptions {
     preference: BackendPreference,
@@ -19,6 +22,8 @@ struct CliOptions {
     headless: bool,
     max_frames: Option<u64>,
     threads: Option<usize>,
+    trace: bool,
+    trace_json: Option<PathBuf>,
 }
 
 fn parse_cli_args() -> Result<CliOptions, String> {
@@ -27,6 +32,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     let mut headless = false;
     let mut max_frames = None;
     let mut threads = None;
+    let mut trace = false;
+    let mut trace_json = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -82,6 +89,20 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                         .map_err(|_| format!("invalid --threads integer '{value}'"))?,
                 );
             }
+            "--trace" => {
+                trace = true;
+            }
+            "--trace-json" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing file path after --trace-json".to_string())?;
+                trace = true;
+                trace_json = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--trace-json=") => {
+                trace = true;
+                trace_json = Some(PathBuf::from(&arg["--trace-json=".len()..]));
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: replicant [OPTIONS]\n\
@@ -91,7 +112,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                            --probe              Probe all backends on this OS and exit\n\
                            --headless           Run offscreen RenderGraph execution without opening a window\n\
                            --max-frames <N>     Exit cleanly after presenting N frames\n\
-                           --threads <N>        Worker thread count for the Cerberus TaskPool"
+                           --threads <N>        Worker thread count for the Cerberus TaskPool\n\
+                           --trace              Print Cerberus scheduler trace summary on exit\n\
+                           --trace-json <PATH>  Export Chrome Trace / Perfetto JSON on exit"
                 );
                 std::process::exit(0);
             }
@@ -107,7 +130,39 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         headless,
         max_frames,
         threads,
+        trace,
+        trace_json,
     })
+}
+
+fn create_runtime(
+    threads: Option<usize>,
+    trace: bool,
+    trace_json: Option<&PathBuf>,
+) -> (EngineRuntime, Option<Arc<EngineTraceSink>>) {
+    if trace || trace_json.is_some() {
+        let sink = Arc::new(EngineTraceSink::new(trace_json.is_some()));
+        let runtime = EngineRuntime::with_trace_sink(threads, sink.clone());
+        (runtime, Some(sink))
+    } else {
+        (EngineRuntime::new(threads), None)
+    }
+}
+
+fn emit_trace_output(
+    sink: Option<&Arc<EngineTraceSink>>,
+    trace_json: Option<&PathBuf>,
+) -> Result<(), String> {
+    let Some(sink) = sink else {
+        return Ok(());
+    };
+    println!("{}", sink.format_summary());
+    if let Some(path) = trace_json {
+        sink.write_chrome_trace_json(path)
+            .map_err(|e| format!("failed to write trace JSON '{}': {e}", path.display()))?;
+        println!("Wrote Chrome Trace JSON to '{}'.", path.display());
+    }
+    Ok(())
 }
 
 fn print_backend_probe() {
@@ -208,10 +263,10 @@ fn update_window_title_system(
     }
 }
 
-fn run_headless(preference: BackendPreference, threads: Option<usize>) -> Result<(), String> {
+fn run_headless(cli: &CliOptions) -> Result<(), String> {
     let config = GraphicsConfig {
         application_name: "replicant".to_string(),
-        backend_preference: preference,
+        backend_preference: cli.preference,
         ..GraphicsConfig::default()
     };
     let engine = GraphicsEngine::new(config).map_err(|e| e.to_string())?;
@@ -222,7 +277,8 @@ fn run_headless(preference: BackendPreference, threads: Option<usize>) -> Result
         engine.active_slang_target()
     );
 
-    let mut runtime = EngineRuntime::new(threads);
+    let (mut runtime, trace_sink) =
+        create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
     runtime.attach_headless(engine);
 
     let mut builder = runtime.schedule_builder("headless_frame");
@@ -268,14 +324,13 @@ fn run_headless(preference: BackendPreference, threads: Option<usize>) -> Result
         "Completed headless RenderGraph frame #{frame} via Cerberus Schedule ({} worker thread(s)).",
         runtime.pool().thread_count()
     );
+    emit_trace_output(trace_sink.as_ref(), cli.trace_json.as_ref())?;
     Ok(())
 }
 
-fn run_windowed(
-    preference: BackendPreference,
-    max_frames: Option<u64>,
-    threads: Option<usize>,
-) -> Result<(), String> {
+fn run_windowed(cli: &CliOptions) -> Result<(), String> {
+    let preference = cli.preference;
+    let max_frames = cli.max_frames;
     let mut platform = Platform::new_native().map_err(|e| e.to_string())?;
     let window_id = platform
         .create_window(&WindowDesc {
@@ -316,7 +371,8 @@ fn run_windowed(
     );
     println!("Controls: WASD adjusts clear color | Resize window freely | ESC or Close exits.");
 
-    let mut runtime = EngineRuntime::new(threads);
+    let (mut runtime, trace_sink) =
+        create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
     {
         let actions = runtime
             .world_mut()
@@ -378,6 +434,7 @@ fn run_windowed(
         "Cleanly shut down after presenting {presented_frames} frame(s) via Cerberus Schedule ({} worker thread(s)).",
         runtime.pool().thread_count()
     );
+    emit_trace_output(trace_sink.as_ref(), cli.trace_json.as_ref())?;
     Ok(())
 }
 
@@ -430,9 +487,9 @@ fn main() {
     }
 
     let result = if cli.headless {
-        run_headless(cli.preference, cli.threads)
+        run_headless(&cli)
     } else {
-        run_windowed(cli.preference, cli.max_frames, cli.threads)
+        run_windowed(&cli)
     };
 
     if let Err(err) = result {

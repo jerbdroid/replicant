@@ -5,6 +5,7 @@ rust_library(
     srcs = [
         "src/lib.rs",
         "src/runtime.rs",
+        "src/trace.rs",
     ],
     crate_name = "replicant",
     edition = "2024",
