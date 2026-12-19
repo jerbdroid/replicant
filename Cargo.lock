@@ -12,10 +12,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerberus"
+version = "0.1.0"
+dependencies = [
+ "ecs",
+ "events",
+ "scheduler",
+ "sparse_set",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "ecs"
+version = "0.1.0"
+
+[[package]]
+name = "events"
+version = "0.1.0"
+dependencies = [
+ "ecs",
+ "scheduler",
+]
 
 [[package]]
 name = "libloading"
@@ -37,6 +59,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 name = "replicant"
 version = "0.1.0"
 dependencies = [
+ "cerberus",
  "replicant_gfx",
  "replicant_platform",
  "replicant_rhi",
@@ -64,6 +87,17 @@ dependencies = [
  "ash",
  "raw-window-handle",
 ]
+
+[[package]]
+name = "scheduler"
+version = "0.1.0"
+dependencies = [
+ "ecs",
+]
+
+[[package]]
+name = "sparse_set"
+version = "0.1.0"
 
 [[package]]
 name = "windows-link"

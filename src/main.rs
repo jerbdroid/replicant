@@ -1,12 +1,16 @@
 use std::time::Instant;
 
+use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut, SystemOutcome};
 use replicant::gfx::{
-    BackendPreference, GraphicsConfig, GraphicsEngine, LoadOp, PresentMode, StoreOp,
-    SurfaceFrameStatus, TextureFormat, enumerate_adapters, probe_backends,
+    BackendPreference, GraphicsConfig, GraphicsEngine, LoadOp, PresentMode, RhiError, StoreOp,
+    SurfaceFrameStatus, TextureFormat, ViewportSurface, enumerate_adapters, probe_backends,
 };
 use replicant::platform::{
-    ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform,
-    PlatformEvents, WindowDesc, WindowEvent,
+    ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
+};
+use replicant::runtime::{
+    EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
+    pump_platform_events_system,
 };
 
 struct CliOptions {
@@ -14,6 +18,7 @@ struct CliOptions {
     probe_only: bool,
     headless: bool,
     max_frames: Option<u64>,
+    threads: Option<usize>,
 }
 
 fn parse_cli_args() -> Result<CliOptions, String> {
@@ -21,6 +26,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     let mut probe_only = false;
     let mut headless = false;
     let mut max_frames = None;
+    let mut threads = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -58,6 +64,24 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                         .map_err(|_| format!("invalid --max-frames integer '{value}'"))?,
                 );
             }
+            "--threads" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing integer value after --threads".to_string())?;
+                threads = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --threads integer '{value}'"))?,
+                );
+            }
+            _ if arg.starts_with("--threads=") => {
+                let value = &arg["--threads=".len()..];
+                threads = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --threads integer '{value}'"))?,
+                );
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: replicant [OPTIONS]\n\
@@ -66,7 +90,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        -b, --backend <NAME>     Runtime graphics backend: auto|vulkan|dx12|metal (default: auto)\n\
                            --probe              Probe all backends on this OS and exit\n\
                            --headless           Run offscreen RenderGraph execution without opening a window\n\
-                           --max-frames <N>     Exit cleanly after presenting N frames"
+                           --max-frames <N>     Exit cleanly after presenting N frames\n\
+                           --threads <N>        Worker thread count for the Cerberus TaskPool"
                 );
                 std::process::exit(0);
             }
@@ -81,6 +106,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         probe_only,
         headless,
         max_frames,
+        threads,
     })
 }
 
@@ -97,13 +123,98 @@ fn print_backend_probe() {
     }
 }
 
-fn run_headless(preference: BackendPreference) -> Result<(), String> {
+struct DemoSceneState {
+    start_time: Instant,
+    color_offset: [f32; 2],
+    clear_color: [f32; 4],
+}
+
+impl Default for DemoSceneState {
+    fn default() -> Self {
+        Self {
+            start_time: Instant::now(),
+            color_offset: [0.0, 0.0],
+            clear_color: [0.08, 0.12, 0.22, 1.0],
+        }
+    }
+}
+
+fn update_demo_scene_system(
+    actions: Res<ActionMap>,
+    input_state: Res<InputState>,
+    mut scene: ResMut<DemoSceneState>,
+) {
+    let move_axis = actions.axis_2d("move", &input_state);
+    scene.color_offset[0] = (scene.color_offset[0] + move_axis[0] * 0.02).clamp(-0.3, 0.3);
+    scene.color_offset[1] = (scene.color_offset[1] + move_axis[1] * 0.02).clamp(-0.3, 0.3);
+
+    let t = scene.start_time.elapsed().as_secs_f32();
+    scene.clear_color = [
+        (0.08 + 0.06 * t.sin() + scene.color_offset[0]).clamp(0.0, 1.0),
+        (0.12 + 0.06 * (t * 0.7).cos() + scene.color_offset[1]).clamp(0.0, 1.0),
+        0.22 + 0.08 * (t * 1.3).sin(),
+        1.0,
+    ];
+}
+
+fn render_demo_viewport_system(
+    mut engine: NonSendMut<GraphicsEngine>,
+    mut viewport: NonSendMut<ViewportSurface>,
+    scene: Res<DemoSceneState>,
+    mut frame: ResMut<FrameControl>,
+) -> Result<SystemOutcome, RhiError> {
+    let clear_color = scene.clear_color;
+    let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, (_w, _h)| {
+        graph.add_render_pass("main_swapchain_pass", |pass| {
+            pass.write_color(backbuffer, LoadOp::Clear(clear_color), StoreOp::Store);
+            move |_encoder| {}
+        });
+    })?;
+
+    frame.last_frame_status = Some(status);
+    match status {
+        SurfaceFrameStatus::Presented { frame_number } => {
+            frame.frame_number = frame_number;
+            frame.presented_frames += 1;
+            Ok(SystemOutcome::Continue)
+        }
+        SurfaceFrameStatus::SkippedMinimized | SurfaceFrameStatus::SkippedOutOfDate => {
+            Ok(SystemOutcome::SkipSubgraph)
+        }
+    }
+}
+
+fn update_window_title_system(
+    mut platform: NonSendMut<Platform>,
+    engine: NonSend<GraphicsEngine>,
+    viewport: NonSend<ViewportSurface>,
+    frame: Res<FrameControl>,
+) {
+    let Some(window_id) = frame.primary_window else {
+        return;
+    };
+    let frame_number = frame.frame_number;
+    if frame_number == 1 || frame_number % 60 == 0 {
+        let (w, h) = viewport.dimensions();
+        let title = format!(
+            "Replicant | {} ({}) | {}x{} | Frame #{}",
+            engine.active_backend(),
+            engine.active_slang_target(),
+            w,
+            h,
+            frame_number
+        );
+        let _ = platform.set_window_title(window_id, &title);
+    }
+}
+
+fn run_headless(preference: BackendPreference, threads: Option<usize>) -> Result<(), String> {
     let config = GraphicsConfig {
         application_name: "replicant".to_string(),
         backend_preference: preference,
         ..GraphicsConfig::default()
     };
-    let mut engine = GraphicsEngine::new(config).map_err(|e| e.to_string())?;
+    let engine = GraphicsEngine::new(config).map_err(|e| e.to_string())?;
     println!(
         "Initialized headless device '{}' on {} (Slang target: {}).",
         engine.adapter_info().name,
@@ -111,34 +222,60 @@ fn run_headless(preference: BackendPreference) -> Result<(), String> {
         engine.active_slang_target()
     );
 
-    let frame = engine
-        .execute_frame(|graph| {
-            let hdr = graph.create_color_target("scene_hdr", 1280, 720, TextureFormat::Rgba16Float);
-            let ldr = graph.create_color_target("tonemap_ldr", 1280, 720, TextureFormat::Rgba8Unorm);
+    let mut runtime = EngineRuntime::new(threads);
+    runtime.attach_headless(engine);
 
-            graph.add_render_pass("opaque_forward", |pass| {
-                pass.write_color(hdr, LoadOp::Clear([0.02, 0.02, 0.05, 1.0]), StoreOp::Store);
-                move |encoder| {
-                    encoder.draw(3, 1, 0, 0);
-                }
-            });
+    let mut builder = runtime.schedule_builder("headless_frame");
+    builder.add_system(
+        |mut engine: NonSendMut<GraphicsEngine>,
+         mut frame: ResMut<FrameControl>|
+         -> Result<(), RhiError> {
+            let num = engine.execute_frame(|graph| {
+                let hdr =
+                    graph.create_color_target("scene_hdr", 1280, 720, TextureFormat::Rgba16Float);
+                let ldr =
+                    graph.create_color_target("tonemap_ldr", 1280, 720, TextureFormat::Rgba8Unorm);
 
-            graph.add_compute_pass("tonemap_cs", |pass| {
-                pass.read_texture(hdr);
-                pass.write_storage_texture(ldr);
-                move |encoder| {
-                    encoder.dispatch(80, 45, 1);
-                }
-            });
-        })
-        .map_err(|e| e.to_string())?;
+                graph.add_render_pass("opaque_forward", |pass| {
+                    pass.write_color(hdr, LoadOp::Clear([0.02, 0.02, 0.05, 1.0]), StoreOp::Store);
+                    move |encoder| {
+                        encoder.draw(3, 1, 0, 0);
+                    }
+                });
 
-    engine.wait_idle().map_err(|e| e.to_string())?;
-    println!("Completed headless RenderGraph frame #{frame}.");
+                graph.add_compute_pass("tonemap_cs", |pass| {
+                    pass.read_texture(hdr);
+                    pass.write_storage_texture(ldr);
+                    move |encoder| {
+                        encoder.dispatch(80, 45, 1);
+                    }
+                });
+            })?;
+            frame.frame_number = num;
+            Ok(())
+        },
+    );
+
+    let mut schedule = builder.build().map_err(|e| e.to_string())?;
+    runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+
+    let frame = runtime
+        .world()
+        .resource::<FrameControl>()
+        .map_or(0, |f| f.frame_number);
+    runtime.shutdown_headless()?;
+    println!(
+        "Completed headless RenderGraph frame #{frame} via Cerberus Schedule ({} worker thread(s)).",
+        runtime.pool().thread_count()
+    );
     Ok(())
 }
 
-fn run_windowed(preference: BackendPreference, max_frames: Option<u64>) -> Result<(), String> {
+fn run_windowed(
+    preference: BackendPreference,
+    max_frames: Option<u64>,
+    threads: Option<usize>,
+) -> Result<(), String> {
     let mut platform = Platform::new_native().map_err(|e| e.to_string())?;
     let window_id = platform
         .create_window(&WindowDesc {
@@ -151,7 +288,7 @@ fn run_windowed(preference: BackendPreference, max_frames: Option<u64>) -> Resul
         })
         .map_err(|e| e.to_string())?;
 
-    let (mut engine, mut viewport) = {
+    let (engine, viewport) = {
         let surface_target = platform
             .surface_target(window_id)
             .map_err(|e| e.to_string())?;
@@ -179,118 +316,68 @@ fn run_windowed(preference: BackendPreference, max_frames: Option<u64>) -> Resul
     );
     println!("Controls: WASD adjusts clear color | Resize window freely | ESC or Close exits.");
 
-    // `InputState`, `ActionMap`, and `PlatformEvents` are `Send + Sync + 'static`,
-    // ready to reside directly inside `cerberus::ecs::World` resources and event channels.
-    let mut input_state = InputState::new();
-    let mut platform_events = PlatformEvents::new();
-    let mut actions = ActionMap::new();
-    actions
-        .bind_action("quit", InputBinding::Key(KeyCode::Escape))
-        .bind_axis_2d(
-            "move",
-            Axis2DSource::WasdKeys {
-                up: KeyCode::KeyW,
-                down: KeyCode::KeyS,
-                left: KeyCode::KeyA,
-                right: KeyCode::KeyD,
-            },
-        )
-        .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 });
+    let mut runtime = EngineRuntime::new(threads);
+    {
+        let actions = runtime
+            .world_mut()
+            .resource_mut::<ActionMap>()
+            .expect("ActionMap resource must be registered");
+        actions
+            .bind_action("quit", InputBinding::Key(KeyCode::Escape))
+            .bind_axis_2d(
+                "move",
+                Axis2DSource::WasdKeys {
+                    up: KeyCode::KeyW,
+                    down: KeyCode::KeyS,
+                    left: KeyCode::KeyA,
+                    right: KeyCode::KeyD,
+                },
+            )
+            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 });
+    }
+    runtime.world_mut().insert_resource(DemoSceneState::default());
+    runtime.attach_windowed(platform, engine, viewport, window_id, max_frames);
 
-    let start_time = Instant::now();
-    let mut color_offset = [0.0_f32, 0.0_f32];
-    let mut presented_frames = 0_u64;
-    let mut running = true;
+    let mut builder = runtime.schedule_builder("windowed_frame");
+    let pump = builder.add_system(pump_platform_events_system);
+    let handle_window = builder.add_system(handle_window_events_system);
+    let check_quit = builder.add_system(check_quit_action_system);
+    let update_scene = builder.add_system(update_demo_scene_system);
+    let render = builder.add_system(render_demo_viewport_system);
+    let title = builder.add_system(update_window_title_system);
 
-    // Engine-owned outer loop (ready for `cerberus::scheduler::Schedule::run(&mut world)`).
-    while running {
-        let pump_status = platform.pump_events(&mut input_state, &mut platform_events);
-        if pump_status.should_exit() {
-            break;
-        }
+    builder
+        .before(pump, handle_window)
+        .before(pump, check_quit)
+        .before(pump, update_scene)
+        .before(handle_window, render)
+        .before(check_quit, render)
+        .before(update_scene, render)
+        .before(render, title)
+        .with_weight(render, 500);
 
-        for event in &platform_events.window_events {
-            match *event {
-                WindowEvent::CloseRequested { window } if window == window_id => {
-                    running = false;
-                }
-                WindowEvent::Resized {
-                    window,
-                    physical_extent,
-                }
-                | WindowEvent::ScaleFactorChanged {
-                    window,
-                    physical_extent,
-                    ..
-                } if window == window_id => {
-                    engine.resize_viewport(
-                        &mut viewport,
-                        physical_extent.width,
-                        physical_extent.height,
-                    );
-                }
-                _ => {}
-            }
-        }
+    let mut schedule = builder.build().map_err(|e| e.to_string())?;
 
-        if !running || actions.is_action_just_pressed("quit", &input_state) {
-            break;
-        }
-
-        let move_axis = actions.axis_2d("move", &input_state);
-        color_offset[0] = (color_offset[0] + move_axis[0] * 0.02).clamp(-0.3, 0.3);
-        color_offset[1] = (color_offset[1] + move_axis[1] * 0.02).clamp(-0.3, 0.3);
-
-        let t = start_time.elapsed().as_secs_f32();
-        let clear_color = [
-            (0.08 + 0.06 * t.sin() + color_offset[0]).clamp(0.0, 1.0),
-            (0.12 + 0.06 * (t * 0.7).cos() + color_offset[1]).clamp(0.0, 1.0),
-            0.22 + 0.08 * (t * 1.3).sin(),
-            1.0,
-        ];
-
-        let status = engine
-            .render_to_viewport(&mut viewport, |graph, backbuffer, (_w, _h)| {
-                graph.add_render_pass("main_swapchain_pass", |pass| {
-                    pass.write_color(backbuffer, LoadOp::Clear(clear_color), StoreOp::Store);
-                    move |_encoder| {}
-                });
-            })
-            .map_err(|e| e.to_string())?;
-
-        if let SurfaceFrameStatus::Presented { frame_number } = status {
-            presented_frames += 1;
-            if frame_number == 1 || frame_number % 60 == 0 {
-                let (w, h) = viewport.dimensions();
-                let title = format!(
-                    "Replicant | {} ({}) | {}x{} | Frame #{}",
-                    engine.active_backend(),
-                    engine.active_slang_target(),
-                    w,
-                    h,
-                    frame_number
-                );
-                let _ = platform.set_window_title(window_id, &title);
-            }
-        }
-
-        if let Some(limit) = max_frames
-            && presented_frames >= limit
-        {
+    let mut loop_error: Option<String> = None;
+    while runtime.is_running() {
+        if let Err(err) = runtime.step(&mut schedule) {
+            loop_error = Some(err.to_string());
             break;
         }
     }
 
+    let presented_frames = runtime.presented_frames();
     // Critical teardown ordering: idle GPU & destroy VkSwapchainKHR/VkSurfaceKHR BEFORE DestroyWindow(HWND).
-    engine
-        .destroy_viewport_surface(viewport)
-        .map_err(|e| e.to_string())?;
-    engine.wait_idle().map_err(|e| e.to_string())?;
-    platform
-        .destroy_window(window_id)
-        .map_err(|e| e.to_string())?;
+    runtime.shutdown_windowed()?;
 
-    println!("Cleanly shut down after presenting {presented_frames} frame(s).");
+    if let Some(err) = loop_error {
+        return Err(err);
+    }
+
+    println!(
+        "Cleanly shut down after presenting {presented_frames} frame(s) via Cerberus Schedule ({} worker thread(s)).",
+        runtime.pool().thread_count()
+    );
     Ok(())
 }
 
@@ -343,9 +430,9 @@ fn main() {
     }
 
     let result = if cli.headless {
-        run_headless(cli.preference)
+        run_headless(cli.preference, cli.threads)
     } else {
-        run_windowed(cli.preference, cli.max_frames)
+        run_windowed(cli.preference, cli.max_frames, cli.threads)
     };
 
     if let Err(err) = result {

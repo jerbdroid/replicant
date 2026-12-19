@@ -2,7 +2,10 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
     name = "replicant_lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/runtime.rs",
+    ],
     crate_name = "replicant",
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -10,6 +13,7 @@ rust_library(
         "//crates/replicant_gfx",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",
+        "@cerberus//:cerberus",
     ],
 )
 
@@ -22,6 +26,7 @@ rust_binary(
         "//crates/replicant_gfx",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",
+        "@cerberus//:cerberus",
     ],
 )
 

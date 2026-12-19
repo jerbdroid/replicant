@@ -1,12 +1,16 @@
 //! Replicant engine root crate.
 //!
-//! Integrates three cleanly separated layers:
+//! Integrates four cleanly separated layers:
+//! - `cerberus`: Parallel DAG scheduler (`TaskPool`, `Schedule`, `TaskGraph`), ECS `World`, and `events`.
 //! - `platform` (`replicant_platform`): Direct per-OS windowing (`Win32` / `AppKit` / `Wayland` / `Headless`),
 //!   engine-owned `pump_events` loop, and `cerberus`-compatible `Send + Sync + 'static` events & input.
 //! - `gfx` (`replicant_gfx`): Declarative `RenderGraph`, automatic barrier synthesis, swapchain viewports,
 //!   and Slang shader assets.
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
+pub mod runtime;
+
+pub use cerberus;
 pub use replicant_gfx as gfx;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
@@ -20,6 +24,10 @@ pub use platform::{
     ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
     MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
     WindowDesc, WindowEvent, WindowId,
+};
+pub use runtime::{
+    EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
+    pump_platform_events_system,
 };
 
 #[cfg(test)]

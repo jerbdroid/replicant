@@ -3,6 +3,13 @@ module(
     version = "0.1.0",
 )
 
+bazel_dep(name = "cerberus", version = "0.1.0")
+git_override(
+    module_name = "cerberus",
+    commit = "90b489e7b203ed0784480d64287e8fee2edc0b7a6e63c40cd8f578dd9533dd47",
+    remote = "git@github.com:jerbdroid/cerberus.git",
+)
+bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_rust", version = "0.75.0")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
@@ -15,14 +22,19 @@ use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
-crate.from_cargo(
+crate.spec(
+    package = "ash",
+    version = "0.38",
+)
+crate.spec(
+    package = "raw-window-handle",
+    version = "0.6",
+)
+crate.spec(
+    package = "windows-link",
+    version = "0.2",
+)
+crate.from_specs(
     name = "crates",
-    cargo_lockfile = "//:Cargo.lock",
-    manifests = [
-        "//:Cargo.toml",
-        "//crates/replicant_gfx:Cargo.toml",
-        "//crates/replicant_platform:Cargo.toml",
-        "//crates/replicant_rhi:Cargo.toml",
-    ],
 )
 use_repo(crate, "crates")

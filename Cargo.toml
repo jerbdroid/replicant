@@ -13,6 +13,7 @@ edition = "2024"
 
 [workspace.dependencies]
 ash = "0.38"
+cerberus = { path = "../cerberus" }
 raw-window-handle = "0.6"
 windows-link = "0.2"
 replicant_gfx = { path = "crates/replicant_gfx" }
@@ -25,6 +26,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+cerberus.workspace = true
 replicant_gfx.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true
