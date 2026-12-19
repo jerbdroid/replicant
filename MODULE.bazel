@@ -21,6 +21,7 @@ crate.from_cargo(
     manifests = [
         "//:Cargo.toml",
         "//crates/replicant_gfx:Cargo.toml",
+        "//crates/replicant_platform:Cargo.toml",
         "//crates/replicant_rhi:Cargo.toml",
     ],
 )

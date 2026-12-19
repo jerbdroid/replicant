@@ -1,0 +1,17 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_platform",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "replicant_platform_test",
+    crate = ":replicant_platform",
+    edition = "2024",
+    deps = all_crate_deps(normal_dev = True),
+)

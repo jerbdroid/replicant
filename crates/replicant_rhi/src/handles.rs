@@ -64,12 +64,16 @@ pub enum TextureTag {}
 pub enum ShaderModuleTag {}
 pub enum PipelineTag {}
 pub enum FenceTag {}
+pub enum SurfaceTag {}
+pub enum SwapchainTag {}
 
 pub type BufferId = Handle<BufferTag>;
 pub type TextureId = Handle<TextureTag>;
 pub type ShaderModuleId = Handle<ShaderModuleTag>;
 pub type PipelineId = Handle<PipelineTag>;
 pub type FenceId = Handle<FenceTag>;
+pub type SurfaceId = Handle<SurfaceTag>;
+pub type SwapchainId = Handle<SwapchainTag>;
 
 struct Slot<T> {
     generation: u32,

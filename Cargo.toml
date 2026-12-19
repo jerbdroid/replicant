@@ -1,8 +1,9 @@
 [workspace]
 members = [
     ".",
-    "crates/replicant_rhi",
     "crates/replicant_gfx",
+    "crates/replicant_platform",
+    "crates/replicant_rhi",
 ]
 resolver = "3"
 
@@ -12,8 +13,11 @@ edition = "2024"
 
 [workspace.dependencies]
 ash = "0.38"
-replicant_rhi = { path = "crates/replicant_rhi" }
+raw-window-handle = "0.6"
+windows-link = "0.2"
 replicant_gfx = { path = "crates/replicant_gfx" }
+replicant_platform = { path = "crates/replicant_platform" }
+replicant_rhi = { path = "crates/replicant_rhi" }
 
 [package]
 name = "replicant"
@@ -22,4 +26,5 @@ edition.workspace = true
 
 [dependencies]
 replicant_gfx.workspace = true
+replicant_platform.workspace = true
 replicant_rhi.workspace = true

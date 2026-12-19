@@ -1,10 +1,13 @@
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
-use crate::handles::{BufferId, FenceId, ShaderModuleId, TextureId};
+use crate::handles::{
+    BufferId, FenceId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+};
 use crate::shader::SlangShaderPackage;
+use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
 
-/// Apple Metal 3 backend scaffold (`MTLDevice` / `MTLCommandQueue` / `MTLSharedEvent` + MSL).
+/// Apple Metal 3 backend scaffold (`MTLDevice` / `CAMetalLayer` / `MTLSharedEvent` + MSL).
 pub struct MetalInstance {
     _private: (),
 }
@@ -21,6 +24,19 @@ impl MetalInstance {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
             detail: "wire `objc2-metal` (MTLCopyAllDevices / MTLCreateSystemDefaultDevice)",
+        })
+    }
+
+    pub fn create_surface(&mut self, _raw: RawSurfaceDesc) -> RhiResult<SurfaceId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "CAMetalLayer attachment to NSView pending",
+        })
+    }
+
+    pub fn destroy_surface(&mut self, _id: SurfaceId) -> RhiResult<()> {
+        Err(RhiError::InvalidHandle {
+            resource_kind: "surface",
         })
     }
 
@@ -99,6 +115,53 @@ impl MetalDevice {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
             detail: "MTLSharedEvent::signaledValue pending",
+        })
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        _instance: &MetalInstance,
+        _surface_id: SurfaceId,
+        _desc: &SwapchainDesc,
+    ) -> RhiResult<SwapchainId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "CAMetalLayer swapchain configuration pending",
+        })
+    }
+
+    pub fn reconfigure_swapchain(
+        &mut self,
+        _instance: &MetalInstance,
+        _swapchain_id: SwapchainId,
+        _desc: &SwapchainDesc,
+    ) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "CAMetalLayer drawableSize resize pending",
+        })
+    }
+
+    pub fn destroy_swapchain(&mut self, _swapchain_id: SwapchainId) -> RhiResult<()> {
+        Err(RhiError::InvalidHandle {
+            resource_kind: "swapchain",
+        })
+    }
+
+    pub fn acquire_next_swapchain_image(
+        &mut self,
+        _swapchain_id: SwapchainId,
+    ) -> RhiResult<AcquireOutcome> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "CAMetalLayer::nextDrawable pending",
+        })
+    }
+
+    pub fn present_swapchain(&mut self, _swapchain_id: SwapchainId) -> RhiResult<PresentOutcome> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "CAMetalDrawable present pending",
         })
     }
 

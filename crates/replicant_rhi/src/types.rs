@@ -184,6 +184,9 @@ pub struct AdapterInfo {
 pub struct InstanceDesc {
     pub application_name: String,
     pub enable_validation: bool,
+    /// Optional OS display handle so backends like Vulkan enable `VK_KHR_surface`
+    /// and the matching platform surface extension at `VkInstance` creation time.
+    pub surface_display: Option<raw_window_handle::RawDisplayHandle>,
 }
 
 impl Default for InstanceDesc {
@@ -191,6 +194,7 @@ impl Default for InstanceDesc {
         Self {
             application_name: "replicant".to_string(),
             enable_validation: cfg!(debug_assertions),
+            surface_display: None,
         }
     }
 }
@@ -200,6 +204,9 @@ impl Default for InstanceDesc {
 pub struct DeviceDesc {
     pub adapter_index: usize,
     pub label: Option<String>,
+    /// Optional `SurfaceId` that the logical device's presentation queue must support
+    /// (enables `VK_KHR_swapchain` on Vulkan).
+    pub compatible_surface: Option<crate::handles::SurfaceId>,
 }
 
 impl Default for DeviceDesc {
@@ -207,6 +214,7 @@ impl Default for DeviceDesc {
         Self {
             adapter_index: 0,
             label: None,
+            compatible_surface: None,
         }
     }
 }

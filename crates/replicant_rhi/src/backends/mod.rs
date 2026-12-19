@@ -6,11 +6,12 @@ pub mod metal;
 pub mod vulkan;
 
 use crate::command::CommandBuffer;
-#[cfg(not(all(feature = "vulkan", feature = "dx12", feature = "metal")))]
-use crate::error::RhiError;
-use crate::error::RhiResult;
-use crate::handles::{BufferId, FenceId, ShaderModuleId, TextureId};
+use crate::error::{RhiError, RhiResult};
+use crate::handles::{
+    BufferId, FenceId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+};
 use crate::shader::SlangShaderPackage;
+use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
 
 /// Enum-dispatched backend instance enabling zero-vtable runtime selection
@@ -77,6 +78,28 @@ impl BackendInstance {
             Self::Dx12(_) => Backend::Dx12,
             #[cfg(feature = "metal")]
             Self::Metal(_) => Backend::Metal,
+        }
+    }
+
+    pub fn create_surface(&mut self, raw: RawSurfaceDesc) -> RhiResult<SurfaceId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(inner) => inner.create_surface(raw),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(inner) => inner.create_surface(raw),
+            #[cfg(feature = "metal")]
+            Self::Metal(inner) => inner.create_surface(raw),
+        }
+    }
+
+    pub fn destroy_surface(&mut self, id: SurfaceId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(inner) => inner.destroy_surface(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(inner) => inner.destroy_surface(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(inner) => inner.destroy_surface(id),
         }
     }
 
@@ -220,6 +243,94 @@ impl BackendDevice {
             Self::Dx12(dev) => dev.fence_value(fence),
             #[cfg(feature = "metal")]
             Self::Metal(dev) => dev.fence_value(fence),
+        }
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        instance: &BackendInstance,
+        surface_id: SurfaceId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<SwapchainId> {
+        match (self, instance) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(dev), BackendInstance::Vulkan(inst)) => {
+                dev.create_swapchain(inst, surface_id, desc)
+            }
+            #[cfg(feature = "dx12")]
+            (Self::Dx12(dev), BackendInstance::Dx12(inst)) => {
+                dev.create_swapchain(inst, surface_id, desc)
+            }
+            #[cfg(feature = "metal")]
+            (Self::Metal(dev), BackendInstance::Metal(inst)) => {
+                dev.create_swapchain(inst, surface_id, desc)
+            }
+            _ => Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "mismatched backend between Instance and Device".to_string(),
+            }),
+        }
+    }
+
+    pub fn reconfigure_swapchain(
+        &mut self,
+        instance: &BackendInstance,
+        swapchain_id: SwapchainId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<()> {
+        match (self, instance) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(dev), BackendInstance::Vulkan(inst)) => {
+                dev.reconfigure_swapchain(inst, swapchain_id, desc)
+            }
+            #[cfg(feature = "dx12")]
+            (Self::Dx12(dev), BackendInstance::Dx12(inst)) => {
+                dev.reconfigure_swapchain(inst, swapchain_id, desc)
+            }
+            #[cfg(feature = "metal")]
+            (Self::Metal(dev), BackendInstance::Metal(inst)) => {
+                dev.reconfigure_swapchain(inst, swapchain_id, desc)
+            }
+            _ => Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "mismatched backend between Instance and Device".to_string(),
+            }),
+        }
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_swapchain(swapchain_id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_swapchain(swapchain_id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_swapchain(swapchain_id),
+        }
+    }
+
+    pub fn acquire_next_swapchain_image(
+        &mut self,
+        swapchain_id: SwapchainId,
+    ) -> RhiResult<AcquireOutcome> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.acquire_next_swapchain_image(swapchain_id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.acquire_next_swapchain_image(swapchain_id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.acquire_next_swapchain_image(swapchain_id),
+        }
+    }
+
+    pub fn present_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<PresentOutcome> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.present_swapchain(swapchain_id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.present_swapchain(swapchain_id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.present_swapchain(swapchain_id),
         }
     }
 

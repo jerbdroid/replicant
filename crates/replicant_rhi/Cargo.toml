@@ -11,3 +11,4 @@ metal = []
 
 [dependencies]
 ash = { workspace = true, optional = true }
+raw-window-handle.workspace = true

@@ -1,17 +1,24 @@
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 
 use ash::vk;
+use raw_window_handle::RawDisplayHandle;
+#[cfg(target_os = "windows")]
+use raw_window_handle::RawWindowHandle;
 
-use crate::command::CommandBuffer;
+use crate::command::{CommandBuffer, RecordedCommand};
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, BufferTag, FenceId, FenceTag, HandlePool, ShaderModuleId, ShaderModuleTag, TextureId,
-    TextureTag,
+    BufferId, BufferTag, FenceId, FenceTag, HandlePool, ShaderModuleId, ShaderModuleTag, SurfaceId,
+    SurfaceTag, SwapchainId, SwapchainTag, TextureId, TextureTag,
 };
 use crate::shader::SlangShaderPackage;
+use crate::surface::{
+    AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
+    SwapchainDesc,
+};
 use crate::types::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, DeviceDesc, InstanceDesc,
-    QueueCapabilities, TextureDesc,
+    AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, DeviceDesc, InstanceDesc, LoadOp,
+    QueueCapabilities, ResourceState, StoreOp, TextureDesc, TextureFormat,
 };
 
 struct PhysicalAdapterEntry {
@@ -21,8 +28,10 @@ struct PhysicalAdapterEntry {
 }
 
 pub struct VulkanInstance {
-    _entry: ash::Entry,
+    entry: ash::Entry,
     instance: ash::Instance,
+    surface_loader: Option<ash::khr::surface::Instance>,
+    surfaces: HandlePool<SurfaceTag, vk::SurfaceKHR>,
 }
 
 impl VulkanInstance {
@@ -45,9 +54,16 @@ impl VulkanInstance {
             .engine_version(vk::make_api_version(0, 0, 1, 0))
             .api_version(vk::API_VERSION_1_3);
 
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let ext_names = match desc.surface_display {
+            Some(display) => required_surface_extensions(display)?,
+            None => Vec::new(),
+        };
 
-        // SAFETY: `create_info` and `app_info` remain alive for the duration of `create_instance`.
+        let create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&ext_names);
+
+        // SAFETY: `create_info`, `app_info`, and `ext_names` remain valid for `create_instance`.
         let instance = unsafe {
             entry
                 .create_instance(&create_info, None)
@@ -57,13 +73,64 @@ impl VulkanInstance {
                 })?
         };
 
+        let surface_loader = desc
+            .surface_display
+            .map(|_| ash::khr::surface::Instance::new(&entry, &instance));
+
         Ok(Self {
-            _entry: entry,
+            entry,
             instance,
+            surface_loader,
+            surfaces: HandlePool::new(),
         })
     }
 
-    fn query_physical_adapters(&self) -> RhiResult<Vec<PhysicalAdapterEntry>> {
+    pub fn create_surface(&mut self, raw: RawSurfaceDesc) -> RhiResult<SurfaceId> {
+        if self.surface_loader.is_none() {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "InstanceDesc::surface_display was None at VkInstance creation time"
+                    .to_string(),
+            });
+        }
+
+        let surface = create_platform_vk_surface(&self.entry, &self.instance, raw)?;
+        Ok(self.surfaces.insert(surface))
+    }
+
+    pub fn destroy_surface(&mut self, id: SurfaceId) -> RhiResult<()> {
+        let surface = self.surfaces.remove(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "surface",
+        })?;
+        if let Some(loader) = &self.surface_loader {
+            // SAFETY: `surface` was created on `self.instance` and is no longer referenced by swapchains.
+            unsafe { loader.destroy_surface(surface, None) };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vk_surface(&self, id: SurfaceId) -> RhiResult<vk::SurfaceKHR> {
+        self.surfaces
+            .get(id)
+            .copied()
+            .ok_or(RhiError::InvalidHandle {
+                resource_kind: "surface",
+            })
+    }
+
+    pub(crate) fn surface_loader(&self) -> RhiResult<&ash::khr::surface::Instance> {
+        self.surface_loader
+            .as_ref()
+            .ok_or_else(|| RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "VK_KHR_surface extension was not enabled on this Instance".to_string(),
+            })
+    }
+
+    fn query_physical_adapters(
+        &self,
+        compatible_surface: Option<vk::SurfaceKHR>,
+    ) -> RhiResult<Vec<PhysicalAdapterEntry>> {
         // SAFETY: `self.instance` is a valid `VkInstance`.
         let physical_devices = unsafe {
             self.instance
@@ -83,6 +150,7 @@ impl VulkanInstance {
 
             let mut capabilities = QueueCapabilities::default();
             let mut primary_queue_family = None;
+            let mut present_graphics_family = None;
 
             for (qf_idx, qf) in queue_families.iter().enumerate() {
                 let has_graphics = qf.queue_flags.contains(vk::QueueFlags::GRAPHICS);
@@ -98,6 +166,25 @@ impl VulkanInstance {
                 if primary_queue_family.is_none() && (has_graphics || has_compute) {
                     primary_queue_family = Some(qf_idx as u32);
                 }
+
+                if has_graphics
+                    && present_graphics_family.is_none()
+                    && let (Some(surface), Some(loader)) =
+                        (compatible_surface, &self.surface_loader)
+                {
+                    let supports_present = unsafe {
+                        loader
+                            .get_physical_device_surface_support(device, qf_idx as u32, surface)
+                            .unwrap_or(false)
+                    };
+                    if supports_present {
+                        present_graphics_family = Some(qf_idx as u32);
+                    }
+                }
+            }
+
+            if compatible_surface.is_some() && present_graphics_family.is_none() {
+                continue;
             }
 
             // SAFETY: Vulkan guarantees `device_name` is a null-terminated UTF-8/ASCII C string.
@@ -131,7 +218,9 @@ impl VulkanInstance {
                     api_version,
                     queue_capabilities: capabilities,
                 },
-                primary_queue_family: primary_queue_family.unwrap_or(0),
+                primary_queue_family: present_graphics_family
+                    .or(primary_queue_family)
+                    .unwrap_or(0),
             });
         }
 
@@ -140,34 +229,63 @@ impl VulkanInstance {
 
     pub fn enumerate_adapters(&self) -> RhiResult<Vec<AdapterInfo>> {
         Ok(self
-            .query_physical_adapters()?
+            .query_physical_adapters(None)?
             .into_iter()
             .map(|entry| entry.info)
             .collect())
     }
 
     pub fn create_device(&self, desc: &DeviceDesc) -> RhiResult<VulkanDevice> {
-        let mut adapters = self.query_physical_adapters()?;
-        if desc.adapter_index >= adapters.len() {
-            return Err(RhiError::NoSuitableAdapter {
-                detail: format!(
-                    "requested Vulkan adapter index {} out of {} enumerated adapter(s)",
-                    desc.adapter_index,
-                    adapters.len()
-                ),
-            });
-        }
+        let vk_surface = match desc.compatible_surface {
+            Some(id) => Some(self.vk_surface(id)?),
+            None => None,
+        };
 
-        let chosen = adapters.swap_remove(desc.adapter_index);
+        let adapters = self.query_physical_adapters(vk_surface)?;
+        let chosen = adapters
+            .into_iter()
+            .find(|a| a.info.adapter_index == desc.adapter_index)
+            .ok_or_else(|| RhiError::NoSuitableAdapter {
+                detail: format!(
+                    "Vulkan adapter index {} is unavailable or incompatible with requested surface",
+                    desc.adapter_index
+                ),
+            })?;
+
         let queue_priorities = [1.0_f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(chosen.primary_queue_family)
             .queue_priorities(&queue_priorities);
-
         let queue_infos = [queue_info];
-        let device_create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
 
-        // SAFETY: `chosen.handle` and `device_create_info` are valid for `create_device`.
+        let mut device_extensions: Vec<*const c_char> = Vec::new();
+        if vk_surface.is_some() {
+            device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+
+        let mut supports_dynamic_rendering = false;
+        let mut enabled_vk13 = vk::PhysicalDeviceVulkan13Features::default();
+        if chosen.info.api_version >= ApiVersion::new(1, 3, 0) {
+            let mut queried_vk13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut queried_vk13);
+            unsafe {
+                self.instance
+                    .get_physical_device_features2(chosen.handle, &mut features2);
+            }
+            if queried_vk13.dynamic_rendering == vk::TRUE {
+                supports_dynamic_rendering = true;
+                enabled_vk13 = enabled_vk13.dynamic_rendering(true);
+            }
+        }
+
+        let mut device_create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&device_extensions);
+        if supports_dynamic_rendering {
+            device_create_info = device_create_info.push_next(&mut enabled_vk13);
+        }
+
+        // SAFETY: `chosen.handle` and `device_create_info` remain valid for `create_device`.
         let device = unsafe {
             self.instance
                 .create_device(chosen.handle, &device_create_info, None)
@@ -177,14 +295,16 @@ impl VulkanInstance {
                 })?
         };
 
-        // SAFETY: Queue family index and queue index 0 were requested in `device_create_info`.
+        let swapchain_loader = vk_surface
+            .map(|_| ash::khr::swapchain::Device::new(&self.instance, &device));
+
+        // SAFETY: Queue family index and queue 0 were requested in `device_create_info`.
         let queue = unsafe { device.get_device_queue(chosen.primary_queue_family, 0) };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(chosen.primary_queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
 
-        // SAFETY: `device` is valid and `pool_info` references a valid queue family.
         let command_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
             Ok(pool) => pool,
             Err(err) => {
@@ -201,7 +321,6 @@ impl VulkanInstance {
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
 
-        // SAFETY: `command_pool` is valid on `device`.
         let cmd_buffer = match unsafe { device.allocate_command_buffers(&alloc_info) } {
             Ok(mut bufs) => bufs.remove(0),
             Err(err) => {
@@ -217,8 +336,11 @@ impl VulkanInstance {
         };
 
         Ok(VulkanDevice {
+            physical_device: chosen.handle,
             adapter_info: chosen.info,
+            supports_dynamic_rendering,
             device,
+            swapchain_loader,
             queue,
             command_pool,
             primary_cmd_buffer: cmd_buffer,
@@ -226,6 +348,9 @@ impl VulkanInstance {
             textures: HandlePool::new(),
             shaders: HandlePool::new(),
             fences: HandlePool::new(),
+            swapchains: HandlePool::new(),
+            active_acquire: None,
+            pending_present: None,
             submission_serial: 0,
         })
     }
@@ -233,21 +358,133 @@ impl VulkanInstance {
 
 impl Drop for VulkanInstance {
     fn drop(&mut self) {
-        // SAFETY: Logical devices must be dropped before `VulkanInstance`; `self.instance` is owned here.
+        if let Some(loader) = &self.surface_loader {
+            for surface in self.surfaces.drain_values() {
+                unsafe { loader.destroy_surface(surface, None) };
+            }
+        }
+        // SAFETY: Logical devices must drop before `VulkanInstance`; `self.instance` is owned here.
         unsafe { self.instance.destroy_instance(None) };
     }
 }
 
+fn required_surface_extensions(display: RawDisplayHandle) -> RhiResult<Vec<*const c_char>> {
+    match display {
+        RawDisplayHandle::Windows(_) => Ok(vec![
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::win32_surface::NAME.as_ptr(),
+        ]),
+        RawDisplayHandle::AppKit(_) | RawDisplayHandle::UiKit(_) => Ok(vec![
+            ash::khr::surface::NAME.as_ptr(),
+            ash::ext::metal_surface::NAME.as_ptr(),
+        ]),
+        RawDisplayHandle::Wayland(_) => Ok(vec![
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::wayland_surface::NAME.as_ptr(),
+        ]),
+        RawDisplayHandle::Xlib(_) => Ok(vec![
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::xlib_surface::NAME.as_ptr(),
+        ]),
+        RawDisplayHandle::Xcb(_) => Ok(vec![
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::xcb_surface::NAME.as_ptr(),
+        ]),
+        other => Err(RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!("unsupported RawDisplayHandle variant for Vulkan surface: {other:?}"),
+        }),
+    }
+}
+
+fn create_platform_vk_surface(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    raw: RawSurfaceDesc,
+) -> RhiResult<vk::SurfaceKHR> {
+    #[cfg(target_os = "windows")]
+    {
+        if let (RawDisplayHandle::Windows(_), RawWindowHandle::Win32(win32)) =
+            (raw.display, raw.window)
+        {
+            let win32_loader = ash::khr::win32_surface::Instance::new(entry, instance);
+            let hinstance = win32.hinstance.map(|h| h.get()).unwrap_or(0);
+            let create_info = vk::Win32SurfaceCreateInfoKHR::default()
+                .hinstance(hinstance)
+                .hwnd(win32.hwnd.get());
+            return unsafe {
+                win32_loader
+                    .create_win32_surface(&create_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateWin32SurfaceKHR failed: {err}"),
+                    })
+            };
+        }
+    }
+
+    let _ = (entry, instance);
+    Err(RhiError::ApiError {
+        backend: Backend::Vulkan,
+        message: format!(
+            "unsupported platform window handle pair on {}: ({:?}, {:?})",
+            std::env::consts::OS,
+            raw.display,
+            raw.window
+        ),
+    })
+}
+
+enum VulkanTexture {
+    DescriptorOnly {
+        _desc: TextureDesc,
+    },
+    SwapchainImage {
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+    },
+}
+
+struct VulkanSwapchain {
+    surface_id: SurfaceId,
+    vk_surface: vk::SurfaceKHR,
+    handle: vk::SwapchainKHR,
+    extent: vk::Extent2D,
+    rhi_format: TextureFormat,
+    image_views: Vec<vk::ImageView>,
+    texture_ids: Vec<TextureId>,
+    acquire_semaphores: Vec<vk::Semaphore>,
+    acquire_ring_cursor: usize,
+    render_finished_semaphores: Vec<vk::Semaphore>,
+    minimized_zero_area: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveSwapchainFrame {
+    swapchain_id: SwapchainId,
+    image_index: u32,
+    wait_semaphore: vk::Semaphore,
+    signal_semaphore: vk::Semaphore,
+    suboptimal: bool,
+}
+
 pub struct VulkanDevice {
+    physical_device: vk::PhysicalDevice,
     adapter_info: AdapterInfo,
+    supports_dynamic_rendering: bool,
     device: ash::Device,
+    swapchain_loader: Option<ash::khr::swapchain::Device>,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     primary_cmd_buffer: vk::CommandBuffer,
     buffers: HandlePool<BufferTag, BufferDesc>,
-    textures: HandlePool<TextureTag, TextureDesc>,
+    textures: HandlePool<TextureTag, VulkanTexture>,
     shaders: HandlePool<ShaderModuleTag, vk::ShaderModule>,
     fences: HandlePool<FenceTag, u64>,
+    swapchains: HandlePool<SwapchainTag, VulkanSwapchain>,
+    active_acquire: Option<ActiveSwapchainFrame>,
+    pending_present: Option<ActiveSwapchainFrame>,
     submission_serial: u64,
 }
 
@@ -270,7 +507,7 @@ impl VulkanDevice {
     }
 
     pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
-        Ok(self.textures.insert(desc))
+        Ok(self.textures.insert(VulkanTexture::DescriptorOnly { _desc: desc }))
     }
 
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
@@ -300,7 +537,6 @@ impl VulkanDevice {
             .collect();
 
         let create_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: `words` is a properly aligned 32-bit SPIR-V buffer alive for `create_shader_module`.
         let module = unsafe {
             self.device
                 .create_shader_module(&create_info, None)
@@ -317,7 +553,6 @@ impl VulkanDevice {
         let module = self.shaders.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "shader_module",
         })?;
-        // SAFETY: `module` was created on `self.device` and removed from the active handle pool.
         unsafe { self.device.destroy_shader_module(module, None) };
         Ok(())
     }
@@ -335,13 +570,367 @@ impl VulkanDevice {
             })
     }
 
+    pub fn create_swapchain(
+        &mut self,
+        instance: &VulkanInstance,
+        surface_id: SurfaceId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<SwapchainId> {
+        let vk_surface = instance.vk_surface(surface_id)?;
+        let state = self.build_vk_swapchain(
+            instance,
+            surface_id,
+            vk_surface,
+            desc,
+            vk::SwapchainKHR::null(),
+        )?;
+        Ok(self.swapchains.insert(state))
+    }
+
+    pub fn reconfigure_swapchain(
+        &mut self,
+        instance: &VulkanInstance,
+        swapchain_id: SwapchainId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<()> {
+        self.wait_idle()?;
+
+        let (surface_id, vk_surface, old_handle) = {
+            let existing =
+                self.swapchains
+                    .get_mut(swapchain_id)
+                    .ok_or(RhiError::InvalidHandle {
+                        resource_kind: "swapchain",
+                    })?;
+            (existing.surface_id, existing.vk_surface, existing.handle)
+        };
+
+        let new_state =
+            self.build_vk_swapchain(instance, surface_id, vk_surface, desc, old_handle)?;
+
+        let old_state = std::mem::replace(
+            self.swapchains
+                .get_mut(swapchain_id)
+                .expect("validated swapchain slot"),
+            new_state,
+        );
+        self.teardown_swapchain_resources(old_state);
+        Ok(())
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<()> {
+        self.wait_idle()?;
+        let state = self
+            .swapchains
+            .remove(swapchain_id)
+            .ok_or(RhiError::InvalidHandle {
+                resource_kind: "swapchain",
+            })?;
+        self.teardown_swapchain_resources(state);
+        Ok(())
+    }
+
+    fn build_vk_swapchain(
+        &mut self,
+        instance: &VulkanInstance,
+        surface_id: SurfaceId,
+        vk_surface: vk::SurfaceKHR,
+        desc: &SwapchainDesc,
+        old_swapchain: vk::SwapchainKHR,
+    ) -> RhiResult<VulkanSwapchain> {
+        let surface_loader = instance.surface_loader()?;
+        let swapchain_loader = self
+            .swapchain_loader
+            .as_ref()
+            .ok_or_else(|| RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "VK_KHR_swapchain was not enabled on this VulkanDevice".to_string(),
+            })?
+            .clone();
+
+        let caps = unsafe {
+            surface_loader
+                .get_physical_device_surface_capabilities(self.physical_device, vk_surface)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {err}"),
+                })?
+        };
+
+        let extent = if caps.current_extent.width != u32::MAX {
+            caps.current_extent
+        } else {
+            vk::Extent2D {
+                width: desc
+                    .width
+                    .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                height: desc
+                    .height
+                    .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            }
+        };
+
+        // Minimized Win32 windows report 0x0 client extent; Vulkan forbids 0x0 swapchain creation.
+        if extent.width == 0 || extent.height == 0 || desc.width == 0 || desc.height == 0 {
+            return Ok(VulkanSwapchain {
+                surface_id,
+                vk_surface,
+                handle: vk::SwapchainKHR::null(),
+                extent: vk::Extent2D {
+                    width: 0,
+                    height: 0,
+                },
+                rhi_format: desc.preferred_format,
+                image_views: Vec::new(),
+                texture_ids: Vec::new(),
+                acquire_semaphores: Vec::new(),
+                acquire_ring_cursor: 0,
+                render_finished_semaphores: Vec::new(),
+                minimized_zero_area: true,
+            });
+        }
+
+        let formats = unsafe {
+            surface_loader
+                .get_physical_device_surface_formats(self.physical_device, vk_surface)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkGetPhysicalDeviceSurfaceFormatsKHR failed: {err}"),
+                })?
+        };
+        let (surface_format, rhi_format) = choose_surface_format(&formats, desc.preferred_format);
+
+        let present_modes = unsafe {
+            surface_loader
+                .get_physical_device_surface_present_modes(self.physical_device, vk_surface)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkGetPhysicalDeviceSurfacePresentModesKHR failed: {err}"),
+                })?
+        };
+        let vk_present_mode = choose_present_mode(&present_modes, desc.present_mode);
+
+        let mut image_count = desc.desired_image_count.max(caps.min_image_count);
+        if caps.max_image_count > 0 {
+            image_count = image_count.min(caps.max_image_count);
+        }
+
+        let pre_transform = if caps
+            .supported_transforms
+            .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            caps.current_transform
+        };
+
+        let create_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(vk_surface)
+            .min_image_count(image_count)
+            .image_format(surface_format.format)
+            .image_color_space(surface_format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(pre_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(vk_present_mode)
+            .clipped(true)
+            .old_swapchain(old_swapchain);
+
+        let handle = unsafe {
+            swapchain_loader
+                .create_swapchain(&create_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateSwapchainKHR failed: {err}"),
+                })?
+        };
+
+        let images = unsafe {
+            swapchain_loader
+                .get_swapchain_images(handle)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkGetSwapchainImagesKHR failed: {err}"),
+                })?
+        };
+
+        let mut image_views = Vec::with_capacity(images.len());
+        let mut texture_ids = Vec::with_capacity(images.len());
+
+        for &image in &images {
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(surface_format.format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+
+            let view = unsafe {
+                self.device
+                    .create_image_view(&view_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateImageView failed: {err}"),
+                    })?
+            };
+            image_views.push(view);
+            let tex_id = self.textures.insert(VulkanTexture::SwapchainImage {
+                image,
+                view,
+                extent,
+            });
+            texture_ids.push(tex_id);
+        }
+
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let acquire_sem_count = images.len() + 1;
+        let mut acquire_semaphores = Vec::with_capacity(acquire_sem_count);
+        for _ in 0..acquire_sem_count {
+            let sem = unsafe {
+                self.device
+                    .create_semaphore(&sem_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateSemaphore failed: {err}"),
+                    })?
+            };
+            acquire_semaphores.push(sem);
+        }
+
+        let mut render_finished_semaphores = Vec::with_capacity(images.len());
+        for _ in 0..images.len() {
+            let sem = unsafe {
+                self.device
+                    .create_semaphore(&sem_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateSemaphore failed: {err}"),
+                    })?
+            };
+            render_finished_semaphores.push(sem);
+        }
+
+        Ok(VulkanSwapchain {
+            surface_id,
+            vk_surface,
+            handle,
+            extent,
+            rhi_format,
+            image_views,
+            texture_ids,
+            acquire_semaphores,
+            acquire_ring_cursor: 0,
+            render_finished_semaphores,
+            minimized_zero_area: false,
+        })
+    }
+
+    fn teardown_swapchain_resources(&mut self, state: VulkanSwapchain) {
+        for tex_id in state.texture_ids {
+            let _ = self.textures.remove(tex_id);
+        }
+        unsafe {
+            for sem in state.acquire_semaphores {
+                self.device.destroy_semaphore(sem, None);
+            }
+            for sem in state.render_finished_semaphores {
+                self.device.destroy_semaphore(sem, None);
+            }
+            for view in state.image_views {
+                self.device.destroy_image_view(view, None);
+            }
+            if state.handle != vk::SwapchainKHR::null()
+                && let Some(loader) = &self.swapchain_loader
+            {
+                loader.destroy_swapchain(state.handle, None);
+            }
+        }
+    }
+
+    pub fn acquire_next_swapchain_image(
+        &mut self,
+        swapchain_id: SwapchainId,
+    ) -> RhiResult<AcquireOutcome> {
+        let loader = self
+            .swapchain_loader
+            .as_ref()
+            .ok_or_else(|| RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "VK_KHR_swapchain was not enabled".to_string(),
+            })?;
+
+        let swapchain =
+            self.swapchains
+                .get_mut(swapchain_id)
+                .ok_or(RhiError::InvalidHandle {
+                    resource_kind: "swapchain",
+                })?;
+
+        if swapchain.minimized_zero_area || swapchain.handle == vk::SwapchainKHR::null() {
+            return Ok(AcquireOutcome::OutOfDate);
+        }
+
+        let sem_slot = swapchain.acquire_ring_cursor % swapchain.acquire_semaphores.len();
+        let wait_semaphore = swapchain.acquire_semaphores[sem_slot];
+        swapchain.acquire_ring_cursor = swapchain.acquire_ring_cursor.wrapping_add(1);
+
+        let acquire_res = unsafe {
+            loader.acquire_next_image(
+                swapchain.handle,
+                u64::MAX,
+                wait_semaphore,
+                vk::Fence::null(),
+            )
+        };
+
+        match acquire_res {
+            Ok((image_index, suboptimal)) => {
+                let idx = image_index as usize;
+                let texture = swapchain.texture_ids[idx];
+                let signal_semaphore = swapchain.render_finished_semaphores[idx];
+                let extent = swapchain.extent;
+                let format = swapchain.rhi_format;
+
+                self.active_acquire = Some(ActiveSwapchainFrame {
+                    swapchain_id,
+                    image_index,
+                    wait_semaphore,
+                    signal_semaphore,
+                    suboptimal,
+                });
+
+                Ok(AcquireOutcome::Acquired(AcquiredSwapchainImage {
+                    texture,
+                    width: extent.width,
+                    height: extent.height,
+                    format,
+                    suboptimal,
+                }))
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(AcquireOutcome::OutOfDate),
+            Err(err) => Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!("vkAcquireNextImageKHR failed: {err}"),
+            }),
+        }
+    }
+
     pub fn submit(
         &mut self,
-        _command_buffers: &[CommandBuffer],
+        command_buffers: &[CommandBuffer],
         signal_fence: Option<(FenceId, u64)>,
     ) -> RhiResult<u64> {
         let fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: `self.device` is valid.
         let vk_fence = unsafe {
             self.device
                 .create_fence(&fence_info, None)
@@ -350,6 +939,8 @@ impl VulkanDevice {
                     message: format!("vkCreateFence failed: {err}"),
                 })?
         };
+
+        let active_frame = self.active_acquire.take();
 
         let result = (|| -> RhiResult<()> {
             unsafe {
@@ -372,6 +963,8 @@ impl VulkanDevice {
                         message: format!("vkBeginCommandBuffer failed: {err}"),
                     })?;
 
+                self.record_vk_commands(command_buffers);
+
                 self.device
                     .end_command_buffer(self.primary_cmd_buffer)
                     .map_err(|err| RhiError::ApiError {
@@ -380,7 +973,22 @@ impl VulkanDevice {
                     })?;
 
                 let cmd_bufs = [self.primary_cmd_buffer];
-                let submit_info = vk::SubmitInfo::default().command_buffers(&cmd_bufs);
+                let wait_sems;
+                let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let signal_sems;
+
+                let submit_info = if let Some(frame) = active_frame {
+                    wait_sems = [frame.wait_semaphore];
+                    signal_sems = [frame.signal_semaphore];
+                    vk::SubmitInfo::default()
+                        .command_buffers(&cmd_bufs)
+                        .wait_semaphores(&wait_sems)
+                        .wait_dst_stage_mask(&wait_stages)
+                        .signal_semaphores(&signal_sems)
+                } else {
+                    vk::SubmitInfo::default().command_buffers(&cmd_bufs)
+                };
+
                 self.device
                     .queue_submit(self.queue, &[submit_info], vk_fence)
                     .map_err(|err| RhiError::ApiError {
@@ -398,9 +1006,12 @@ impl VulkanDevice {
             Ok(())
         })();
 
-        // SAFETY: `vk_fence` has either completed waiting or submission failed before/after use.
         unsafe { self.device.destroy_fence(vk_fence, None) };
         result?;
+
+        if active_frame.is_some() {
+            self.pending_present = active_frame;
+        }
 
         self.submission_serial += 1;
         if let Some((fence_id, value)) = signal_fence {
@@ -415,8 +1026,247 @@ impl VulkanDevice {
         Ok(self.submission_serial)
     }
 
+    unsafe fn record_vk_commands(&self, command_buffers: &[CommandBuffer]) {
+        let mut active_dynamic_rendering = false;
+
+        for cb in command_buffers {
+            for cmd in cb.recorded_commands() {
+                match cmd {
+                    RecordedCommand::PipelineBarriers(batch) => {
+                        for tex_barrier in &batch.textures {
+                            if let Some(VulkanTexture::SwapchainImage { image, .. }) =
+                                self.textures.get(tex_barrier.texture)
+                            {
+                                let (old_layout, src_access, src_stage) =
+                                    map_resource_state(tex_barrier.before);
+                                let (new_layout, dst_access, dst_stage) =
+                                    map_resource_state(tex_barrier.after);
+
+                                let img_barrier = vk::ImageMemoryBarrier::default()
+                                    .old_layout(old_layout)
+                                    .new_layout(new_layout)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .image(*image)
+                                    .src_access_mask(src_access)
+                                    .dst_access_mask(dst_access)
+                                    .subresource_range(vk::ImageSubresourceRange {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        base_mip_level: 0,
+                                        level_count: 1,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    });
+
+                                unsafe {
+                                    self.device.cmd_pipeline_barrier(
+                                        self.primary_cmd_buffer,
+                                        src_stage,
+                                        dst_stage,
+                                        vk::DependencyFlags::empty(),
+                                        &[],
+                                        &[],
+                                        &[img_barrier],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    RecordedCommand::BeginRenderPass(desc) => {
+                        let mut vk_attachments = Vec::new();
+                        let mut render_extent = vk::Extent2D {
+                            width: 0,
+                            height: 0,
+                        };
+                        let mut fallback_clears = Vec::new();
+
+                        for color in &desc.color_attachments {
+                            if let Some(VulkanTexture::SwapchainImage {
+                                image,
+                                view,
+                                extent,
+                            }) = self.textures.get(color.texture)
+                            {
+                                render_extent = *extent;
+                                let (load_op, clear_value) = match color.load_op {
+                                    LoadOp::Load => {
+                                        (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default())
+                                    }
+                                    LoadOp::DontCare => {
+                                        (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default())
+                                    }
+                                    LoadOp::Clear(rgba) => {
+                                        fallback_clears.push((*image, rgba));
+                                        (
+                                            vk::AttachmentLoadOp::CLEAR,
+                                            vk::ClearValue {
+                                                color: vk::ClearColorValue { float32: rgba },
+                                            },
+                                        )
+                                    }
+                                };
+                                let store_op = match color.store_op {
+                                    StoreOp::Store => vk::AttachmentStoreOp::STORE,
+                                    StoreOp::DontCare => vk::AttachmentStoreOp::DONT_CARE,
+                                };
+                                vk_attachments.push(
+                                    vk::RenderingAttachmentInfo::default()
+                                        .image_view(*view)
+                                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                        .load_op(load_op)
+                                        .store_op(store_op)
+                                        .clear_value(clear_value),
+                                );
+                            }
+                        }
+
+                        if !vk_attachments.is_empty() && render_extent.width > 0 {
+                            if self.supports_dynamic_rendering {
+                                let rendering_info = vk::RenderingInfo::default()
+                                    .render_area(vk::Rect2D {
+                                        offset: vk::Offset2D { x: 0, y: 0 },
+                                        extent: render_extent,
+                                    })
+                                    .layer_count(1)
+                                    .color_attachments(&vk_attachments);
+                                unsafe {
+                                    self.device.cmd_begin_rendering(
+                                        self.primary_cmd_buffer,
+                                        &rendering_info,
+                                    );
+                                }
+                                active_dynamic_rendering = true;
+                            } else {
+                                for (image, rgba) in fallback_clears {
+                                    let subrange = vk::ImageSubresourceRange {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        base_mip_level: 0,
+                                        level_count: 1,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    };
+                                    let to_transfer = vk::ImageMemoryBarrier::default()
+                                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                        .image(image)
+                                        .src_access_mask(
+                                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                        )
+                                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                        .subresource_range(subrange);
+                                    let back_to_color = vk::ImageMemoryBarrier::default()
+                                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                        .image(image)
+                                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                        .dst_access_mask(
+                                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                        )
+                                        .subresource_range(subrange);
+
+                                    unsafe {
+                                        self.device.cmd_pipeline_barrier(
+                                            self.primary_cmd_buffer,
+                                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                            vk::PipelineStageFlags::TRANSFER,
+                                            vk::DependencyFlags::empty(),
+                                            &[],
+                                            &[],
+                                            &[to_transfer],
+                                        );
+                                        self.device.cmd_clear_color_image(
+                                            self.primary_cmd_buffer,
+                                            image,
+                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                            &vk::ClearColorValue { float32: rgba },
+                                            &[subrange],
+                                        );
+                                        self.device.cmd_pipeline_barrier(
+                                            self.primary_cmd_buffer,
+                                            vk::PipelineStageFlags::TRANSFER,
+                                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                            vk::DependencyFlags::empty(),
+                                            &[],
+                                            &[],
+                                            &[back_to_color],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RecordedCommand::EndRenderPass => {
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_end_rendering(self.primary_cmd_buffer);
+                            }
+                            active_dynamic_rendering = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn present_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<PresentOutcome> {
+        let frame = self
+            .pending_present
+            .take()
+            .ok_or_else(|| RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "present_swapchain called without a submitted acquired swapchain image"
+                    .to_string(),
+            })?;
+
+        if frame.swapchain_id != swapchain_id {
+            return Err(RhiError::InvalidHandle {
+                resource_kind: "swapchain",
+            });
+        }
+
+        let loader = self
+            .swapchain_loader
+            .as_ref()
+            .ok_or_else(|| RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "VK_KHR_swapchain was not enabled".to_string(),
+            })?;
+
+        let swapchain = self
+            .swapchains
+            .get(swapchain_id)
+            .ok_or(RhiError::InvalidHandle {
+                resource_kind: "swapchain",
+            })?;
+
+        let wait_sems = [frame.signal_semaphore];
+        let swapchains = [swapchain.handle];
+        let indices = [frame.image_index];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&wait_sems)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+
+        let res = unsafe { loader.queue_present(self.queue, &present_info) };
+        match res {
+            Ok(suboptimal) if suboptimal || frame.suboptimal => {
+                Ok(PresentOutcome::NeedsReconfigure)
+            }
+            Ok(_) => Ok(PresentOutcome::Presented),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(PresentOutcome::NeedsReconfigure),
+            Err(err) => Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!("vkQueuePresentKHR failed: {err}"),
+            }),
+        }
+    }
+
     pub fn wait_idle(&self) -> RhiResult<()> {
-        // SAFETY: `self.device` is a valid logical Vulkan device.
         unsafe {
             self.device
                 .device_wait_idle()
@@ -432,11 +1282,111 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+        }
+        let live_swapchains: Vec<VulkanSwapchain> = self.swapchains.drain_values().collect();
+        for sc in live_swapchains {
+            self.teardown_swapchain_resources(sc);
+        }
+        unsafe {
             for shader in self.shaders.drain_values() {
                 self.device.destroy_shader_module(shader, None);
             }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
         }
+    }
+}
+
+fn choose_surface_format(
+    available: &[vk::SurfaceFormatKHR],
+    preferred: TextureFormat,
+) -> (vk::SurfaceFormatKHR, TextureFormat) {
+    let desired_vk = match preferred {
+        TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        _ => vk::Format::B8G8R8A8_SRGB,
+    };
+
+    if let Some(&exact) = available.iter().find(|sf| sf.format == desired_vk) {
+        return (exact, preferred);
+    }
+
+    for &(vk_fmt, rhi_fmt) in &[
+        (vk::Format::B8G8R8A8_SRGB, TextureFormat::Bgra8UnormSrgb),
+        (vk::Format::R8G8B8A8_SRGB, TextureFormat::Rgba8UnormSrgb),
+        (vk::Format::B8G8R8A8_UNORM, TextureFormat::Bgra8Unorm),
+        (vk::Format::R8G8B8A8_UNORM, TextureFormat::Rgba8Unorm),
+    ] {
+        if let Some(&found) = available.iter().find(|sf| sf.format == vk_fmt) {
+            return (found, rhi_fmt);
+        }
+    }
+
+    let fallback = available.first().copied().unwrap_or(vk::SurfaceFormatKHR {
+        format: vk::Format::B8G8R8A8_UNORM,
+        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+    });
+    (fallback, TextureFormat::Bgra8Unorm)
+}
+
+fn choose_present_mode(
+    available: &[vk::PresentModeKHR],
+    preferred: PresentMode,
+) -> vk::PresentModeKHR {
+    let target = match preferred {
+        PresentMode::Fifo => vk::PresentModeKHR::FIFO,
+        PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
+        PresentMode::Immediate => vk::PresentModeKHR::IMMEDIATE,
+    };
+    if available.contains(&target) {
+        target
+    } else {
+        // Vulkan guarantees `VK_PRESENT_MODE_FIFO_KHR` is always supported.
+        vk::PresentModeKHR::FIFO
+    }
+}
+
+fn map_resource_state(
+    state: ResourceState,
+) -> (vk::ImageLayout, vk::AccessFlags, vk::PipelineStageFlags) {
+    match state {
+        ResourceState::Undefined => (
+            vk::ImageLayout::UNDEFINED,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+        ),
+        ResourceState::ColorAttachmentWrite => (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        ),
+        ResourceState::CopyDst => (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+        ),
+        ResourceState::CopySrc => (
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+        ),
+        ResourceState::Present => (
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        ),
+        ResourceState::ShaderRead => (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        ),
+        _ => (
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        ),
     }
 }

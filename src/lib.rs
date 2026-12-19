@@ -1,16 +1,25 @@
 //! Replicant engine root crate.
 //!
-//! Exposes the backend-agnostic Engine Graphics API (`gfx`) cleanly separated from
-//! the low-level Device API (`rhi`). Native driver crates (`ash`, `windows`, `objc2-metal`)
-//! are isolated strictly inside `replicant_rhi` backend modules.
+//! Integrates three cleanly separated layers:
+//! - `platform` (`replicant_platform`): Direct per-OS windowing (`Win32` / `AppKit` / `Wayland` / `Headless`),
+//!   engine-owned `pump_events` loop, and `cerberus`-compatible `Send + Sync + 'static` events & input.
+//! - `gfx` (`replicant_gfx`): Declarative `RenderGraph`, automatic barrier synthesis, swapchain viewports,
+//!   and Slang shader assets.
+//! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
 pub use replicant_gfx as gfx;
+pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
 pub use gfx::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport,
-    GraphicsConfig, GraphicsEngine, RenderGraph, SlangShaderPackage, SlangTarget,
-    enumerate_adapters, probe_backends,
+    GraphicsConfig, GraphicsEngine, PresentMode, RenderGraph, SlangShaderPackage, SlangTarget,
+    SurfaceFrameStatus, ViewportSurface, enumerate_adapters, probe_backends,
+};
+pub use platform::{
+    ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
+    MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
+    WindowDesc, WindowEvent, WindowId,
 };
 
 #[cfg(test)]
@@ -26,7 +35,6 @@ mod tests {
 
     #[test]
     fn enumerates_adapters_via_auto_backend_without_panicking() {
-        // Succeeds on hosts with an active GPU runtime, or returns a structured RhiError on headless CI.
         let _ = enumerate_adapters(BackendPreference::Auto);
     }
 }

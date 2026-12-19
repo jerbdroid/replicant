@@ -1,14 +1,15 @@
 //! Low-level Render Hardware Interface (Device API) for Replicant.
 //!
 //! Abstracts **Vulkan 1.3**, **DirectX 12**, and **Apple Metal 3** behind runtime enum dispatch,
-//! generational resource handles, pass-scoped command encoders, and Slang multi-target shaders.
-//! Engine and gameplay systems should prefer `replicant_gfx` rather than calling `replicant_rhi` directly.
+//! generational resource handles, pass-scoped command encoders, OS surface/swapchain presentation,
+//! and Slang multi-target shaders.
 
 mod backends;
 pub mod command;
 pub mod error;
 pub mod handles;
 pub mod shader;
+pub mod surface;
 pub mod types;
 
 pub use command::{
@@ -16,8 +17,15 @@ pub use command::{
     TransferEncoder,
 };
 pub use error::{RhiError, RhiResult};
-pub use handles::{BufferId, FenceId, Handle, PipelineId, ShaderModuleId, TextureId};
+pub use handles::{
+    BufferId, FenceId, Handle, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+};
+pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 pub use shader::{ShaderReflectionLayout, ShaderStage, SlangShaderPackage, SlangTarget};
+pub use surface::{
+    AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
+    SwapchainDesc,
+};
 pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
     BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc, DepthAttachmentDesc, DeviceDesc,
@@ -41,9 +49,6 @@ impl Instance {
     }
 
     /// Initializes an `Instance` according to `BackendPreference`.
-    ///
-    /// When `BackendPreference::Auto` is used, probes native backends for the host OS
-    /// in priority order and selects the first available runtime.
     pub fn with_preference(preference: BackendPreference, desc: &InstanceDesc) -> RhiResult<Self> {
         match preference {
             BackendPreference::Specific(backend) => Self::new(backend, desc),
@@ -65,8 +70,7 @@ impl Instance {
         }
     }
 
-    /// Probes all known backends (`Vulkan`, `DirectX 12`, `Metal`) on the host system
-    /// and reports runtime availability and adapter counts.
+    /// Probes all known backends (`Vulkan`, `DirectX 12`, `Metal`) on the host system.
     pub fn probe_backends(desc: &InstanceDesc) -> Vec<BackendReport> {
         Backend::ALL
             .into_iter()
@@ -109,6 +113,33 @@ impl Instance {
         self.inner.backend()
     }
 
+    /// Creates a presentation surface from any `raw-window-handle` provider (such as `replicant_platform::SurfaceTarget`).
+    pub fn create_surface<T>(&mut self, target: &T) -> RhiResult<SurfaceId>
+    where
+        T: HasDisplayHandle + HasWindowHandle,
+    {
+        let display = target
+            .display_handle()
+            .map_err(|err| RhiError::ApiError {
+                backend: self.backend(),
+                message: format!("failed to borrow RawDisplayHandle: {err}"),
+            })?
+            .as_raw();
+        let window = target
+            .window_handle()
+            .map_err(|err| RhiError::ApiError {
+                backend: self.backend(),
+                message: format!("failed to borrow RawWindowHandle: {err}"),
+            })?
+            .as_raw();
+
+        self.inner.create_surface(RawSurfaceDesc { display, window })
+    }
+
+    pub fn destroy_surface(&mut self, id: SurfaceId) -> RhiResult<()> {
+        self.inner.destroy_surface(id)
+    }
+
     pub fn enumerate_adapters(&self) -> RhiResult<Vec<AdapterInfo>> {
         self.inner.enumerate_adapters()
     }
@@ -120,7 +151,7 @@ impl Instance {
     }
 }
 
-/// Logical GPU device owning generational resource pools, command queues, and timeline fences.
+/// Logical GPU device owning generational resource pools, swapchains, command queues, and timeline fences.
 pub struct Device {
     inner: BackendDevice,
 }
@@ -168,6 +199,41 @@ impl Device {
 
     pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
         self.inner.fence_value(fence)
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        instance: &Instance,
+        surface_id: SurfaceId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<SwapchainId> {
+        self.inner
+            .create_swapchain(&instance.inner, surface_id, desc)
+    }
+
+    pub fn reconfigure_swapchain(
+        &mut self,
+        instance: &Instance,
+        swapchain_id: SwapchainId,
+        desc: &SwapchainDesc,
+    ) -> RhiResult<()> {
+        self.inner
+            .reconfigure_swapchain(&instance.inner, swapchain_id, desc)
+    }
+
+    pub fn destroy_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<()> {
+        self.inner.destroy_swapchain(swapchain_id)
+    }
+
+    pub fn acquire_next_swapchain_image(
+        &mut self,
+        swapchain_id: SwapchainId,
+    ) -> RhiResult<AcquireOutcome> {
+        self.inner.acquire_next_swapchain_image(swapchain_id)
+    }
+
+    pub fn present_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<PresentOutcome> {
+        self.inner.present_swapchain(swapchain_id)
     }
 
     pub fn submit(

@@ -21,6 +21,7 @@ enum TextureBacking {
     Imported {
         id: TextureId,
         initial_state: ResourceState,
+        required_final_state: Option<ResourceState>,
     },
 }
 
@@ -78,8 +79,9 @@ struct PassNode {
 /// Declarative engine-level Render Graph.
 ///
 /// Engine and gameplay code declare virtual resources and read/write intents per pass;
-/// `RenderGraph` automatically synthesizes cross-API `BarrierBatch` transitions and
-/// lowers passes into `replicant_rhi` pass-scoped encoders.
+/// `RenderGraph` automatically synthesizes cross-API `BarrierBatch` transitions (including
+/// trailing `ResourceState::Present` transitions for swapchain backbuffers) and lowers
+/// passes into `replicant_rhi` pass-scoped encoders.
 #[derive(Default)]
 pub struct RenderGraph {
     textures: Vec<TextureBacking>,
@@ -125,6 +127,18 @@ impl RenderGraph {
         self.textures.push(TextureBacking::Imported {
             id,
             initial_state,
+            required_final_state: None,
+        });
+        handle
+    }
+
+    /// Imports an acquired swapchain backbuffer (`Undefined -> ... -> Present`).
+    pub fn import_swapchain_target(&mut self, id: TextureId) -> GraphTexture {
+        let handle = GraphTexture(self.textures.len());
+        self.textures.push(TextureBacking::Imported {
+            id,
+            initial_state: ResourceState::Undefined,
+            required_final_state: Some(ResourceState::Present),
         });
         handle
     }
@@ -197,7 +211,8 @@ impl RenderGraph {
         });
     }
 
-    /// Compiles the pass schedule and synthesizes explicit resource transitions between passes.
+    /// Compiles the pass schedule and synthesizes explicit resource transitions between passes
+    /// plus trailing presentation transitions for imported swapchain targets.
     pub fn compile(self) -> CompiledRenderGraph {
         let mut tex_states: HashMap<GraphTexture, ResourceState> = self
             .textures
@@ -267,11 +282,34 @@ impl RenderGraph {
             });
         }
 
+        let mut final_texture_transitions = Vec::new();
+        for (idx, backing) in self.textures.iter().enumerate() {
+            if let TextureBacking::Imported {
+                required_final_state: Some(final_state),
+                ..
+            } = backing
+            {
+                let tex = GraphTexture(idx);
+                let prev_state = tex_states
+                    .get(&tex)
+                    .copied()
+                    .unwrap_or(ResourceState::Undefined);
+                if prev_state != *final_state {
+                    final_texture_transitions.push(VirtualTextureTransition {
+                        texture: tex,
+                        before: prev_state,
+                        after: *final_state,
+                    });
+                }
+            }
+        }
+
         CompiledRenderGraph {
             textures: self.textures,
             buffers: self.buffers,
             passes: self.passes,
             plans,
+            final_texture_transitions,
         }
     }
 }
@@ -280,7 +318,6 @@ fn needs_barrier(before: ResourceState, after: ResourceState) -> bool {
     if before != after {
         return true;
     }
-    // Write-after-write hazards on UAV/storage or attachments still require a barrier.
     matches!(
         after,
         ResourceState::ShaderReadWrite
@@ -390,6 +427,7 @@ pub struct CompiledRenderGraph {
     buffers: Vec<BufferBacking>,
     passes: Vec<PassNode>,
     plans: Vec<CompiledPassPlan>,
+    final_texture_transitions: Vec<VirtualTextureTransition>,
 }
 
 impl CompiledRenderGraph {
@@ -397,8 +435,12 @@ impl CompiledRenderGraph {
         &self.plans
     }
 
+    pub fn final_texture_transitions(&self) -> &[VirtualTextureTransition] {
+        &self.final_texture_transitions
+    }
+
     /// Materializes transient GPU resources on `Device`, records barriers and pass scopes
-    /// into a `CommandBuffer`, and releases transient handles after encoding.
+    /// (plus trailing swapchain `Present` barriers) into a `CommandBuffer`.
     pub fn encode(self, device: &mut Device) -> RhiResult<(CommandBuffer, TransientAllocations)> {
         let mut physical_textures = Vec::with_capacity(self.textures.len());
         let mut owned_textures = Vec::new();
@@ -489,6 +531,22 @@ impl CompiledRenderGraph {
             }
         }
 
+        if !self.final_texture_transitions.is_empty() {
+            let present_barriers = BarrierBatch {
+                textures: self
+                    .final_texture_transitions
+                    .into_iter()
+                    .map(|t| TextureBarrier {
+                        texture: physical_textures[t.texture.0],
+                        before: t.before,
+                        after: t.after,
+                    })
+                    .collect(),
+                buffers: Vec::new(),
+            };
+            encoder.pipeline_barriers(&present_barriers);
+        }
+
         Ok((
             encoder.finish(),
             TransientAllocations {
@@ -568,6 +626,39 @@ mod tests {
                     after: ResourceState::ShaderReadWrite,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn synthesizes_trailing_present_barrier_for_swapchain_target() {
+        let mut graph = RenderGraph::new();
+        let backbuffer = graph.import_swapchain_target(TextureId::new(0, 1));
+
+        graph.add_render_pass("main_pass", |b| {
+            b.write_color(
+                backbuffer,
+                LoadOp::Clear([0.1, 0.2, 0.3, 1.0]),
+                StoreOp::Store,
+            );
+            move |_pass| {}
+        });
+
+        let compiled = graph.compile();
+        assert_eq!(
+            compiled.pass_plans()[0].texture_transitions,
+            vec![VirtualTextureTransition {
+                texture: backbuffer,
+                before: ResourceState::Undefined,
+                after: ResourceState::ColorAttachmentWrite,
+            }]
+        );
+        assert_eq!(
+            compiled.final_texture_transitions(),
+            &[VirtualTextureTransition {
+                texture: backbuffer,
+                before: ResourceState::ColorAttachmentWrite,
+                after: ResourceState::Present,
+            }]
         );
     }
 }
