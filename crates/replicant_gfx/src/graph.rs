@@ -1,11 +1,16 @@
 use std::collections::HashMap;
 
+use cerberus::scheduler::{TaskGraph, TaskPool};
 use replicant_rhi::{
-    BarrierBatch, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
-    ComputePassEncoder, DepthAttachmentDesc, Device, LoadOp, RenderPassDesc, RenderPassEncoder,
-    ResourceState, RhiResult, StoreOp, TextureBarrier, TextureDesc, TextureFormat, TextureId,
-    TextureUsage, TransferEncoder,
+    Backend, BarrierBatch, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
+    CommandEncoder, ComputePassEncoder, DepthAttachmentDesc, Device, LoadOp, RenderPassDesc,
+    RenderPassEncoder, ResourceState, RhiError, RhiResult, StoreOp, TextureBarrier, TextureDesc,
+    TextureFormat, TextureId, TextureUsage, TransferEncoder,
 };
+
+const DEFAULT_RENDER_PASS_WEIGHT: u32 = 100;
+const DEFAULT_COMPUTE_PASS_WEIGHT: u32 = 80;
+const DEFAULT_TRANSFER_PASS_WEIGHT: u32 = 20;
 
 /// Virtual texture handle valid within a single `RenderGraph` frame definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,6 +56,7 @@ pub struct VirtualBufferTransition {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledPassPlan {
     pub name: String,
+    pub weight: u32,
     pub texture_transitions: Vec<VirtualTextureTransition>,
     pub buffer_transitions: Vec<VirtualBufferTransition>,
 }
@@ -59,18 +65,19 @@ enum PassCallback {
     Render {
         color_attachments: Vec<(GraphTexture, LoadOp<[f32; 4]>, StoreOp)>,
         depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp)>,
-        record: Box<dyn FnOnce(&mut RenderPassEncoder<'_>)>,
+        record: Box<dyn FnOnce(&mut RenderPassEncoder<'_>) + Send>,
     },
     Compute {
-        record: Box<dyn FnOnce(&mut ComputePassEncoder<'_>)>,
+        record: Box<dyn FnOnce(&mut ComputePassEncoder<'_>) + Send>,
     },
     Transfer {
-        record: Box<dyn FnOnce(&mut TransferEncoder<'_>)>,
+        record: Box<dyn FnOnce(&mut TransferEncoder<'_>) + Send>,
     },
 }
 
 struct PassNode {
     name: String,
+    weight: u32,
     texture_usages: Vec<(GraphTexture, ResourceState)>,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
     callback: PassCallback,
@@ -80,8 +87,9 @@ struct PassNode {
 ///
 /// Engine and gameplay code declare virtual resources and read/write intents per pass;
 /// `RenderGraph` automatically synthesizes cross-API `BarrierBatch` transitions (including
-/// trailing `ResourceState::Present` transitions for swapchain backbuffers) and lowers
-/// passes into `replicant_rhi` pass-scoped encoders.
+/// trailing `ResourceState::Present` transitions for swapchain backbuffers), tracks pass-level
+/// resource hazard dependencies, and lowers passes into `replicant_rhi` pass-scoped encoders—
+/// either serially or in parallel via `cerberus::scheduler::TaskGraph`.
 #[derive(Default)]
 pub struct RenderGraph {
     textures: Vec<TextureBacking>,
@@ -161,12 +169,13 @@ impl RenderGraph {
     pub fn add_render_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut RenderPassBuilder) -> R,
-        R: FnOnce(&mut RenderPassEncoder<'_>) + 'static,
+        R: FnOnce(&mut RenderPassEncoder<'_>) + Send + 'static,
     {
-        let mut builder = RenderPassBuilder::default();
+        let mut builder = RenderPassBuilder::new();
         let record = setup(&mut builder);
         self.passes.push(PassNode {
             name: name.into(),
+            weight: builder.weight,
             texture_usages: builder.texture_usages,
             buffer_usages: builder.buffer_usages,
             callback: PassCallback::Render {
@@ -180,12 +189,13 @@ impl RenderGraph {
     pub fn add_compute_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut ComputePassBuilder) -> R,
-        R: FnOnce(&mut ComputePassEncoder<'_>) + 'static,
+        R: FnOnce(&mut ComputePassEncoder<'_>) + Send + 'static,
     {
-        let mut builder = ComputePassBuilder::default();
+        let mut builder = ComputePassBuilder::new();
         let record = setup(&mut builder);
         self.passes.push(PassNode {
             name: name.into(),
+            weight: builder.weight,
             texture_usages: builder.texture_usages,
             buffer_usages: builder.buffer_usages,
             callback: PassCallback::Compute {
@@ -197,12 +207,13 @@ impl RenderGraph {
     pub fn add_transfer_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut TransferPassBuilder) -> R,
-        R: FnOnce(&mut TransferEncoder<'_>) + 'static,
+        R: FnOnce(&mut TransferEncoder<'_>) + Send + 'static,
     {
-        let mut builder = TransferPassBuilder::default();
+        let mut builder = TransferPassBuilder::new();
         let record = setup(&mut builder);
         self.passes.push(PassNode {
             name: name.into(),
+            weight: builder.weight,
             texture_usages: Vec::new(),
             buffer_usages: builder.buffer_usages,
             callback: PassCallback::Transfer {
@@ -211,8 +222,9 @@ impl RenderGraph {
         });
     }
 
-    /// Compiles the pass schedule and synthesizes explicit resource transitions between passes
-    /// plus trailing presentation transitions for imported swapchain targets.
+    /// Compiles the pass schedule, synthesizes explicit resource transitions between passes
+    /// plus trailing presentation transitions for imported swapchain targets, and extracts
+    /// pass-to-pass resource hazard edges (RAW / WAR / WAW).
     pub fn compile(self) -> CompiledRenderGraph {
         let mut tex_states: HashMap<GraphTexture, ResourceState> = self
             .textures
@@ -240,11 +252,16 @@ impl RenderGraph {
             })
             .collect();
 
+        let mut tex_hazards = vec![ResourceHazardTracker::default(); self.textures.len()];
+        let mut buf_hazards = vec![ResourceHazardTracker::default(); self.buffers.len()];
+        let mut pass_dependencies: Vec<(usize, usize)> = Vec::new();
+
         let mut plans = Vec::with_capacity(self.passes.len());
 
-        for pass in &self.passes {
+        for (pass_idx, pass) in self.passes.iter().enumerate() {
             let mut texture_transitions = Vec::new();
             for &(tex, required_state) in &pass.texture_usages {
+                tex_hazards[tex.0].record_access(pass_idx, is_write_state(required_state), &mut pass_dependencies);
                 let prev_state = tex_states
                     .get(&tex)
                     .copied()
@@ -261,6 +278,7 @@ impl RenderGraph {
 
             let mut buffer_transitions = Vec::new();
             for &(buf, required_state) in &pass.buffer_usages {
+                buf_hazards[buf.0].record_access(pass_idx, is_write_state(required_state), &mut pass_dependencies);
                 let prev_state = buf_states
                     .get(&buf)
                     .copied()
@@ -277,10 +295,14 @@ impl RenderGraph {
 
             plans.push(CompiledPassPlan {
                 name: pass.name.clone(),
+                weight: pass.weight,
                 texture_transitions,
                 buffer_transitions,
             });
         }
+
+        pass_dependencies.sort_unstable();
+        pass_dependencies.dedup();
 
         let mut final_texture_transitions = Vec::new();
         for (idx, backing) in self.textures.iter().enumerate() {
@@ -309,17 +331,55 @@ impl RenderGraph {
             buffers: self.buffers,
             passes: self.passes,
             plans,
+            pass_dependencies,
             final_texture_transitions,
         }
     }
 }
 
-fn needs_barrier(before: ResourceState, after: ResourceState) -> bool {
-    if before != after {
-        return true;
+#[derive(Default, Clone)]
+struct ResourceHazardTracker {
+    last_writer: Option<usize>,
+    readers_since_write: Vec<usize>,
+}
+
+impl ResourceHazardTracker {
+    fn record_access(
+        &mut self,
+        pass_idx: usize,
+        is_write: bool,
+        edges: &mut Vec<(usize, usize)>,
+    ) {
+        if is_write {
+            if !self.readers_since_write.is_empty() {
+                for &reader in &self.readers_since_write {
+                    if reader != pass_idx {
+                        edges.push((reader, pass_idx));
+                    }
+                }
+            } else if let Some(writer) = self.last_writer
+                && writer != pass_idx
+            {
+                edges.push((writer, pass_idx));
+            }
+            self.last_writer = Some(pass_idx);
+            self.readers_since_write.clear();
+        } else {
+            if let Some(writer) = self.last_writer
+                && writer != pass_idx
+            {
+                edges.push((writer, pass_idx));
+            }
+            if !self.readers_since_write.contains(&pass_idx) {
+                self.readers_since_write.push(pass_idx);
+            }
+        }
     }
+}
+
+fn is_write_state(state: ResourceState) -> bool {
     matches!(
-        after,
+        state,
         ResourceState::ShaderReadWrite
             | ResourceState::ColorAttachmentWrite
             | ResourceState::DepthStencilWrite
@@ -327,8 +387,15 @@ fn needs_barrier(before: ResourceState, after: ResourceState) -> bool {
     )
 }
 
-#[derive(Default)]
+fn needs_barrier(before: ResourceState, after: ResourceState) -> bool {
+    if before != after {
+        return true;
+    }
+    is_write_state(after)
+}
+
 pub struct RenderPassBuilder {
+    weight: u32,
     texture_usages: Vec<(GraphTexture, ResourceState)>,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
     color_attachments: Vec<(GraphTexture, LoadOp<[f32; 4]>, StoreOp)>,
@@ -336,6 +403,22 @@ pub struct RenderPassBuilder {
 }
 
 impl RenderPassBuilder {
+    fn new() -> Self {
+        Self {
+            weight: DEFAULT_RENDER_PASS_WEIGHT,
+            texture_usages: Vec::new(),
+            buffer_usages: Vec::new(),
+            color_attachments: Vec::new(),
+            depth_attachment: None,
+        }
+    }
+
+    /// Sets an estimated CPU recording weight used by `TaskGraph` critical-path scheduling.
+    pub fn weight(&mut self, weight: u32) -> &mut Self {
+        self.weight = weight.max(1);
+        self
+    }
+
     pub fn write_color(
         &mut self,
         texture: GraphTexture,
@@ -373,13 +456,27 @@ impl RenderPassBuilder {
     }
 }
 
-#[derive(Default)]
 pub struct ComputePassBuilder {
+    weight: u32,
     texture_usages: Vec<(GraphTexture, ResourceState)>,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
 }
 
 impl ComputePassBuilder {
+    fn new() -> Self {
+        Self {
+            weight: DEFAULT_COMPUTE_PASS_WEIGHT,
+            texture_usages: Vec::new(),
+            buffer_usages: Vec::new(),
+        }
+    }
+
+    /// Sets an estimated CPU recording weight used by `TaskGraph` critical-path scheduling.
+    pub fn weight(&mut self, weight: u32) -> &mut Self {
+        self.weight = weight.max(1);
+        self
+    }
+
     pub fn read_texture(&mut self, texture: GraphTexture) -> GraphTexture {
         self.texture_usages
             .push((texture, ResourceState::ShaderRead));
@@ -405,12 +502,25 @@ impl ComputePassBuilder {
     }
 }
 
-#[derive(Default)]
 pub struct TransferPassBuilder {
+    weight: u32,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
 }
 
 impl TransferPassBuilder {
+    fn new() -> Self {
+        Self {
+            weight: DEFAULT_TRANSFER_PASS_WEIGHT,
+            buffer_usages: Vec::new(),
+        }
+    }
+
+    /// Sets an estimated CPU recording weight used by `TaskGraph` critical-path scheduling.
+    pub fn weight(&mut self, weight: u32) -> &mut Self {
+        self.weight = weight.max(1);
+        self
+    }
+
     pub fn read_src_buffer(&mut self, buffer: GraphBuffer) -> GraphBuffer {
         self.buffer_usages.push((buffer, ResourceState::CopySrc));
         buffer
@@ -427,24 +537,36 @@ pub struct CompiledRenderGraph {
     buffers: Vec<BufferBacking>,
     passes: Vec<PassNode>,
     plans: Vec<CompiledPassPlan>,
+    pass_dependencies: Vec<(usize, usize)>,
     final_texture_transitions: Vec<VirtualTextureTransition>,
 }
 
 impl CompiledRenderGraph {
+    pub fn pass_count(&self) -> usize {
+        self.passes.len()
+    }
+
     pub fn pass_plans(&self) -> &[CompiledPassPlan] {
         &self.plans
+    }
+
+    /// Returns deduplicated `(producer_pass_idx, consumer_pass_idx)` GPU resource hazard edges.
+    pub fn pass_dependencies(&self) -> &[(usize, usize)] {
+        &self.pass_dependencies
     }
 
     pub fn final_texture_transitions(&self) -> &[VirtualTextureTransition] {
         &self.final_texture_transitions
     }
 
-    /// Materializes transient GPU resources on `Device`, records barriers and pass scopes
-    /// (plus trailing swapchain `Present` barriers) into a `CommandBuffer`.
-    pub fn encode(self, device: &mut Device) -> RhiResult<(CommandBuffer, TransientAllocations)> {
-        let mut physical_textures = Vec::with_capacity(self.textures.len());
+    fn materialize_resources(
+        textures: Vec<TextureBacking>,
+        buffers: Vec<BufferBacking>,
+        device: &mut Device,
+    ) -> RhiResult<(Vec<TextureId>, Vec<BufferId>, TransientAllocations)> {
+        let mut physical_textures = Vec::with_capacity(textures.len());
         let mut owned_textures = Vec::new();
-        for backing in self.textures {
+        for backing in textures {
             match backing {
                 TextureBacking::Transient(desc) => {
                     let id = device.create_texture(desc)?;
@@ -455,9 +577,9 @@ impl CompiledRenderGraph {
             }
         }
 
-        let mut physical_buffers = Vec::with_capacity(self.buffers.len());
+        let mut physical_buffers = Vec::with_capacity(buffers.len());
         let mut owned_buffers = Vec::new();
-        for backing in self.buffers {
+        for backing in buffers {
             match backing {
                 BufferBacking::Transient(desc) => {
                     let id = device.create_buffer(desc)?;
@@ -468,93 +590,274 @@ impl CompiledRenderGraph {
             }
         }
 
-        let mut encoder = device.create_command_encoder();
-
-        for (pass, plan) in self.passes.into_iter().zip(self.plans.into_iter()) {
-            let barriers = BarrierBatch {
-                textures: plan
-                    .texture_transitions
-                    .into_iter()
-                    .map(|t| TextureBarrier {
-                        texture: physical_textures[t.texture.0],
-                        before: t.before,
-                        after: t.after,
-                    })
-                    .collect(),
-                buffers: plan
-                    .buffer_transitions
-                    .into_iter()
-                    .map(|b| BufferBarrier {
-                        buffer: physical_buffers[b.buffer.0],
-                        before: b.before,
-                        after: b.after,
-                    })
-                    .collect(),
-            };
-            encoder.pipeline_barriers(&barriers);
-
-            match pass.callback {
-                PassCallback::Render {
-                    color_attachments,
-                    depth_attachment,
-                    record,
-                } => {
-                    let desc = RenderPassDesc {
-                        label: Some(pass.name),
-                        color_attachments: color_attachments
-                            .into_iter()
-                            .map(|(tex, load_op, store_op)| ColorAttachmentDesc {
-                                texture: physical_textures[tex.0],
-                                load_op,
-                                store_op,
-                            })
-                            .collect(),
-                        depth_attachment: depth_attachment.map(|(tex, load_op, store_op)| {
-                            DepthAttachmentDesc {
-                                texture: physical_textures[tex.0],
-                                load_op,
-                                store_op,
-                            }
-                        }),
-                    };
-                    let mut rpass = encoder.begin_render_pass(desc);
-                    record(&mut rpass);
-                }
-                PassCallback::Compute { record } => {
-                    let mut cpass = encoder.begin_compute_pass();
-                    record(&mut cpass);
-                }
-                PassCallback::Transfer { record } => {
-                    let mut xpass = encoder.begin_transfer_pass();
-                    record(&mut xpass);
-                }
-            }
-        }
-
-        if !self.final_texture_transitions.is_empty() {
-            let present_barriers = BarrierBatch {
-                textures: self
-                    .final_texture_transitions
-                    .into_iter()
-                    .map(|t| TextureBarrier {
-                        texture: physical_textures[t.texture.0],
-                        before: t.before,
-                        after: t.after,
-                    })
-                    .collect(),
-                buffers: Vec::new(),
-            };
-            encoder.pipeline_barriers(&present_barriers);
-        }
-
         Ok((
-            encoder.finish(),
+            physical_textures,
+            physical_buffers,
             TransientAllocations {
                 textures: owned_textures,
                 buffers: owned_buffers,
             },
         ))
     }
+
+    /// Materializes transient GPU resources on `Device` and records barriers and pass scopes
+    /// serially into a single `CommandBuffer`.
+    pub fn encode(self, device: &mut Device) -> RhiResult<(CommandBuffer, TransientAllocations)> {
+        let backend = device.backend();
+        let (physical_textures, physical_buffers, transients) =
+            Self::materialize_resources(self.textures, self.buffers, device)?;
+
+        let cmd_buffer = record_serial_commands(
+            backend,
+            self.passes,
+            self.plans,
+            self.final_texture_transitions,
+            &physical_textures,
+            &physical_buffers,
+        );
+
+        Ok((cmd_buffer, transients))
+    }
+
+    /// Materializes transient GPU resources on `Device`, then records every pass concurrently
+    /// across `pool` using the reusable `task_graph`.
+    ///
+    /// Each pass records its synthesized `BarrierBatch` + pass commands into its own
+    /// `CommandEncoder` on a worker thread, and the resulting `CommandBuffer`s are returned
+    /// in deterministic topological pass order (followed by any trailing `Present` barrier)
+    /// ready for `Device::submit(&cmd_buffers, ...)`.
+    pub fn encode_parallel(
+        self,
+        device: &mut Device,
+        pool: &TaskPool,
+        task_graph: &mut TaskGraph,
+    ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
+        let backend = device.backend();
+        let (physical_textures, physical_buffers, transients) =
+            Self::materialize_resources(self.textures, self.buffers, device)?;
+
+        let cmd_buffers = record_parallel_commands(
+            backend,
+            self.passes,
+            self.plans,
+            self.final_texture_transitions,
+            &physical_textures,
+            &physical_buffers,
+            pool,
+            task_graph,
+        )?;
+
+        Ok((cmd_buffers, transients))
+    }
+}
+
+fn build_barrier_batch(
+    plan: CompiledPassPlan,
+    physical_textures: &[TextureId],
+    physical_buffers: &[BufferId],
+) -> BarrierBatch {
+    BarrierBatch {
+        textures: plan
+            .texture_transitions
+            .into_iter()
+            .map(|t| TextureBarrier {
+                texture: physical_textures[t.texture.0],
+                before: t.before,
+                after: t.after,
+            })
+            .collect(),
+        buffers: plan
+            .buffer_transitions
+            .into_iter()
+            .map(|b| BufferBarrier {
+                buffer: physical_buffers[b.buffer.0],
+                before: b.before,
+                after: b.after,
+            })
+            .collect(),
+    }
+}
+
+fn record_pass_into_encoder(
+    encoder: &mut CommandEncoder,
+    pass: PassNode,
+    barriers: &BarrierBatch,
+    physical_textures: &[TextureId],
+) {
+    encoder.pipeline_barriers(barriers);
+
+    match pass.callback {
+        PassCallback::Render {
+            color_attachments,
+            depth_attachment,
+            record,
+        } => {
+            let desc = RenderPassDesc {
+                label: Some(pass.name),
+                color_attachments: color_attachments
+                    .into_iter()
+                    .map(|(tex, load_op, store_op)| ColorAttachmentDesc {
+                        texture: physical_textures[tex.0],
+                        load_op,
+                        store_op,
+                    })
+                    .collect(),
+                depth_attachment: depth_attachment.map(|(tex, load_op, store_op)| {
+                    DepthAttachmentDesc {
+                        texture: physical_textures[tex.0],
+                        load_op,
+                        store_op,
+                    }
+                }),
+            };
+            let mut rpass = encoder.begin_render_pass(desc);
+            record(&mut rpass);
+        }
+        PassCallback::Compute { record } => {
+            let mut cpass = encoder.begin_compute_pass();
+            record(&mut cpass);
+        }
+        PassCallback::Transfer { record } => {
+            let mut xpass = encoder.begin_transfer_pass();
+            record(&mut xpass);
+        }
+    }
+}
+
+fn build_final_present_barriers(
+    final_texture_transitions: Vec<VirtualTextureTransition>,
+    physical_textures: &[TextureId],
+) -> BarrierBatch {
+    BarrierBatch {
+        textures: final_texture_transitions
+            .into_iter()
+            .map(|t| TextureBarrier {
+                texture: physical_textures[t.texture.0],
+                before: t.before,
+                after: t.after,
+            })
+            .collect(),
+        buffers: Vec::new(),
+    }
+}
+
+fn record_serial_commands(
+    backend: Backend,
+    passes: Vec<PassNode>,
+    plans: Vec<CompiledPassPlan>,
+    final_texture_transitions: Vec<VirtualTextureTransition>,
+    physical_textures: &[TextureId],
+    physical_buffers: &[BufferId],
+) -> CommandBuffer {
+    let mut encoder = CommandEncoder::new(backend);
+
+    for (pass, plan) in passes.into_iter().zip(plans.into_iter()) {
+        let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
+        record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+    }
+
+    if !final_texture_transitions.is_empty() {
+        let present_barriers =
+            build_final_present_barriers(final_texture_transitions, physical_textures);
+        encoder.pipeline_barriers(&present_barriers);
+    }
+
+    encoder.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_parallel_commands(
+    backend: Backend,
+    passes: Vec<PassNode>,
+    plans: Vec<CompiledPassPlan>,
+    final_texture_transitions: Vec<VirtualTextureTransition>,
+    physical_textures: &[TextureId],
+    physical_buffers: &[BufferId],
+    pool: &TaskPool,
+    task_graph: &mut TaskGraph,
+) -> RhiResult<Vec<CommandBuffer>> {
+    let pass_count = passes.len();
+    let mut pass_outputs: Vec<Option<CommandBuffer>> = (0..pass_count).map(|_| None).collect();
+
+    if pool.current_worker_index().is_some() {
+        // Called re-entrantly from inside an active `Schedule` / `TaskGraph` run on
+        // this same `TaskPool`: fan out pass recording via `TaskPool::parallel_for`
+        // onto the pool's `SubtaskPool` so idle workers help without deadlocking or
+        // spawning a second thread pool.
+        struct SyncPassSlot(std::cell::UnsafeCell<Option<(PassNode, BarrierBatch)>>);
+        // SAFETY: Each index `0..pass_count` is claimed at most once by `parallel_for`.
+        unsafe impl Sync for SyncPassSlot {}
+
+        struct SyncOutSlot(std::cell::UnsafeCell<Option<CommandBuffer>>);
+        // SAFETY: Each index `0..pass_count` is written at most once by `parallel_for`.
+        unsafe impl Sync for SyncOutSlot {}
+
+        let inputs: Vec<SyncPassSlot> = passes
+            .into_iter()
+            .zip(plans.into_iter())
+            .map(|(pass, plan)| {
+                let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
+                SyncPassSlot(std::cell::UnsafeCell::new(Some((pass, barriers))))
+            })
+            .collect();
+        let outputs: Vec<SyncOutSlot> = (0..pass_count)
+            .map(|_| SyncOutSlot(std::cell::UnsafeCell::new(None)))
+            .collect();
+
+        pool.parallel_for(pass_count, |idx| {
+            // SAFETY: `parallel_for` invokes each `idx` in `0..pass_count` exactly once.
+            let (pass, barriers) = unsafe { (*inputs[idx].0.get()).take() }
+                .expect("pass input slot claimed more than once");
+            let mut encoder = CommandEncoder::new(backend);
+            record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+            unsafe {
+                *outputs[idx].0.get() = Some(encoder.finish());
+            }
+        });
+
+        for (dst, src) in pass_outputs.iter_mut().zip(outputs.into_iter()) {
+            *dst = src.0.into_inner();
+        }
+    } else {
+        task_graph
+            .try_run(pool, |scope| {
+                for ((pass, plan), out_slot) in passes
+                    .into_iter()
+                    .zip(plans.into_iter())
+                    .zip(pass_outputs.iter_mut())
+                {
+                    let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
+                    let weight = pass.weight;
+                    scope.spawn_weighted(weight, move || {
+                        let mut encoder = CommandEncoder::new(backend);
+                        record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+                        *out_slot = Some(encoder.finish());
+                    });
+                }
+            })
+            .map_err(|err| RhiError::ApiError {
+                backend,
+                message: format!("parallel RenderGraph TaskGraph failed: {err}"),
+            })?;
+    }
+
+    let mut cmd_buffers =
+        Vec::with_capacity(pass_count + usize::from(!final_texture_transitions.is_empty()));
+    for out in pass_outputs {
+        if let Some(cb) = out {
+            cmd_buffers.push(cb);
+        }
+    }
+
+    if !final_texture_transitions.is_empty() {
+        let mut present_encoder = CommandEncoder::new(backend);
+        let present_barriers =
+            build_final_present_barriers(final_texture_transitions, physical_textures);
+        present_encoder.pipeline_barriers(&present_barriers);
+        cmd_buffers.push(present_encoder.finish());
+    }
+
+    Ok(cmd_buffers)
 }
 
 pub struct TransientAllocations {
@@ -576,7 +879,10 @@ impl TransientAllocations {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+
     use super::*;
+    use replicant_rhi::RecordedCommand;
 
     #[test]
     fn synthesizes_barriers_between_render_and_compute_passes() {
@@ -602,6 +908,7 @@ mod tests {
         let compiled = graph.compile();
         let plans = compiled.pass_plans();
         assert_eq!(plans.len(), 2);
+        assert_eq!(compiled.pass_dependencies(), &[(0, 1)]);
 
         assert_eq!(
             plans[0].texture_transitions,
@@ -660,5 +967,212 @@ mod tests {
                 after: ResourceState::Present,
             }]
         );
+    }
+
+    #[test]
+    fn tracks_raw_war_and_waw_pass_dependencies() {
+        let mut graph = RenderGraph::new();
+        let tex = graph.create_color_target("shared", 512, 512, TextureFormat::Rgba8Unorm);
+
+        // Pass 0 writes tex
+        graph.add_render_pass("write_0", |b| {
+            b.write_color(tex, LoadOp::Clear([0.0; 4]), StoreOp::Store);
+            move |_| {}
+        });
+        // Pass 1 & Pass 2 read tex (RAW from 0, independent of each other)
+        graph.add_compute_pass("read_1", |b| {
+            b.read_texture(tex);
+            move |_| {}
+        });
+        graph.add_compute_pass("read_2", |b| {
+            b.read_texture(tex);
+            move |_| {}
+        });
+        // Pass 3 writes tex again (WAR from 1 & 2)
+        graph.add_compute_pass("write_3", |b| {
+            b.write_storage_texture(tex);
+            move |_| {}
+        });
+        // Pass 4 writes tex again (WAW from 3)
+        graph.add_compute_pass("write_4", |b| {
+            b.write_storage_texture(tex);
+            move |_| {}
+        });
+
+        let compiled = graph.compile();
+        assert_eq!(
+            compiled.pass_dependencies(),
+            &[(0, 1), (0, 2), (1, 3), (2, 3), (3, 4)]
+        );
+    }
+
+    #[test]
+    fn parallel_recording_matches_serial_command_stream_identically() {
+        let build_graph = || {
+            let mut graph = RenderGraph::new();
+            let hdr = graph.import_texture(TextureId::new(10, 1), ResourceState::Undefined);
+            let bloom = graph.import_texture(TextureId::new(11, 1), ResourceState::Undefined);
+            let backbuffer = graph.import_swapchain_target(TextureId::new(12, 1));
+
+            graph.add_render_pass("gbuffer", |b| {
+                b.weight(300);
+                b.write_color(hdr, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
+                move |enc| {
+                    enc.draw(36, 4, 0, 0);
+                }
+            });
+            graph.add_compute_pass("bloom_extract", |b| {
+                b.weight(150);
+                b.read_texture(hdr);
+                b.write_storage_texture(bloom);
+                move |enc| {
+                    enc.dispatch(64, 36, 1);
+                }
+            });
+            graph.add_render_pass("composite", |b| {
+                b.weight(200);
+                b.read_texture(hdr);
+                b.read_texture(bloom);
+                b.write_color(backbuffer, LoadOp::DontCare, StoreOp::Store);
+                move |enc| {
+                    enc.draw(3, 1, 0, 0);
+                }
+            });
+
+            graph.compile()
+        };
+
+        let physical_textures = [
+            TextureId::new(10, 1),
+            TextureId::new(11, 1),
+            TextureId::new(12, 1),
+        ];
+
+        let serial_compiled = build_graph();
+        let serial_cb = record_serial_commands(
+            Backend::Vulkan,
+            serial_compiled.passes,
+            serial_compiled.plans,
+            serial_compiled.final_texture_transitions,
+            &physical_textures,
+            &[],
+        );
+
+        let pool = TaskPool::with_threads(4);
+        let mut task_graph = TaskGraph::with_name("test_render_graph");
+        let parallel_compiled = build_graph();
+        let parallel_cbs = record_parallel_commands(
+            Backend::Vulkan,
+            parallel_compiled.passes,
+            parallel_compiled.plans,
+            parallel_compiled.final_texture_transitions,
+            &physical_textures,
+            &[],
+            &pool,
+            &mut task_graph,
+        )
+        .unwrap();
+
+        // 3 passes + 1 trailing Present barrier command buffer.
+        assert_eq!(parallel_cbs.len(), 4);
+
+        let flattened_parallel: Vec<RecordedCommand> = parallel_cbs
+            .iter()
+            .flat_map(|cb| cb.recorded_commands().iter().cloned())
+            .collect();
+        assert_eq!(flattened_parallel, serial_cb.recorded_commands());
+    }
+
+    #[test]
+    fn parallel_recording_executes_passes_concurrently_on_task_pool() {
+        let mut graph = RenderGraph::new();
+        let t0 = graph.import_texture(TextureId::new(0, 1), ResourceState::Undefined);
+        let t1 = graph.import_texture(TextureId::new(1, 1), ResourceState::Undefined);
+
+        // Both passes synchronize on a 2-thread Barrier; this can only complete
+        // without deadlocking if the two passes actually run concurrently!
+        let barrier = Arc::new(Barrier::new(2));
+        let b0 = Arc::clone(&barrier);
+        let b1 = Arc::clone(&barrier);
+
+        graph.add_render_pass("shadow_cascade_0", |b| {
+            b.write_color(t0, LoadOp::Clear([1.0; 4]), StoreOp::Store);
+            move |enc| {
+                b0.wait();
+                enc.draw(3, 1, 0, 0);
+            }
+        });
+        graph.add_render_pass("shadow_cascade_1", |b| {
+            b.write_color(t1, LoadOp::Clear([1.0; 4]), StoreOp::Store);
+            move |enc| {
+                b1.wait();
+                enc.draw(6, 1, 0, 0);
+            }
+        });
+
+        let compiled = graph.compile();
+        let pool = TaskPool::with_threads(2);
+        let mut task_graph = TaskGraph::with_name("concurrent_test");
+
+        let cbs = record_parallel_commands(
+            Backend::Vulkan,
+            compiled.passes,
+            compiled.plans,
+            compiled.final_texture_transitions,
+            &[TextureId::new(0, 1), TextureId::new(1, 1)],
+            &[],
+            &pool,
+            &mut task_graph,
+        )
+        .unwrap();
+
+        assert_eq!(cbs.len(), 2);
+    }
+
+    #[test]
+    fn parallel_recording_works_nested_inside_active_schedule_on_same_pool() {
+        use cerberus::ecs::World;
+        use cerberus::scheduler::Schedule;
+
+        let pool = TaskPool::with_threads(4);
+        let pool_for_sys = pool.clone();
+
+        let mut builder = Schedule::builder();
+        builder.with_pool(pool);
+        // Add an unrelated sibling so the schedule runs on the parallel DAG path.
+        builder.add_system(|| {});
+        builder.add_system(move || {
+            let mut graph = RenderGraph::new();
+            let t0 = graph.import_texture(TextureId::new(0, 1), ResourceState::Undefined);
+            let t1 = graph.import_texture(TextureId::new(1, 1), ResourceState::Undefined);
+            graph.add_render_pass("pass_a", |b| {
+                b.write_color(t0, LoadOp::Clear([0.0; 4]), StoreOp::Store);
+                move |enc| enc.draw(3, 1, 0, 0)
+            });
+            graph.add_compute_pass("pass_b", |b| {
+                b.read_texture(t0);
+                b.write_storage_texture(t1);
+                move |enc| enc.dispatch(8, 8, 1)
+            });
+
+            let compiled = graph.compile();
+            let mut tg = TaskGraph::with_name("nested_test");
+            let cbs = record_parallel_commands(
+                Backend::Vulkan,
+                compiled.passes,
+                compiled.plans,
+                compiled.final_texture_transitions,
+                &[TextureId::new(0, 1), TextureId::new(1, 1)],
+                &[],
+                &pool_for_sys,
+                &mut tg,
+            )
+            .unwrap();
+            assert_eq!(cbs.len(), 2);
+        });
+
+        let mut schedule = builder.build().unwrap();
+        let mut world = World::new();
+        schedule.try_run(&mut world).unwrap();
     }
 }

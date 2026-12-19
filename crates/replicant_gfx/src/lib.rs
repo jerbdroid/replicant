@@ -19,6 +19,7 @@ pub use replicant_rhi::{
     SlangShaderPackage, SlangTarget, StoreOp, TextureFormat,
 };
 
+use cerberus::scheduler::{TaskGraph, TaskPool};
 use replicant_rhi::{
     AcquireOutcome, Device, DeviceDesc, FenceId, Instance, InstanceDesc, PresentOutcome, RhiResult,
     SurfaceId, SwapchainDesc, SwapchainId,
@@ -105,7 +106,9 @@ pub fn select_best_adapter(adapters: &[AdapterInfo]) -> Option<&AdapterInfo> {
     })
 }
 
-/// High-level Engine Graphics runtime owning the selected RHI `Device`, `Instance`, and frame timeline.
+/// High-level Engine Graphics runtime owning the selected RHI `Device`, `Instance`,
+/// frame timeline, and an optional shared Cerberus `TaskPool` + reusable `TaskGraph`
+/// for parallel `RenderGraph` pass recording.
 pub struct GraphicsEngine {
     // Field drop order matters: `device` MUST drop before `instance` so `VkDevice`
     // and swapchains are destroyed prior to `VkSurfaceKHR` and `VkInstance`.
@@ -114,6 +117,8 @@ pub struct GraphicsEngine {
     frame_fence: FenceId,
     frame_number: u64,
     frames_in_flight: usize,
+    task_pool: Option<TaskPool>,
+    render_task_graph: TaskGraph,
 }
 
 impl GraphicsEngine {
@@ -147,6 +152,8 @@ impl GraphicsEngine {
             frame_fence,
             frame_number: 0,
             frames_in_flight: config.frames_in_flight.max(1),
+            task_pool: None,
+            render_task_graph: TaskGraph::with_name("render_graph"),
         })
     }
 
@@ -206,6 +213,8 @@ impl GraphicsEngine {
             frame_fence,
             frame_number: 0,
             frames_in_flight: config.frames_in_flight.max(1),
+            task_pool: None,
+            render_task_graph: TaskGraph::with_name("render_graph"),
         };
         let viewport = ViewportSurface {
             surface_id,
@@ -264,6 +273,24 @@ impl GraphicsEngine {
         Ok(())
     }
 
+    /// Attaches a shared Cerberus [`TaskPool`] for parallel multi-pass `RenderGraph` recording.
+    #[must_use]
+    pub fn with_task_pool(mut self, pool: TaskPool) -> Self {
+        self.task_pool = Some(pool);
+        self
+    }
+
+    /// Attaches or replaces the shared Cerberus [`TaskPool`] used for parallel `RenderGraph` recording.
+    pub fn set_task_pool(&mut self, pool: TaskPool) {
+        self.task_pool = Some(pool);
+    }
+
+    /// Returns the attached [`TaskPool`], if any.
+    #[inline]
+    pub fn task_pool(&self) -> Option<&TaskPool> {
+        self.task_pool.as_ref()
+    }
+
     pub fn active_backend(&self) -> Backend {
         self.device.backend()
     }
@@ -293,11 +320,22 @@ impl GraphicsEngine {
         build(&mut graph);
 
         let compiled = graph.compile();
-        let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
-
         self.frame_number += 1;
-        self.device
-            .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+        let transients = if let Some(pool) = self.task_pool.as_ref()
+            && compiled.pass_count() > 1
+            && pool.thread_count() > 1
+        {
+            let (cmd_buffers, transients) =
+                compiled.encode_parallel(&mut self.device, pool, &mut self.render_task_graph)?;
+            self.device
+                .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
+            transients
+        } else {
+            let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
+            self.device
+                .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+            transients
+        };
         transients.release(&mut self.device)?;
 
         Ok(self.frame_number)
@@ -347,11 +385,22 @@ impl GraphicsEngine {
         );
 
         let compiled = graph.compile();
-        let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
-
         self.frame_number += 1;
-        self.device
-            .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+        let transients = if let Some(pool) = self.task_pool.as_ref()
+            && compiled.pass_count() > 1
+            && pool.thread_count() > 1
+        {
+            let (cmd_buffers, transients) =
+                compiled.encode_parallel(&mut self.device, pool, &mut self.render_task_graph)?;
+            self.device
+                .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
+            transients
+        } else {
+            let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
+            self.device
+                .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+            transients
+        };
 
         let present_outcome = self.device.present_swapchain(viewport.swapchain_id)?;
         if present_outcome == PresentOutcome::NeedsReconfigure {

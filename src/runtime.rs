@@ -128,11 +128,12 @@ impl EngineRuntime {
     pub fn attach_windowed(
         &mut self,
         platform: Platform,
-        engine: GraphicsEngine,
+        mut engine: GraphicsEngine,
         viewport: ViewportSurface,
         primary_window: WindowId,
         max_frames: Option<u64>,
     ) {
+        engine.set_task_pool(self.pool.clone());
         self.world.insert_non_send_resource(platform);
         self.world.insert_non_send_resource(engine);
         self.world.insert_non_send_resource(viewport);
@@ -145,8 +146,10 @@ impl EngineRuntime {
         control.running = true;
     }
 
-    /// Registers a headless [`GraphicsEngine`] as a `NonSend` resource in [`World`].
-    pub fn attach_headless(&mut self, engine: GraphicsEngine) {
+    /// Registers a headless [`GraphicsEngine`] as a `NonSend` resource in [`World`],
+    /// sharing this runtime's [`TaskPool`] for parallel `RenderGraph` pass recording.
+    pub fn attach_headless(&mut self, mut engine: GraphicsEngine) {
+        engine.set_task_pool(self.pool.clone());
         self.world.insert_non_send_resource(engine);
     }
 

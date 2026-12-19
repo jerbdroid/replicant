@@ -80,7 +80,12 @@ pub struct CommandEncoder {
 }
 
 impl CommandEncoder {
-    pub(crate) fn new(backend: Backend) -> Self {
+    /// Creates a new pass-scoped `CommandEncoder` targeting `backend`.
+    ///
+    /// Pure CPU-side command recording requires no `&Device` borrow, enabling
+    /// parallel multi-threaded pass recording across worker threads.
+    #[must_use]
+    pub fn new(backend: Backend) -> Self {
         Self {
             backend,
             commands: Vec::new(),
