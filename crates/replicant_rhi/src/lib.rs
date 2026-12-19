@@ -1,0 +1,258 @@
+//! Low-level Render Hardware Interface (Device API) for Replicant.
+//!
+//! Abstracts **Vulkan 1.3**, **DirectX 12**, and **Apple Metal 3** behind runtime enum dispatch,
+//! generational resource handles, pass-scoped command encoders, and Slang multi-target shaders.
+//! Engine and gameplay systems should prefer `replicant_gfx` rather than calling `replicant_rhi` directly.
+
+mod backends;
+pub mod command;
+pub mod error;
+pub mod handles;
+pub mod shader;
+pub mod types;
+
+pub use command::{
+    CommandBuffer, CommandEncoder, ComputePassEncoder, RecordedCommand, RenderPassEncoder,
+    TransferEncoder,
+};
+pub use error::{RhiError, RhiResult};
+pub use handles::{BufferId, FenceId, Handle, PipelineId, ShaderModuleId, TextureId};
+pub use shader::{ShaderReflectionLayout, ShaderStage, SlangShaderPackage, SlangTarget};
+pub use types::{
+    AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
+    BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc, DepthAttachmentDesc, DeviceDesc,
+    InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, RenderPassDesc, ResourceState,
+    StoreOp, TextureBarrier, TextureDesc, TextureFormat, TextureUsage,
+};
+
+use backends::{BackendDevice, BackendInstance};
+
+/// Runtime-selected GPU API entry point (`VkInstance` / `IDXGIFactory6` / Metal system query).
+pub struct Instance {
+    inner: BackendInstance,
+}
+
+impl Instance {
+    /// Initializes an `Instance` for a specific `Backend` chosen at runtime.
+    pub fn new(backend: Backend, desc: &InstanceDesc) -> RhiResult<Self> {
+        Ok(Self {
+            inner: BackendInstance::new(backend, desc)?,
+        })
+    }
+
+    /// Initializes an `Instance` according to `BackendPreference`.
+    ///
+    /// When `BackendPreference::Auto` is used, probes native backends for the host OS
+    /// in priority order and selects the first available runtime.
+    pub fn with_preference(preference: BackendPreference, desc: &InstanceDesc) -> RhiResult<Self> {
+        match preference {
+            BackendPreference::Specific(backend) => Self::new(backend, desc),
+            BackendPreference::Auto => {
+                let mut errors = Vec::new();
+                for &backend in Backend::native_priority_for_current_os() {
+                    match Self::new(backend, desc) {
+                        Ok(instance) => return Ok(instance),
+                        Err(err) => errors.push(format!("{backend}: {err}")),
+                    }
+                }
+                Err(RhiError::NoSuitableAdapter {
+                    detail: format!(
+                        "no runtime graphics backend succeeded ({})",
+                        errors.join("; ")
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Probes all known backends (`Vulkan`, `DirectX 12`, `Metal`) on the host system
+    /// and reports runtime availability and adapter counts.
+    pub fn probe_backends(desc: &InstanceDesc) -> Vec<BackendReport> {
+        Backend::ALL
+            .into_iter()
+            .map(|backend| {
+                let supported_on_os = backend.is_supported_on_current_os();
+                match Self::new(backend, desc) {
+                    Ok(instance) => match instance.enumerate_adapters() {
+                        Ok(adapters) => BackendReport {
+                            backend,
+                            supported_on_os,
+                            available: true,
+                            adapter_count: adapters.len(),
+                            status_message: format!(
+                                "ready ({} adapter(s), Slang target: {})",
+                                adapters.len(),
+                                backend.slang_target()
+                            ),
+                        },
+                        Err(err) => BackendReport {
+                            backend,
+                            supported_on_os,
+                            available: false,
+                            adapter_count: 0,
+                            status_message: err.to_string(),
+                        },
+                    },
+                    Err(err) => BackendReport {
+                        backend,
+                        supported_on_os,
+                        available: false,
+                        adapter_count: 0,
+                        status_message: err.to_string(),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub fn backend(&self) -> Backend {
+        self.inner.backend()
+    }
+
+    pub fn enumerate_adapters(&self) -> RhiResult<Vec<AdapterInfo>> {
+        self.inner.enumerate_adapters()
+    }
+
+    pub fn create_device(&self, desc: &DeviceDesc) -> RhiResult<Device> {
+        Ok(Device {
+            inner: self.inner.create_device(desc)?,
+        })
+    }
+}
+
+/// Logical GPU device owning generational resource pools, command queues, and timeline fences.
+pub struct Device {
+    inner: BackendDevice,
+}
+
+impl Device {
+    pub fn backend(&self) -> Backend {
+        self.inner.backend()
+    }
+
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+
+    pub fn create_command_encoder(&self) -> CommandEncoder {
+        CommandEncoder::new(self.backend())
+    }
+
+    pub fn create_buffer(&mut self, desc: BufferDesc) -> RhiResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+
+    pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
+        self.inner.destroy_buffer(id)
+    }
+
+    pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+
+    pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
+        self.inner.destroy_texture(id)
+    }
+
+    pub fn create_shader_module(&mut self, pkg: &SlangShaderPackage) -> RhiResult<ShaderModuleId> {
+        self.inner.create_shader_module(pkg)
+    }
+
+    pub fn destroy_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
+        self.inner.destroy_shader_module(id)
+    }
+
+    pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {
+        self.inner.create_timeline_fence(initial_value)
+    }
+
+    pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
+        self.inner.fence_value(fence)
+    }
+
+    pub fn submit(
+        &mut self,
+        command_buffers: &[CommandBuffer],
+        signal_fence: Option<(FenceId, u64)>,
+    ) -> RhiResult<u64> {
+        self.inner.submit(command_buffers, signal_fence)
+    }
+
+    pub fn wait_idle(&self) -> RhiResult<()> {
+        self.inner.wait_idle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_runtime_backend_preferences() {
+        assert_eq!(
+            "auto".parse::<BackendPreference>().unwrap(),
+            BackendPreference::Auto
+        );
+        assert_eq!(
+            "vulkan".parse::<BackendPreference>().unwrap(),
+            BackendPreference::Specific(Backend::Vulkan)
+        );
+        assert_eq!(
+            "dx12".parse::<BackendPreference>().unwrap(),
+            BackendPreference::Specific(Backend::Dx12)
+        );
+        assert_eq!(
+            "metal".parse::<BackendPreference>().unwrap(),
+            BackendPreference::Specific(Backend::Metal)
+        );
+    }
+
+    #[test]
+    fn formats_api_version() {
+        let version = ApiVersion::new(1, 3, 280);
+        assert_eq!(version.to_string(), "1.3.280");
+    }
+
+    #[test]
+    fn records_pass_scoped_commands() {
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        let tex = TextureId::new(0, 1);
+        let buf_a = BufferId::new(0, 1);
+        let buf_b = BufferId::new(1, 1);
+
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer(buf_a, buf_b, 0, 0, 256);
+        }
+
+        let mut barriers = BarrierBatch::default();
+        barriers.textures.push(TextureBarrier {
+            texture: tex,
+            before: ResourceState::Undefined,
+            after: ResourceState::ColorAttachmentWrite,
+        });
+        encoder.pipeline_barriers(&barriers);
+
+        {
+            let mut rpass = encoder.begin_render_pass(RenderPassDesc {
+                label: Some("forward".to_string()),
+                color_attachments: vec![ColorAttachmentDesc {
+                    texture: tex,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            });
+            rpass.draw(3, 1, 0, 0);
+        }
+
+        let cmd_buf = encoder.finish();
+        assert_eq!(cmd_buf.recorded_commands().len(), 7);
+    }
+
+    #[test]
+    fn probes_backends_without_panicking() {
+        let reports = Instance::probe_backends(&InstanceDesc::default());
+        assert_eq!(reports.len(), 3);
+    }
+}

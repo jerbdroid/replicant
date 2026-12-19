@@ -1,0 +1,30 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "replicant",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/replicant_gfx",
+        "//crates/replicant_rhi",
+    ],
+)
+
+rust_binary(
+    name = "replicant",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+        "//crates/replicant_gfx",
+        "//crates/replicant_rhi",
+    ],
+)
+
+rust_test(
+    name = "replicant_test",
+    crate = ":replicant_lib",
+    edition = "2024",
+)

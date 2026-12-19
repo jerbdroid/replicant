@@ -1,0 +1,251 @@
+#[cfg(feature = "dx12")]
+pub mod dx12;
+#[cfg(feature = "metal")]
+pub mod metal;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
+
+use crate::command::CommandBuffer;
+#[cfg(not(all(feature = "vulkan", feature = "dx12", feature = "metal")))]
+use crate::error::RhiError;
+use crate::error::RhiResult;
+use crate::handles::{BufferId, FenceId, ShaderModuleId, TextureId};
+use crate::shader::SlangShaderPackage;
+use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
+
+/// Enum-dispatched backend instance enabling zero-vtable runtime selection
+/// (e.g. Vulkan vs DirectX 12 on Windows, or Metal vs Vulkan on macOS).
+pub(crate) enum BackendInstance {
+    #[cfg(feature = "vulkan")]
+    Vulkan(vulkan::VulkanInstance),
+    #[cfg(feature = "dx12")]
+    Dx12(dx12::Dx12Instance),
+    #[cfg(feature = "metal")]
+    Metal(metal::MetalInstance),
+}
+
+impl BackendInstance {
+    pub fn new(backend: Backend, desc: &InstanceDesc) -> RhiResult<Self> {
+        match backend {
+            Backend::Vulkan => {
+                #[cfg(feature = "vulkan")]
+                {
+                    vulkan::VulkanInstance::new(desc).map(Self::Vulkan)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    let _ = desc;
+                    Err(RhiError::BackendDisabledAtCompileTime {
+                        backend: Backend::Vulkan,
+                    })
+                }
+            }
+            Backend::Dx12 => {
+                #[cfg(feature = "dx12")]
+                {
+                    dx12::Dx12Instance::new(desc).map(Self::Dx12)
+                }
+                #[cfg(not(feature = "dx12"))]
+                {
+                    let _ = desc;
+                    Err(RhiError::BackendDisabledAtCompileTime {
+                        backend: Backend::Dx12,
+                    })
+                }
+            }
+            Backend::Metal => {
+                #[cfg(feature = "metal")]
+                {
+                    metal::MetalInstance::new(desc).map(Self::Metal)
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    let _ = desc;
+                    Err(RhiError::BackendDisabledAtCompileTime {
+                        backend: Backend::Metal,
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => Backend::Vulkan,
+            #[cfg(feature = "dx12")]
+            Self::Dx12(_) => Backend::Dx12,
+            #[cfg(feature = "metal")]
+            Self::Metal(_) => Backend::Metal,
+        }
+    }
+
+    pub fn enumerate_adapters(&self) -> RhiResult<Vec<AdapterInfo>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(inner) => inner.enumerate_adapters(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(inner) => inner.enumerate_adapters(),
+            #[cfg(feature = "metal")]
+            Self::Metal(inner) => inner.enumerate_adapters(),
+        }
+    }
+
+    pub fn create_device(&self, desc: &DeviceDesc) -> RhiResult<BackendDevice> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(inner) => inner.create_device(desc).map(BackendDevice::Vulkan),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(inner) => inner.create_device(desc).map(BackendDevice::Dx12),
+            #[cfg(feature = "metal")]
+            Self::Metal(inner) => inner.create_device(desc).map(BackendDevice::Metal),
+        }
+    }
+}
+
+pub(crate) enum BackendDevice {
+    #[cfg(feature = "vulkan")]
+    Vulkan(vulkan::VulkanDevice),
+    #[cfg(feature = "dx12")]
+    Dx12(dx12::Dx12Device),
+    #[cfg(feature = "metal")]
+    Metal(metal::MetalDevice),
+}
+
+impl BackendDevice {
+    pub fn backend(&self) -> Backend {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => Backend::Vulkan,
+            #[cfg(feature = "dx12")]
+            Self::Dx12(_) => Backend::Dx12,
+            #[cfg(feature = "metal")]
+            Self::Metal(_) => Backend::Metal,
+        }
+    }
+
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.adapter_info(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.adapter_info(),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.adapter_info(),
+        }
+    }
+
+    pub fn create_buffer(&mut self, desc: BufferDesc) -> RhiResult<BufferId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_buffer(desc),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_buffer(desc),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_buffer(desc),
+        }
+    }
+
+    pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_buffer(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_buffer(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_buffer(id),
+        }
+    }
+
+    pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_texture(desc),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_texture(desc),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_texture(desc),
+        }
+    }
+
+    pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_texture(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_texture(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_texture(id),
+        }
+    }
+
+    pub fn create_shader_module(&mut self, pkg: &SlangShaderPackage) -> RhiResult<ShaderModuleId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_shader_module(pkg),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_shader_module(pkg),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_shader_module(pkg),
+        }
+    }
+
+    pub fn destroy_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_shader_module(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_shader_module(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_shader_module(id),
+        }
+    }
+
+    pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_timeline_fence(initial_value),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_timeline_fence(initial_value),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_timeline_fence(initial_value),
+        }
+    }
+
+    pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.fence_value(fence),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.fence_value(fence),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.fence_value(fence),
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        command_buffers: &[CommandBuffer],
+        signal_fence: Option<(FenceId, u64)>,
+    ) -> RhiResult<u64> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.submit(command_buffers, signal_fence),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.submit(command_buffers, signal_fence),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.submit(command_buffers, signal_fence),
+        }
+    }
+
+    pub fn wait_idle(&self) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.wait_idle(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.wait_idle(),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.wait_idle(),
+        }
+    }
+}

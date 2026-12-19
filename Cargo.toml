@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    ".",
+    "crates/replicant_rhi",
+    "crates/replicant_gfx",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+ash = "0.38"
+replicant_rhi = { path = "crates/replicant_rhi" }
+replicant_gfx = { path = "crates/replicant_gfx" }
+
+[package]
+name = "replicant"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+replicant_gfx.workspace = true
+replicant_rhi.workspace = true

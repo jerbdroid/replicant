@@ -1,0 +1,7 @@
+[package]
+name = "replicant_gfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+replicant_rhi.workspace = true

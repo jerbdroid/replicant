@@ -1,0 +1,13 @@
+[package]
+name = "replicant_rhi"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["vulkan", "dx12", "metal"]
+vulkan = ["dep:ash"]
+dx12 = []
+metal = []
+
+[dependencies]
+ash = { workspace = true, optional = true }

@@ -1,0 +1,29 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_rhi",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "default",
+        "dx12",
+        "metal",
+        "vulkan",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "replicant_rhi_test",
+    crate = ":replicant_rhi",
+    crate_features = [
+        "default",
+        "dx12",
+        "metal",
+        "vulkan",
+    ],
+    edition = "2024",
+    deps = all_crate_deps(normal_dev = True),
+)

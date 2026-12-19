@@ -1,0 +1,174 @@
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+
+/// Lightweight, `Copy` generational handle indexing a device-owned resource pool.
+///
+/// Replaces `Arc<dyn Resource>` trait objects so hot command-encoding paths stay free of
+/// heap allocations and virtual dispatch while still catching use-after-free bugs.
+pub struct Handle<Tag> {
+    index: u32,
+    generation: u32,
+    _marker: PhantomData<fn() -> Tag>,
+}
+
+impl<Tag> Handle<Tag> {
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self {
+            index,
+            generation,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+impl<Tag> Clone for Handle<Tag> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Tag> Copy for Handle<Tag> {}
+
+impl<Tag> PartialEq for Handle<Tag> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.generation == other.generation
+    }
+}
+
+impl<Tag> Eq for Handle<Tag> {}
+
+impl<Tag> Hash for Handle<Tag> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+        self.generation.hash(state);
+    }
+}
+
+impl<Tag> fmt::Debug for Handle<Tag> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Handle({}:v{})", self.index, self.generation)
+    }
+}
+
+pub enum BufferTag {}
+pub enum TextureTag {}
+pub enum ShaderModuleTag {}
+pub enum PipelineTag {}
+pub enum FenceTag {}
+
+pub type BufferId = Handle<BufferTag>;
+pub type TextureId = Handle<TextureTag>;
+pub type ShaderModuleId = Handle<ShaderModuleTag>;
+pub type PipelineId = Handle<PipelineTag>;
+pub type FenceId = Handle<FenceTag>;
+
+struct Slot<T> {
+    generation: u32,
+    value: Option<T>,
+}
+
+/// Dense generational slot-map used by backend `Device` implementations to own GPU resources.
+pub struct HandlePool<Tag, T> {
+    slots: Vec<Slot<T>>,
+    free_indices: Vec<u32>,
+    _marker: PhantomData<fn() -> Tag>,
+}
+
+impl<Tag, T> Default for HandlePool<Tag, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Tag, T> HandlePool<Tag, T> {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_indices: Vec::new(),
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn insert(&mut self, value: T) -> Handle<Tag> {
+        if let Some(index) = self.free_indices.pop() {
+            let slot = &mut self.slots[index as usize];
+            slot.value = Some(value);
+            Handle::new(index, slot.generation)
+        } else {
+            let index = self.slots.len() as u32;
+            let generation = 1;
+            self.slots.push(Slot {
+                generation,
+                value: Some(value),
+            });
+            Handle::new(index, generation)
+        }
+    }
+
+    pub fn get(&self, handle: Handle<Tag>) -> Option<&T> {
+        let slot = self.slots.get(handle.index as usize)?;
+        if slot.generation == handle.generation {
+            slot.value.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn get_mut(&mut self, handle: Handle<Tag>) -> Option<&mut T> {
+        let slot = self.slots.get_mut(handle.index as usize)?;
+        if slot.generation == handle.generation {
+            slot.value.as_mut()
+        } else {
+            None
+        }
+    }
+
+    pub fn remove(&mut self, handle: Handle<Tag>) -> Option<T> {
+        let slot = self.slots.get_mut(handle.index as usize)?;
+        if slot.generation != handle.generation || slot.value.is_none() {
+            return None;
+        }
+        let removed = slot.value.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_indices.push(handle.index);
+        removed
+    }
+
+    pub fn drain_values(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.free_indices.clear();
+        self.slots.iter_mut().filter_map(|slot| {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.value.take()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_stale_generational_handles() {
+        let mut pool: HandlePool<BufferTag, &'static str> = HandlePool::new();
+        let first = pool.insert("vertex_buffer");
+        assert_eq!(pool.get(first), Some(&"vertex_buffer"));
+
+        assert_eq!(pool.remove(first), Some("vertex_buffer"));
+        assert_eq!(pool.get(first), None);
+
+        let reused = pool.insert("index_buffer");
+        assert_eq!(reused.index(), first.index());
+        assert_ne!(reused.generation(), first.generation());
+        assert_eq!(pool.get(first), None);
+        assert_eq!(pool.get(reused), Some(&"index_buffer"));
+    }
+}
