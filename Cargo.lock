@@ -74,6 +74,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "replicant_io"
+version = "0.1.0"
+
+[[package]]
 name = "replicant_platform"
 version = "0.1.0"
 dependencies = [
