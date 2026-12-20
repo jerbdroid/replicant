@@ -9,8 +9,13 @@ pub mod graph;
 pub mod material;
 
 pub use draw_list::{
-    ByteSlice, CompiledDrawList, CompiledDrawListBuilder, CompiledDrawListStats, DrawCommand,
-    DrawPacket, IndexBufferBinding, MAX_VERTEX_STREAMS, ReplayStats, SortKey, VertexStreamBinding,
+    AssetEpoch, ByteSlice, CacheId, CachedPacket, CompileOptions, CompiledDrawList,
+    CompiledDrawListBuilder, CompiledDrawListStats, CompiledFrameDrawLists, DrawCommand,
+    DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPacket, DrawPhase,
+    DrawPhaseMask, FrameDrawLists, HighLevelDrawList, IndexBufferBinding, MAX_VERTEX_STREAMS,
+    MaterialId, MaterialResolver, MaterialTag, MeshId, MeshResolver, MeshTag, NoOpPacketCache,
+    PacketCache, ReplayStats, ResolvedMaterial, ResolvedMesh, SortKey, SortPolicy,
+    VertexStreamBinding, ViewId,
 };
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphTexture,
