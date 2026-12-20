@@ -15,6 +15,7 @@ use cerberus::scheduler::{
     TraceSink,
 };
 use replicant_gfx::{GraphicsEngine, SurfaceFrameStatus, ViewportSurface};
+use replicant_io::{FileSystem, IoCompletion, IoEvents};
 use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
 };
@@ -98,10 +99,13 @@ impl EngineRuntime {
         let mut events = EventRegistry::new();
         events.register::<WindowEvent>(&mut world);
         events.register::<InputEvent>(&mut world);
+        events.register::<IoCompletion>(&mut world);
 
         world.insert_resource(InputState::new());
         world.insert_resource(ActionMap::new());
         world.insert_resource(PlatformEvents::new());
+        world.insert_resource(FileSystem::new());
+        world.insert_resource(IoEvents::new());
         world.insert_resource(FrameControl::default());
 
         Self {
@@ -130,6 +134,20 @@ impl EngineRuntime {
     #[must_use]
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// Replaces the engine [`FileSystem`] resource stored in [`World`].
+    pub fn set_file_system(&mut self, fs: FileSystem) {
+        self.world.insert_resource(fs);
+    }
+
+    /// Returns a shared reference to the engine [`FileSystem`] resource.
+    #[inline]
+    #[must_use]
+    pub fn file_system(&self) -> &FileSystem {
+        self.world
+            .resource::<FileSystem>()
+            .expect("FileSystem resource must be registered")
     }
 
     /// Returns a [`ScheduleBuilder`] pre-wired to this runtime's shared [`TaskPool`].
@@ -307,6 +325,19 @@ pub fn handle_window_events_system(
     SystemOutcome::Continue
 }
 
+/// Worker-eligible system that drains finished async I/O completions from [`FileSystem`]
+/// into the Cerberus [`EventWriter<IoCompletion>`] channel while reusing [`IoEvents`] capacity.
+pub fn poll_io_completions_system(
+    fs: Res<FileSystem>,
+    mut io_events: ResMut<IoEvents>,
+    mut io_writer: EventWriter<IoCompletion>,
+) {
+    fs.poll_completions(&mut io_events);
+    for completion in io_events.completions.drain(..) {
+        io_writer.send(completion);
+    }
+}
+
 /// Worker-eligible system that checks the `"quit"` action binding and requests
 /// clean shutdown via [`SystemOutcome::SkipSubgraph`].
 pub fn check_quit_action_system(
@@ -442,5 +473,50 @@ mod tests {
 
         let err = runtime.step(&mut schedule).unwrap_err();
         assert!(err.downcast_ref::<TestGpuError>().is_some());
+    }
+
+    #[test]
+    fn poll_io_completions_system_flows_into_cerberus_event_reader() {
+        use replicant_io::{IoPayload, IoRequest, MemoryBackend, StorageDomain, VfsPath};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let assets = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("config/boot.txt", b"hello-replicant".to_vec())
+                .unwrap(),
+        );
+        runtime
+            .file_system()
+            .mount(StorageDomain::Assets, 0, assets);
+
+        let expected_handle = runtime.file_system().submit(IoRequest::read_all(
+            StorageDomain::Assets,
+            VfsPath::new("config/boot.txt").unwrap(),
+        ));
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_sys = Arc::clone(&received);
+
+        let mut builder = runtime.schedule_builder("io_frame");
+        let poll_io = builder.add_system(poll_io_completions_system);
+        let consume_io = builder.add_system(move |mut reader: EventReader<IoCompletion>| {
+            for completion in reader.read() {
+                if completion.handle == expected_handle {
+                    assert_eq!(
+                        completion.result,
+                        Ok(IoPayload::Bytes(b"hello-replicant".to_vec()))
+                    );
+                    received_sys.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        builder.before(poll_io, consume_io);
+
+        let mut schedule = builder.build().unwrap();
+        // Neither system requires the main thread (FileSystem and IoEvents are Send + Sync).
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(received.load(Ordering::SeqCst), 1);
     }
 }

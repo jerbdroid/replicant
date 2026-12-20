@@ -12,6 +12,7 @@ pub mod backends;
 pub mod error;
 pub mod event;
 pub mod path;
+pub mod paths_os;
 pub mod request;
 
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,7 @@ pub use backends::{BackendCaps, BackendRequest, MountBackend};
 pub use error::{IoError, IoResult};
 pub use event::{IoCompletion, IoEvents};
 pub use path::{StorageDomain, VfsPath, VfsUri};
+pub use paths_os::DesktopStoragePaths;
 pub use request::{FileMetadata, IoHandle, IoPayload, IoPriority, IoRequest};
 
 /// Identifies the storage backend implementation behind a VFS mount.
@@ -95,6 +97,44 @@ impl FileSystem {
             in_flight: Mutex::new(HashMap::new()),
             local_completions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Creates a pre-mounted in-memory [`FileSystem`] with all four [`StorageDomain`]s
+    /// ready for deterministic tests and headless servers.
+    pub fn new_memory() -> Self {
+        let fs = Self::new();
+        fs.mount(StorageDomain::Assets, 0, Arc::new(MemoryBackend::new_read_only()));
+        fs.mount(StorageDomain::SaveData, 0, Arc::new(MemoryBackend::new()));
+        fs.mount(StorageDomain::Config, 0, Arc::new(MemoryBackend::new()));
+        fs.mount(StorageDomain::Cache, 0, Arc::new(MemoryBackend::new()));
+        fs
+    }
+
+    /// Creates a pre-mounted desktop [`FileSystem`] using [`NativeFsBackend`] for all
+    /// four [`StorageDomain`]s (`Assets` read-only; `SaveData`, `Config`, `Cache` read-write).
+    pub fn new_desktop(paths: &DesktopStoragePaths) -> IoResult<Self> {
+        let fs = Self::new();
+        fs.mount(
+            StorageDomain::Assets,
+            0,
+            Arc::new(NativeFsBackend::new_read_only(&paths.assets)?),
+        );
+        fs.mount(
+            StorageDomain::SaveData,
+            0,
+            Arc::new(NativeFsBackend::new_read_write(&paths.save_data)?),
+        );
+        fs.mount(
+            StorageDomain::Config,
+            0,
+            Arc::new(NativeFsBackend::new_read_write(&paths.config)?),
+        );
+        fs.mount(
+            StorageDomain::Cache,
+            0,
+            Arc::new(NativeFsBackend::new_read_write(&paths.cache)?),
+        );
+        Ok(fs)
     }
 
     /// Mounts a backend into `domain` at the given `priority`.

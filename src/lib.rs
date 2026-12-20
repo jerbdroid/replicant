@@ -13,6 +13,7 @@ pub mod trace;
 
 pub use cerberus;
 pub use replicant_gfx as gfx;
+pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
@@ -21,6 +22,11 @@ pub use gfx::{
     GraphicsConfig, GraphicsEngine, PresentMode, RenderGraph, SlangShaderPackage, SlangTarget,
     SurfaceFrameStatus, ViewportSurface, enumerate_adapters, probe_backends,
 };
+pub use io::{
+    DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
+    IoPayload, IoPriority, IoRequest, IoResult, MemoryBackend, MountBackend, MountId,
+    NativeFsBackend, StorageDomain, VfsPath, VfsUri,
+};
 pub use platform::{
     ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
     MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
@@ -28,7 +34,7 @@ pub use platform::{
 };
 pub use runtime::{
     EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
-    pump_platform_events_system,
+    poll_io_completions_system, pump_platform_events_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

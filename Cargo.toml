@@ -30,5 +30,6 @@ edition.workspace = true
 [dependencies]
 cerberus.workspace = true
 replicant_gfx.workspace = true
+replicant_io.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true

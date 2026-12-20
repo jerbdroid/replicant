@@ -12,6 +12,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/replicant_gfx",
+        "//crates/replicant_io",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",
         "@cerberus//:cerberus",
@@ -25,6 +26,7 @@ rust_binary(
     deps = [
         ":replicant_lib",
         "//crates/replicant_gfx",
+        "//crates/replicant_io",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",
         "@cerberus//:cerberus",
