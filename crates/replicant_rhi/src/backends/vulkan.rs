@@ -5,7 +5,7 @@ use raw_window_handle::RawDisplayHandle;
 #[cfg(target_os = "windows")]
 use raw_window_handle::RawWindowHandle;
 
-use crate::command::{CommandBuffer, MAX_PUSH_CONSTANT_BYTES, RecordedCommand};
+use crate::command::{CommandBuffer, IndexFormat, MAX_PUSH_CONSTANT_BYTES, RecordedCommand};
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
     BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId, PipelineTag, ShaderModuleId,
@@ -523,9 +523,7 @@ struct VulkanShaderModule {
 struct VulkanPipeline {
     handle: vk::Pipeline,
     layout: vk::PipelineLayout,
-    #[allow(dead_code)]
     push_constant_size: u32,
-    #[allow(dead_code)]
     push_constant_stages: vk::ShaderStageFlags,
 }
 
@@ -1647,7 +1645,7 @@ impl VulkanDevice {
                         message: format!("vkBeginCommandBuffer failed: {err}"),
                     })?;
 
-                self.record_vk_commands(command_buffers);
+                self.record_vk_commands(command_buffers)?;
 
                 self.device
                     .end_command_buffer(self.primary_cmd_buffer)
@@ -1710,8 +1708,9 @@ impl VulkanDevice {
         Ok(self.submission_serial)
     }
 
-    unsafe fn record_vk_commands(&self, command_buffers: &[CommandBuffer]) {
+    unsafe fn record_vk_commands(&self, command_buffers: &[CommandBuffer]) -> RhiResult<()> {
         let mut active_dynamic_rendering = false;
+        let mut bound_pipeline: Option<(vk::PipelineLayout, u32, vk::ShaderStageFlags)> = None;
 
         for cb in command_buffers {
             for cmd in cb.recorded_commands() {
@@ -1988,6 +1987,239 @@ impl VulkanDevice {
                             }
                         }
                     }
+                    RecordedCommand::SetPipeline(pipeline_id) => {
+                        let pipe = self
+                            .pipelines
+                            .get(*pipeline_id)
+                            .ok_or(RhiError::InvalidHandle {
+                                resource_kind: "pipeline",
+                            })?;
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_bind_pipeline(
+                                    self.primary_cmd_buffer,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe.handle,
+                                );
+                            }
+                            bound_pipeline =
+                                Some((pipe.layout, pipe.push_constant_size, pipe.push_constant_stages));
+                        }
+                    }
+                    RecordedCommand::SetPushConstants(pc) => {
+                        if active_dynamic_rendering && !pc.is_empty() {
+                            let (layout, max_size, stages) =
+                                bound_pipeline.ok_or_else(|| RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: "set_push_constants called without a bound pipeline"
+                                        .to_string(),
+                                })?;
+                            if pc.len() > max_size as usize {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "push constants length ({}) exceeds pipeline layout limit ({max_size})",
+                                        pc.len()
+                                    ),
+                                });
+                            }
+                            if !pc.len().is_multiple_of(4) {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "push constants length ({}) must be a multiple of 4",
+                                        pc.len()
+                                    ),
+                                });
+                            }
+                            unsafe {
+                                self.device.cmd_push_constants(
+                                    self.primary_cmd_buffer,
+                                    layout,
+                                    stages,
+                                    0,
+                                    pc.as_slice(),
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::BindVertexBuffer {
+                        slot,
+                        buffer,
+                        offset,
+                    } => {
+                        let buf = self.buffers.get(*buffer).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_bind_vertex_buffers(
+                                    self.primary_cmd_buffer,
+                                    *slot,
+                                    &[buf.handle],
+                                    &[*offset],
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::BindIndexBuffer {
+                        buffer,
+                        offset,
+                        format,
+                    } => {
+                        let buf = self.buffers.get(*buffer).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        if active_dynamic_rendering {
+                            let index_type = match format {
+                                IndexFormat::Uint16 => vk::IndexType::UINT16,
+                                IndexFormat::Uint32 => vk::IndexType::UINT32,
+                            };
+                            unsafe {
+                                self.device.cmd_bind_index_buffer(
+                                    self.primary_cmd_buffer,
+                                    buf.handle,
+                                    *offset,
+                                    index_type,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::Draw {
+                        vertex_count,
+                        instance_count,
+                        first_vertex,
+                        first_instance,
+                    } => {
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_draw(
+                                    self.primary_cmd_buffer,
+                                    *vertex_count,
+                                    *instance_count,
+                                    *first_vertex,
+                                    *first_instance,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::DrawIndexed {
+                        index_count,
+                        instance_count,
+                        first_index,
+                        vertex_offset,
+                        first_instance,
+                    } => {
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_draw_indexed(
+                                    self.primary_cmd_buffer,
+                                    *index_count,
+                                    *instance_count,
+                                    *first_index,
+                                    *vertex_offset,
+                                    *first_instance,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::DrawIndirect {
+                        buffer,
+                        offset,
+                        draw_count,
+                        stride,
+                    } => {
+                        let buf = self.buffers.get(*buffer).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_draw_indirect(
+                                    self.primary_cmd_buffer,
+                                    buf.handle,
+                                    *offset,
+                                    *draw_count,
+                                    *stride,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::DrawIndexedIndirect {
+                        buffer,
+                        offset,
+                        draw_count,
+                        stride,
+                    } => {
+                        let buf = self.buffers.get(*buffer).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        if active_dynamic_rendering {
+                            unsafe {
+                                self.device.cmd_draw_indexed_indirect(
+                                    self.primary_cmd_buffer,
+                                    buf.handle,
+                                    *offset,
+                                    *draw_count,
+                                    *stride,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::CopyBuffer {
+                        src,
+                        dst,
+                        src_offset,
+                        dst_offset,
+                        size_bytes,
+                    } => {
+                        let src_buf = self.buffers.get(*src).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        let dst_buf = self.buffers.get(*dst).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        let src_end = src_offset.checked_add(*size_bytes).ok_or_else(|| {
+                            RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_buffer src_offset + size_bytes overflow".to_string(),
+                            }
+                        })?;
+                        let dst_end = dst_offset.checked_add(*size_bytes).ok_or_else(|| {
+                            RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_buffer dst_offset + size_bytes overflow".to_string(),
+                            }
+                        })?;
+                        if src_end > src_buf.desc.size_bytes || dst_end > dst_buf.desc.size_bytes {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_buffer out of bounds (src [{}..{}] of {}, dst [{}..{}] of {})",
+                                    src_offset,
+                                    src_end,
+                                    src_buf.desc.size_bytes,
+                                    dst_offset,
+                                    dst_end,
+                                    dst_buf.desc.size_bytes
+                                ),
+                            });
+                        }
+                        if *size_bytes > 0 {
+                            let region = vk::BufferCopy {
+                                src_offset: *src_offset,
+                                dst_offset: *dst_offset,
+                                size: *size_bytes,
+                            };
+                            unsafe {
+                                self.device.cmd_copy_buffer(
+                                    self.primary_cmd_buffer,
+                                    src_buf.handle,
+                                    dst_buf.handle,
+                                    &[region],
+                                );
+                            }
+                        }
+                    }
                     RecordedCommand::EndRenderPass => {
                         if active_dynamic_rendering {
                             unsafe {
@@ -1995,11 +2227,17 @@ impl VulkanDevice {
                             }
                             active_dynamic_rendering = false;
                         }
+                        bound_pipeline = None;
                     }
-                    _ => {}
+                    RecordedCommand::BeginComputePass
+                    | RecordedCommand::EndComputePass
+                    | RecordedCommand::BeginTransferPass
+                    | RecordedCommand::EndTransferPass
+                    | RecordedCommand::Dispatch { .. } => {}
                 }
             }
         }
+        Ok(())
     }
 
     pub fn present_swapchain(&mut self, swapchain_id: SwapchainId) -> RhiResult<PresentOutcome> {
@@ -2874,6 +3112,244 @@ mod tests {
 
         device.destroy_shader_module(vs).unwrap();
         device.destroy_shader_module(fs).unwrap();
+        drop(device);
+    }
+
+    #[test]
+    fn vulkan_end_to_end_copy_buffer_and_draw_indexed() {
+        use crate::command::{CommandEncoder, ScissorRect, Viewport};
+        use crate::pipeline::{
+            ColorTargetState, DepthStencilStateDesc, VertexAttributeDesc, VertexBufferLayoutDesc,
+        };
+        use crate::types::{
+            BarrierBatch, BufferBarrier, ColorAttachmentDesc, DepthAttachmentDesc, RenderPassDesc,
+            TextureBarrier,
+        };
+
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc::default()) else {
+            return;
+        };
+        let Ok(adapters) = instance.enumerate_adapters() else {
+            return;
+        };
+        if adapters.is_empty() {
+            return;
+        }
+        let Ok(mut device) = instance.create_device(&DeviceDesc::default()) else {
+            return;
+        };
+        if !device.supports_dynamic_rendering {
+            return;
+        }
+
+        // 1. Allocate staging, GPU vertex/index, and GPU->CPU readback buffers.
+        let vertices: [f32; 9] = [0.0, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0];
+        let vertex_bytes: Vec<u8> = vertices.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let indices: [u32; 3] = [0, 1, 2];
+        let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let total_staging = (vertex_bytes.len() + index_bytes.len()) as u64;
+
+        let staging = device
+            .create_buffer(BufferDesc {
+                label: Some("staging".into()),
+                size_bytes: total_staging,
+                usage: BufferUsage::COPY_SRC,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .unwrap();
+        let vb = device
+            .create_buffer(BufferDesc {
+                label: Some("vb".into()),
+                size_bytes: vertex_bytes.len() as u64,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+                memory: MemoryLocation::GpuOnly,
+            })
+            .unwrap();
+        let ib = device
+            .create_buffer(BufferDesc {
+                label: Some("ib".into()),
+                size_bytes: index_bytes.len() as u64,
+                usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+                memory: MemoryLocation::GpuOnly,
+            })
+            .unwrap();
+        let readback = device
+            .create_buffer(BufferDesc {
+                label: Some("readback".into()),
+                size_bytes: vertex_bytes.len() as u64,
+                usage: BufferUsage::COPY_DST,
+                memory: MemoryLocation::GpuToCpu,
+            })
+            .unwrap();
+
+        device.write_buffer(staging, 0, &vertex_bytes).unwrap();
+        device
+            .write_buffer(staging, vertex_bytes.len() as u64, &index_bytes)
+            .unwrap();
+
+        // 2. Allocate offscreen color + depth textures.
+        let color_tex = device
+            .create_texture(TextureDesc {
+                label: Some("color".into()),
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET,
+            })
+            .unwrap();
+        let depth_tex = device
+            .create_texture(TextureDesc {
+                label: Some("depth".into()),
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsage::DEPTH_STENCIL,
+            })
+            .unwrap();
+
+        // 3. Create shader modules & graphics pipeline with push constants.
+        let vs = device
+            .create_shader_module(
+                &SlangShaderPackage::new("vs", "main", ShaderStage::Vertex)
+                    .with_spirv(minimal_spirv_module(false)),
+            )
+            .unwrap();
+        let fs = device
+            .create_shader_module(
+                &SlangShaderPackage::new("fs", "main", ShaderStage::Fragment)
+                    .with_spirv(minimal_spirv_module(true)),
+            )
+            .unwrap();
+
+        let mut pipe_desc = GraphicsPipelineDesc::new(vs);
+        pipe_desc.fragment_shader = Some(fs);
+        pipe_desc.vertex_buffers = vec![VertexBufferLayoutDesc {
+            slot: 0,
+            stride: 12,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![VertexAttributeDesc {
+                location: 0,
+                format: VertexFormat::Float32x3,
+                offset: 0,
+            }],
+        }];
+        pipe_desc.depth_stencil = Some(DepthStencilStateDesc::standard_depth(
+            TextureFormat::Depth32Float,
+        ));
+        pipe_desc.color_targets = vec![ColorTargetState::opaque(TextureFormat::Rgba8Unorm)];
+        pipe_desc.push_constant_bytes = 16;
+
+        let pipeline = device.create_graphics_pipeline(&pipe_desc).unwrap();
+
+        // 4. Record transfer copies -> barriers -> full render pass with draw & draw_indexed -> readback copy.
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer(staging, vb, 0, 0, vertex_bytes.len() as u64);
+            xfer.copy_buffer(
+                staging,
+                ib,
+                vertex_bytes.len() as u64,
+                0,
+                index_bytes.len() as u64,
+            );
+        }
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: vec![
+                BufferBarrier {
+                    buffer: vb,
+                    before: ResourceState::CopyDst,
+                    after: ResourceState::VertexOrIndexRead,
+                },
+                BufferBarrier {
+                    buffer: ib,
+                    before: ResourceState::CopyDst,
+                    after: ResourceState::VertexOrIndexRead,
+                },
+            ],
+            textures: vec![
+                TextureBarrier {
+                    texture: color_tex,
+                    before: ResourceState::Undefined,
+                    after: ResourceState::ColorAttachmentWrite,
+                },
+                TextureBarrier {
+                    texture: depth_tex,
+                    before: ResourceState::Undefined,
+                    after: ResourceState::DepthStencilWrite,
+                },
+            ],
+        });
+        {
+            let mut rpass = encoder.begin_render_pass(RenderPassDesc {
+                label: Some("e2e_draw".into()),
+                color_attachments: vec![ColorAttachmentDesc {
+                    texture: color_tex,
+                    load_op: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: StoreOp::Store,
+                }],
+                depth_attachment: Some(DepthAttachmentDesc {
+                    texture: depth_tex,
+                    load_op: LoadOp::Clear(1.0),
+                    store_op: StoreOp::Store,
+                }),
+            });
+            rpass.set_pipeline(pipeline);
+            rpass.set_viewport(Viewport::new(0.0, 0.0, 64.0, 64.0));
+            rpass.set_scissor(ScissorRect::new(0, 0, 64, 64));
+            rpass.set_push_constants(&[1u8; 16]);
+            rpass.bind_vertex_buffer(0, vb, 0);
+            rpass.bind_index_buffer(ib, 0, IndexFormat::Uint32);
+            rpass.draw(3, 1, 0, 0);
+            rpass.draw_indexed(3, 1, 0, 0, 0);
+        }
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: vec![BufferBarrier {
+                buffer: vb,
+                before: ResourceState::VertexOrIndexRead,
+                after: ResourceState::CopySrc,
+            }],
+            textures: Vec::new(),
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer(vb, readback, 0, 0, vertex_bytes.len() as u64);
+        }
+
+        let cmd_buf = encoder.finish();
+        device
+            .submit(&[cmd_buf], None)
+            .expect("end-to-end copy + draw submission should succeed");
+
+        // Verify GPU round-trip: staging -> GpuOnly vb -> GpuToCpu readback matches bit-for-bit.
+        {
+            let rb = device.buffers.get(readback).unwrap();
+            let ptr = rb.mapped_ptr.expect("GpuToCpu readback should be mapped");
+            let gpu_bytes = unsafe { std::slice::from_raw_parts(ptr, vertex_bytes.len()) };
+            assert_eq!(gpu_bytes, vertex_bytes.as_slice());
+        }
+
+        // 5. Verify validation errors in command recording fail submit cleanly.
+        let mut bad_encoder = CommandEncoder::new(Backend::Vulkan);
+        {
+            let mut rpass = bad_encoder.begin_render_pass(RenderPassDesc {
+                label: Some("bad_pc".into()),
+                color_attachments: vec![ColorAttachmentDesc {
+                    texture: color_tex,
+                    load_op: LoadOp::Load,
+                    store_op: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            });
+            // Push constants without a bound pipeline should error.
+            rpass.set_push_constants(&[0u8; 16]);
+        }
+        assert!(device.submit(&[bad_encoder.finish()], None).is_err());
+
         drop(device);
     }
 }
