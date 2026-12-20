@@ -38,3 +38,12 @@ rust_test(
     crate = ":replicant_lib",
     edition = "2024",
 )
+
+rust_binary(
+    name = "vfs_async_io_example",
+    srcs = ["examples/vfs_async_io.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
