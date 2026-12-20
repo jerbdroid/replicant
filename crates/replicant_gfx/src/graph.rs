@@ -419,6 +419,11 @@ impl RenderPassBuilder {
         self
     }
 
+    /// Sets the pass scheduling weight from a [`CompiledDrawList`]'s draw count heuristic.
+    pub fn weight_from_draw_list(&mut self, list: &crate::draw_list::CompiledDrawList) -> &mut Self {
+        self.weight(list.estimated_cpu_weight())
+    }
+
     pub fn write_color(
         &mut self,
         texture: GraphTexture,
@@ -1254,5 +1259,159 @@ mod tests {
         assert!(pass_recorded.load(Ordering::Acquire));
         assert!(gate.is_signaled());
         assert_eq!(cbs.len(), 1);
+    }
+
+    #[test]
+    fn parallel_render_graph_replays_compiled_draw_lists_identically_to_serial() {
+        use crate::draw_list::{
+            CompiledDrawListBuilder, DrawCommand, DrawPacket, IndexBufferBinding, SortKey,
+            VertexStreamBinding,
+        };
+        use replicant_rhi::{IndexFormat, PipelineId};
+
+        let p_opaque = PipelineId::new(1, 1);
+        let p_trans = PipelineId::new(2, 1);
+        let vb = BufferId::new(10, 1);
+        let ib = BufferId::new(11, 1);
+
+        let mut opaque_builder = CompiledDrawListBuilder::new();
+        let pc0 = opaque_builder.alloc_push_constants(&[1, 2, 3, 4]);
+        opaque_builder.push(
+            SortKey::opaque(0, 1, 1, 1, SortKey::quantize_depth_u16(0.8)),
+            DrawPacket::new(
+                p_opaque,
+                DrawCommand::Indexed {
+                    index_count: 36,
+                    instance_count: 1,
+                    first_index: 0,
+                    vertex_offset: 0,
+                    first_instance: 0,
+                },
+            )
+            .with_vertex_stream(
+                0,
+                VertexStreamBinding {
+                    slot: 0,
+                    buffer: vb,
+                    offset: 0,
+                },
+            )
+            .with_index_buffer(IndexBufferBinding {
+                buffer: ib,
+                offset: 0,
+                format: IndexFormat::Uint32,
+            })
+            .with_push_constants(pc0),
+        );
+        opaque_builder.push(
+            SortKey::opaque(0, 1, 1, 1, SortKey::quantize_depth_u16(0.2)),
+            DrawPacket::new(
+                p_opaque,
+                DrawCommand::Indexed {
+                    index_count: 36,
+                    instance_count: 1,
+                    first_index: 36,
+                    vertex_offset: 0,
+                    first_instance: 1,
+                },
+            )
+            .with_vertex_stream(
+                0,
+                VertexStreamBinding {
+                    slot: 0,
+                    buffer: vb,
+                    offset: 0,
+                },
+            )
+            .with_index_buffer(IndexBufferBinding {
+                buffer: ib,
+                offset: 0,
+                format: IndexFormat::Uint32,
+            })
+            .with_push_constants(pc0),
+        );
+        let opaque_list = Arc::new(opaque_builder.finish(false));
+
+        let mut trans_builder = CompiledDrawListBuilder::new();
+        trans_builder.push(
+            SortKey::transparent(0, SortKey::quantize_depth_u24(0.3), 2, 1),
+            DrawPacket::new(
+                p_trans,
+                DrawCommand::NonIndexed {
+                    vertex_count: 6,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+            ),
+        );
+        trans_builder.push(
+            SortKey::transparent(0, SortKey::quantize_depth_u24(0.9), 2, 1),
+            DrawPacket::new(
+                p_trans,
+                DrawCommand::NonIndexed {
+                    vertex_count: 6,
+                    instance_count: 1,
+                    first_vertex: 6,
+                    first_instance: 0,
+                },
+            ),
+        );
+        let trans_list = Arc::new(trans_builder.finish(false));
+
+        let build_graph = |opaque: Arc<crate::draw_list::CompiledDrawList>,
+                           trans: Arc<crate::draw_list::CompiledDrawList>| {
+            let mut graph = RenderGraph::new();
+            let backbuffer = graph.import_swapchain_target(TextureId::new(0, 1));
+
+            graph.add_render_pass("opaque", |b| {
+                b.weight_from_draw_list(&opaque);
+                b.write_color(backbuffer, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
+                move |enc| {
+                    opaque.replay(enc);
+                }
+            });
+            graph.add_render_pass("transparent", |b| {
+                b.weight_from_draw_list(&trans);
+                b.write_color(backbuffer, LoadOp::Load, StoreOp::Store);
+                move |enc| {
+                    trans.replay(enc);
+                }
+            });
+            graph.compile()
+        };
+
+        let physical_textures = [TextureId::new(0, 1)];
+        let serial_compiled = build_graph(Arc::clone(&opaque_list), Arc::clone(&trans_list));
+        let serial_cb = record_serial_commands(
+            Backend::Vulkan,
+            serial_compiled.passes,
+            serial_compiled.plans,
+            serial_compiled.final_texture_transitions,
+            &physical_textures,
+            &[],
+        );
+
+        let pool = TaskPool::with_threads(2);
+        let mut task_graph = TaskGraph::with_name("draw_list_parallel_test");
+        let parallel_compiled = build_graph(opaque_list, trans_list);
+        let parallel_cbs = record_parallel_commands(
+            Backend::Vulkan,
+            parallel_compiled.passes,
+            parallel_compiled.plans,
+            parallel_compiled.final_texture_transitions,
+            &physical_textures,
+            &[],
+            &pool,
+            &mut task_graph,
+            None,
+        )
+        .unwrap();
+
+        let flattened: Vec<RecordedCommand> = parallel_cbs
+            .iter()
+            .flat_map(|cb| cb.recorded_commands().iter().cloned())
+            .collect();
+        assert_eq!(flattened, serial_cb.recorded_commands());
     }
 }

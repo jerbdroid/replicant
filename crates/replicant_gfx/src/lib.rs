@@ -4,9 +4,14 @@
 //! swapchain viewport lifecycle, frame timeline pacing, and Slang `ShaderAsset`s) from the
 //! low-level `replicant_rhi` Device API and OS windowing crates.
 
+pub mod draw_list;
 pub mod graph;
 pub mod material;
 
+pub use draw_list::{
+    ByteSlice, CompiledDrawList, CompiledDrawListBuilder, CompiledDrawListStats, DrawCommand,
+    DrawPacket, IndexBufferBinding, MAX_VERTEX_STREAMS, ReplayStats, SortKey, VertexStreamBinding,
+};
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphTexture,
     RenderGraph, RenderPassBuilder, TransferPassBuilder, TransientAllocations,
@@ -15,8 +20,9 @@ pub use graph::{
 pub use material::ShaderAsset;
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport,
-    HasDisplayHandle, HasWindowHandle, LoadOp, PresentMode, QueueCapabilities, RhiError,
-    SlangShaderPackage, SlangTarget, StoreOp, TextureFormat,
+    HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES, PresentMode,
+    PushConstantBytes, QueueCapabilities, RhiError, ScissorRect, SlangShaderPackage, SlangTarget,
+    StoreOp, TextureFormat, Viewport,
 };
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
