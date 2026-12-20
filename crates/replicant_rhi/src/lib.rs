@@ -173,6 +173,14 @@ impl Device {
         self.inner.create_buffer(desc)
     }
 
+    /// Writes CPU bytes directly into a host-visible buffer (`MemoryLocation::CpuToGpu` or `GpuToCpu`).
+    ///
+    /// For `MemoryLocation::GpuOnly` buffers, upload into a `CpuToGpu | BufferUsage::COPY_SRC`
+    /// staging buffer and copy via `TransferEncoder::copy_buffer`.
+    pub fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) -> RhiResult<()> {
+        self.inner.write_buffer(id, offset, data)
+    }
+
     pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
         self.inner.destroy_buffer(id)
     }

@@ -68,6 +68,13 @@ impl MetalDevice {
         })
     }
 
+    pub fn write_buffer(&mut self, _id: BufferId, _offset: u64, _data: &[u8]) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLBuffer::contents write pending",
+        })
+    }
+
     pub fn destroy_buffer(&mut self, _id: BufferId) -> RhiResult<()> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,

@@ -17,8 +17,9 @@ use crate::surface::{
     SwapchainDesc,
 };
 use crate::types::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, DeviceDesc, InstanceDesc, LoadOp,
-    QueueCapabilities, ResourceState, StoreOp, TextureDesc, TextureFormat,
+    AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, BufferUsage, DeviceDesc,
+    InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp, TextureDesc,
+    TextureFormat,
 };
 
 struct PhysicalAdapterEntry {
@@ -335,8 +336,15 @@ impl VulkanInstance {
             }
         };
 
+        // SAFETY: `chosen.handle` is a valid physical device handle from `self.instance`.
+        let memory_properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(chosen.handle)
+        };
+
         Ok(VulkanDevice {
             physical_device: chosen.handle,
+            memory_properties,
             adapter_info: chosen.info,
             supports_dynamic_rendering,
             device,
@@ -435,6 +443,13 @@ fn create_platform_vk_surface(
     })
 }
 
+struct VulkanBuffer {
+    desc: BufferDesc,
+    handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped_ptr: Option<*mut u8>,
+}
+
 enum VulkanTexture {
     DescriptorOnly {
         _desc: TextureDesc,
@@ -471,6 +486,7 @@ struct ActiveSwapchainFrame {
 
 pub struct VulkanDevice {
     physical_device: vk::PhysicalDevice,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
     adapter_info: AdapterInfo,
     supports_dynamic_rendering: bool,
     device: ash::Device,
@@ -478,7 +494,7 @@ pub struct VulkanDevice {
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     primary_cmd_buffer: vk::CommandBuffer,
-    buffers: HandlePool<BufferTag, BufferDesc>,
+    buffers: HandlePool<BufferTag, VulkanBuffer>,
     textures: HandlePool<TextureTag, VulkanTexture>,
     shaders: HandlePool<ShaderModuleTag, vk::ShaderModule>,
     fences: HandlePool<FenceTag, u64>,
@@ -493,17 +509,183 @@ impl VulkanDevice {
         &self.adapter_info
     }
 
+    fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> RhiResult<u32> {
+        find_memory_type_in(&self.memory_properties, type_bits, required, preferred)
+    }
+
     pub fn create_buffer(&mut self, desc: BufferDesc) -> RhiResult<BufferId> {
-        Ok(self.buffers.insert(desc))
+        if desc.size_bytes == 0 {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "BufferDesc::size_bytes must be greater than 0".to_string(),
+            });
+        }
+
+        let vk_usage = map_buffer_usage(desc.usage);
+        if vk_usage.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "BufferDesc::usage must specify at least one BufferUsage flag".to_string(),
+            });
+        }
+
+        let create_info = vk::BufferCreateInfo::default()
+            .size(desc.size_bytes)
+            .usage(vk_usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+
+        // SAFETY: `self.device` is valid and `create_info` lives for the call.
+        let handle = unsafe {
+            self.device
+                .create_buffer(&create_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateBuffer failed: {err}"),
+                })?
+        };
+
+        // SAFETY: `handle` was just created on `self.device`.
+        let mem_reqs = unsafe { self.device.get_buffer_memory_requirements(handle) };
+        let (required_props, preferred_props) = memory_property_flags(desc.memory);
+
+        let memory_type_index = match self.find_memory_type(
+            mem_reqs.memory_type_bits,
+            required_props,
+            preferred_props,
+        ) {
+            Ok(index) => index,
+            Err(err) => {
+                unsafe { self.device.destroy_buffer(handle, None) };
+                return Err(err);
+            }
+        };
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(memory_type_index);
+
+        // SAFETY: `alloc_info` uses a valid memory type index and size from `mem_reqs`.
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(err) => {
+                unsafe { self.device.destroy_buffer(handle, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkAllocateMemory failed for buffer: {err}"),
+                });
+            }
+        };
+
+        if let Err(err) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!("vkBindBufferMemory failed: {err}"),
+            });
+        }
+
+        let mapped_ptr = match desc.memory {
+            MemoryLocation::GpuOnly => None,
+            MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu => {
+                // SAFETY: `memory` was allocated with HOST_VISIBLE | HOST_COHERENT and is not yet mapped.
+                let ptr = match unsafe {
+                    self.device
+                        .map_memory(memory, 0, desc.size_bytes, vk::MemoryMapFlags::empty())
+                } {
+                    Ok(ptr) => ptr,
+                    Err(err) => {
+                        unsafe {
+                            self.device.destroy_buffer(handle, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(RhiError::ApiError {
+                            backend: Backend::Vulkan,
+                            message: format!("vkMapMemory failed for buffer: {err}"),
+                        });
+                    }
+                };
+                Some(ptr.cast::<u8>())
+            }
+        };
+
+        Ok(self.buffers.insert(VulkanBuffer {
+            desc,
+            handle,
+            memory,
+            mapped_ptr,
+        }))
+    }
+
+    pub fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) -> RhiResult<()> {
+        let buf = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "buffer",
+        })?;
+
+        let mapped_ptr = buf.mapped_ptr.ok_or_else(|| RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!(
+                "buffer {id:?} has MemoryLocation::{:?} and is not host-visible; upload via a CpuToGpu staging buffer and TransferEncoder::copy_buffer",
+                buf.desc.memory
+            ),
+        })?;
+
+        let write_len = data.len() as u64;
+        let end = offset.checked_add(write_len).ok_or_else(|| RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!("write_buffer offset ({offset}) + len ({write_len}) overflows u64"),
+        })?;
+
+        if end > buf.desc.size_bytes {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "write_buffer range [{offset}..{end}) exceeds buffer size ({} bytes)",
+                    buf.desc.size_bytes
+                ),
+            });
+        }
+
+        if !data.is_empty() {
+            // SAFETY: `mapped_ptr` is persistently mapped for `buf.desc.size_bytes` bytes of
+            // HOST_VISIBLE | HOST_COHERENT memory, `offset + data.len() <= buf.desc.size_bytes`,
+            // and `&mut self` guarantees exclusive CPU access during the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    mapped_ptr.add(offset as usize),
+                    data.len(),
+                );
+            }
+        }
+
+        Ok(())
     }
 
     pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
-        self.buffers
-            .remove(id)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle {
-                resource_kind: "buffer",
-            })
+        let buffer = self.buffers.remove(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "buffer",
+        })?;
+        self.teardown_buffer(buffer);
+        Ok(())
+    }
+
+    fn teardown_buffer(&self, buffer: VulkanBuffer) {
+        // SAFETY: Buffer is no longer referenced by caller handles; memory was allocated on `self.device`.
+        unsafe {
+            if buffer.mapped_ptr.is_some() {
+                self.device.unmap_memory(buffer.memory);
+            }
+            self.device.destroy_buffer(buffer.handle, None);
+            self.device.free_memory(buffer.memory, None);
+        }
     }
 
     pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
@@ -1327,6 +1509,10 @@ impl Drop for VulkanDevice {
         for sc in live_swapchains {
             self.teardown_swapchain_resources(sc);
         }
+        let live_buffers: Vec<VulkanBuffer> = self.buffers.drain_values().collect();
+        for buf in live_buffers {
+            self.teardown_buffer(buf);
+        }
         unsafe {
             for shader in self.shaders.drain_values() {
                 self.device.destroy_shader_module(shader, None);
@@ -1428,5 +1614,211 @@ fn map_resource_state(
             vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
             vk::PipelineStageFlags::ALL_COMMANDS,
         ),
+    }
+}
+
+fn map_buffer_usage(usage: BufferUsage) -> vk::BufferUsageFlags {
+    let mut flags = vk::BufferUsageFlags::empty();
+    if usage.contains(BufferUsage::VERTEX) {
+        flags |= vk::BufferUsageFlags::VERTEX_BUFFER;
+    }
+    if usage.contains(BufferUsage::INDEX) {
+        flags |= vk::BufferUsageFlags::INDEX_BUFFER;
+    }
+    if usage.contains(BufferUsage::UNIFORM) {
+        flags |= vk::BufferUsageFlags::UNIFORM_BUFFER;
+    }
+    if usage.contains(BufferUsage::STORAGE) {
+        flags |= vk::BufferUsageFlags::STORAGE_BUFFER;
+    }
+    if usage.contains(BufferUsage::COPY_SRC) {
+        flags |= vk::BufferUsageFlags::TRANSFER_SRC;
+    }
+    if usage.contains(BufferUsage::COPY_DST) {
+        flags |= vk::BufferUsageFlags::TRANSFER_DST;
+    }
+    if usage.contains(BufferUsage::INDIRECT) {
+        flags |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+    }
+    flags
+}
+
+fn memory_property_flags(
+    location: MemoryLocation,
+) -> (vk::MemoryPropertyFlags, vk::MemoryPropertyFlags) {
+    match location {
+        MemoryLocation::GpuOnly => (
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ),
+        MemoryLocation::CpuToGpu => (
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ),
+        MemoryLocation::GpuToCpu => (
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ),
+    }
+}
+
+fn find_memory_type_in(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+    preferred: vk::MemoryPropertyFlags,
+) -> RhiResult<u32> {
+    let count = (props.memory_type_count as usize).min(props.memory_types.len());
+
+    for (i, mem_type) in props.memory_types[..count].iter().enumerate() {
+        if (type_bits & (1u32 << i)) != 0 && mem_type.property_flags.contains(preferred) {
+            return Ok(i as u32);
+        }
+    }
+
+    for (i, mem_type) in props.memory_types[..count].iter().enumerate() {
+        if (type_bits & (1u32 << i)) != 0 && mem_type.property_flags.contains(required) {
+            return Ok(i as u32);
+        }
+    }
+
+    Err(RhiError::ApiError {
+        backend: Backend::Vulkan,
+        message: format!(
+            "no compatible Vulkan memory type found (type_bits={type_bits:#x}, required={required:?}, preferred={preferred:?})"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_all_buffer_usage_flags() {
+        let usage = BufferUsage::VERTEX
+            | BufferUsage::INDEX
+            | BufferUsage::UNIFORM
+            | BufferUsage::STORAGE
+            | BufferUsage::COPY_SRC
+            | BufferUsage::COPY_DST
+            | BufferUsage::INDIRECT;
+        let vk_flags = map_buffer_usage(usage);
+        assert!(vk_flags.contains(vk::BufferUsageFlags::VERTEX_BUFFER));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::INDEX_BUFFER));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::UNIFORM_BUFFER));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::STORAGE_BUFFER));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::TRANSFER_SRC));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::TRANSFER_DST));
+        assert!(vk_flags.contains(vk::BufferUsageFlags::INDIRECT_BUFFER));
+    }
+
+    #[test]
+    fn find_memory_type_prefers_preferred_and_falls_back_to_required() {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = 3;
+        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        props.memory_types[1].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        props.memory_types[2].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+
+        let (req, pref) = memory_property_flags(MemoryLocation::CpuToGpu);
+        // Prefers index 2 (ReBAR / UMA DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT).
+        assert_eq!(find_memory_type_in(&props, 0b111, req, pref).unwrap(), 2);
+        // Falls back to index 1 when bit 2 is excluded.
+        assert_eq!(find_memory_type_in(&props, 0b011, req, pref).unwrap(), 1);
+        // Errors when no compatible type bit matches required flags.
+        assert!(find_memory_type_in(&props, 0b001, req, pref).is_err());
+    }
+
+    #[test]
+    fn vulkan_buffer_allocation_and_write_buffer() {
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc::default()) else {
+            return;
+        };
+        let Ok(adapters) = instance.enumerate_adapters() else {
+            return;
+        };
+        if adapters.is_empty() {
+            return;
+        }
+        let Ok(mut device) = instance.create_device(&DeviceDesc::default()) else {
+            return;
+        };
+
+        // Reject zero-sized buffer.
+        assert!(
+            device
+                .create_buffer(BufferDesc {
+                    label: Some("zero".into()),
+                    size_bytes: 0,
+                    usage: BufferUsage::VERTEX,
+                    memory: MemoryLocation::CpuToGpu,
+                })
+                .is_err()
+        );
+
+        // Allocate CpuToGpu buffer and write data.
+        let staging = device
+            .create_buffer(BufferDesc {
+                label: Some("staging".into()),
+                size_bytes: 64,
+                usage: BufferUsage::COPY_SRC | BufferUsage::VERTEX,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .expect("CpuToGpu buffer allocation should succeed");
+
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        device
+            .write_buffer(staging, 16, &payload)
+            .expect("in-bounds write_buffer should succeed");
+
+        // Verify bytes landed in the persistently mapped memory.
+        {
+            let buf = device.buffers.get(staging).unwrap();
+            let ptr = buf.mapped_ptr.expect("CpuToGpu buffer should be mapped");
+            let readback = unsafe { std::slice::from_raw_parts(ptr.add(16), payload.len()) };
+            assert_eq!(readback, &payload);
+        }
+
+        // Empty write at end boundary succeeds; out-of-bounds fails.
+        device.write_buffer(staging, 64, &[]).unwrap();
+        assert!(device.write_buffer(staging, 60, &payload).is_err());
+        assert!(device.write_buffer(staging, u64::MAX, &[1]).is_err());
+
+        // Allocate GpuOnly buffer and verify write_buffer rejects it.
+        let gpu_buf = device
+            .create_buffer(BufferDesc {
+                label: Some("gpu_vertex".into()),
+                size_bytes: 256,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+                memory: MemoryLocation::GpuOnly,
+            })
+            .expect("GpuOnly buffer allocation should succeed");
+        assert!(device.write_buffer(gpu_buf, 0, &payload).is_err());
+
+        // Destroy and verify stale handle rejection.
+        device.destroy_buffer(staging).unwrap();
+        assert!(matches!(
+            device.write_buffer(staging, 0, &payload),
+            Err(RhiError::InvalidHandle {
+                resource_kind: "buffer"
+            })
+        ));
+        assert!(matches!(
+            device.destroy_buffer(staging),
+            Err(RhiError::InvalidHandle {
+                resource_kind: "buffer"
+            })
+        ));
+
+        // Leave `gpu_buf` live to exercise Drop cleanup as well.
+        drop(device);
     }
 }
