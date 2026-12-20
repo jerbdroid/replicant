@@ -18,9 +18,12 @@ pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
 pub use gfx::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport,
-    GraphicsConfig, GraphicsEngine, PresentMode, RenderGraph, SlangShaderPackage, SlangTarget,
-    SurfaceFrameStatus, ViewportSurface, enumerate_adapters, probe_backends,
+    AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference, BackendReport,
+    CacheId, CompiledDrawList, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
+    DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, GraphicsConfig, GraphicsEngine,
+    HighLevelDrawList, MaterialId, MaterialResolver, MeshId, MeshResolver, NoOpPacketCache,
+    PacketCache, PresentMode, RenderGraph, ResolvedMaterial, ResolvedMesh, SlangShaderPackage,
+    SlangTarget, SurfaceFrameStatus, ViewId, ViewportSurface, enumerate_adapters, probe_backends,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
@@ -33,8 +36,8 @@ pub use platform::{
     WindowDesc, WindowEvent, WindowId,
 };
 pub use runtime::{
-    EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
-    poll_io_completions_system, pump_platform_events_system,
+    EngineRuntime, FrameControl, check_quit_action_system, clear_draw_lists_system,
+    handle_window_events_system, poll_io_completions_system, pump_platform_events_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

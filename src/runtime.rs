@@ -14,7 +14,9 @@ use cerberus::scheduler::{
     NonSendMut, Res, ResMut, Schedule, ScheduleBuilder, SystemError, SystemOutcome, TaskPool,
     TraceSink,
 };
-use replicant_gfx::{GraphicsEngine, SurfaceFrameStatus, ViewportSurface};
+use replicant_gfx::{
+    CompiledFrameDrawLists, FrameDrawLists, GraphicsEngine, SurfaceFrameStatus, ViewportSurface,
+};
 use replicant_io::{FileSystem, IoCompletion, IoEvents};
 use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
@@ -101,11 +103,14 @@ impl EngineRuntime {
         events.register::<InputEvent>(&mut world);
         events.register::<IoCompletion>(&mut world);
 
+        world.insert_resource(pool.clone());
         world.insert_resource(InputState::new());
         world.insert_resource(ActionMap::new());
         world.insert_resource(PlatformEvents::new());
         world.insert_resource(FileSystem::new());
         world.insert_resource(IoEvents::new());
+        world.insert_resource(FrameDrawLists::new());
+        world.insert_resource(CompiledFrameDrawLists::new());
         world.insert_resource(FrameControl::default());
 
         Self {
@@ -338,6 +343,12 @@ pub fn poll_io_completions_system(
     }
 }
 
+/// Worker-eligible system that clears all Tier 1 [`FrameDrawLists`] while retaining
+/// allocated `Vec` capacities for the next frame's extraction systems.
+pub fn clear_draw_lists_system(mut draw_lists: ResMut<FrameDrawLists>) {
+    draw_lists.clear_all();
+}
+
 /// Worker-eligible system that checks the `"quit"` action binding and requests
 /// clean shutdown via [`SystemOutcome::SkipSubgraph`].
 pub fn check_quit_action_system(
@@ -518,5 +529,114 @@ mod tests {
 
         runtime.step(&mut schedule).unwrap();
         assert_eq!(received.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn draw_list_schedule_runs_extraction_and_compilation_off_main_thread() {
+        use replicant_gfx::{
+            AssetEpoch, DrawCommand, DrawEntry, DrawListCompiler, DrawPhase, DrawPhaseMask,
+            IndexBufferBinding, IndexFormat, MaterialId, MaterialResolver, MeshId, MeshResolver,
+            NoOpPacketCache, ResolvedMaterial, ResolvedMesh, VertexStreamBinding, ViewId,
+        };
+        use replicant_rhi::{BufferId, PipelineId};
+
+        struct SingleMesh(ResolvedMesh);
+        impl MeshResolver for SingleMesh {
+            fn resolve_mesh(&self, _mesh: MeshId, _submesh: u16) -> Option<ResolvedMesh> {
+                Some(self.0)
+            }
+        }
+
+        struct SingleMaterial {
+            pipeline: PipelineId,
+            pc: [u8; 4],
+        }
+        impl MaterialResolver for SingleMaterial {
+            fn resolve_material(
+                &self,
+                _material: MaterialId,
+                _phase: DrawPhase,
+                _vertex_layout_hash: u64,
+            ) -> Option<ResolvedMaterial<'_>> {
+                Some(ResolvedMaterial {
+                    pipeline: self.pipeline,
+                    pipeline_sort_id: 1,
+                    material_sort_id: 1,
+                    push_constants: &self.pc,
+                    epoch: AssetEpoch(1),
+                })
+            }
+        }
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(SingleMesh(ResolvedMesh {
+            vertex_streams: [
+                Some(VertexStreamBinding {
+                    slot: 0,
+                    buffer: BufferId::new(1, 1),
+                    offset: 0,
+                }),
+                None,
+                None,
+                None,
+            ],
+            index_buffer: Some(IndexBufferBinding {
+                buffer: BufferId::new(2, 1),
+                offset: 0,
+                format: IndexFormat::Uint32,
+            }),
+            draw_template: DrawCommand::Indexed {
+                index_count: 36,
+                instance_count: 1,
+                first_index: 0,
+                vertex_offset: 0,
+                first_instance: 0,
+            },
+            vertex_layout_hash: 1,
+            sort_id: 1,
+            epoch: AssetEpoch(1),
+        }));
+        runtime.world_mut().insert_resource(SingleMaterial {
+            pipeline: PipelineId::new(10, 1),
+            pc: [1, 2, 3, 4],
+        });
+
+        let mut builder = runtime.schedule_builder("draw_list_frame");
+        let clear = builder.add_system(clear_draw_lists_system);
+        let extract = builder.add_system(|mut frame: ResMut<FrameDrawLists>| {
+            let entry = DrawEntry::new(MeshId::new(1, 1), MaterialId::new(1, 1))
+                .with_instances(0, 2)
+                .with_depth(0.3);
+            frame.submit_masked(ViewId(0), DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW, entry);
+        });
+        let compile = builder.add_system(
+            |high_level: Res<FrameDrawLists>,
+             meshes: Res<SingleMesh>,
+             materials: Res<SingleMaterial>,
+             pool: Res<TaskPool>,
+             mut compiled: ResMut<CompiledFrameDrawLists>| {
+                *compiled = DrawListCompiler::compile_frame_parallel(
+                    &high_level,
+                    &*meshes,
+                    &*materials,
+                    &NoOpPacketCache,
+                    &pool,
+                    AssetEpoch(1),
+                );
+            },
+        );
+
+        builder.before(clear, extract).before(extract, compile);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+        let compiled = runtime
+            .world()
+            .resource::<CompiledFrameDrawLists>()
+            .unwrap();
+        assert_eq!(compiled.len(), 2);
+        assert_eq!(compiled.get(ViewId(0), DrawPhase::Opaque).unwrap().len(), 1);
+        assert_eq!(compiled.get(ViewId(0), DrawPhase::Shadow).unwrap().len(), 1);
     }
 }

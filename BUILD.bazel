@@ -47,3 +47,12 @@ rust_binary(
         ":replicant_lib",
     ],
 )
+
+rust_binary(
+    name = "draw_list_pipeline_example",
+    srcs = ["examples/draw_list_pipeline.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
