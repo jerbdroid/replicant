@@ -203,6 +203,11 @@ fn update_demo_scene_system(
     scene.color_offset[0] = (scene.color_offset[0] + move_axis[0] * 0.02).clamp(-0.3, 0.3);
     scene.color_offset[1] = (scene.color_offset[1] + move_axis[1] * 0.02).clamp(-0.3, 0.3);
 
+    let look_axis = actions.axis_2d("look", &input_state);
+    if look_axis != [0.0, 0.0] {
+        println!("look: {:?}", look_axis);
+    }
+
     let t = scene.start_time.elapsed().as_secs_f32();
     scene.clear_color = [
         (0.08 + 0.06 * t.sin() + scene.color_offset[0]).clamp(0.0, 1.0),
@@ -277,8 +282,7 @@ fn run_headless(cli: &CliOptions) -> Result<(), String> {
         engine.active_slang_target()
     );
 
-    let (mut runtime, trace_sink) =
-        create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
+    let (mut runtime, trace_sink) = create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
     runtime.attach_headless(engine);
 
     let mut builder = runtime.schedule_builder("headless_frame");
@@ -371,8 +375,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     );
     println!("Controls: WASD adjusts clear color | Resize window freely | ESC or Close exits.");
 
-    let (mut runtime, trace_sink) =
-        create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
+    let (mut runtime, trace_sink) = create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
     {
         let actions = runtime
             .world_mut()
@@ -389,9 +392,12 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
                     right: KeyCode::KeyD,
                 },
             )
-            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 });
+            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 })
+            .bind_axis_2d("look", Axis2DSource::RawMouseDelta { sensitivity: 0.002 });
     }
-    runtime.world_mut().insert_resource(DemoSceneState::default());
+    runtime
+        .world_mut()
+        .insert_resource(DemoSceneState::default());
     runtime.attach_windowed(platform, engine, viewport, window_id, max_frames);
 
     let mut builder = runtime.schedule_builder("windowed_frame");
