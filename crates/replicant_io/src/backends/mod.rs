@@ -1,4 +1,5 @@
 pub mod memory;
+pub mod native_fs;
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 

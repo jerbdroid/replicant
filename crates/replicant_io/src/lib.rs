@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use backends::memory::{MemoryBackend, MemoryExecutionMode};
+pub use backends::native_fs::NativeFsBackend;
 pub use backends::{BackendCaps, BackendRequest, MountBackend};
 pub use error::{IoError, IoResult};
 pub use event::{IoCompletion, IoEvents};
