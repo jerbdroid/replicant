@@ -1,8 +1,9 @@
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, FenceId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+    BufferId, FenceId, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
 };
+use crate::pipeline::GraphicsPipelineDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
@@ -108,6 +109,23 @@ impl Dx12Device {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
             detail: "DXIL shader destruction pending",
+        })
+    }
+
+    pub fn create_graphics_pipeline(
+        &mut self,
+        _desc: &GraphicsPipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12PipelineState creation pending",
+        })
+    }
+
+    pub fn destroy_graphics_pipeline(&mut self, _id: PipelineId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12PipelineState release pending",
         })
     }
 

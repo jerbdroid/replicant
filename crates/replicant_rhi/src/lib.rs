@@ -8,6 +8,7 @@ mod backends;
 pub mod command;
 pub mod error;
 pub mod handles;
+pub mod pipeline;
 pub mod shader;
 pub mod surface;
 pub mod types;
@@ -19,6 +20,11 @@ pub use command::{
 pub use error::{RhiError, RhiResult};
 pub use handles::{
     BufferId, FenceId, Handle, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+};
+pub use pipeline::{
+    BlendFactor, BlendOp, ColorBlendState, ColorTargetState, CompareOp, CullMode,
+    DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, PolygonMode, PrimitiveTopology,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 pub use shader::{ShaderReflectionLayout, ShaderStage, SlangShaderPackage, SlangTarget};
@@ -199,6 +205,17 @@ impl Device {
 
     pub fn destroy_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
         self.inner.destroy_shader_module(id)
+    }
+
+    pub fn create_graphics_pipeline(
+        &mut self,
+        desc: &GraphicsPipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+
+    pub fn destroy_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.inner.destroy_graphics_pipeline(id)
     }
 
     pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {

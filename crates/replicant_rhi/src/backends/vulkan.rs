@@ -5,13 +5,17 @@ use raw_window_handle::RawDisplayHandle;
 #[cfg(target_os = "windows")]
 use raw_window_handle::RawWindowHandle;
 
-use crate::command::{CommandBuffer, RecordedCommand};
+use crate::command::{CommandBuffer, MAX_PUSH_CONSTANT_BYTES, RecordedCommand};
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, BufferTag, FenceId, FenceTag, HandlePool, ShaderModuleId, ShaderModuleTag, SurfaceId,
-    SurfaceTag, SwapchainId, SwapchainTag, TextureId, TextureTag,
+    BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId, PipelineTag, ShaderModuleId,
+    ShaderModuleTag, SurfaceId, SurfaceTag, SwapchainId, SwapchainTag, TextureId, TextureTag,
 };
-use crate::shader::SlangShaderPackage;
+use crate::pipeline::{
+    BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, GraphicsPipelineDesc, PolygonMode,
+    PrimitiveTopology, VertexFormat, VertexStepMode,
+};
+use crate::shader::{ShaderStage, SlangShaderPackage};
 use crate::surface::{
     AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
     SwapchainDesc,
@@ -355,6 +359,7 @@ impl VulkanInstance {
             buffers: HandlePool::new(),
             textures: HandlePool::new(),
             shaders: HandlePool::new(),
+            pipelines: HandlePool::new(),
             fences: HandlePool::new(),
             swapchains: HandlePool::new(),
             active_acquire: None,
@@ -509,6 +514,21 @@ impl VulkanTexture {
     }
 }
 
+struct VulkanShaderModule {
+    module: vk::ShaderModule,
+    entry_point: CString,
+    stage: ShaderStage,
+}
+
+struct VulkanPipeline {
+    handle: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    #[allow(dead_code)]
+    push_constant_size: u32,
+    #[allow(dead_code)]
+    push_constant_stages: vk::ShaderStageFlags,
+}
+
 struct VulkanSwapchain {
     surface_id: SurfaceId,
     vk_surface: vk::SurfaceKHR,
@@ -544,7 +564,8 @@ pub struct VulkanDevice {
     primary_cmd_buffer: vk::CommandBuffer,
     buffers: HandlePool<BufferTag, VulkanBuffer>,
     textures: HandlePool<TextureTag, VulkanTexture>,
-    shaders: HandlePool<ShaderModuleTag, vk::ShaderModule>,
+    shaders: HandlePool<ShaderModuleTag, VulkanShaderModule>,
+    pipelines: HandlePool<PipelineTag, VulkanPipeline>,
     fences: HandlePool<FenceTag, u64>,
     swapchains: HandlePool<SwapchainTag, VulkanSwapchain>,
     active_acquire: Option<ActiveSwapchainFrame>,
@@ -925,6 +946,15 @@ impl VulkanDevice {
             });
         }
 
+        let entry_point =
+            CString::new(pkg.entry_point.as_str()).map_err(|_| RhiError::InvalidShaderBytecode {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "shader '{}' entry point '{}' contains an interior NUL byte",
+                    pkg.name, pkg.entry_point
+                ),
+            })?;
+
         let words: Vec<u32> = spirv_bytes
             .chunks_exact(4)
             .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -940,15 +970,275 @@ impl VulkanDevice {
                 })?
         };
 
-        Ok(self.shaders.insert(module))
+        Ok(self.shaders.insert(VulkanShaderModule {
+            module,
+            entry_point,
+            stage: pkg.stage,
+        }))
     }
 
     pub fn destroy_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
-        let module = self.shaders.remove(id).ok_or(RhiError::InvalidHandle {
+        let shader = self.shaders.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "shader_module",
         })?;
-        unsafe { self.device.destroy_shader_module(module, None) };
+        unsafe { self.device.destroy_shader_module(shader.module, None) };
         Ok(())
+    }
+
+    pub fn create_graphics_pipeline(
+        &mut self,
+        desc: &GraphicsPipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        if !self.supports_dynamic_rendering {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "create_graphics_pipeline requires Vulkan 1.3 dynamic rendering support"
+                    .to_string(),
+            });
+        }
+
+        if desc.push_constant_bytes as usize > MAX_PUSH_CONSTANT_BYTES {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "push_constant_bytes ({}) exceeds MAX_PUSH_CONSTANT_BYTES ({MAX_PUSH_CONSTANT_BYTES})",
+                    desc.push_constant_bytes
+                ),
+            });
+        }
+        if !desc.push_constant_bytes.is_multiple_of(4) {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "push_constant_bytes ({}) must be a multiple of 4",
+                    desc.push_constant_bytes
+                ),
+            });
+        }
+
+        let vs = self
+            .shaders
+            .get(desc.vertex_shader)
+            .ok_or(RhiError::InvalidHandle {
+                resource_kind: "shader_module",
+            })?;
+        if vs.stage != ShaderStage::Vertex {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "vertex_shader handle has stage {:?}, expected ShaderStage::Vertex",
+                    vs.stage
+                ),
+            });
+        }
+
+        let fs = match desc.fragment_shader {
+            Some(id) => {
+                let shader = self.shaders.get(id).ok_or(RhiError::InvalidHandle {
+                    resource_kind: "shader_module",
+                })?;
+                if shader.stage != ShaderStage::Fragment {
+                    return Err(RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!(
+                            "fragment_shader handle has stage {:?}, expected ShaderStage::Fragment",
+                            shader.stage
+                        ),
+                    });
+                }
+                Some(shader)
+            }
+            None => None,
+        };
+
+        let mut stages = Vec::with_capacity(2);
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs.module)
+                .name(vs.entry_point.as_c_str()),
+        );
+        let mut push_constant_stages = vk::ShaderStageFlags::VERTEX;
+        if let Some(fs) = fs {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fs.module)
+                    .name(fs.entry_point.as_c_str()),
+            );
+            push_constant_stages |= vk::ShaderStageFlags::FRAGMENT;
+        }
+
+        let mut vertex_bindings = Vec::with_capacity(desc.vertex_buffers.len());
+        let mut vertex_attributes = Vec::new();
+        for vb in &desc.vertex_buffers {
+            vertex_bindings.push(vk::VertexInputBindingDescription {
+                binding: vb.slot,
+                stride: vb.stride,
+                input_rate: map_vertex_step_mode(vb.step_mode),
+            });
+            for attr in &vb.attributes {
+                vertex_attributes.push(vk::VertexInputAttributeDescription {
+                    location: attr.location,
+                    binding: vb.slot,
+                    format: map_vertex_format(attr.format),
+                    offset: attr.offset,
+                });
+            }
+        }
+
+        let vertex_input_state = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vertex_bindings)
+            .vertex_attribute_descriptions(&vertex_attributes);
+
+        let input_assembly_state = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(map_topology(desc.topology))
+            .primitive_restart_enable(false);
+
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+
+        let rasterization_state = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false)
+            .rasterizer_discard_enable(false)
+            .polygon_mode(map_polygon_mode(desc.polygon_mode))
+            .cull_mode(map_cull_mode(desc.cull_mode))
+            .front_face(map_front_face(desc.front_face))
+            .depth_bias_enable(false)
+            .line_width(1.0);
+
+        let multisample_state = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .sample_shading_enable(false);
+
+        let depth_stencil_state = match desc.depth_stencil {
+            Some(ds) => vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(ds.depth_test_enable)
+                .depth_write_enable(ds.depth_write_enable)
+                .depth_compare_op(map_compare_op(ds.depth_compare_op))
+                .depth_bounds_test_enable(false)
+                .stencil_test_enable(false),
+            None => vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false),
+        };
+
+        let color_blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = desc
+            .color_targets
+            .iter()
+            .map(|target| match target.blend {
+                Some(blend) => vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(map_blend_factor(blend.src_color))
+                    .dst_color_blend_factor(map_blend_factor(blend.dst_color))
+                    .color_blend_op(map_blend_op(blend.color_op))
+                    .src_alpha_blend_factor(map_blend_factor(blend.src_alpha))
+                    .dst_alpha_blend_factor(map_blend_factor(blend.dst_alpha))
+                    .alpha_blend_op(map_blend_op(blend.alpha_op))
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                None => vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(false)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+            })
+            .collect();
+
+        let color_blend_state = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false)
+            .attachments(&color_blend_attachments);
+
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let color_formats: Vec<vk::Format> = desc
+            .color_targets
+            .iter()
+            .map(|t| map_texture_format(t.format))
+            .collect();
+        let depth_format = desc
+            .depth_stencil
+            .map(|ds| map_texture_format(ds.format))
+            .unwrap_or(vk::Format::UNDEFINED);
+
+        let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&color_formats)
+            .depth_attachment_format(depth_format);
+
+        let push_constant_ranges = if desc.push_constant_bytes > 0 {
+            vec![vk::PushConstantRange {
+                stage_flags: push_constant_stages,
+                offset: 0,
+                size: desc.push_constant_bytes,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let layout_info =
+            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_constant_ranges);
+
+        // SAFETY: `self.device` is valid and `layout_info` lives for the call.
+        let layout = unsafe {
+            self.device
+                .create_pipeline_layout(&layout_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreatePipelineLayout failed: {err}"),
+                })?
+        };
+
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut rendering_info)
+            .stages(&stages)
+            .vertex_input_state(&vertex_input_state)
+            .input_assembly_state(&input_assembly_state)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization_state)
+            .multisample_state(&multisample_state)
+            .depth_stencil_state(&depth_stencil_state)
+            .color_blend_state(&color_blend_state)
+            .dynamic_state(&dynamic_state)
+            .layout(layout)
+            .render_pass(vk::RenderPass::null());
+
+        // SAFETY: All referenced state structs and shader modules remain valid for the call.
+        let handle = match unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+        } {
+            Ok(mut pipelines) => pipelines.remove(0),
+            Err((_partial, err)) => {
+                unsafe { self.device.destroy_pipeline_layout(layout, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateGraphicsPipelines failed: {err}"),
+                });
+            }
+        };
+
+        Ok(self.pipelines.insert(VulkanPipeline {
+            handle,
+            layout,
+            push_constant_size: desc.push_constant_bytes,
+            push_constant_stages,
+        }))
+    }
+
+    pub fn destroy_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        let pipeline = self.pipelines.remove(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "pipeline",
+        })?;
+        self.teardown_pipeline(pipeline);
+        Ok(())
+    }
+
+    fn teardown_pipeline(&self, pipeline: VulkanPipeline) {
+        // SAFETY: Pipeline is no longer referenced by caller handles; resources belong to `self.device`.
+        unsafe {
+            self.device.destroy_pipeline(pipeline.handle, None);
+            self.device.destroy_pipeline_layout(pipeline.layout, None);
+        }
     }
 
     pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {
@@ -1794,9 +2084,13 @@ impl Drop for VulkanDevice {
         for buf in live_buffers {
             self.teardown_buffer(buf);
         }
+        let live_pipelines: Vec<VulkanPipeline> = self.pipelines.drain_values().collect();
+        for pipe in live_pipelines {
+            self.teardown_pipeline(pipe);
+        }
         unsafe {
             for shader in self.shaders.drain_values() {
-                self.device.destroy_shader_module(shader, None);
+                self.device.destroy_shader_module(shader.module, None);
             }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
@@ -1968,6 +2262,95 @@ fn map_texture_usage(usage: TextureUsage) -> vk::ImageUsageFlags {
         flags |= vk::ImageUsageFlags::TRANSFER_DST;
     }
     flags
+}
+
+fn map_vertex_format(format: VertexFormat) -> vk::Format {
+    match format {
+        VertexFormat::Float32 => vk::Format::R32_SFLOAT,
+        VertexFormat::Float32x2 => vk::Format::R32G32_SFLOAT,
+        VertexFormat::Float32x3 => vk::Format::R32G32B32_SFLOAT,
+        VertexFormat::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
+        VertexFormat::Uint32 => vk::Format::R32_UINT,
+        VertexFormat::Uint32x2 => vk::Format::R32G32_UINT,
+        VertexFormat::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+        VertexFormat::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
+fn map_vertex_step_mode(step_mode: VertexStepMode) -> vk::VertexInputRate {
+    match step_mode {
+        VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
+        VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
+    }
+}
+
+fn map_topology(topology: PrimitiveTopology) -> vk::PrimitiveTopology {
+    match topology {
+        PrimitiveTopology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+        PrimitiveTopology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        PrimitiveTopology::LineList => vk::PrimitiveTopology::LINE_LIST,
+        PrimitiveTopology::PointList => vk::PrimitiveTopology::POINT_LIST,
+    }
+}
+
+fn map_cull_mode(cull: CullMode) -> vk::CullModeFlags {
+    match cull {
+        CullMode::None => vk::CullModeFlags::NONE,
+        CullMode::Front => vk::CullModeFlags::FRONT,
+        CullMode::Back => vk::CullModeFlags::BACK,
+    }
+}
+
+fn map_front_face(front_face: FrontFace) -> vk::FrontFace {
+    match front_face {
+        FrontFace::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
+        FrontFace::Clockwise => vk::FrontFace::CLOCKWISE,
+    }
+}
+
+fn map_polygon_mode(mode: PolygonMode) -> vk::PolygonMode {
+    match mode {
+        PolygonMode::Fill => vk::PolygonMode::FILL,
+        PolygonMode::Line => vk::PolygonMode::LINE,
+    }
+}
+
+fn map_compare_op(op: CompareOp) -> vk::CompareOp {
+    match op {
+        CompareOp::Never => vk::CompareOp::NEVER,
+        CompareOp::Less => vk::CompareOp::LESS,
+        CompareOp::Equal => vk::CompareOp::EQUAL,
+        CompareOp::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+        CompareOp::Greater => vk::CompareOp::GREATER,
+        CompareOp::NotEqual => vk::CompareOp::NOT_EQUAL,
+        CompareOp::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        CompareOp::Always => vk::CompareOp::ALWAYS,
+    }
+}
+
+fn map_blend_factor(factor: BlendFactor) -> vk::BlendFactor {
+    match factor {
+        BlendFactor::Zero => vk::BlendFactor::ZERO,
+        BlendFactor::One => vk::BlendFactor::ONE,
+        BlendFactor::SrcColor => vk::BlendFactor::SRC_COLOR,
+        BlendFactor::OneMinusSrcColor => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        BlendFactor::DstColor => vk::BlendFactor::DST_COLOR,
+        BlendFactor::OneMinusDstColor => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        BlendFactor::SrcAlpha => vk::BlendFactor::SRC_ALPHA,
+        BlendFactor::OneMinusSrcAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        BlendFactor::DstAlpha => vk::BlendFactor::DST_ALPHA,
+        BlendFactor::OneMinusDstAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    }
+}
+
+fn map_blend_op(op: BlendOp) -> vk::BlendOp {
+    match op {
+        BlendOp::Add => vk::BlendOp::ADD,
+        BlendOp::Subtract => vk::BlendOp::SUBTRACT,
+        BlendOp::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+        BlendOp::Min => vk::BlendOp::MIN,
+        BlendOp::Max => vk::BlendOp::MAX,
+    }
 }
 
 fn map_buffer_usage(usage: BufferUsage) -> vk::BufferUsageFlags {
@@ -2339,6 +2722,158 @@ mod tests {
         ));
 
         // Leave `depth_tex` live to exercise Drop cleanup as well.
+        drop(device);
+    }
+
+    fn minimal_spirv_module(is_fragment: bool) -> Vec<u8> {
+        let exec_model: u32 = if is_fragment { 4 } else { 0 };
+        let mut words: Vec<u32> = vec![
+            0x0723_0203, // Magic
+            0x0001_0000, // SPIR-V 1.0
+            0,           // Generator
+            5,           // Bound (IDs 1..=4)
+            0,           // Schema
+            (2 << 16) | 17,
+            1, // OpCapability Shader
+            (3 << 16) | 14,
+            0,
+            1, // OpMemoryModel Logical GLSL450
+            (5 << 16) | 15,
+            exec_model,
+            4,
+            u32::from_le_bytes(*b"main"),
+            0, // OpEntryPoint <model> %4 "main"
+        ];
+        if is_fragment {
+            words.extend_from_slice(&[(3 << 16) | 16, 4, 7]); // OpExecutionMode %4 OriginUpperLeft
+        }
+        words.extend_from_slice(&[
+            (2 << 16) | 19,
+            1, // OpTypeVoid %1
+            (3 << 16) | 33,
+            2,
+            1, // OpTypeFunction %2 %1
+            (5 << 16) | 54,
+            1,
+            4,
+            0,
+            2, // OpFunction %1 None %2 -> %4
+            (2 << 16) | 248,
+            3,              // OpLabel %3
+            (1 << 16) | 253, // OpReturn
+            (1 << 16) | 56,  // OpFunctionEnd
+        ]);
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn maps_pipeline_state_enums() {
+        assert_eq!(map_vertex_format(VertexFormat::Float32x3), vk::Format::R32G32B32_SFLOAT);
+        assert_eq!(map_vertex_format(VertexFormat::Unorm8x4), vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(map_vertex_step_mode(VertexStepMode::Instance), vk::VertexInputRate::INSTANCE);
+        assert_eq!(map_topology(PrimitiveTopology::TriangleList), vk::PrimitiveTopology::TRIANGLE_LIST);
+        assert_eq!(map_cull_mode(CullMode::Back), vk::CullModeFlags::BACK);
+        assert_eq!(map_front_face(FrontFace::CounterClockwise), vk::FrontFace::COUNTER_CLOCKWISE);
+        assert_eq!(map_polygon_mode(PolygonMode::Fill), vk::PolygonMode::FILL);
+        assert_eq!(map_compare_op(CompareOp::LessOrEqual), vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(map_blend_factor(BlendFactor::OneMinusSrcAlpha), vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(map_blend_op(BlendOp::Add), vk::BlendOp::ADD);
+    }
+
+    #[test]
+    fn vulkan_graphics_pipeline_creation_and_validation() {
+        use crate::pipeline::{
+            ColorTargetState, DepthStencilStateDesc, VertexAttributeDesc, VertexBufferLayoutDesc,
+        };
+
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc::default()) else {
+            return;
+        };
+        let Ok(adapters) = instance.enumerate_adapters() else {
+            return;
+        };
+        if adapters.is_empty() {
+            return;
+        }
+        let Ok(mut device) = instance.create_device(&DeviceDesc::default()) else {
+            return;
+        };
+        if !device.supports_dynamic_rendering {
+            return;
+        }
+
+        let vs_pkg = SlangShaderPackage::new("test_vs", "main", ShaderStage::Vertex)
+            .with_spirv(minimal_spirv_module(false));
+        let fs_pkg = SlangShaderPackage::new("test_fs", "main", ShaderStage::Fragment)
+            .with_spirv(minimal_spirv_module(true));
+
+        let vs = device
+            .create_shader_module(&vs_pkg)
+            .expect("vertex shader module should succeed");
+        let fs = device
+            .create_shader_module(&fs_pkg)
+            .expect("fragment shader module should succeed");
+
+        // Validation: wrong stage for vertex_shader.
+        assert!(device.create_graphics_pipeline(&GraphicsPipelineDesc::new(fs)).is_err());
+
+        // Validation: unaligned or oversized push constants.
+        let mut bad_pc = GraphicsPipelineDesc::new(vs);
+        bad_pc.push_constant_bytes = 6;
+        assert!(device.create_graphics_pipeline(&bad_pc).is_err());
+        bad_pc.push_constant_bytes = (MAX_PUSH_CONSTANT_BYTES as u32) + 4;
+        assert!(device.create_graphics_pipeline(&bad_pc).is_err());
+
+        // Valid full graphics pipeline with vertex attributes, depth, color target, and push constants.
+        let mut desc = GraphicsPipelineDesc::new(vs);
+        desc.label = Some("test_forward".into());
+        desc.fragment_shader = Some(fs);
+        desc.vertex_buffers = vec![VertexBufferLayoutDesc {
+            slot: 0,
+            stride: 24,
+            step_mode: VertexStepMode::Vertex,
+            attributes: vec![
+                VertexAttributeDesc {
+                    location: 0,
+                    format: VertexFormat::Float32x3,
+                    offset: 0,
+                },
+                VertexAttributeDesc {
+                    location: 1,
+                    format: VertexFormat::Float32x3,
+                    offset: 12,
+                },
+            ],
+        }];
+        desc.depth_stencil = Some(DepthStencilStateDesc::standard_depth(
+            TextureFormat::Depth32Float,
+        ));
+        desc.color_targets = vec![ColorTargetState::alpha_blended(TextureFormat::Rgba8Unorm)];
+        desc.push_constant_bytes = 64;
+
+        let pipeline = device
+            .create_graphics_pipeline(&desc)
+            .expect("graphics pipeline creation should succeed");
+
+        device.destroy_graphics_pipeline(pipeline).unwrap();
+        assert!(matches!(
+            device.destroy_graphics_pipeline(pipeline),
+            Err(RhiError::InvalidHandle {
+                resource_kind: "pipeline"
+            })
+        ));
+
+        // Create a second depth-only pipeline and leave it live to exercise Drop cleanup.
+        let mut depth_only = GraphicsPipelineDesc::new(vs);
+        depth_only.depth_stencil = Some(DepthStencilStateDesc::standard_depth(
+            TextureFormat::Depth32Float,
+        ));
+        let _live_pipeline = device
+            .create_graphics_pipeline(&depth_only)
+            .expect("depth-only graphics pipeline should succeed");
+
+        device.destroy_shader_module(vs).unwrap();
+        device.destroy_shader_module(fs).unwrap();
         drop(device);
     }
 }
