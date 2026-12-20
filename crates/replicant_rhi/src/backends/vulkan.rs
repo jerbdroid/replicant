@@ -19,7 +19,7 @@ use crate::surface::{
 use crate::types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, BufferUsage, DeviceDesc,
     InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp, TextureDesc,
-    TextureFormat,
+    TextureFormat, TextureUsage,
 };
 
 struct PhysicalAdapterEntry {
@@ -451,14 +451,62 @@ struct VulkanBuffer {
 }
 
 enum VulkanTexture {
-    DescriptorOnly {
+    Allocated {
         _desc: TextureDesc,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        view: vk::ImageView,
+        aspect: vk::ImageAspectFlags,
+        extent: vk::Extent2D,
+        mip_levels: u32,
+        array_layers: u32,
     },
     SwapchainImage {
         image: vk::Image,
         view: vk::ImageView,
         extent: vk::Extent2D,
     },
+}
+
+impl VulkanTexture {
+    fn image(&self) -> vk::Image {
+        match self {
+            Self::Allocated { image, .. } | Self::SwapchainImage { image, .. } => *image,
+        }
+    }
+
+    fn view(&self) -> vk::ImageView {
+        match self {
+            Self::Allocated { view, .. } | Self::SwapchainImage { view, .. } => *view,
+        }
+    }
+
+    fn extent(&self) -> vk::Extent2D {
+        match self {
+            Self::Allocated { extent, .. } | Self::SwapchainImage { extent, .. } => *extent,
+        }
+    }
+
+    fn aspect(&self) -> vk::ImageAspectFlags {
+        match self {
+            Self::Allocated { aspect, .. } => *aspect,
+            Self::SwapchainImage { .. } => vk::ImageAspectFlags::COLOR,
+        }
+    }
+
+    fn mip_levels(&self) -> u32 {
+        match self {
+            Self::Allocated { mip_levels, .. } => *mip_levels,
+            Self::SwapchainImage { .. } => 1,
+        }
+    }
+
+    fn array_layers(&self) -> u32 {
+        match self {
+            Self::Allocated { array_layers, .. } => *array_layers,
+            Self::SwapchainImage { .. } => 1,
+        }
+    }
 }
 
 struct VulkanSwapchain {
@@ -689,16 +737,180 @@ impl VulkanDevice {
     }
 
     pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
-        Ok(self.textures.insert(VulkanTexture::DescriptorOnly { _desc: desc }))
+        if desc.width == 0 || desc.height == 0 {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "TextureDesc dimensions ({}x{}) must be non-zero",
+                    desc.width, desc.height
+                ),
+            });
+        }
+
+        let vk_usage = map_texture_usage(desc.usage);
+        if vk_usage.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "TextureDesc::usage must specify at least one TextureUsage flag"
+                    .to_string(),
+            });
+        }
+
+        let vk_format = map_texture_format(desc.format);
+        let aspect = texture_aspect(desc.format);
+        let mip_levels = desc.mip_levels.max(1);
+        let array_layers = desc.depth_or_array_layers.max(1);
+        let extent = vk::Extent2D {
+            width: desc.width,
+            height: desc.height,
+        };
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            })
+            .mip_levels(mip_levels)
+            .array_layers(array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk_usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        // SAFETY: `self.device` is valid and `image_info` lives for the call.
+        let image = unsafe {
+            self.device
+                .create_image(&image_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateImage failed: {err}"),
+                })?
+        };
+
+        // SAFETY: `image` was just created on `self.device`.
+        let mem_reqs = unsafe { self.device.get_image_memory_requirements(image) };
+        let memory_type_index = match self.find_memory_type(
+            mem_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(index) => index,
+            Err(err) => {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(memory_type_index);
+
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(err) => {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkAllocateMemory failed for texture: {err}"),
+                });
+            }
+        };
+
+        if let Err(err) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!("vkBindImageMemory failed: {err}"),
+            });
+        }
+
+        let view_type = if array_layers > 1 {
+            vk::ImageViewType::TYPE_2D_ARRAY
+        } else {
+            vk::ImageViewType::TYPE_2D
+        };
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(view_type)
+            .format(vk_format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: array_layers,
+            });
+
+        let view = match unsafe { self.device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(err) => {
+                unsafe {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateImageView failed for texture: {err}"),
+                });
+            }
+        };
+
+        Ok(self.textures.insert(VulkanTexture::Allocated {
+            _desc: desc,
+            image,
+            memory,
+            view,
+            aspect,
+            extent,
+            mip_levels,
+            array_layers,
+        }))
     }
 
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
-        self.textures
-            .remove(id)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle {
-                resource_kind: "texture",
-            })
+        match self.textures.get(id) {
+            None => {
+                return Err(RhiError::InvalidHandle {
+                    resource_kind: "texture",
+                });
+            }
+            Some(VulkanTexture::SwapchainImage { .. }) => {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "cannot directly destroy a swapchain-owned texture; destroy or reconfigure the swapchain instead".to_string(),
+                });
+            }
+            Some(VulkanTexture::Allocated { .. }) => {}
+        }
+
+        let tex = self.textures.remove(id).expect("validated texture slot");
+        self.teardown_texture(tex);
+        Ok(())
+    }
+
+    fn teardown_texture(&self, tex: VulkanTexture) {
+        if let VulkanTexture::Allocated {
+            image,
+            memory,
+            view,
+            ..
+        } = tex
+        {
+            // SAFETY: Texture is no longer referenced by caller handles; resources belong to `self.device`.
+            unsafe {
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
+            }
+        }
     }
 
     pub fn create_shader_module(&mut self, pkg: &SlangShaderPackage) -> RhiResult<ShaderModuleId> {
@@ -1215,10 +1427,38 @@ impl VulkanDevice {
             for cmd in cb.recorded_commands() {
                 match cmd {
                     RecordedCommand::PipelineBarriers(batch) => {
+                        for buf_barrier in &batch.buffers {
+                            if let Some(buf) = self.buffers.get(buf_barrier.buffer) {
+                                let (_, src_access, src_stage) =
+                                    map_resource_state(buf_barrier.before);
+                                let (_, dst_access, dst_stage) =
+                                    map_resource_state(buf_barrier.after);
+
+                                let barrier = vk::BufferMemoryBarrier::default()
+                                    .src_access_mask(src_access)
+                                    .dst_access_mask(dst_access)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .buffer(buf.handle)
+                                    .offset(0)
+                                    .size(vk::WHOLE_SIZE);
+
+                                unsafe {
+                                    self.device.cmd_pipeline_barrier(
+                                        self.primary_cmd_buffer,
+                                        src_stage,
+                                        dst_stage,
+                                        vk::DependencyFlags::empty(),
+                                        &[],
+                                        &[barrier],
+                                        &[],
+                                    );
+                                }
+                            }
+                        }
+
                         for tex_barrier in &batch.textures {
-                            if let Some(VulkanTexture::SwapchainImage { image, .. }) =
-                                self.textures.get(tex_barrier.texture)
-                            {
+                            if let Some(tex) = self.textures.get(tex_barrier.texture) {
                                 let (old_layout, src_access, src_stage) =
                                     map_resource_state(tex_barrier.before);
                                 let (new_layout, dst_access, dst_stage) =
@@ -1229,15 +1469,15 @@ impl VulkanDevice {
                                     .new_layout(new_layout)
                                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                                    .image(*image)
+                                    .image(tex.image())
                                     .src_access_mask(src_access)
                                     .dst_access_mask(dst_access)
                                     .subresource_range(vk::ImageSubresourceRange {
-                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        aspect_mask: tex.aspect(),
                                         base_mip_level: 0,
-                                        level_count: 1,
+                                        level_count: tex.mip_levels(),
                                         base_array_layer: 0,
-                                        layer_count: 1,
+                                        layer_count: tex.array_layers(),
                                     });
 
                                 unsafe {
@@ -1263,13 +1503,8 @@ impl VulkanDevice {
                         let mut fallback_clears = Vec::new();
 
                         for color in &desc.color_attachments {
-                            if let Some(VulkanTexture::SwapchainImage {
-                                image,
-                                view,
-                                extent,
-                            }) = self.textures.get(color.texture)
-                            {
-                                render_extent = *extent;
+                            if let Some(tex) = self.textures.get(color.texture) {
+                                render_extent = tex.extent();
                                 let (load_op, clear_value) = match color.load_op {
                                     LoadOp::Load => {
                                         (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default())
@@ -1278,7 +1513,7 @@ impl VulkanDevice {
                                         (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default())
                                     }
                                     LoadOp::Clear(rgba) => {
-                                        fallback_clears.push((*image, rgba));
+                                        fallback_clears.push((tex.image(), rgba));
                                         (
                                             vk::AttachmentLoadOp::CLEAR,
                                             vk::ClearValue {
@@ -1293,7 +1528,7 @@ impl VulkanDevice {
                                 };
                                 vk_attachments.push(
                                     vk::RenderingAttachmentInfo::default()
-                                        .image_view(*view)
+                                        .image_view(tex.view())
                                         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                                         .load_op(load_op)
                                         .store_op(store_op)
@@ -1302,15 +1537,57 @@ impl VulkanDevice {
                             }
                         }
 
-                        if !vk_attachments.is_empty() && render_extent.width > 0 {
+                        let vk_depth_attachment = desc.depth_attachment.as_ref().and_then(|depth| {
+                            let tex = self.textures.get(depth.texture)?;
+                            if render_extent.width == 0 || render_extent.height == 0 {
+                                render_extent = tex.extent();
+                            }
+                            let (load_op, clear_value) = match depth.load_op {
+                                LoadOp::Load => {
+                                    (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default())
+                                }
+                                LoadOp::DontCare => {
+                                    (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default())
+                                }
+                                LoadOp::Clear(depth_val) => (
+                                    vk::AttachmentLoadOp::CLEAR,
+                                    vk::ClearValue {
+                                        depth_stencil: vk::ClearDepthStencilValue {
+                                            depth: depth_val,
+                                            stencil: 0,
+                                        },
+                                    },
+                                ),
+                            };
+                            let store_op = match depth.store_op {
+                                StoreOp::Store => vk::AttachmentStoreOp::STORE,
+                                StoreOp::DontCare => vk::AttachmentStoreOp::DONT_CARE,
+                            };
+                            Some(
+                                vk::RenderingAttachmentInfo::default()
+                                    .image_view(tex.view())
+                                    .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                    .load_op(load_op)
+                                    .store_op(store_op)
+                                    .clear_value(clear_value),
+                            )
+                        });
+
+                        let has_attachments =
+                            !vk_attachments.is_empty() || vk_depth_attachment.is_some();
+
+                        if has_attachments && render_extent.width > 0 && render_extent.height > 0 {
                             if self.supports_dynamic_rendering {
-                                let rendering_info = vk::RenderingInfo::default()
+                                let mut rendering_info = vk::RenderingInfo::default()
                                     .render_area(vk::Rect2D {
                                         offset: vk::Offset2D { x: 0, y: 0 },
                                         extent: render_extent,
                                     })
                                     .layer_count(1)
                                     .color_attachments(&vk_attachments);
+                                if let Some(ref depth_info) = vk_depth_attachment {
+                                    rendering_info = rendering_info.depth_attachment(depth_info);
+                                }
                                 unsafe {
                                     self.device.cmd_begin_rendering(
                                         self.primary_cmd_buffer,
@@ -1509,6 +1786,10 @@ impl Drop for VulkanDevice {
         for sc in live_swapchains {
             self.teardown_swapchain_resources(sc);
         }
+        let live_textures: Vec<VulkanTexture> = self.textures.drain_values().collect();
+        for tex in live_textures {
+            self.teardown_texture(tex);
+        }
         let live_buffers: Vec<VulkanBuffer> = self.buffers.drain_values().collect();
         for buf in live_buffers {
             self.teardown_buffer(buf);
@@ -1584,19 +1865,54 @@ fn map_resource_state(
             vk::AccessFlags::empty(),
             vk::PipelineStageFlags::TOP_OF_PIPE,
         ),
+        ResourceState::VertexOrIndexRead => (
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::VERTEX_ATTRIBUTE_READ | vk::AccessFlags::INDEX_READ,
+            vk::PipelineStageFlags::VERTEX_INPUT,
+        ),
+        ResourceState::UniformRead => (
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::UNIFORM_READ,
+            vk::PipelineStageFlags::VERTEX_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COMPUTE_SHADER,
+        ),
+        ResourceState::ShaderRead => (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        ),
+        ResourceState::ShaderReadWrite => (
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        ),
         ResourceState::ColorAttachmentWrite => (
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
         ),
-        ResourceState::CopyDst => (
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::TRANSFER,
+        ResourceState::DepthStencilWrite => (
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+        ),
+        ResourceState::DepthStencilRead => (
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         ),
         ResourceState::CopySrc => (
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+        ),
+        ResourceState::CopyDst => (
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
             vk::PipelineStageFlags::TRANSFER,
         ),
         ResourceState::Present => (
@@ -1604,17 +1920,54 @@ fn map_resource_state(
             vk::AccessFlags::empty(),
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
         ),
-        ResourceState::ShaderRead => (
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::AccessFlags::SHADER_READ,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-        ),
-        _ => (
-            vk::ImageLayout::GENERAL,
-            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-        ),
     }
+}
+
+fn map_texture_format(format: TextureFormat) -> vk::Format {
+    match format {
+        TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TextureFormat::R32Float => vk::Format::R32_SFLOAT,
+        TextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
+    }
+}
+
+fn texture_aspect(format: TextureFormat) -> vk::ImageAspectFlags {
+    match format {
+        TextureFormat::Depth32Float => vk::ImageAspectFlags::DEPTH,
+        TextureFormat::Rgba8Unorm
+        | TextureFormat::Rgba8UnormSrgb
+        | TextureFormat::Bgra8Unorm
+        | TextureFormat::Bgra8UnormSrgb
+        | TextureFormat::Rgba16Float
+        | TextureFormat::R32Float => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+fn map_texture_usage(usage: TextureUsage) -> vk::ImageUsageFlags {
+    let mut flags = vk::ImageUsageFlags::empty();
+    if usage.contains(TextureUsage::SAMPLED) {
+        flags |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if usage.contains(TextureUsage::STORAGE) {
+        flags |= vk::ImageUsageFlags::STORAGE;
+    }
+    if usage.contains(TextureUsage::RENDER_TARGET) {
+        flags |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if usage.contains(TextureUsage::DEPTH_STENCIL) {
+        flags |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if usage.contains(TextureUsage::COPY_SRC) {
+        flags |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    if usage.contains(TextureUsage::COPY_DST) {
+        flags |= vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    flags
 }
 
 fn map_buffer_usage(usage: BufferUsage) -> vk::BufferUsageFlags {
@@ -1819,6 +2172,173 @@ mod tests {
         ));
 
         // Leave `gpu_buf` live to exercise Drop cleanup as well.
+        drop(device);
+    }
+
+    #[test]
+    fn maps_texture_formats_aspects_and_usages() {
+        assert_eq!(map_texture_format(TextureFormat::Depth32Float), vk::Format::D32_SFLOAT);
+        assert_eq!(texture_aspect(TextureFormat::Depth32Float), vk::ImageAspectFlags::DEPTH);
+        assert_eq!(map_texture_format(TextureFormat::Rgba8Unorm), vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(texture_aspect(TextureFormat::Rgba8Unorm), vk::ImageAspectFlags::COLOR);
+        assert_eq!(
+            map_texture_format(TextureFormat::Rgba16Float),
+            vk::Format::R16G16B16A16_SFLOAT
+        );
+
+        let usage = TextureUsage::SAMPLED
+            | TextureUsage::STORAGE
+            | TextureUsage::RENDER_TARGET
+            | TextureUsage::DEPTH_STENCIL
+            | TextureUsage::COPY_SRC
+            | TextureUsage::COPY_DST;
+        let vk_usage = map_texture_usage(usage);
+        assert!(vk_usage.contains(vk::ImageUsageFlags::SAMPLED));
+        assert!(vk_usage.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(vk_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(vk_usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(vk_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+        assert!(vk_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+    }
+
+    #[test]
+    fn maps_depth_and_buffer_resource_states() {
+        let (layout, access, stage) = map_resource_state(ResourceState::DepthStencilWrite);
+        assert_eq!(layout, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        assert!(access.contains(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE));
+        assert!(stage.contains(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS));
+
+        let (layout, access, stage) = map_resource_state(ResourceState::DepthStencilRead);
+        assert_eq!(layout, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        assert_eq!(access, vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ);
+        assert!(stage.contains(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS));
+
+        let (_, access, stage) = map_resource_state(ResourceState::VertexOrIndexRead);
+        assert!(access.contains(vk::AccessFlags::VERTEX_ATTRIBUTE_READ));
+        assert!(access.contains(vk::AccessFlags::INDEX_READ));
+        assert_eq!(stage, vk::PipelineStageFlags::VERTEX_INPUT);
+    }
+
+    #[test]
+    fn vulkan_texture_allocation_and_depth_render_pass() {
+        use crate::command::CommandEncoder;
+        use crate::types::{
+            BarrierBatch, ColorAttachmentDesc, DepthAttachmentDesc, RenderPassDesc, TextureBarrier,
+        };
+
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc::default()) else {
+            return;
+        };
+        let Ok(adapters) = instance.enumerate_adapters() else {
+            return;
+        };
+        if adapters.is_empty() {
+            return;
+        }
+        let Ok(mut device) = instance.create_device(&DeviceDesc::default()) else {
+            return;
+        };
+
+        // Reject zero-dimension texture.
+        assert!(
+            device
+                .create_texture(TextureDesc {
+                    label: Some("zero".into()),
+                    width: 0,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                    mip_levels: 1,
+                    format: TextureFormat::Depth32Float,
+                    usage: TextureUsage::DEPTH_STENCIL,
+                })
+                .is_err()
+        );
+
+        let color_tex = device
+            .create_texture(TextureDesc {
+                label: Some("offscreen_color".into()),
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            })
+            .expect("color texture allocation should succeed");
+
+        let depth_tex = device
+            .create_texture(TextureDesc {
+                label: Some("depth_buffer".into()),
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsage::DEPTH_STENCIL,
+            })
+            .expect("depth texture allocation should succeed");
+
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![
+                TextureBarrier {
+                    texture: color_tex,
+                    before: ResourceState::Undefined,
+                    after: ResourceState::ColorAttachmentWrite,
+                },
+                TextureBarrier {
+                    texture: depth_tex,
+                    before: ResourceState::Undefined,
+                    after: ResourceState::DepthStencilWrite,
+                },
+            ],
+        });
+
+        // Color + depth render pass.
+        {
+            let _rpass = encoder.begin_render_pass(RenderPassDesc {
+                label: Some("color_depth_clear".into()),
+                color_attachments: vec![ColorAttachmentDesc {
+                    texture: color_tex,
+                    load_op: LoadOp::Clear([0.1, 0.2, 0.3, 1.0]),
+                    store_op: StoreOp::Store,
+                }],
+                depth_attachment: Some(DepthAttachmentDesc {
+                    texture: depth_tex,
+                    load_op: LoadOp::Clear(1.0),
+                    store_op: StoreOp::Store,
+                }),
+            });
+        }
+
+        // Depth-only render pass.
+        {
+            let _rpass = encoder.begin_render_pass(RenderPassDesc {
+                label: Some("depth_only".into()),
+                color_attachments: Vec::new(),
+                depth_attachment: Some(DepthAttachmentDesc {
+                    texture: depth_tex,
+                    load_op: LoadOp::Load,
+                    store_op: StoreOp::Store,
+                }),
+            });
+        }
+
+        let cmd_buf = encoder.finish();
+        device
+            .submit(&[cmd_buf], None)
+            .expect("color+depth and depth-only render passes should submit cleanly");
+
+        device.destroy_texture(color_tex).unwrap();
+        assert!(matches!(
+            device.destroy_texture(color_tex),
+            Err(RhiError::InvalidHandle {
+                resource_kind: "texture"
+            })
+        ));
+
+        // Leave `depth_tex` live to exercise Drop cleanup as well.
         drop(device);
     }
 }
