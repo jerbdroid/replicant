@@ -1,5 +1,150 @@
+use std::fmt;
+
 use crate::handles::{BufferId, PipelineId};
 use crate::types::{Backend, BarrierBatch, RenderPassDesc};
+
+/// Guaranteed minimum push-constant capacity across Vulkan 1.3 (`maxPushConstantsSize`),
+/// DX12 root constants, and Metal `setBytes`.
+pub const MAX_PUSH_CONSTANT_BYTES: usize = 128;
+
+/// Element format for an index buffer bound via [`RenderPassEncoder::bind_index_buffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexFormat {
+    Uint16,
+    Uint32,
+}
+
+/// Dynamic rasterization viewport rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+impl Viewport {
+    #[inline]
+    #[must_use]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
+    }
+}
+
+/// Dynamic scissor clipping rectangle in framebuffer pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScissorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ScissorRect {
+    #[inline]
+    #[must_use]
+    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Inline push-constant payload stored directly in [`RecordedCommand`] without heap allocation.
+#[derive(Clone, Copy)]
+pub struct PushConstantBytes {
+    len: u8,
+    data: [u8; MAX_PUSH_CONSTANT_BYTES],
+}
+
+impl Default for PushConstantBytes {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            len: 0,
+            data: [0; MAX_PUSH_CONSTANT_BYTES],
+        }
+    }
+}
+
+impl PushConstantBytes {
+    /// Copies `bytes` into an inline push-constant payload.
+    ///
+    /// # Panics
+    /// Panics if `bytes.len() > MAX_PUSH_CONSTANT_BYTES`.
+    #[inline]
+    #[must_use]
+    pub fn new(bytes: &[u8]) -> Self {
+        Self::try_new(bytes).unwrap_or_else(|| {
+            panic!(
+                "push constants length {} exceeds MAX_PUSH_CONSTANT_BYTES ({})",
+                bytes.len(),
+                MAX_PUSH_CONSTANT_BYTES
+            )
+        })
+    }
+
+    /// Copies `bytes` into an inline push-constant payload, returning `None` if it exceeds
+    /// [`MAX_PUSH_CONSTANT_BYTES`].
+    #[inline]
+    #[must_use]
+    pub fn try_new(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_PUSH_CONSTANT_BYTES {
+            return None;
+        }
+        let mut out = Self::default();
+        out.data[..bytes.len()].copy_from_slice(bytes);
+        out.len = bytes.len() as u8;
+        Some(out)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl PartialEq for PushConstantBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PushConstantBytes {}
+
+impl fmt::Debug for PushConstantBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PushConstantBytes")
+            .field(&self.as_slice())
+            .finish()
+    }
+}
 
 /// Internal recorded command stream lowered by the active backend during submission.
 ///
@@ -16,7 +161,9 @@ pub enum RecordedCommand {
     BeginTransferPass,
     EndTransferPass,
     SetPipeline(PipelineId),
-    SetPushConstants(Vec<u8>),
+    SetPushConstants(PushConstantBytes),
+    SetViewport(Viewport),
+    SetScissor(ScissorRect),
     BindVertexBuffer {
         slot: u32,
         buffer: BufferId,
@@ -25,6 +172,7 @@ pub enum RecordedCommand {
     BindIndexBuffer {
         buffer: BufferId,
         offset: u64,
+        format: IndexFormat,
     },
     Draw {
         vertex_count: u32,
@@ -38,6 +186,18 @@ pub enum RecordedCommand {
         first_index: u32,
         vertex_offset: i32,
         first_instance: u32,
+    },
+    DrawIndirect {
+        buffer: BufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    },
+    DrawIndexedIndirect {
+        buffer: BufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
     },
     Dispatch {
         group_count_x: u32,
@@ -141,7 +301,21 @@ impl RenderPassEncoder<'_> {
     pub fn set_push_constants(&mut self, bytes: &[u8]) {
         self.encoder
             .commands
-            .push(RecordedCommand::SetPushConstants(bytes.to_vec()));
+            .push(RecordedCommand::SetPushConstants(PushConstantBytes::new(
+                bytes,
+            )));
+    }
+
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.encoder
+            .commands
+            .push(RecordedCommand::SetViewport(viewport));
+    }
+
+    pub fn set_scissor(&mut self, scissor: ScissorRect) {
+        self.encoder
+            .commands
+            .push(RecordedCommand::SetScissor(scissor));
     }
 
     pub fn bind_vertex_buffer(&mut self, slot: u32, buffer: BufferId, offset: u64) {
@@ -154,10 +328,14 @@ impl RenderPassEncoder<'_> {
             });
     }
 
-    pub fn bind_index_buffer(&mut self, buffer: BufferId, offset: u64) {
+    pub fn bind_index_buffer(&mut self, buffer: BufferId, offset: u64, format: IndexFormat) {
         self.encoder
             .commands
-            .push(RecordedCommand::BindIndexBuffer { buffer, offset });
+            .push(RecordedCommand::BindIndexBuffer {
+                buffer,
+                offset,
+                format,
+            });
     }
 
     pub fn draw(
@@ -191,6 +369,32 @@ impl RenderPassEncoder<'_> {
             first_instance,
         });
     }
+
+    pub fn draw_indirect(&mut self, buffer: BufferId, offset: u64, draw_count: u32, stride: u32) {
+        self.encoder.commands.push(RecordedCommand::DrawIndirect {
+            buffer,
+            offset,
+            draw_count,
+            stride,
+        });
+    }
+
+    pub fn draw_indexed_indirect(
+        &mut self,
+        buffer: BufferId,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        self.encoder
+            .commands
+            .push(RecordedCommand::DrawIndexedIndirect {
+                buffer,
+                offset,
+                draw_count,
+                stride,
+            });
+    }
 }
 
 impl Drop for RenderPassEncoder<'_> {
@@ -213,7 +417,9 @@ impl ComputePassEncoder<'_> {
     pub fn set_push_constants(&mut self, bytes: &[u8]) {
         self.encoder
             .commands
-            .push(RecordedCommand::SetPushConstants(bytes.to_vec()));
+            .push(RecordedCommand::SetPushConstants(PushConstantBytes::new(
+                bytes,
+            )));
     }
 
     pub fn dispatch(&mut self, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
@@ -257,5 +463,129 @@ impl TransferEncoder<'_> {
 impl Drop for TransferEncoder<'_> {
     fn drop(&mut self) {
         self.encoder.commands.push(RecordedCommand::EndTransferPass);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_constant_bytes_stores_inline_and_enforces_limit() {
+        let empty = PushConstantBytes::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), &[]);
+
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let pc = PushConstantBytes::new(&payload);
+        assert_eq!(pc.len(), 8);
+        assert_eq!(pc.as_slice(), &payload);
+        assert_eq!(pc, PushConstantBytes::try_new(&payload).unwrap());
+
+        let max_payload = [0xABu8; MAX_PUSH_CONSTANT_BYTES];
+        let max_pc = PushConstantBytes::try_new(&max_payload).unwrap();
+        assert_eq!(max_pc.len(), MAX_PUSH_CONSTANT_BYTES);
+        assert_eq!(max_pc.as_slice(), &max_payload);
+
+        let oversized = [0u8; MAX_PUSH_CONSTANT_BYTES + 1];
+        assert!(PushConstantBytes::try_new(&oversized).is_none());
+    }
+
+    #[test]
+    fn render_pass_encoder_records_dynamic_state_index_format_and_indirect_draws() {
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        let pipeline = PipelineId::new(1, 1);
+        let vb = BufferId::new(2, 1);
+        let ib = BufferId::new(3, 1);
+        let indirect = BufferId::new(4, 1);
+        let vp = Viewport::new(0.0, 0.0, 1280.0, 720.0);
+        let scissor = ScissorRect::new(16, 32, 640, 360);
+        let pc_bytes = [0x10u8, 0x20, 0x30, 0x40];
+
+        {
+            let mut rpass = encoder.begin_render_pass(RenderPassDesc::default());
+            rpass.set_pipeline(pipeline);
+            rpass.set_viewport(vp);
+            rpass.set_scissor(scissor);
+            rpass.set_push_constants(&pc_bytes);
+            rpass.bind_vertex_buffer(0, vb, 64);
+            rpass.bind_index_buffer(ib, 128, IndexFormat::Uint32);
+            rpass.draw_indexed(36, 2, 0, 0, 4);
+            rpass.draw_indirect(indirect, 0, 8, 16);
+            rpass.draw_indexed_indirect(indirect, 256, 4, 20);
+        }
+
+        let cb = encoder.finish();
+        assert_eq!(
+            cb.recorded_commands(),
+            &[
+                RecordedCommand::BeginRenderPass(RenderPassDesc::default()),
+                RecordedCommand::SetPipeline(pipeline),
+                RecordedCommand::SetViewport(vp),
+                RecordedCommand::SetScissor(scissor),
+                RecordedCommand::SetPushConstants(PushConstantBytes::new(&pc_bytes)),
+                RecordedCommand::BindVertexBuffer {
+                    slot: 0,
+                    buffer: vb,
+                    offset: 64,
+                },
+                RecordedCommand::BindIndexBuffer {
+                    buffer: ib,
+                    offset: 128,
+                    format: IndexFormat::Uint32,
+                },
+                RecordedCommand::DrawIndexed {
+                    index_count: 36,
+                    instance_count: 2,
+                    first_index: 0,
+                    vertex_offset: 0,
+                    first_instance: 4,
+                },
+                RecordedCommand::DrawIndirect {
+                    buffer: indirect,
+                    offset: 0,
+                    draw_count: 8,
+                    stride: 16,
+                },
+                RecordedCommand::DrawIndexedIndirect {
+                    buffer: indirect,
+                    offset: 256,
+                    draw_count: 4,
+                    stride: 20,
+                },
+                RecordedCommand::EndRenderPass,
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_pass_encoder_records_inline_push_constants() {
+        let mut encoder = CommandEncoder::new(Backend::Dx12);
+        let pipeline = PipelineId::new(5, 1);
+        let pc_bytes = [0xAAu8; 16];
+
+        {
+            let mut cpass = encoder.begin_compute_pass();
+            cpass.set_pipeline(pipeline);
+            cpass.set_push_constants(&pc_bytes);
+            cpass.dispatch(16, 16, 1);
+        }
+
+        let cb = encoder.finish();
+        assert_eq!(
+            cb.recorded_commands(),
+            &[
+                RecordedCommand::BeginComputePass,
+                RecordedCommand::SetPipeline(pipeline),
+                RecordedCommand::SetPushConstants(PushConstantBytes::new(&pc_bytes)),
+                RecordedCommand::Dispatch {
+                    group_count_x: 16,
+                    group_count_y: 16,
+                    group_count_z: 1,
+                },
+                RecordedCommand::EndComputePass,
+            ]
+        );
     }
 }

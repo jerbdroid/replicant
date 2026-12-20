@@ -13,8 +13,8 @@ pub mod surface;
 pub mod types;
 
 pub use command::{
-    CommandBuffer, CommandEncoder, ComputePassEncoder, RecordedCommand, RenderPassEncoder,
-    TransferEncoder,
+    CommandBuffer, CommandEncoder, ComputePassEncoder, IndexFormat, MAX_PUSH_CONSTANT_BYTES,
+    PushConstantBytes, RecordedCommand, RenderPassEncoder, ScissorRect, TransferEncoder, Viewport,
 };
 pub use error::{RhiError, RhiResult};
 pub use handles::{

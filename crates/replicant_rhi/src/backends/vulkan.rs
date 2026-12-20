@@ -1199,6 +1199,46 @@ impl VulkanDevice {
                             }
                         }
                     }
+                    RecordedCommand::SetViewport(vp) => {
+                        if active_dynamic_rendering {
+                            let vk_vp = vk::Viewport {
+                                x: vp.x,
+                                y: vp.y,
+                                width: vp.width,
+                                height: vp.height,
+                                min_depth: vp.min_depth,
+                                max_depth: vp.max_depth,
+                            };
+                            unsafe {
+                                self.device.cmd_set_viewport(
+                                    self.primary_cmd_buffer,
+                                    0,
+                                    &[vk_vp],
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::SetScissor(rect) => {
+                        if active_dynamic_rendering {
+                            let vk_rect = vk::Rect2D {
+                                offset: vk::Offset2D {
+                                    x: rect.x,
+                                    y: rect.y,
+                                },
+                                extent: vk::Extent2D {
+                                    width: rect.width,
+                                    height: rect.height,
+                                },
+                            };
+                            unsafe {
+                                self.device.cmd_set_scissor(
+                                    self.primary_cmd_buffer,
+                                    0,
+                                    &[vk_rect],
+                                );
+                            }
+                        }
+                    }
                     RecordedCommand::EndRenderPass => {
                         if active_dynamic_rendering {
                             unsafe {
