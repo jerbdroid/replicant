@@ -37,20 +37,24 @@ pub use material::{
 };
 pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
 pub use replicant_rhi::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BlendFactor,
-    BlendOp, BufferDesc, BufferId, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,
-    CullMode, DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, HasDisplayHandle,
-    HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES, MemoryLocation, PipelineId,
-    PolygonMode, PresentMode, PrimitiveTopology, PushConstantBytes, QueueCapabilities,
-    ResourceState, RhiError, RhiResult, ScissorRect, ShaderModuleId, SlangShaderPackage,
-    SlangTarget, StoreOp, TextureDesc, TextureFormat, TextureId, TextureUsage,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode, Viewport,
+    AdapterInfo, AdapterType, AddressMode, ApiVersion, Backend, BackendPreference, BackendReport,
+    BindlessHeapConfig, BindlessSamplerIndex, BindlessStorageBufferIndex,
+    BindlessStorageTextureIndex, BindlessTextureIndex, BlendFactor, BlendOp, BorderColor,
+    BufferDesc, BufferId, BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState,
+    CompareOp, CullMode, DepthStencilStateDesc, FilterMode, FrontFace, GraphicsPipelineDesc,
+    HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES,
+    MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode, PrimitiveTopology,
+    PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult, SamplerDesc,
+    SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
+    TextureBlitRegion, TextureDesc, TextureFormat, TextureId, TextureSubresourceRange,
+    TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
+    Viewport,
 };
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
     AcquireOutcome, BarrierBatch, BufferBarrier, CommandEncoder, Device, DeviceDesc, FenceId,
-    Instance, InstanceDesc, PresentOutcome, SurfaceId, SwapchainDesc, SwapchainId,
+    Instance, InstanceDesc, PresentOutcome, SurfaceId, SwapchainDesc, SwapchainId, TextureBarrier,
 };
 
 /// Engine startup configuration for graphics initialization and runtime backend selection.
@@ -61,6 +65,7 @@ pub struct GraphicsConfig {
     pub enable_validation: bool,
     pub frames_in_flight: usize,
     pub present_mode: PresentMode,
+    pub bindless_heap: BindlessHeapConfig,
 }
 
 impl Default for GraphicsConfig {
@@ -71,6 +76,7 @@ impl Default for GraphicsConfig {
             enable_validation: false,
             frames_in_flight: 2,
             present_mode: PresentMode::Fifo,
+            bindless_heap: BindlessHeapConfig::default(),
         }
     }
 }
@@ -251,6 +257,7 @@ impl FrameSlot {
 enum RetiredResource {
     Buffer(BufferId),
     Texture(TextureId),
+    Sampler(SamplerId),
     ShaderModule(ShaderModuleId),
     GraphicsPipeline(PipelineId),
 }
@@ -260,6 +267,7 @@ impl RetiredResource {
         match self {
             RetiredResource::Buffer(id) => device.destroy_buffer(id),
             RetiredResource::Texture(id) => device.destroy_texture(id),
+            RetiredResource::Sampler(id) => device.destroy_sampler(id),
             RetiredResource::ShaderModule(id) => device.destroy_shader_module(id),
             RetiredResource::GraphicsPipeline(id) => device.destroy_graphics_pipeline(id),
         }
@@ -276,6 +284,97 @@ fn default_post_upload_buffer_state(usage: BufferUsage) -> Option<ResourceState>
     } else {
         None
     }
+}
+
+fn default_post_upload_texture_state(usage: TextureUsage) -> ResourceState {
+    if usage.contains(TextureUsage::SAMPLED) {
+        ResourceState::ShaderRead
+    } else if usage.contains(TextureUsage::STORAGE) {
+        ResourceState::ShaderReadWrite
+    } else if usage.contains(TextureUsage::RENDER_TARGET) {
+        ResourceState::ColorAttachmentWrite
+    } else {
+        ResourceState::ShaderRead
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mipmap_generation_commands(
+    encoder: &mut CommandEncoder,
+    texture: TextureId,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    mip0_state: ResourceState,
+    final_state: ResourceState,
+) {
+    let layers = array_layers.max(1);
+    if mip_levels <= 1 {
+        if mip0_state != final_state {
+            encoder.pipeline_barriers(&BarrierBatch {
+                buffers: Vec::new(),
+                textures: vec![TextureBarrier::whole(texture, mip0_state, final_state)],
+            });
+        }
+        return;
+    }
+
+    let mut mip_w = width.max(1);
+    let mut mip_h = height.max(1);
+    for mip in 0..(mip_levels - 1) {
+        let src_before = if mip == 0 {
+            mip0_state
+        } else {
+            ResourceState::CopyDst
+        };
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![
+                TextureBarrier::subresource(
+                    texture,
+                    src_before,
+                    ResourceState::CopySrc,
+                    TextureSubresourceRange::single_mip(mip, layers),
+                ),
+                TextureBarrier::subresource(
+                    texture,
+                    ResourceState::Undefined,
+                    ResourceState::CopyDst,
+                    TextureSubresourceRange::single_mip(mip + 1, layers),
+                ),
+            ],
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.blit_texture(
+                texture,
+                texture,
+                TextureBlitRegion::mip_downsample_2d(mip, mip_w, mip_h, layers),
+                FilterMode::Linear,
+            );
+        }
+        mip_w = (mip_w / 2).max(1);
+        mip_h = (mip_h / 2).max(1);
+    }
+
+    encoder.pipeline_barriers(&BarrierBatch {
+        buffers: Vec::new(),
+        textures: vec![
+            TextureBarrier::subresource(
+                texture,
+                ResourceState::CopySrc,
+                final_state,
+                TextureSubresourceRange::mip_range(0, mip_levels - 1, layers),
+            ),
+            TextureBarrier::subresource(
+                texture,
+                ResourceState::CopyDst,
+                final_state,
+                TextureSubresourceRange::single_mip(mip_levels - 1, layers),
+            ),
+        ],
+    });
 }
 
 /// High-level Engine Graphics runtime owning the selected RHI `Device`, `Instance`,
@@ -318,7 +417,7 @@ impl GraphicsEngine {
             adapter_index: best.adapter_index,
             label: Some("replicant_primary_device".to_string()),
             compatible_surface: None,
-            ..DeviceDesc::default()
+            bindless_heap: config.bindless_heap,
         })?;
         let frame_fence = device.create_timeline_fence(0)?;
 
@@ -376,7 +475,7 @@ impl GraphicsEngine {
             adapter_index: best.adapter_index,
             label: Some("replicant_primary_device".to_string()),
             compatible_surface: Some(surface_id),
-            ..DeviceDesc::default()
+            bindless_heap: config.bindless_heap,
         })?;
         let frame_fence = device.create_timeline_fence(0)?;
 
@@ -489,6 +588,10 @@ impl GraphicsEngine {
 
     pub fn adapter_info(&self) -> &AdapterInfo {
         self.device.adapter_info()
+    }
+
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        self.device.bindless_capacities()
     }
 
     pub fn frames_in_flight(&self) -> usize {
@@ -615,12 +718,293 @@ impl GraphicsEngine {
         self.device.create_texture(desc)
     }
 
+    /// Allocates a persistent GPU texture, uploads `mip0_data` via a temporary staging buffer,
+    /// optionally generates the full mipmap chain via `TransferEncoder::blit_texture`, and
+    /// transitions all mips into their default shader-ready state.
+    pub fn create_texture_with_data(
+        &mut self,
+        mut desc: TextureDesc,
+        mip0_data: &[u8],
+        generate_mipmaps: bool,
+    ) -> RhiResult<TextureId> {
+        let mip_levels = desc.mip_levels.max(1);
+        let array_layers = desc.depth_or_array_layers.max(1);
+        desc.mip_levels = mip_levels;
+        desc.depth_or_array_layers = array_layers;
+
+        let expected_bytes = u64::from(desc.width)
+            .checked_mul(u64::from(desc.height))
+            .and_then(|v| v.checked_mul(u64::from(array_layers)))
+            .and_then(|v| v.checked_mul(u64::from(desc.format.bytes_per_pixel())))
+            .ok_or_else(|| RhiError::ApiError {
+                backend: self.device.backend(),
+                message: "create_texture_with_data mip0 byte size overflow".to_string(),
+            })?;
+
+        if mip0_data.len() as u64 != expected_bytes {
+            return Err(RhiError::ApiError {
+                backend: self.device.backend(),
+                message: format!(
+                    "create_texture_with_data expected {} bytes for {}x{}x{} ({:?}), got {} bytes",
+                    expected_bytes,
+                    desc.width,
+                    desc.height,
+                    array_layers,
+                    desc.format,
+                    mip0_data.len()
+                ),
+            });
+        }
+
+        let needs_blit_mips = generate_mipmaps && mip_levels > 1;
+        desc.usage = desc.usage | TextureUsage::COPY_DST;
+        if needs_blit_mips {
+            desc.usage = desc.usage | TextureUsage::COPY_SRC;
+        }
+
+        let final_state = default_post_upload_texture_state(desc.usage);
+        let width = desc.width;
+        let height = desc.height;
+        let staging_label = desc.label.as_ref().map(|l| format!("{l}_staging"));
+
+        let dst = self.device.create_texture(desc)?;
+        let staging = match self.device.create_buffer(BufferDesc {
+            label: staging_label,
+            size_bytes: expected_bytes,
+            usage: BufferUsage::COPY_SRC,
+            memory: MemoryLocation::CpuToGpu,
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.device.destroy_texture(dst);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.device.write_buffer(staging, 0, mip0_data) {
+            let _ = self.device.destroy_buffer(staging);
+            let _ = self.device.destroy_texture(dst);
+            return Err(err);
+        }
+
+        let mut encoder = CommandEncoder::new(self.device.backend());
+        let pre_copy_barrier = if needs_blit_mips {
+            TextureBarrier::subresource(
+                dst,
+                ResourceState::Undefined,
+                ResourceState::CopyDst,
+                TextureSubresourceRange::single_mip(0, array_layers),
+            )
+        } else {
+            TextureBarrier::whole(dst, ResourceState::Undefined, ResourceState::CopyDst)
+        };
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![pre_copy_barrier],
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(
+                staging,
+                dst,
+                BufferTextureCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: array_layers,
+                    texture_offset: [0, 0, 0],
+                    texture_extent: [width, height, 1],
+                },
+            );
+        }
+
+        if needs_blit_mips {
+            record_mipmap_generation_commands(
+                &mut encoder,
+                dst,
+                width,
+                height,
+                mip_levels,
+                array_layers,
+                ResourceState::CopyDst,
+                final_state,
+            );
+        } else {
+            encoder.pipeline_barriers(&BarrierBatch {
+                buffers: Vec::new(),
+                textures: vec![TextureBarrier::whole(dst, ResourceState::CopyDst, final_state)],
+            });
+        }
+
+        let upload_frame = self.frame_number + 1;
+        if let Err(err) = self
+            .device
+            .submit(&[encoder.finish()], Some((self.frame_fence, upload_frame)))
+        {
+            let _ = self.device.destroy_buffer(staging);
+            let _ = self.device.destroy_texture(dst);
+            return Err(err);
+        }
+        self.frame_number = upload_frame;
+        self.retire_buffer(staging)?;
+        Ok(dst)
+    }
+
+    /// Uploads raw texel bytes into a specific mip/layer/offset region of an existing texture.
+    pub fn upload_texture_region(
+        &mut self,
+        texture: TextureId,
+        mut region: BufferTextureCopy,
+        data: &[u8],
+        before: ResourceState,
+        after: ResourceState,
+    ) -> RhiResult<()> {
+        if data.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: self.device.backend(),
+                message: "upload_texture_region data must be non-empty".to_string(),
+            });
+        }
+
+        let staging = self.device.create_buffer(BufferDesc {
+            label: Some("texture_region_upload_staging".to_string()),
+            size_bytes: data.len() as u64,
+            usage: BufferUsage::COPY_SRC,
+            memory: MemoryLocation::CpuToGpu,
+        })?;
+
+        if let Err(err) = self.device.write_buffer(staging, 0, data) {
+            let _ = self.device.destroy_buffer(staging);
+            return Err(err);
+        }
+
+        region.buffer_offset = 0;
+        let subrange = TextureSubresourceRange {
+            base_mip_level: region.mip_level,
+            mip_level_count: 1,
+            base_array_layer: region.base_array_layer,
+            array_layer_count: region.layer_count,
+        };
+
+        let mut encoder = CommandEncoder::new(self.device.backend());
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::subresource(
+                texture,
+                before,
+                ResourceState::CopyDst,
+                subrange,
+            )],
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(staging, texture, region);
+        }
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::subresource(
+                texture,
+                ResourceState::CopyDst,
+                after,
+                subrange,
+            )],
+        });
+
+        let upload_frame = self.frame_number + 1;
+        if let Err(err) = self
+            .device
+            .submit(&[encoder.finish()], Some((self.frame_fence, upload_frame)))
+        {
+            let _ = self.device.destroy_buffer(staging);
+            return Err(err);
+        }
+        self.frame_number = upload_frame;
+        self.retire_buffer(staging)?;
+        Ok(())
+    }
+
+    /// Generates mip levels `1..mip_levels` on an existing texture via GPU linear blits
+    /// from mip 0 and transitions all mip levels into `final_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_mipmaps(
+        &mut self,
+        texture: TextureId,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_layers: u32,
+        mip0_state: ResourceState,
+        final_state: ResourceState,
+    ) -> RhiResult<()> {
+        let mut encoder = CommandEncoder::new(self.device.backend());
+        record_mipmap_generation_commands(
+            &mut encoder,
+            texture,
+            width,
+            height,
+            mip_levels,
+            array_layers,
+            mip0_state,
+            final_state,
+        );
+        let cmd_buf = encoder.finish();
+        if cmd_buf.recorded_commands().is_empty() {
+            return Ok(());
+        }
+
+        let gen_frame = self.frame_number + 1;
+        self.device
+            .submit(&[cmd_buf], Some((self.frame_fence, gen_frame)))?;
+        self.frame_number = gen_frame;
+        Ok(())
+    }
+
     /// Immediately destroys a texture on the active device.
     ///
     /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
     /// Prefer [`Self::retire_texture`] during active rendering.
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
         self.device.destroy_texture(id)
+    }
+
+    /// Creates a persistent GPU sampler and registers it in the global bindless sampler heap.
+    pub fn create_sampler(&mut self, desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        self.device.create_sampler(desc)
+    }
+
+    /// Immediately destroys a sampler on the active device.
+    ///
+    /// Prefer [`Self::retire_sampler`] during active rendering.
+    pub fn destroy_sampler(&mut self, id: SamplerId) -> RhiResult<()> {
+        self.device.destroy_sampler(id)
+    }
+
+    /// Returns the bindless sampled-texture index for `id`, or `Ok(None)` if not `SAMPLED`.
+    pub fn texture_bindless_index(&self, id: TextureId) -> RhiResult<Option<BindlessTextureIndex>> {
+        self.device.texture_bindless_index(id)
+    }
+
+    /// Returns the bindless storage-texture index for `id`, or `Ok(None)` if not `STORAGE`.
+    pub fn texture_storage_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        self.device.texture_storage_index(id)
+    }
+
+    /// Returns the bindless sampler index for `id`.
+    pub fn sampler_bindless_index(&self, id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        self.device.sampler_bindless_index(id)
+    }
+
+    /// Returns the bindless storage-buffer index for `id`, or `Ok(None)` if not `STORAGE`.
+    pub fn buffer_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        self.device.buffer_storage_index(id)
     }
 
     /// Creates a native shader module from a multi-target [`SlangShaderPackage`].
@@ -670,6 +1054,12 @@ impl GraphicsEngine {
     /// If no frames are currently in flight, destroys the texture immediately.
     pub fn retire_texture(&mut self, id: TextureId) -> RhiResult<()> {
         self.retire_resource(RetiredResource::Texture(id))
+    }
+
+    /// Retires a sampler for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the sampler immediately.
+    pub fn retire_sampler(&mut self, id: SamplerId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::Sampler(id))
     }
 
     /// Retires a shader module for destruction once all currently submitted GPU frames complete.
@@ -1222,5 +1612,115 @@ mod tests {
         transients
             .release(&mut engine.device)
             .expect("transient release should succeed");
+    }
+
+    #[test]
+    fn headless_texture_upload_mipmaps_and_sampler_lifecycle() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "replicant_gfx_tex_upload_test".to_string(),
+            enable_validation: true,
+            bindless_heap: BindlessHeapConfig {
+                max_sampled_textures: 128,
+                max_samplers: 32,
+                max_storage_buffers: 64,
+                max_storage_textures: 32,
+            },
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let caps = engine.bindless_capacities();
+        assert!(caps.max_sampled_textures <= 128);
+        assert!(caps.max_samplers <= 32);
+
+        // Upload a 16x16 texture with automatic GPU mipmap generation.
+        let mip0_bytes = vec![0xFFu8; 16 * 16 * 4];
+        let tex = engine
+            .create_texture_with_data(
+                TextureDesc {
+                    label: Some("gfx_mip_tex".to_string()),
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                    mip_levels: 5,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::SAMPLED,
+                },
+                &mip0_bytes,
+                true,
+            )
+            .expect("create_texture_with_data with mipmap generation should succeed");
+
+        if caps.max_sampled_textures > 0 {
+            let bindless_idx = engine
+                .texture_bindless_index(tex)
+                .unwrap()
+                .expect("SAMPLED texture should receive a bindless index");
+            assert!(bindless_idx.is_valid());
+        }
+
+        // Reject mismatched byte lengths before touching the GPU.
+        let bad_len = engine.create_texture_with_data(
+            TextureDesc {
+                label: Some("bad_len".to_string()),
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+            },
+            &[0u8; 16],
+            false,
+        );
+        assert!(matches!(bad_len, Err(RhiError::ApiError { .. })));
+
+        // Explicit region upload + standalone generate_mipmaps on an existing texture.
+        let manual_tex = engine
+            .create_texture(TextureDesc {
+                label: Some("gfx_manual_mip_tex".to_string()),
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+                mip_levels: 4,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_SRC | TextureUsage::COPY_DST,
+            })
+            .unwrap();
+        let manual_pixels = vec![0x80u8; 8 * 8 * 4];
+        engine
+            .upload_texture_region(
+                manual_tex,
+                BufferTextureCopy::full_2d(8, 8),
+                &manual_pixels,
+                ResourceState::Undefined,
+                ResourceState::CopyDst,
+            )
+            .expect("upload_texture_region should succeed");
+        engine
+            .generate_mipmaps(
+                manual_tex,
+                8,
+                8,
+                4,
+                1,
+                ResourceState::CopyDst,
+                ResourceState::ShaderRead,
+            )
+            .expect("generate_mipmaps should succeed");
+
+        // Sampler creation, bindless lookup, and deferred retirement.
+        let sampler = engine
+            .create_sampler(&SamplerDesc::linear_repeat().with_label("gfx_linear_repeat"))
+            .expect("create_sampler should succeed");
+        if caps.max_samplers > 0 {
+            assert!(engine.sampler_bindless_index(sampler).unwrap().is_valid());
+        }
+
+        engine.retire_sampler(sampler).unwrap();
+        engine.retire_texture(tex).unwrap();
+        engine.retire_texture(manual_tex).unwrap();
+        engine.wait_idle().unwrap();
     }
 }

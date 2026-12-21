@@ -214,7 +214,7 @@ impl RenderGraph {
         self.passes.push(PassNode {
             name: name.into(),
             weight: builder.weight,
-            texture_usages: Vec::new(),
+            texture_usages: builder.texture_usages,
             buffer_usages: builder.buffer_usages,
             callback: PassCallback::Transfer {
                 record: Box::new(record),
@@ -509,6 +509,7 @@ impl ComputePassBuilder {
 
 pub struct TransferPassBuilder {
     weight: u32,
+    texture_usages: Vec<(GraphTexture, ResourceState)>,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
 }
 
@@ -516,6 +517,7 @@ impl TransferPassBuilder {
     fn new() -> Self {
         Self {
             weight: DEFAULT_TRANSFER_PASS_WEIGHT,
+            texture_usages: Vec::new(),
             buffer_usages: Vec::new(),
         }
     }
@@ -534,6 +536,16 @@ impl TransferPassBuilder {
     pub fn write_dst_buffer(&mut self, buffer: GraphBuffer) -> GraphBuffer {
         self.buffer_usages.push((buffer, ResourceState::CopyDst));
         buffer
+    }
+
+    pub fn read_texture_copy(&mut self, texture: GraphTexture) -> GraphTexture {
+        self.texture_usages.push((texture, ResourceState::CopySrc));
+        texture
+    }
+
+    pub fn write_texture_copy(&mut self, texture: GraphTexture) -> GraphTexture {
+        self.texture_usages.push((texture, ResourceState::CopyDst));
+        texture
     }
 }
 
@@ -1405,5 +1417,57 @@ mod tests {
             .flat_map(|cb| cb.recorded_commands().iter().cloned())
             .collect();
         assert_eq!(flattened, serial_cb.recorded_commands());
+    }
+
+    #[test]
+    fn synthesizes_barriers_for_transfer_pass_texture_copy() {
+        let mut graph = RenderGraph::new();
+        let tex = graph.create_transient_texture(TextureDesc {
+            label: Some("uploaded_albedo".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        });
+        let backbuffer = graph.import_swapchain_target(TextureId::new(1, 1));
+
+        graph.add_transfer_pass("upload_albedo", |pass| {
+            pass.write_texture_copy(tex);
+            |_enc| {}
+        });
+        graph.add_render_pass("sample_albedo", |pass| {
+            pass.read_texture(tex);
+            pass.write_color(backbuffer, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
+            |_enc| {}
+        });
+
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 2);
+        assert_eq!(
+            compiled.pass_plans()[0].texture_transitions,
+            vec![VirtualTextureTransition {
+                texture: tex,
+                before: ResourceState::Undefined,
+                after: ResourceState::CopyDst,
+            }]
+        );
+        assert_eq!(
+            compiled.pass_plans()[1].texture_transitions,
+            vec![
+                VirtualTextureTransition {
+                    texture: tex,
+                    before: ResourceState::CopyDst,
+                    after: ResourceState::ShaderRead,
+                },
+                VirtualTextureTransition {
+                    texture: backbuffer,
+                    before: ResourceState::Undefined,
+                    after: ResourceState::ColorAttachmentWrite,
+                },
+            ]
+        );
+        assert!(compiled.pass_dependencies().contains(&(0, 1)));
     }
 }
