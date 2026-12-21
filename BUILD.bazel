@@ -75,3 +75,12 @@ rust_binary(
         ":replicant_lib",
     ],
 )
+
+rust_binary(
+    name = "frustum_culling_stress_example",
+    srcs = ["examples/frustum_culling_stress.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
