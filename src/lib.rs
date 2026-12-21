@@ -28,7 +28,7 @@ pub use gfx::{
     CompiledFrameDrawLists, CullMode, DEFAULT_VIEWPORT_DRAW_PHASES, DepthStencilStateDesc,
     DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask,
     FrameDrawLists, FrameInstanceBufferPool, FrameSceneLightingPool, FrontFace, Frustum,
-    FrustumIntersection, GraphicsConfig,
+    FrustumIntersection, FrustumSoa, GraphicsConfig,
     GraphicsEngine, GraphicsPipelineDesc, HighLevelDrawList, InstanceBuffer, InstanceData,
     MaterialDesc, MaterialId, MaterialPushConstants, MaterialRegistry, MaterialResolver,
     MemoryLocation, MeshData, MeshId, MeshRegistry, MeshResolver, MeshVertex, NoOpPacketCache,

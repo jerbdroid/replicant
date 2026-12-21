@@ -185,6 +185,149 @@ impl Frustum {
     }
 }
 
+/// Structure-of-Arrays (SoA) pre-splatted representation of a [`Frustum`] for 4-wide SIMD
+/// AABB classification using `glam::Vec4` (`__m128` / NEON).
+///
+/// Build once per active view with [`Self::from_frustum`] and test 4 world-space [`Aabb`]s at a
+/// time with [`Self::classify_aabb_x4_masked`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrustumSoa {
+    nx: [Vec4; 6],
+    ny: [Vec4; 6],
+    nz: [Vec4; 6],
+    d: [Vec4; 6],
+    abs_nx: [Vec4; 6],
+    abs_ny: [Vec4; 6],
+    abs_nz: [Vec4; 6],
+}
+
+impl FrustumSoa {
+    /// Pre-splats all 6 planes of `frustum` into 4-wide SIMD vectors.
+    #[inline]
+    #[must_use]
+    pub fn from_frustum(frustum: &Frustum) -> Self {
+        let mut nx = [Vec4::ZERO; 6];
+        let mut ny = [Vec4::ZERO; 6];
+        let mut nz = [Vec4::ZERO; 6];
+        let mut d = [Vec4::ZERO; 6];
+        let mut abs_nx = [Vec4::ZERO; 6];
+        let mut abs_ny = [Vec4::ZERO; 6];
+        let mut abs_nz = [Vec4::ZERO; 6];
+
+        for i in 0..6 {
+            let p = frustum.planes[i];
+            nx[i] = Vec4::splat(p.x);
+            ny[i] = Vec4::splat(p.y);
+            nz[i] = Vec4::splat(p.z);
+            d[i] = Vec4::splat(p.w);
+            abs_nx[i] = Vec4::splat(p.x.abs());
+            abs_ny[i] = Vec4::splat(p.y.abs());
+            abs_nz[i] = Vec4::splat(p.z.abs());
+        }
+
+        Self {
+            nx,
+            ny,
+            nz,
+            d,
+            abs_nx,
+            abs_ny,
+            abs_nz,
+        }
+    }
+
+    /// Classifies 4 world-space [`Aabb`]s simultaneously against all 6 frustum planes.
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb_x4(&self, aabbs: &[Aabb; 4]) -> [FrustumIntersection; 4] {
+        self.classify_aabb_x4_masked(aabbs, Frustum::ALL_PLANES)
+    }
+
+    /// Classifies 4 world-space [`Aabb`]s simultaneously against the planes enabled in `plane_mask`.
+    ///
+    /// Invalid/empty AABBs (`!aabb.is_valid()`) fail-safe to [`FrustumIntersection::Inside`].
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb_x4_masked(
+        &self,
+        aabbs: &[Aabb; 4],
+        plane_mask: u8,
+    ) -> [FrustumIntersection; 4] {
+        let mut c = [Vec3::ZERO; 4];
+        let mut e = [Vec3::ZERO; 4];
+        let mut invalid_mask = 0u32;
+
+        for i in 0..4 {
+            if aabbs[i].is_valid() {
+                c[i] = aabbs[i].center();
+                e[i] = aabbs[i].half_extents();
+            } else {
+                invalid_mask |= 1u32 << i;
+            }
+        }
+
+        let cx = Vec4::new(c[0].x, c[1].x, c[2].x, c[3].x);
+        let cy = Vec4::new(c[0].y, c[1].y, c[2].y, c[3].y);
+        let cz = Vec4::new(c[0].z, c[1].z, c[2].z, c[3].z);
+        let ex = Vec4::new(e[0].x, e[1].x, e[2].x, e[3].x);
+        let ey = Vec4::new(e[0].y, e[1].y, e[2].y, e[3].y);
+        let ez = Vec4::new(e[0].z, e[1].z, e[2].z, e[3].z);
+
+        let mut results = self.classify_soa_x4_masked(cx, cy, cz, ex, ey, ez, plane_mask);
+        if invalid_mask != 0 {
+            for (i, res) in results.iter_mut().enumerate() {
+                if (invalid_mask & (1u32 << i)) != 0 {
+                    *res = FrustumIntersection::Inside;
+                }
+            }
+        }
+        results
+    }
+
+    /// Classifies 4 valid AABBs packed in SoA form (`center`, `half_extents`) against `plane_mask`.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_soa_x4_masked(
+        &self,
+        cx: Vec4,
+        cy: Vec4,
+        cz: Vec4,
+        ex: Vec4,
+        ey: Vec4,
+        ez: Vec4,
+        plane_mask: u8,
+    ) -> [FrustumIntersection; 4] {
+        let mut outside_mask = 0u32;
+        let mut intersect_mask = 0u32;
+
+        for i in 0..6 {
+            if (plane_mask & (1u8 << i)) == 0 {
+                continue;
+            }
+            let dist = self.nx[i] * cx + self.ny[i] * cy + self.nz[i] * cz + self.d[i];
+            let radius = self.abs_nx[i] * ex + self.abs_ny[i] * ey + self.abs_nz[i] * ez;
+
+            outside_mask |= (dist + radius).cmplt(Vec4::ZERO).bitmask();
+            if outside_mask == 0b1111 {
+                return [FrustumIntersection::Outside; 4];
+            }
+            intersect_mask |= (dist - radius).cmplt(Vec4::ZERO).bitmask();
+        }
+
+        let mut out = [FrustumIntersection::Inside; 4];
+        for (lane, slot) in out.iter_mut().enumerate() {
+            let bit = 1u32 << lane;
+            if (outside_mask & bit) != 0 {
+                *slot = FrustumIntersection::Outside;
+            } else if (intersect_mask & bit) != 0 {
+                *slot = FrustumIntersection::Intersecting;
+            }
+        }
+        out
+    }
+}
+
 #[inline]
 fn normalize_plane(plane: Vec4) -> Vec4 {
     let len = plane.truncate().length();
@@ -371,5 +514,61 @@ mod tests {
             Vec3::new(0.0, 2.5, 0.0),
         );
         assert!(persp.intersects_obb(&beam_local, beam_inside_model));
+    }
+
+    #[test]
+    fn frustum_soa_x4_matches_scalar_classify_across_all_states_and_invalid_aabbs() {
+        let frustum = Frustum::from_view_projection(perspective_vp(true));
+        let soa = FrustumSoa::from_frustum(&frustum);
+
+        let batch = [
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5)), // Inside
+            Aabb::from_center_extents(Vec3::new(0.0, 3.0, 0.0), Vec3::splat(0.5)), // Intersecting
+            Aabb::from_center_extents(Vec3::new(20.0, 0.0, 0.0), Vec3::splat(0.5)), // Outside
+            Aabb::EMPTY,                                             // Invalid -> Inside fail-safe
+        ];
+
+        let simd_res = soa.classify_aabb_x4(&batch);
+        for i in 0..4 {
+            assert_eq!(simd_res[i], frustum.classify_aabb(&batch[i]));
+        }
+        assert_eq!(
+            simd_res,
+            [
+                FrustumIntersection::Inside,
+                FrustumIntersection::Intersecting,
+                FrustumIntersection::Outside,
+                FrustumIntersection::Inside,
+            ]
+        );
+
+        // Verify all-outside early exit.
+        let all_out = [
+            Aabb::from_center_extents(Vec3::new(0.0, 0.0, 15.0), Vec3::splat(0.5)),
+            Aabb::from_center_extents(Vec3::new(-30.0, 0.0, 0.0), Vec3::splat(0.5)),
+            Aabb::from_center_extents(Vec3::new(0.0, 30.0, 0.0), Vec3::splat(0.5)),
+            Aabb::from_center_extents(Vec3::new(0.0, 0.0, -40.0), Vec3::splat(0.5)),
+        ];
+        assert_eq!(
+            soa.classify_aabb_x4(&all_out),
+            [FrustumIntersection::Outside; 4]
+        );
+
+        // Verify WITHOUT_NEAR mask parity on orthographic frustum.
+        let ortho = Frustum::from_view_projection(ortho_vp(true));
+        let ortho_soa = FrustumSoa::from_frustum(&ortho);
+        let shadow_batch = [
+            Aabb::from_center_extents(Vec3::new(0.0, 0.0, 12.0), Vec3::splat(0.5)), // Behind near
+            Aabb::from_center_extents(Vec3::new(6.0, 0.0, 0.0), Vec3::splat(0.5)),  // Outside right
+            Aabb::from_center_extents(Vec3::new(5.0, 0.0, 0.0), Vec3::splat(0.5)),  // Straddling
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5)),                // Inside
+        ];
+        let masked_res = ortho_soa.classify_aabb_x4_masked(&shadow_batch, Frustum::WITHOUT_NEAR);
+        for i in 0..4 {
+            assert_eq!(
+                masked_res[i],
+                ortho.classify_aabb_masked(&shadow_batch[i], Frustum::WITHOUT_NEAR)
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@ pub mod mesh_data;
 pub mod mesh_registry;
 pub mod primitives;
 
-pub use frustum::{Frustum, FrustumIntersection};
+pub use frustum::{Frustum, FrustumIntersection, FrustumSoa};
 pub use mesh_data::{Aabb, MeshData, SubmeshRange, pack_indices};
 pub use mesh_registry::MeshRegistry;
 

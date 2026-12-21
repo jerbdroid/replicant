@@ -234,6 +234,21 @@ impl DrawListShard {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Offsets `first_instance` on every entry in this shard by `base_instance`.
+    ///
+    /// Used when merging parallel per-chunk instance staging buffers into a single
+    /// contiguous [`crate::material::InstanceData`] buffer before calling
+    /// [`HighLevelDrawList::append_shard`].
+    #[inline]
+    pub fn offset_instances(&mut self, base_instance: u32) {
+        if base_instance == 0 {
+            return;
+        }
+        for entry in &mut self.entries {
+            entry.first_instance += base_instance;
+        }
+    }
 }
 
 /// Per-view, per-phase collection of high-level [`DrawEntry`] items.

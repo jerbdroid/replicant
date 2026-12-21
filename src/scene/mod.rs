@@ -468,6 +468,172 @@ mod tests {
     }
 
     #[test]
+    fn phase3_parallel_simd_extraction_matches_serial_identically_on_10k_entities() {
+        use replicant_gfx::{Aabb, BufferId, FrameDrawLists, MaterialId, SubmeshRange};
+
+        fn run_scene(threads: usize, count: usize) -> (
+            SceneExtractionStats,
+            Vec<replicant_gfx::InstanceData>,
+            Vec<replicant_gfx::DrawEntry>,
+            Vec<replicant_gfx::DrawEntry>,
+            Vec<replicant_gfx::DrawEntry>,
+        ) {
+            let mut runtime = EngineRuntime::new(Some(threads));
+            let mut meshes = MeshRegistry::new();
+            let cube = meshes.register_external(
+                BufferId::new(1, 1),
+                None,
+                vec![SubmeshRange::new(0, 36, 0).with_bounds(Aabb::from_center_extents(
+                    Vec3::ZERO,
+                    Vec3::splat(0.5),
+                ))],
+                Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5)),
+                1,
+            );
+            let beam = meshes.register_external(
+                BufferId::new(2, 1),
+                None,
+                vec![SubmeshRange::new(0, 36, 0).with_bounds(Aabb::from_center_extents(
+                    Vec3::ZERO,
+                    Vec3::new(0.1, 0.1, 6.0),
+                ))],
+                Aabb::from_center_extents(Vec3::ZERO, Vec3::new(0.1, 0.1, 6.0)),
+                1,
+            );
+            runtime.world_mut().insert_resource(meshes);
+
+            let mat_id = MaterialId::new(1, 1);
+
+            // Active main perspective camera + orthographic shadow camera.
+            let main_cam = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    main_cam,
+                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0)
+                        .with_view_id(ViewId(0))
+                        .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::OVERLAY),
+                )
+                .unwrap();
+
+            let shadow_cam = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    shadow_cam,
+                    Camera::orthographic(5.0, 1.0, 1.0, 20.0)
+                        .with_view_id(ViewId(1))
+                        .with_phases(DrawPhaseMask::SHADOW),
+                )
+                .unwrap();
+
+            // Spawn `count` entities mixing inside, outside, OBB-culled, opt-out, and overlay.
+            for i in 0..count {
+                let (tf, mr) = match i % 5 {
+                    0 => (
+                        Transform::from_xyz(((i % 7) as f32 - 3.0) * 0.5, 0.0, -((i % 10) as f32)),
+                        MeshRenderer::new(cube, mat_id)
+                            .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW),
+                    ),
+                    1 => (
+                        Transform::from_xyz(40.0 + (i as f32) * 0.01, 0.0, 0.0),
+                        MeshRenderer::new(cube, mat_id)
+                            .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW),
+                    ),
+                    2 => (
+                        Transform::from_xyz(0.0, 3.6, 0.0)
+                            .with_rotation(Quat::from_rotation_x(30.0_f32.to_radians())),
+                        MeshRenderer::new(beam, mat_id).with_phases(DrawPhaseMask::OPAQUE),
+                    ),
+                    3 => (
+                        Transform::from_xyz(0.0, 0.0, -80.0),
+                        MeshRenderer::new(cube, mat_id)
+                            .with_phases(DrawPhaseMask::OPAQUE)
+                            .with_frustum_culled(false),
+                    ),
+                    _ => (
+                        Transform::from_xyz(0.0, 0.0, 50.0),
+                        MeshRenderer::new(cube, mat_id).with_phases(DrawPhaseMask::OVERLAY),
+                    ),
+                };
+                let e = spawn_spatial(runtime.world_mut(), tf);
+                runtime.world_mut().add_component(e, mr).unwrap();
+                runtime
+                    .world_mut()
+                    .add_component(e, WorldBounds::new())
+                    .unwrap();
+            }
+
+            let mut builder = runtime.schedule_builder("phase3_scale_test");
+            let clear = builder.add_system(clear_draw_lists_system);
+            let propagate = builder.add_system(propagate_transforms_system);
+            let bounds = builder.add_system(update_world_bounds_system);
+            let extract = builder.add_system(extract_scene_system);
+            builder
+                .before(clear, extract)
+                .before(propagate, bounds)
+                .before(bounds, extract);
+            let mut schedule = builder.build().unwrap();
+            assert_eq!(schedule.main_thread_system_count(), 0);
+
+            runtime.step(&mut schedule).unwrap();
+
+            let stats = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+            let instances = runtime
+                .world()
+                .resource::<FrameInstanceStaging>()
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let draw_lists = runtime.world().resource::<FrameDrawLists>().unwrap();
+            let main_opaque = draw_lists
+                .list(ViewId(0), DrawPhase::Opaque)
+                .map(|l| l.entries().to_vec())
+                .unwrap_or_default();
+            let main_overlay = draw_lists
+                .list(ViewId(0), DrawPhase::Overlay)
+                .map(|l| l.entries().to_vec())
+                .unwrap_or_default();
+            let shadow = draw_lists
+                .list(ViewId(1), DrawPhase::Shadow)
+                .map(|l| l.entries().to_vec())
+                .unwrap_or_default();
+
+            (stats, instances, main_opaque, main_overlay, shadow)
+        }
+
+        let (serial_stats, serial_inst, serial_opaque, serial_overlay, serial_shadow) =
+            run_scene(1, 10_000);
+        let (par_stats, par_inst, par_opaque, par_overlay, par_shadow) = run_scene(4, 10_000);
+
+        // Exact bit-for-bit deterministic parity between serial and 4-thread parallel extraction.
+        assert_eq!(serial_stats, par_stats);
+        assert_eq!(serial_inst, par_inst);
+        assert_eq!(serial_opaque, par_opaque);
+        assert_eq!(serial_overlay, par_overlay);
+        assert_eq!(serial_shadow, par_shadow);
+
+        // Sanity-check expected counts on 10,000 entities (2,000 per bucket):
+        // Main view: 2,000 inside + 2,000 opt-out opaque + 2,000 overlay = 6,000;
+        //            2,000 far-right AABB-culled + 2,000 beams OBB-culled = 4,000 culled.
+        // Shadow view: 2,000 inside + 2,000 far-right AABB-culled.
+        assert_eq!(par_stats.active_views, 2);
+        assert_eq!(par_stats.obb_culled_renderers, 2_000);
+        assert_eq!(par_stats.culled_renderers, 6_000);
+        assert_eq!(par_stats.submitted_instances, 8_000);
+        assert_eq!(par_stats.cached_bounds_hits, 10_000);
+        assert_eq!(par_opaque.len(), 4_000);
+        assert_eq!(par_overlay.len(), 2_000);
+        assert_eq!(par_shadow.len(), 2_000);
+    }
+
+    #[test]
     fn headless_ecs_scene_extracts_compiles_and_renders_offscreen() {
         let config = GraphicsConfig {
             application_name: "replicant_scene_e2e_test".to_string(),

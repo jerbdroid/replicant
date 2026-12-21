@@ -1,11 +1,14 @@
-use cerberus::ecs::QueryView;
+use std::cell::UnsafeCell;
+
+use cerberus::ecs::{Entity, QueryView};
 use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut, TaskPool};
+use glam::Mat4;
 use replicant_gfx::{
-    CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawMobility, DrawPhase,
-    DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum, FrustumIntersection,
-    GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry, NoOpPacketCache, RhiError,
-    ViewId,
+    Aabb, CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
+    DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum,
+    FrustumIntersection, FrustumSoa, GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry,
+    NoOpPacketCache, RhiError, ViewId,
 };
 use replicant_platform::WindowEvent;
 
@@ -14,6 +17,10 @@ use crate::runtime::FrameControl;
 use super::camera::{Camera, Projection};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::transform::GlobalTransform;
+
+/// Entity slice chunk size used when fanning out [`extract_scene_system`] and
+/// [`update_world_bounds_system`] across [`TaskPool`].
+pub const PARALLEL_EXTRACT_CHUNK_SIZE: usize = 256;
 
 /// Per-frame culling and submission telemetry populated by [`extract_scene_system`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +70,14 @@ impl FrameInstanceStaging {
         let index = self.instances.len() as u32;
         self.instances.push(instance);
         index
+    }
+
+    /// Appends a slice of instances and returns the base `u32` `first_instance` index.
+    #[inline]
+    pub fn extend_from_slice(&mut self, instances: &[InstanceData]) -> u32 {
+        let base = self.instances.len() as u32;
+        self.instances.extend_from_slice(instances);
+        base
     }
 
     #[inline]
@@ -130,47 +145,317 @@ pub fn sync_camera_aspect_system(
 ///
 /// Only recomputes `Aabb::transformed` when an entity's world matrix, `(mesh, submesh)`, or
 /// mesh [`replicant_gfx::AssetEpoch`] changes—eliminating redundant AABB transforms for static
-/// geometry across frames and across multiple camera/shadow views.
+/// geometry across frames and across multiple camera/shadow views. Automatically fans out
+/// large slices across the shared Cerberus [`TaskPool`].
 ///
 /// Should run after [`super::propagate_transforms_system`] and before [`extract_scene_system`].
 pub fn update_world_bounds_system(
     mut query: QueryView<(&GlobalTransform, &MeshRenderer, &mut WorldBounds)>,
     meshes: Res<MeshRegistry>,
+    pool: Res<TaskPool>,
 ) {
     query.for_each_slices(|_, (transforms, renderers, bounds_slice)| {
-        for ((tf, mr), wb) in transforms
-            .iter()
-            .zip(renderers.iter())
-            .zip(bounds_slice.iter_mut())
-        {
-            let Some(epoch) = meshes.mesh_epoch(mr.mesh) else {
-                wb.invalidate();
-                continue;
-            };
-            let model = tf.to_mat4();
-            if wb.is_fresh(model, mr.mesh, mr.submesh, epoch) {
-                continue;
+        let len = bounds_slice.len();
+        if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+            struct SyncBoundsPtr(*mut WorldBounds);
+            // SAFETY: Each `parallel_for` worker accesses a strictly disjoint subslice
+            // `start..end` of `bounds_slice`, and `WorldBounds` is `Send`.
+            unsafe impl Sync for SyncBoundsPtr {}
+            impl SyncBoundsPtr {
+                #[inline]
+                fn ptr(&self) -> *mut WorldBounds {
+                    self.0
+                }
             }
-            if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
-                wb.update(
-                    local_bounds.transformed(model),
-                    model,
-                    mr.mesh,
-                    mr.submesh,
-                    epoch,
+
+            let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
+            let base_ptr = SyncBoundsPtr(bounds_slice.as_mut_ptr());
+            let meshes_ref: &MeshRegistry = &meshes;
+
+            pool.parallel_for(chunk_count, |chunk_idx| {
+                let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
+                let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
+                // SAFETY: `start..end` is within `0..len` and disjoint across all `chunk_idx`.
+                let sub_bounds = unsafe {
+                    std::slice::from_raw_parts_mut(base_ptr.ptr().add(start), end - start)
+                };
+                update_world_bounds_slice(
+                    &transforms[start..end],
+                    &renderers[start..end],
+                    sub_bounds,
+                    meshes_ref,
                 );
-            } else {
-                wb.invalidate();
-            }
+            });
+        } else {
+            update_world_bounds_slice(transforms, renderers, bounds_slice, &meshes);
         }
     });
 }
 
+fn update_world_bounds_slice(
+    transforms: &[GlobalTransform],
+    renderers: &[MeshRenderer],
+    bounds_slice: &mut [WorldBounds],
+    meshes: &MeshRegistry,
+) {
+    for ((tf, mr), wb) in transforms
+        .iter()
+        .zip(renderers.iter())
+        .zip(bounds_slice.iter_mut())
+    {
+        let Some(epoch) = meshes.mesh_epoch(mr.mesh) else {
+            wb.invalidate();
+            continue;
+        };
+        let model = tf.to_mat4();
+        if wb.is_fresh(model, mr.mesh, mr.submesh, epoch) {
+            continue;
+        }
+        if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
+            wb.update(
+                local_bounds.transformed(model),
+                model,
+                mr.mesh,
+                mr.submesh,
+                epoch,
+            );
+        } else {
+            wb.invalidate();
+        }
+    }
+}
+
+struct ActiveView {
+    cam_tf: GlobalTransform,
+    cam: Camera,
+    view_proj: Mat4,
+    frustum: Frustum,
+    frustum_soa: FrustumSoa,
+    is_ortho: bool,
+}
+
+#[derive(Default)]
+struct ExtractionShard {
+    instances: Vec<InstanceData>,
+    phase_shards: [DrawListShard; 6],
+    tested_renderers: u32,
+    culled_renderers: u32,
+    obb_culled_renderers: u32,
+    cached_bounds_hits: u32,
+}
+
+impl ExtractionShard {
+    #[inline]
+    fn emit(&mut self, view: &ActiveView, entity: Entity, tf: &GlobalTransform, model: Mat4, mr: &MeshRenderer, overlapping: DrawPhaseMask) {
+        let mvp = view.view_proj * model;
+        let local_instance_idx = self.instances.len() as u32;
+        self.instances
+            .push(InstanceData::from_mvp_and_model(mvp, model).with_tint(mr.tint));
+        let sort_depth = view.cam.normalized_depth(&view.cam_tf, tf.translation());
+
+        let mut entry = DrawEntry::new(mr.mesh, mr.material)
+            .with_submesh(mr.submesh)
+            .with_layer(mr.layer)
+            .with_instances(local_instance_idx, 1)
+            .with_depth(sort_depth);
+
+        if mr.mobility == DrawMobility::StaticCacheable {
+            let cache_id = CacheId(
+                (u64::from(entity.index()) << 16)
+                    | u64::from(mr.submesh)
+                    | 1u64.wrapping_shl(48),
+            );
+            entry = entry.with_cache_id(cache_id, mr.mobility);
+        }
+
+        for phase in DrawPhase::ALL {
+            if overlapping.contains(phase) {
+                self.phase_shards[phase as usize].push(entry);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CullCandidate {
+    entity: Entity,
+    tf: GlobalTransform,
+    model: Mat4,
+    mr: MeshRenderer,
+    overlapping: DrawPhaseMask,
+    local_bounds: Aabb,
+    world_aabb: Aabb,
+}
+
+#[inline]
+fn flush_cull_batch(
+    batch: &mut [Option<CullCandidate>; 4],
+    batch_len: &mut usize,
+    plane_mask: u8,
+    view: &ActiveView,
+    out: &mut ExtractionShard,
+) {
+    let count = *batch_len;
+    if count == 0 {
+        return;
+    }
+
+    let mut aabbs = [Aabb::EMPTY; 4];
+    for (i, slot) in batch.iter().enumerate().take(count) {
+        if let Some(cand) = slot {
+            aabbs[i] = cand.world_aabb;
+        }
+    }
+
+    let results = view.frustum_soa.classify_aabb_x4_masked(&aabbs, plane_mask);
+
+    for (i, slot) in batch.iter_mut().enumerate().take(count) {
+        let Some(cand) = slot.take() else {
+            continue;
+        };
+        match results[i] {
+            FrustumIntersection::Outside => {
+                out.culled_renderers += 1;
+            }
+            FrustumIntersection::Intersecting => {
+                if view
+                    .frustum
+                    .intersects_obb_masked(&cand.local_bounds, cand.model, plane_mask)
+                {
+                    out.emit(view, cand.entity, &cand.tf, cand.model, &cand.mr, cand.overlapping);
+                } else {
+                    out.culled_renderers += 1;
+                    out.obb_culled_renderers += 1;
+                }
+            }
+            FrustumIntersection::Inside => {
+                out.emit(view, cand.entity, &cand.tf, cand.model, &cand.mr, cand.overlapping);
+            }
+        }
+    }
+    *batch_len = 0;
+}
+
+fn extract_slice_into_shard(
+    entities: &[Entity],
+    transforms: &[GlobalTransform],
+    renderers: &[MeshRenderer],
+    world_bounds: &QueryView<&WorldBounds>,
+    meshes: &MeshRegistry,
+    view: &ActiveView,
+    out: &mut ExtractionShard,
+) {
+    let mut batch: [Option<CullCandidate>; 4] = [None; 4];
+    let mut batch_len = 0usize;
+    let mut batch_plane_mask = Frustum::ALL_PLANES;
+
+    for ((&entity, tf), mr) in entities
+        .iter()
+        .zip(transforms.iter())
+        .zip(renderers.iter())
+    {
+        if !mr.visible {
+            continue;
+        }
+
+        let mut overlapping = DrawPhaseMask::EMPTY;
+        for phase in DrawPhase::ALL {
+            if view.cam.phases.contains(phase) && mr.phases.contains(phase) {
+                overlapping = overlapping.union(DrawPhaseMask::from_phase(phase));
+            }
+        }
+        if overlapping.is_empty() {
+            continue;
+        }
+
+        let model = tf.to_mat4();
+
+        if view.cam.frustum_culling && mr.frustum_culled && overlapping != DrawPhaseMask::OVERLAY {
+            out.tested_renderers += 1;
+            if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
+                let world_aabb = if let Some(wb) = world_bounds.get_ref(entity)
+                    && let Some(epoch) = meshes.mesh_epoch(mr.mesh)
+                    && wb.is_fresh(model, mr.mesh, mr.submesh, epoch)
+                {
+                    out.cached_bounds_hits += 1;
+                    wb.aabb
+                } else {
+                    local_bounds.transformed(model)
+                };
+
+                // For orthographic shadow views, skip the near plane so casters behind
+                // the shadow camera's near plane still project shadows into the frustum.
+                let plane_mask = if view.is_ortho && overlapping == DrawPhaseMask::SHADOW {
+                    Frustum::WITHOUT_NEAR
+                } else {
+                    Frustum::ALL_PLANES
+                };
+
+                if batch_len > 0 && plane_mask != batch_plane_mask {
+                    flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+                }
+                batch_plane_mask = plane_mask;
+                batch[batch_len] = Some(CullCandidate {
+                    entity,
+                    tf: *tf,
+                    model,
+                    mr: *mr,
+                    overlapping,
+                    local_bounds,
+                    world_aabb,
+                });
+                batch_len += 1;
+
+                if batch_len == 4 {
+                    flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+                }
+                continue;
+            }
+        }
+
+        // Flush pending SIMD batch before emitting an unculled entry to preserve exact
+        // deterministic entity ordering.
+        if batch_len > 0 {
+            flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+        }
+        out.emit(view, entity, tf, model, mr, overlapping);
+    }
+
+    if batch_len > 0 {
+        flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+    }
+}
+
+fn merge_shard(
+    shard: &mut ExtractionShard,
+    view_id: ViewId,
+    staging: &mut FrameInstanceStaging,
+    draw_lists: &mut FrameDrawLists,
+    stats: &mut SceneExtractionStats,
+) {
+    if !shard.instances.is_empty() {
+        let base_instance = staging.extend_from_slice(&shard.instances);
+        stats.submitted_instances += shard.instances.len() as u32;
+        for phase in DrawPhase::ALL {
+            let phase_shard = &mut shard.phase_shards[phase as usize];
+            if !phase_shard.is_empty() {
+                phase_shard.offset_instances(base_instance);
+                draw_lists.list_mut(view_id, phase).append_shard(phase_shard);
+            }
+        }
+    }
+    stats.tested_renderers += shard.tested_renderers;
+    stats.culled_renderers += shard.culled_renderers;
+    stats.obb_culled_renderers += shard.obb_culled_renderers;
+    stats.cached_bounds_hits += shard.cached_bounds_hits;
+}
+
 /// Worker-eligible system that extracts visible `(&GlobalTransform, &MeshRenderer)` entities
 /// against active `(&GlobalTransform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1
-/// [`FrameDrawLists`], performing two-stage CPU frustum culling (world-space AABB with optional
-/// [`WorldBounds`] cache reuse, followed by OBB-vs-frustum refinement on straddling bounds)
-/// using each submesh's local [`replicant_gfx::Aabb`] stored in [`MeshRegistry`].
+/// [`FrameDrawLists`], performing two-stage 4-wide SIMD CPU frustum culling (world-space AABB
+/// with [`WorldBounds`] cache reuse + OBB-vs-frustum refinement on straddling bounds) and
+/// automatically fanning out large entity slices across the shared Cerberus [`TaskPool`] via
+/// [`DrawListShard`]s.
 ///
 /// Must run after [`super::propagate_transforms_system`] (and after
 /// [`update_world_bounds_system`] if using cached [`WorldBounds`]).
@@ -179,6 +464,7 @@ pub fn extract_scene_system(
     mut renderers: QueryView<(&GlobalTransform, &MeshRenderer)>,
     world_bounds: QueryView<&WorldBounds>,
     meshes: Res<MeshRegistry>,
+    pool: Res<TaskPool>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
     mut stats: ResMut<SceneExtractionStats>,
@@ -192,7 +478,15 @@ pub fn extract_scene_system(
             if cam.active {
                 let view_proj = cam.view_projection(tf);
                 let frustum = Frustum::from_view_projection(view_proj);
-                active_views.push((*tf, *cam, view_proj, frustum));
+                let frustum_soa = FrustumSoa::from_frustum(&frustum);
+                active_views.push(ActiveView {
+                    cam_tf: *tf,
+                    cam: *cam,
+                    view_proj,
+                    frustum,
+                    frustum_soa,
+                    is_ortho: matches!(cam.projection, Projection::Orthographic { .. }),
+                });
             }
         }
     });
@@ -202,100 +496,55 @@ pub fn extract_scene_system(
         return;
     }
 
-    for (cam_tf, cam, view_proj, frustum) in &active_views {
-        let is_ortho = matches!(cam.projection, Projection::Orthographic { .. });
+    let meshes_ref: &MeshRegistry = &meshes;
+    let wb_ref: &QueryView<&WorldBounds> = &world_bounds;
 
+    for view in &active_views {
         renderers.for_each_slices(|entities, (transforms, renderer_slice)| {
-            for ((&entity, tf), mr) in entities
-                .iter()
-                .zip(transforms.iter())
-                .zip(renderer_slice.iter())
-            {
-                if !mr.visible {
-                    continue;
-                }
+            let len = entities.len();
+            if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+                struct SyncShardSlot(UnsafeCell<ExtractionShard>);
+                // SAFETY: Each index `0..chunk_count` is written at most once by `parallel_for`.
+                unsafe impl Sync for SyncShardSlot {}
 
-                // Compute overlapping draw phases between this camera and mesh renderer.
-                let mut overlapping = DrawPhaseMask::EMPTY;
-                for phase in DrawPhase::ALL {
-                    if cam.phases.contains(phase) && mr.phases.contains(phase) {
-                        overlapping = overlapping.union(DrawPhaseMask::from_phase(phase));
-                    }
-                }
-                if overlapping.is_empty() {
-                    continue;
-                }
+                let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
+                let slots: Vec<SyncShardSlot> = (0..chunk_count)
+                    .map(|_| SyncShardSlot(UnsafeCell::new(ExtractionShard::default())))
+                    .collect();
 
-                let model = tf.to_mat4();
-
-                // Two-stage frustum culling against tight per-submesh AABB + OBB refinement
-                // (bypassing screen-space overlay-only entries).
-                if cam.frustum_culling && mr.frustum_culled && overlapping != DrawPhaseMask::OVERLAY
-                {
-                    stats.tested_renderers += 1;
-                    if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
-                        let world_aabb = if let Some(wb) = world_bounds.get_ref(entity)
-                            && let Some(epoch) = meshes.mesh_epoch(mr.mesh)
-                            && wb.is_fresh(model, mr.mesh, mr.submesh, epoch)
-                        {
-                            stats.cached_bounds_hits += 1;
-                            wb.aabb
-                        } else {
-                            local_bounds.transformed(model)
-                        };
-
-                        // For orthographic shadow views, skip the near plane so casters behind
-                        // the shadow camera's near plane still project shadows into the frustum.
-                        let plane_mask = if is_ortho && overlapping == DrawPhaseMask::SHADOW {
-                            Frustum::WITHOUT_NEAR
-                        } else {
-                            Frustum::ALL_PLANES
-                        };
-
-                        match frustum.classify_aabb_masked(&world_aabb, plane_mask) {
-                            FrustumIntersection::Outside => {
-                                stats.culled_renderers += 1;
-                                continue;
-                            }
-                            FrustumIntersection::Intersecting => {
-                                if !frustum.intersects_obb_masked(&local_bounds, model, plane_mask)
-                                {
-                                    stats.culled_renderers += 1;
-                                    stats.obb_culled_renderers += 1;
-                                    continue;
-                                }
-                            }
-                            FrustumIntersection::Inside => {}
-                        }
-                    }
-                }
-
-                let mvp = *view_proj * model;
-                let instance_index =
-                    staging.push(InstanceData::from_mvp_and_model(mvp, model).with_tint(mr.tint));
-                stats.submitted_instances += 1;
-                let sort_depth = cam.normalized_depth(cam_tf, tf.translation());
-
-                let mut entry = DrawEntry::new(mr.mesh, mr.material)
-                    .with_submesh(mr.submesh)
-                    .with_layer(mr.layer)
-                    .with_instances(instance_index, 1)
-                    .with_depth(sort_depth);
-
-                if mr.mobility == DrawMobility::StaticCacheable {
-                    let cache_id = CacheId(
-                        (u64::from(entity.index()) << 16)
-                            | u64::from(mr.submesh)
-                            | 1u64.wrapping_shl(48),
+                pool.parallel_for(chunk_count, |chunk_idx| {
+                    let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
+                    let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
+                    // SAFETY: `parallel_for` invokes each `chunk_idx` in `0..chunk_count` once.
+                    let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                    extract_slice_into_shard(
+                        &entities[start..end],
+                        &transforms[start..end],
+                        &renderer_slice[start..end],
+                        wb_ref,
+                        meshes_ref,
+                        view,
+                        shard,
                     );
-                    entry = entry.with_cache_id(cache_id, mr.mobility);
-                }
+                });
 
-                for phase in DrawPhase::ALL {
-                    if overlapping.contains(phase) {
-                        draw_lists.list_mut(cam.view_id, phase).push(entry);
-                    }
+                // Merge shards in deterministic chunk order `0..chunk_count`.
+                for slot in slots {
+                    let mut shard = slot.0.into_inner();
+                    merge_shard(&mut shard, view.cam.view_id, &mut staging, &mut draw_lists, &mut stats);
                 }
+            } else {
+                let mut shard = ExtractionShard::default();
+                extract_slice_into_shard(
+                    entities,
+                    transforms,
+                    renderer_slice,
+                    wb_ref,
+                    meshes_ref,
+                    view,
+                    &mut shard,
+                );
+                merge_shard(&mut shard, view.cam.view_id, &mut staging, &mut draw_lists, &mut stats);
             }
         });
     }

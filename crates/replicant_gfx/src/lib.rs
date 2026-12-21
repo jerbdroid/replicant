@@ -41,8 +41,8 @@ pub use material::{
     mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
 };
 pub use mesh::{
-    Aabb, Frustum, FrustumIntersection, MeshData, MeshRegistry, SubmeshRange, pack_indices,
-    primitives,
+    Aabb, Frustum, FrustumIntersection, FrustumSoa, MeshData, MeshRegistry, SubmeshRange,
+    pack_indices, primitives,
 };
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,
