@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 cerberus.workspace = true
+glam.workspace = true
 replicant_rhi.workspace = true

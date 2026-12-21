@@ -21,9 +21,9 @@ pub use shader_library::{
     BuiltinMeshUnlitShaders, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary, builtin_shaders,
 };
 pub use vertex_layout::{
-    InstanceBuffer, InstanceData, MaterialPushConstants, MeshVertex, VertexLayoutRegistry,
-    instance_buffer_layout, instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout,
-    pack_instances, pack_vertices, vertex_layout_hash,
+    FrameInstanceBufferPool, InstanceBuffer, InstanceData, MaterialPushConstants, MeshVertex,
+    VertexLayoutRegistry, instance_buffer_layout, instanced_mesh_vertex_layouts,
+    mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
 };
 
 #[cfg(test)]
@@ -86,8 +86,8 @@ mod tests {
     #[test]
     fn vertex_instance_and_push_constant_packing_matches_shader_strides() {
         let verts = [
-            MeshVertex::new([0.0, 0.5, 0.0], [1.0, 0.0, 0.0, 1.0]),
-            MeshVertex::new([-0.5, -0.5, 0.0], [0.0, 1.0, 0.0, 1.0]),
+            MeshVertex::from_pos_color([0.0, 0.5, 0.0], [1.0, 0.0, 0.0, 1.0]),
+            MeshVertex::from_pos_color([-0.5, -0.5, 0.0], [0.0, 1.0, 0.0, 1.0]),
         ];
         assert_eq!(pack_vertices(&verts).len(), 2 * MeshVertex::STRIDE as usize);
 
@@ -339,9 +339,9 @@ mod tests {
 
         // Upload triangle vertices (slot 0) and 4 per-instance transforms (slot 1).
         let tri_verts = [
-            MeshVertex::new([0.0, 0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
-            MeshVertex::new([-0.5, -0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
-            MeshVertex::new([0.5, -0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            MeshVertex::from_pos_color([0.0, 0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            MeshVertex::from_pos_color([-0.5, -0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            MeshVertex::from_pos_color([0.5, -0.5, 0.0], [1.0, 1.0, 1.0, 1.0]),
         ];
         let vb = engine
             .create_buffer_with_data(

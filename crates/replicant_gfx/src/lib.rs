@@ -7,6 +7,10 @@
 pub mod draw_list;
 pub mod graph;
 pub mod material;
+pub mod mesh;
+
+pub use glam;
+pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 pub use draw_list::{
     AssetEpoch, ByteSlice, CacheId, CachedPacket, CompileOptions, CompiledDrawList,
@@ -23,13 +27,15 @@ pub use graph::{
     VirtualBufferTransition, VirtualTextureTransition,
 };
 pub use material::{
-    BuiltinMeshUnlitShaders, CachedPipeline, InstanceBuffer, InstanceData, MaterialDesc,
-    MaterialPushConstants, MaterialRegistry, MeshVertex, PhasePipelineTemplate, PhaseTargetTable,
-    PipelineKey, PipelineRegistry, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary,
-    ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, VertexLayoutRegistry, builtin_shaders,
-    instance_buffer_layout, instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout,
-    pack_instances, pack_vertices, vertex_layout_hash,
+    BuiltinMeshUnlitShaders, CachedPipeline, FrameInstanceBufferPool, InstanceBuffer,
+    InstanceData, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshVertex,
+    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, ShaderAsset,
+    ShaderAssetTag, ShaderId, ShaderLibrary, ShaderProgramDesc, ShaderProgramId,
+    ShaderProgramTag, VertexLayoutRegistry, builtin_shaders, instance_buffer_layout,
+    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances, pack_vertices,
+    vertex_layout_hash,
 };
+pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BlendFactor,
     BlendOp, BufferDesc, BufferId, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,

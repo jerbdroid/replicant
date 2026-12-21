@@ -24,6 +24,8 @@ use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
 };
 
+use crate::scene::FrameInstanceStaging;
+
 /// Shared frame lifecycle and presentation control state stored in [`World`].
 #[derive(Debug, Clone)]
 pub struct FrameControl {
@@ -133,6 +135,7 @@ impl EngineRuntime {
         world.insert_resource(FileSystem::new());
         world.insert_resource(IoEvents::new());
         world.insert_resource(FrameDrawLists::new());
+        world.insert_resource(FrameInstanceStaging::new());
         world.insert_resource(CompiledFrameDrawLists::new());
         world.insert_resource(ViewportRenderSettings::default());
         world.insert_resource(FrameControl::default());

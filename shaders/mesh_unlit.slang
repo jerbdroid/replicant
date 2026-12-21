@@ -1,12 +1,14 @@
 // Built-in unlit instanced mesh shader for Replicant.
 //
 // Vertex streams:
-//   Slot 0 (per-vertex, stride 28 bytes):
+//   Slot 0 (per-vertex, stride 48 bytes):
 //     location 0: float3 position (offset 0)
-//     location 1: float4 color    (offset 12)
+//     location 1: float3 normal   (offset 12)
+//     location 2: float2 uv       (offset 24)
+//     location 3: float4 color    (offset 32)
 //   Slot 1 (per-instance, stride 80 bytes):
-//     location 2..5: float4 mvp_col0..mvp_col3 (column-major MVP, offsets 0..48)
-//     location 6:    float4 instance_tint      (offset 64)
+//     location 4..7: float4 mvp_col0..mvp_col3 (column-major MVP, offsets 0..48)
+//     location 8:    float4 instance_tint      (offset 64)
 //
 // Push constants (32 bytes <= MAX_PUSH_CONSTANT_BYTES):
 //   float4 base_color (offset 0)
@@ -22,16 +24,20 @@ ConstantBuffer<MaterialPushConstants> material_pc;
 
 struct VertexInput {
     [[vk::location(0)]] float3 position      : POSITION;
-    [[vk::location(1)]] float4 color         : COLOR0;
-    [[vk::location(2)]] float4 mvp_col0      : TEXCOORD0;
-    [[vk::location(3)]] float4 mvp_col1      : TEXCOORD1;
-    [[vk::location(4)]] float4 mvp_col2      : TEXCOORD2;
-    [[vk::location(5)]] float4 mvp_col3      : TEXCOORD3;
-    [[vk::location(6)]] float4 instance_tint : TEXCOORD4;
+    [[vk::location(1)]] float3 normal        : NORMAL;
+    [[vk::location(2)]] float2 uv            : TEXCOORD0;
+    [[vk::location(3)]] float4 color         : COLOR0;
+    [[vk::location(4)]] float4 mvp_col0      : TEXCOORD1;
+    [[vk::location(5)]] float4 mvp_col1      : TEXCOORD2;
+    [[vk::location(6)]] float4 mvp_col2      : TEXCOORD3;
+    [[vk::location(7)]] float4 mvp_col3      : TEXCOORD4;
+    [[vk::location(8)]] float4 instance_tint : TEXCOORD5;
 };
 
 struct VertexOutput {
     float4 clip_position : SV_Position;
+    float3 normal        : NORMAL;
+    float2 uv            : TEXCOORD0;
     float4 color         : COLOR0;
 };
 
@@ -47,6 +53,8 @@ float4 transform_clip(VertexInput input) {
 VertexOutput vs_main(VertexInput input) {
     VertexOutput out;
     out.clip_position = transform_clip(input);
+    out.normal = input.normal;
+    out.uv = input.uv;
     out.color = input.color * input.instance_tint * material_pc.base_color;
     return out;
 }

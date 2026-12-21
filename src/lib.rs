@@ -9,28 +9,35 @@
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
 pub mod runtime;
+pub mod scene;
 pub mod trace;
 
 pub use cerberus;
+pub use glam;
+pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use replicant_gfx as gfx;
 pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
 pub use gfx::{
-    AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference, BackendReport,
-    BlendFactor, BlendOp, BufferDesc, BufferId, BufferUsage, CacheId, ColorBlendState,
-    ColorTargetState, CompareOp, CompiledDrawList, CompiledFrameDrawLists, CullMode,
-    DEFAULT_VIEWPORT_DRAW_PHASES, DepthStencilStateDesc, DrawEntry, DrawListCompiler,
-    DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, FrontFace,
-    GraphicsConfig, GraphicsEngine, GraphicsPipelineDesc, HighLevelDrawList, MaterialId,
-    MaterialResolver, MemoryLocation, MeshId, MeshResolver, NoOpPacketCache, PacketCache,
-    PipelineId, PolygonMode, PresentMode, PrimitiveTopology, RenderGraph, ResolvedMaterial,
-    ResolvedMesh, ResourceState, RhiResult, ShaderAsset, ShaderModuleId, SlangShaderPackage,
-    SlangTarget, SurfaceFrameStatus, TextureDesc, TextureFormat, TextureId, TextureUsage,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode, ViewId,
-    ViewportDrawConfig, ViewportSurface, enumerate_adapters, probe_backends,
-    record_viewport_draw_lists_pass,
+    Aabb, AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference,
+    BackendReport, BlendFactor, BlendOp, BufferDesc, BufferId, BufferUsage, CacheId,
+    CachedPipeline, ColorBlendState, ColorTargetState, CompareOp, CompiledDrawList,
+    CompiledFrameDrawLists, CullMode, DEFAULT_VIEWPORT_DRAW_PHASES, DepthStencilStateDesc,
+    DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask,
+    FrameDrawLists, FrameInstanceBufferPool, FrontFace, GraphicsConfig, GraphicsEngine,
+    GraphicsPipelineDesc, HighLevelDrawList, InstanceBuffer, InstanceData, MaterialDesc,
+    MaterialId, MaterialPushConstants, MaterialRegistry, MaterialResolver, MemoryLocation,
+    MeshData, MeshId, MeshRegistry, MeshResolver, MeshVertex, NoOpPacketCache, PacketCache,
+    PhasePipelineTemplate, PhaseTargetTable, PipelineId, PipelineKey, PipelineRegistry,
+    PolygonMode, PresentMode, PrimitiveTopology, RenderGraph, ResolvedMaterial, ResolvedMesh,
+    ResourceState, RhiResult, ShaderAsset, ShaderId, ShaderLibrary, ShaderModuleId,
+    ShaderProgramDesc, ShaderProgramId, SlangShaderPackage, SlangTarget, SubmeshRange,
+    SurfaceFrameStatus, TextureDesc, TextureFormat, TextureId, TextureUsage, VertexAttributeDesc,
+    VertexBufferLayoutDesc, VertexFormat, VertexLayoutRegistry, VertexStepMode, ViewId,
+    ViewportDrawConfig, ViewportSurface, enumerate_adapters, pack_indices, pack_instances,
+    pack_vertices, primitives, probe_backends, record_viewport_draw_lists_pass,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
@@ -46,6 +53,11 @@ pub use runtime::{
     EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
     clear_draw_lists_system, handle_window_events_system, poll_io_completions_system,
     pump_platform_events_system, render_viewport_draw_lists_system,
+};
+pub use scene::{
+    Camera, FrameInstanceStaging, MeshRenderer, Projection, Transform,
+    compile_scene_draw_lists_system, extract_scene_system, sync_camera_aspect_system,
+    upload_frame_instances_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

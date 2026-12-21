@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use glam::Mat4;
 use replicant_rhi::{
     BufferDesc, BufferId, BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult,
     VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
@@ -8,31 +9,67 @@ use replicant_rhi::{
 use crate::GraphicsEngine;
 use crate::draw_list::VertexStreamBinding;
 
-/// Standard per-vertex payload matching `shaders/mesh_unlit.slang` (slot 0, 28 bytes).
+/// Standard per-vertex payload matching `shaders/mesh_unlit.slang` (slot 0, 48 bytes).
+///
+/// Layout:
+/// - `position`: `[f32; 3]` at location 0, offset 0
+/// - `normal`:   `[f32; 3]` at location 1, offset 12
+/// - `uv`:       `[f32; 2]` at location 2, offset 24
+/// - `color`:    `[f32; 4]` at location 3, offset 32
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshVertex {
     pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
     pub color: [f32; 4],
 }
 
 impl MeshVertex {
-    pub const STRIDE: u32 = 28;
+    pub const STRIDE: u32 = 48;
 
     #[inline]
     #[must_use]
-    pub const fn new(position: [f32; 3], color: [f32; 4]) -> Self {
-        Self { position, color }
+    pub const fn new(
+        position: [f32; 3],
+        normal: [f32; 3],
+        uv: [f32; 2],
+        color: [f32; 4],
+    ) -> Self {
+        Self {
+            position,
+            normal,
+            uv,
+            color,
+        }
+    }
+
+    /// Convenience constructor for unlit/color-only vertices (defaults `normal` to `+Y` and `uv` to `(0, 0)`).
+    #[inline]
+    #[must_use]
+    pub const fn from_pos_color(position: [f32; 3], color: [f32; 4]) -> Self {
+        Self {
+            position,
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            color,
+        }
     }
 
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 28] {
-        let mut out = [0u8; 28];
+    pub fn to_le_bytes(self) -> [u8; 48] {
+        let mut out = [0u8; 48];
         for (i, v) in self.position.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, v) in self.color.iter().enumerate() {
+        for (i, v) in self.normal.iter().enumerate() {
             out[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.uv.iter().enumerate() {
+            out[24 + i * 4..24 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.color.iter().enumerate() {
+            out[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         out
     }
@@ -89,6 +126,12 @@ impl InstanceData {
             mvp,
             tint: [1.0, 1.0, 1.0, 1.0],
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_mat4(mvp: Mat4) -> Self {
+        Self::from_mvp(mvp.to_cols_array_2d())
     }
 
     #[inline]
@@ -189,8 +232,18 @@ pub fn mesh_vertex_buffer_layout(slot: u32) -> VertexBufferLayoutDesc {
             },
             VertexAttributeDesc {
                 location: 1,
-                format: VertexFormat::Float32x4,
+                format: VertexFormat::Float32x3,
                 offset: 12,
+            },
+            VertexAttributeDesc {
+                location: 2,
+                format: VertexFormat::Float32x2,
+                offset: 24,
+            },
+            VertexAttributeDesc {
+                location: 3,
+                format: VertexFormat::Float32x4,
+                offset: 32,
             },
         ],
     }
@@ -205,27 +258,27 @@ pub fn instance_buffer_layout(slot: u32) -> VertexBufferLayoutDesc {
         step_mode: VertexStepMode::Instance,
         attributes: vec![
             VertexAttributeDesc {
-                location: 2,
+                location: 4,
                 format: VertexFormat::Float32x4,
                 offset: 0,
             },
             VertexAttributeDesc {
-                location: 3,
+                location: 5,
                 format: VertexFormat::Float32x4,
                 offset: 16,
             },
             VertexAttributeDesc {
-                location: 4,
+                location: 6,
                 format: VertexFormat::Float32x4,
                 offset: 32,
             },
             VertexAttributeDesc {
-                location: 5,
+                location: 7,
                 format: VertexFormat::Float32x4,
                 offset: 48,
             },
             VertexAttributeDesc {
-                location: 6,
+                location: 8,
                 format: VertexFormat::Float32x4,
                 offset: 64,
             },
@@ -413,5 +466,95 @@ impl InstanceBuffer {
     /// Retires the backing GPU buffer once in-flight frames complete.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
         engine.retire_buffer(self.buffer)
+    }
+}
+
+/// Ring-buffered pool of host-visible [`InstanceBuffer`]s sized to `engine.frames_in_flight()`.
+///
+/// Prevents CPU-vs-GPU races when uploading per-frame [`InstanceData`] while previous frames
+/// are still executing on the GPU, and automatically grows (retiring the old buffer) when
+/// instance count exceeds capacity.
+#[derive(Debug)]
+pub struct FrameInstanceBufferPool {
+    buffers: Vec<InstanceBuffer>,
+    slot: u32,
+    cursor: usize,
+    label_prefix: Option<String>,
+}
+
+impl FrameInstanceBufferPool {
+    /// Allocates one [`InstanceBuffer`] per in-flight frame slot on `engine`.
+    pub fn new(
+        engine: &mut GraphicsEngine,
+        slot: u32,
+        initial_capacity: usize,
+        label_prefix: Option<&str>,
+    ) -> RhiResult<Self> {
+        let count = engine.frames_in_flight().max(1);
+        let cap = initial_capacity.max(1);
+        let mut buffers = Vec::with_capacity(count);
+        for i in 0..count {
+            let label = label_prefix.map(|p| format!("{p}_slot{i}"));
+            match InstanceBuffer::new(engine, slot, cap, label) {
+                Ok(buf) => buffers.push(buf),
+                Err(err) => {
+                    for b in buffers {
+                        let _ = b.retire(engine);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self {
+            buffers,
+            slot,
+            cursor: 0,
+            label_prefix: label_prefix.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Advances to the next ring slot, grows that slot's buffer if `instances.len() > capacity`,
+    /// uploads `instances`, and returns the [`VertexStreamBinding`] for this frame.
+    pub fn upload_next(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        instances: &[InstanceData],
+    ) -> RhiResult<VertexStreamBinding> {
+        let idx = self.cursor % self.buffers.len();
+        self.cursor = self.cursor.wrapping_add(1);
+
+        if instances.len() > self.buffers[idx].capacity() {
+            let new_cap = instances.len().next_power_of_two().max(64);
+            let label = self
+                .label_prefix
+                .as_ref()
+                .map(|p| format!("{p}_slot{idx}_cap{new_cap}"));
+            let replacement = InstanceBuffer::new(engine, self.slot, new_cap, label)?;
+            let old = std::mem::replace(&mut self.buffers[idx], replacement);
+            old.retire(engine)?;
+        }
+
+        self.buffers[idx].write(engine, instances)?;
+        Ok(self.buffers[idx].binding())
+    }
+
+    /// Returns the binding of the most recently uploaded slot (or slot 0 before first upload).
+    #[inline]
+    #[must_use]
+    pub fn current_binding(&self) -> VertexStreamBinding {
+        let idx = if self.cursor == 0 {
+            0
+        } else {
+            self.cursor.wrapping_sub(1) % self.buffers.len()
+        };
+        self.buffers[idx].binding()
+    }
+
+    /// Retires all backing GPU buffers in the ring.
+    pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        for buf in self.buffers {
+            buf.retire(engine)?;
+        }
+        Ok(())
     }
 }

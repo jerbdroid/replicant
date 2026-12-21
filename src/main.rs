@@ -2,20 +2,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut, SystemOutcome};
+use cerberus::ecs::QueryView;
+use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut};
 use replicant::gfx::{
-    BackendPreference, CompiledFrameDrawLists, GraphicsConfig, GraphicsEngine, LoadOp, PresentMode,
-    RhiError, StoreOp, SurfaceFrameStatus, TextureFormat, ViewportDrawConfig, ViewportSurface,
-    enumerate_adapters, probe_backends,
+    BackendPreference, DrawPhaseMask, FrameInstanceBufferPool, GraphicsConfig, GraphicsEngine,
+    LoadOp, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable,
+    PipelineRegistry, PresentMode, RhiError, ShaderLibrary, StoreOp, TextureFormat,
+    VertexLayoutRegistry, ViewportSurface, enumerate_adapters, primitives, probe_backends,
 };
 use replicant::platform::{
     ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
 };
 use replicant::runtime::{
-    EngineRuntime, FrameControl, check_quit_action_system, handle_window_events_system,
-    pump_platform_events_system,
+    EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
+    clear_draw_lists_system, handle_window_events_system, pump_platform_events_system,
+    render_viewport_draw_lists_system,
+};
+use replicant::scene::{
+    Camera, MeshRenderer, Transform, compile_scene_draw_lists_system, extract_scene_system,
+    sync_camera_aspect_system, upload_frame_instances_system,
 };
 use replicant::trace::EngineTraceSink;
+use replicant::{Quat, Vec3};
 
 struct CliOptions {
     preference: BackendPreference,
@@ -179,69 +187,83 @@ fn print_backend_probe() {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpinTag {
+    speed: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrbitTag {
+    radius: f32,
+    speed: f32,
+    height: f32,
+}
+
 struct DemoSceneState {
     start_time: Instant,
-    color_offset: [f32; 2],
-    clear_color: [f32; 4],
+    last_frame: Instant,
+    cam_pos: Vec3,
 }
 
 impl Default for DemoSceneState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            start_time: Instant::now(),
-            color_offset: [0.0, 0.0],
-            clear_color: [0.08, 0.12, 0.22, 1.0],
+            start_time: now,
+            last_frame: now,
+            cam_pos: Vec3::new(0.0, 1.8, 4.5),
         }
     }
 }
 
-fn update_demo_scene_system(
+fn update_demo_camera_system(
     actions: Res<ActionMap>,
     input_state: Res<InputState>,
     mut scene: ResMut<DemoSceneState>,
+    mut cameras: QueryView<(&mut Transform, &Camera)>,
 ) {
+    let now = Instant::now();
+    let dt = (now - scene.last_frame).as_secs_f32().min(0.1);
+    scene.last_frame = now;
+
     let move_axis = actions.axis_2d("move", &input_state);
-    scene.color_offset[0] = (scene.color_offset[0] + move_axis[0] * 0.02).clamp(-0.3, 0.3);
-    scene.color_offset[1] = (scene.color_offset[1] + move_axis[1] * 0.02).clamp(-0.3, 0.3);
+    let move_speed = 3.0;
+    scene.cam_pos.x += move_axis[0] * move_speed * dt;
+    scene.cam_pos.z -= move_axis[1] * move_speed * dt;
 
-    let look_axis = actions.axis_2d("look", &input_state);
-    if look_axis != [0.0, 0.0] {
-        println!("look: {:?}", look_axis);
-    }
-
-    let t = scene.start_time.elapsed().as_secs_f32();
-    scene.clear_color = [
-        (0.08 + 0.06 * t.sin() + scene.color_offset[0]).clamp(0.0, 1.0),
-        (0.12 + 0.06 * (t * 0.7).cos() + scene.color_offset[1]).clamp(0.0, 1.0),
-        0.22 + 0.08 * (t * 1.3).sin(),
-        1.0,
-    ];
+    cameras.for_each_slices(|_, (transforms, _)| {
+        for tf in transforms.iter_mut() {
+            *tf = Transform::from_translation(scene.cam_pos).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+    });
 }
 
-fn render_demo_viewport_system(
-    mut engine: NonSendMut<GraphicsEngine>,
-    mut viewport: NonSendMut<ViewportSurface>,
-    compiled: Res<CompiledFrameDrawLists>,
+fn animate_spinners_system(
     scene: Res<DemoSceneState>,
-    mut frame: ResMut<FrameControl>,
-) -> Result<SystemOutcome, RhiError> {
-    let config = ViewportDrawConfig {
-        clear_color: scene.clear_color,
-        ..ViewportDrawConfig::default()
-    };
-    let status = engine.render_draw_lists_to_viewport(&mut viewport, &compiled, &config)?;
+    mut spinners: QueryView<(&mut Transform, &SpinTag)>,
+) {
+    let t = scene.start_time.elapsed().as_secs_f32();
+    spinners.for_each_slices(|_, (transforms, tags)| {
+        for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
+            tf.rotation = Quat::from_rotation_y(t * tag.speed)
+                * Quat::from_rotation_x(t * tag.speed * 0.6);
+        }
+    });
+}
 
-    frame.last_frame_status = Some(status);
-    match status {
-        SurfaceFrameStatus::Presented { frame_number } => {
-            frame.frame_number = frame_number;
-            frame.presented_frames += 1;
-            Ok(SystemOutcome::Continue)
+fn animate_orbiters_system(
+    scene: Res<DemoSceneState>,
+    mut orbiters: QueryView<(&mut Transform, &OrbitTag)>,
+) {
+    let t = scene.start_time.elapsed().as_secs_f32();
+    orbiters.for_each_slices(|_, (transforms, tags)| {
+        for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
+            let angle = t * tag.speed;
+            tf.translation =
+                Vec3::new(angle.cos() * tag.radius, tag.height, angle.sin() * tag.radius);
+            tf.rotation = Quat::from_rotation_y(-angle);
         }
-        SurfaceFrameStatus::SkippedMinimized | SurfaceFrameStatus::SkippedOutOfDate => {
-            Ok(SystemOutcome::SkipSubgraph)
-        }
-    }
+    });
 }
 
 fn update_window_title_system(
@@ -347,7 +369,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
 
-    let (engine, viewport) = {
+    let (mut engine, viewport) = {
         let surface_target = platform
             .surface_target(window_id)
             .map_err(|e| e.to_string())?;
@@ -364,6 +386,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     };
 
     let initial_dim = viewport.dimensions();
+    let initial_aspect = (initial_dim.0.max(1) as f32) / (initial_dim.1.max(1) as f32);
     println!(
         "Opened {} window ({}x{}) presenting via {} on '{}' (Slang target: {}).",
         platform.backend_kind(),
@@ -373,7 +396,51 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         engine.adapter_info().name,
         engine.active_slang_target()
     );
-    println!("Controls: WASD adjusts clear color | Resize window freely | ESC or Close exits.");
+    println!("Controls: WASD moves camera | Resize window freely | ESC or Close exits.");
+
+    // Build GPU shaders, pipelines, materials, procedural meshes, and ring-buffered instance pool.
+    let mut shaders = ShaderLibrary::new();
+    let mut pipelines = PipelineRegistry::new();
+    let mut layouts = VertexLayoutRegistry::new();
+    let mut materials = MaterialRegistry::new();
+    let mut meshes = MeshRegistry::new();
+
+    let program = pipelines.register_builtin_mesh_unlit_program(&mut shaders);
+    let layout_hash = layouts.register_instanced_mesh_default();
+    let targets =
+        PhaseTargetTable::for_viewport(viewport.format(), Some(TextureFormat::Depth32Float));
+
+    let unlit_mat = materials.create_material(
+        MaterialDesc::new(program)
+            .with_label("demo_unlit")
+            .with_phases(DrawPhaseMask::OPAQUE)
+            .with_material_push_constants(MaterialPushConstants::default()),
+    );
+    materials
+        .prepare_material_for_layout(
+            unlit_mat,
+            layout_hash,
+            &mut engine,
+            &mut pipelines,
+            &mut shaders,
+            &layouts,
+            &targets,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let cube_mesh = meshes
+        .upload_mesh(&mut engine, &primitives::unit_cube(), layout_hash)
+        .map_err(|e| e.to_string())?;
+    let sphere_mesh = meshes
+        .upload_mesh(&mut engine, &primitives::uv_sphere(0.4, 24, 16), layout_hash)
+        .map_err(|e| e.to_string())?;
+    let plane_mesh = meshes
+        .upload_mesh(&mut engine, &primitives::plane(8.0, 8.0), layout_hash)
+        .map_err(|e| e.to_string())?;
+
+    let instance_pool =
+        FrameInstanceBufferPool::new(&mut engine, 1, 64, Some("demo_scene_instances"))
+            .map_err(|e| e.to_string())?;
 
     let (mut runtime, trace_sink) = create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
     {
@@ -394,27 +461,112 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             )
             .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 })
             .bind_axis_2d("look", Axis2DSource::RawMouseDelta { sensitivity: 0.002 });
+
+        let render_settings = runtime
+            .world_mut()
+            .resource_mut::<ViewportRenderSettings>()
+            .expect("ViewportRenderSettings must be registered");
+        render_settings.clear_color = [0.06, 0.08, 0.14, 1.0];
+        render_settings.depth_format = Some(TextureFormat::Depth32Float);
     }
+
     runtime
         .world_mut()
         .insert_resource(DemoSceneState::default());
+    runtime.world_mut().insert_resource(meshes);
+    runtime.world_mut().insert_resource(materials);
+    runtime.world_mut().insert_resource(instance_pool);
+
+    // Spawn main camera, spinning center cube, orbiting sphere, and ground plane.
+    {
+        let world = runtime.world_mut();
+        let cam_entity = world.spawn();
+        world
+            .add_component(
+                cam_entity,
+                Transform::from_xyz(0.0, 1.8, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
+            )
+            .unwrap();
+        world
+            .add_component(
+                cam_entity,
+                Camera::perspective(60.0_f32.to_radians(), initial_aspect, 0.1, 100.0),
+            )
+            .unwrap();
+
+        let cube_entity = world.spawn();
+        world
+            .add_component(cube_entity, Transform::from_xyz(0.0, 0.5, 0.0))
+            .unwrap();
+        world
+            .add_component(cube_entity, MeshRenderer::new(cube_mesh, unlit_mat))
+            .unwrap();
+        world
+            .add_component(cube_entity, SpinTag { speed: 1.1 })
+            .unwrap();
+
+        let sphere_entity = world.spawn();
+        world
+            .add_component(sphere_entity, Transform::from_xyz(2.0, 0.8, 0.0))
+            .unwrap();
+        world
+            .add_component(sphere_entity, MeshRenderer::new(sphere_mesh, unlit_mat))
+            .unwrap();
+        world
+            .add_component(
+                sphere_entity,
+                OrbitTag {
+                    radius: 2.0,
+                    speed: 1.4,
+                    height: 0.8,
+                },
+            )
+            .unwrap();
+
+        let ground_entity = world.spawn();
+        world
+            .add_component(ground_entity, Transform::from_xyz(0.0, -0.8, 0.0))
+            .unwrap();
+        world
+            .add_component(
+                ground_entity,
+                MeshRenderer::new(plane_mesh, unlit_mat).with_tint([0.16, 0.20, 0.28, 1.0]),
+            )
+            .unwrap();
+    }
+
     runtime.attach_windowed(platform, engine, viewport, window_id, max_frames);
 
     let mut builder = runtime.schedule_builder("windowed_frame");
     let pump = builder.add_system(pump_platform_events_system);
     let handle_window = builder.add_system(handle_window_events_system);
+    let sync_aspect = builder.add_system(sync_camera_aspect_system);
     let check_quit = builder.add_system(check_quit_action_system);
-    let update_scene = builder.add_system(update_demo_scene_system);
-    let render = builder.add_system(render_demo_viewport_system);
+    let clear_lists = builder.add_system(clear_draw_lists_system);
+    let update_camera = builder.add_system(update_demo_camera_system);
+    let animate_spinners = builder.add_system(animate_spinners_system);
+    let animate_orbiters = builder.add_system(animate_orbiters_system);
+    let extract = builder.add_system(extract_scene_system);
+    let upload_instances = builder.add_system(upload_frame_instances_system);
+    let compile = builder.add_system(compile_scene_draw_lists_system);
+    let render = builder.add_system(render_viewport_draw_lists_system);
     let title = builder.add_system(update_window_title_system);
 
     builder
         .before(pump, handle_window)
+        .before(pump, sync_aspect)
         .before(pump, check_quit)
-        .before(pump, update_scene)
+        .before(pump, update_camera)
+        .before(update_camera, animate_spinners)
+        .before(animate_spinners, animate_orbiters)
+        .before(sync_aspect, extract)
+        .before(clear_lists, extract)
+        .before(animate_orbiters, extract)
+        .before(extract, upload_instances)
+        .before(upload_instances, compile)
         .before(handle_window, render)
         .before(check_quit, render)
-        .before(update_scene, render)
+        .before(compile, render)
         .before(render, title)
         .with_weight(render, 500);
 
@@ -429,6 +581,26 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     }
 
     let presented_frames = runtime.presented_frames();
+    // Retire scene GPU resources before shutting down the viewport and device.
+    {
+        let mut meshes = runtime.world_mut().remove_resource::<MeshRegistry>();
+        let instance_pool = runtime
+            .world_mut()
+            .remove_resource::<FrameInstanceBufferPool>();
+        if let Some(engine) = runtime
+            .world_mut()
+            .non_send_resource_mut::<GraphicsEngine>()
+        {
+            if let Some(m) = meshes.as_mut() {
+                let _ = m.retire_all(engine);
+            }
+            if let Some(p) = instance_pool {
+                let _ = p.retire(engine);
+            }
+            let _ = pipelines.invalidate_all(engine);
+            let _ = shaders.retire_all(engine);
+        }
+    }
     // Critical teardown ordering: idle GPU & destroy VkSwapchainKHR/VkSurfaceKHR BEFORE DestroyWindow(HWND).
     runtime.shutdown_windowed()?;
 
