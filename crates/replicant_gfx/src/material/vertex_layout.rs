@@ -279,6 +279,10 @@ impl MaterialPushConstants {
 /// `albedo.a < alpha_cutoff`.
 pub const PBR_FLAG_ALPHA_MASK: u32 = 1 << 0;
 
+/// Flag bit in [`PbrMaterialPushConstants::flags`] instructing `mesh_pbr.slang` to output
+/// linear HDR radiance directly (skipping inline ACES tonemapping) for multi-pass HDR pipelines.
+pub const PBR_FLAG_OUTPUT_LINEAR_HDR: u32 = 1 << 1;
+
 /// Material-scoped push-constant block matching `PbrMaterialPushConstants` in
 /// `shaders/mesh_pbr.slang` (96 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
 #[repr(C)]
@@ -454,6 +458,18 @@ impl PbrMaterialPushConstants {
         self
     }
 
+    /// Instructs `mesh_pbr.slang` to output linear HDR radiance without inline ACES tonemapping.
+    #[inline]
+    #[must_use]
+    pub const fn with_linear_hdr_output(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags |= PBR_FLAG_OUTPUT_LINEAR_HDR;
+        } else {
+            self.flags &= !PBR_FLAG_OUTPUT_LINEAR_HDR;
+        }
+        self
+    }
+
     #[must_use]
     pub fn to_le_bytes(self) -> [u8; 96] {
         let mut out = [0u8; 96];
@@ -489,8 +505,8 @@ impl PbrMaterialPushConstants {
     }
 }
 
-/// Per-frame scene lighting & camera globals read by `shaders/mesh_pbr.slang` from the
-/// global bindless storage-buffer heap (`g_buffers[scene_buffer]`, 64 bytes).
+/// Per-frame scene lighting, camera, and directional shadow globals read by `shaders/mesh_pbr.slang`
+/// from the global bindless storage-buffer heap (`g_buffers[scene_buffer]`, 144 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLightingUniforms {
@@ -502,6 +518,16 @@ pub struct SceneLightingUniforms {
     pub sun_color: [f32; 4],
     /// `rgb`: linear ambient/hemisphere sky color, `a`: ambient intensity.
     pub ambient_color_intensity: [f32; 4],
+    /// Column-major directional light view-projection matrix matching the shadow pass camera.
+    pub light_view_proj: [[f32; 4]; 4],
+    /// Bindless sampled-texture index of the directional shadow map (`INVALID` disables shadows).
+    pub shadow_map_texture: BindlessTextureIndex,
+    /// Bindless sampler index used to sample the directional shadow map.
+    pub shadow_map_sampler: BindlessSamplerIndex,
+    /// Slope-scaled depth bias applied during shadow PCF comparison.
+    pub shadow_bias: f32,
+    /// Shadow darkness weight in `[0.0, 1.0]`.
+    pub shadow_strength: f32,
 }
 
 impl Default for SceneLightingUniforms {
@@ -512,12 +538,17 @@ impl Default for SceneLightingUniforms {
             sun_direction_intensity: [dir.x, dir.y, dir.z, 3.0],
             sun_color: [1.0, 0.98, 0.95, 1.0],
             ambient_color_intensity: [0.22, 0.25, 0.30, 0.35],
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            shadow_map_texture: BindlessTextureIndex::INVALID,
+            shadow_map_sampler: BindlessSamplerIndex::INVALID,
+            shadow_bias: 0.0025,
+            shadow_strength: 1.0,
         }
     }
 }
 
 impl SceneLightingUniforms {
-    pub const SIZE_BYTES: u64 = 64;
+    pub const SIZE_BYTES: u64 = 144;
 
     #[must_use]
     pub fn with_camera_position(mut self, pos: Vec3) -> Self {
@@ -548,8 +579,25 @@ impl SceneLightingUniforms {
     }
 
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 64] {
-        let mut out = [0u8; 64];
+    pub fn with_shadow(
+        mut self,
+        light_view_proj: Mat4,
+        shadow_map_texture: BindlessTextureIndex,
+        shadow_map_sampler: BindlessSamplerIndex,
+        bias: f32,
+        strength: f32,
+    ) -> Self {
+        self.light_view_proj = light_view_proj.to_cols_array_2d();
+        self.shadow_map_texture = shadow_map_texture;
+        self.shadow_map_sampler = shadow_map_sampler;
+        self.shadow_bias = bias;
+        self.shadow_strength = strength;
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 144] {
+        let mut out = [0u8; 144];
         for (i, v) in self.camera_position_exposure.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -562,6 +610,83 @@ impl SceneLightingUniforms {
         for (i, v) in self.ambient_color_intensity.iter().enumerate() {
             out[48 + i * 4..48 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
+        let mut offset = 64;
+        for col in self.light_view_proj {
+            for v in col {
+                out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
+        }
+        out[128..132].copy_from_slice(&self.shadow_map_texture.raw().to_le_bytes());
+        out[132..136].copy_from_slice(&self.shadow_map_sampler.raw().to_le_bytes());
+        out[136..140].copy_from_slice(&self.shadow_bias.to_le_bytes());
+        out[140..144].copy_from_slice(&self.shadow_strength.to_le_bytes());
+        out
+    }
+}
+
+/// Push-constant payload matching `BloomExtractPushConstants` in `shaders/bloom_extract.slang`
+/// (32 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BloomExtractPushConstants {
+    pub src_hdr_tex: BindlessTextureIndex,
+    pub linear_sampler: BindlessSamplerIndex,
+    pub dst_bloom_rw_tex: replicant_rhi::BindlessStorageTextureIndex,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub threshold: f32,
+    pub soft_knee: f32,
+    pub intensity: f32,
+}
+
+impl BloomExtractPushConstants {
+    pub const SIZE_BYTES: u32 = 32;
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&self.src_hdr_tex.raw().to_le_bytes());
+        out[4..8].copy_from_slice(&self.linear_sampler.raw().to_le_bytes());
+        out[8..12].copy_from_slice(&self.dst_bloom_rw_tex.raw().to_le_bytes());
+        out[12..16].copy_from_slice(&self.dst_width.to_le_bytes());
+        out[16..20].copy_from_slice(&self.dst_height.to_le_bytes());
+        out[20..24].copy_from_slice(&self.threshold.to_le_bytes());
+        out[24..28].copy_from_slice(&self.soft_knee.to_le_bytes());
+        out[28..32].copy_from_slice(&self.intensity.to_le_bytes());
+        out
+    }
+}
+
+/// Push-constant payload matching `TonemapPushConstants` in `shaders/tonemap.slang`
+/// (32 bytes, 4-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TonemapPushConstants {
+    pub hdr_tex: BindlessTextureIndex,
+    pub bloom_tex: BindlessTextureIndex,
+    pub linear_sampler: BindlessSamplerIndex,
+    pub exposure: f32,
+    pub bloom_strength: f32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+impl TonemapPushConstants {
+    pub const SIZE_BYTES: u32 = 32;
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&self.hdr_tex.raw().to_le_bytes());
+        out[4..8].copy_from_slice(&self.bloom_tex.raw().to_le_bytes());
+        out[8..12].copy_from_slice(&self.linear_sampler.raw().to_le_bytes());
+        out[12..16].copy_from_slice(&self.exposure.to_le_bytes());
+        out[16..20].copy_from_slice(&self.bloom_strength.to_le_bytes());
+        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        out[24..28].copy_from_slice(&self._pad0.to_le_bytes());
+        out[28..32].copy_from_slice(&self._pad1.to_le_bytes());
         out
     }
 }

@@ -53,3 +53,30 @@ slang_spirv_shader(
     stage = "vertex",
     out = "mesh_pbr.vs_depth.spv",
 )
+
+slang_spirv_shader(
+    name = "bloom_extract_cs_main_spv",
+    src = "bloom_extract.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "bloom_extract.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "tonemap_vs_main_spv",
+    src = "tonemap.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "tonemap.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "tonemap_fs_main_spv",
+    src = "tonemap.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "tonemap.fs_main.spv",
+)

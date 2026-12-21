@@ -26,9 +26,9 @@ pub use handles::{
     ShaderModuleId, SurfaceId, SwapchainId, TextureId,
 };
 pub use pipeline::{
-    BlendFactor, BlendOp, ColorBlendState, ColorTargetState, CompareOp, CullMode,
-    DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, PolygonMode, PrimitiveTopology,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
+    BlendFactor, BlendOp, ColorBlendState, ColorTargetState, CompareOp, ComputePipelineDesc,
+    CullMode, DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, PolygonMode,
+    PrimitiveTopology, VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 pub use sampler::{AddressMode, BorderColor, FilterMode, MipmapMode, SamplerDesc};
@@ -265,6 +265,17 @@ impl Device {
 
     pub fn destroy_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
         self.inner.destroy_graphics_pipeline(id)
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        desc: &ComputePipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+
+    pub fn destroy_compute_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.inner.destroy_compute_pipeline(id)
     }
 
     pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {

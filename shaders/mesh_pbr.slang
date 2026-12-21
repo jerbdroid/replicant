@@ -36,7 +36,8 @@
 import bindless;
 
 static const float PI = 3.14159265359;
-static const uint PBR_FLAG_ALPHA_MASK = 1u;
+static const uint PBR_FLAG_ALPHA_MASK        = 1u << 0;
+static const uint PBR_FLAG_OUTPUT_LINEAR_HDR = 1u << 1;
 
 struct PbrMaterialPushConstants {
     float4 base_color_factor;
@@ -68,6 +69,14 @@ struct SceneLighting {
     float4 sun_direction_intensity;
     float4 sun_color;
     float4 ambient_color_intensity;
+    float4 light_vp_col0;
+    float4 light_vp_col1;
+    float4 light_vp_col2;
+    float4 light_vp_col3;
+    uint   shadow_map_texture;
+    uint   shadow_map_sampler;
+    float  shadow_bias;
+    float  shadow_strength;
 };
 
 struct VertexInput {
@@ -126,6 +135,14 @@ SceneLighting load_scene_lighting(uint buf_idx) {
         light.sun_direction_intensity  = float4(normalize(float3(0.5, 1.0, 0.4)), 3.0);
         light.sun_color                = float4(1.0, 0.98, 0.95, 1.0);
         light.ambient_color_intensity  = float4(0.22, 0.25, 0.30, 0.35);
+        light.light_vp_col0            = float4(1.0, 0.0, 0.0, 0.0);
+        light.light_vp_col1            = float4(0.0, 1.0, 0.0, 0.0);
+        light.light_vp_col2            = float4(0.0, 0.0, 1.0, 0.0);
+        light.light_vp_col3            = float4(0.0, 0.0, 0.0, 1.0);
+        light.shadow_map_texture       = BINDLESS_INVALID;
+        light.shadow_map_sampler       = BINDLESS_INVALID;
+        light.shadow_bias              = 0.002;
+        light.shadow_strength          = 1.0;
         return light;
     }
     ByteAddressBuffer buf = g_buffers[NonUniformResourceIndex(buf_idx)];
@@ -133,7 +150,63 @@ SceneLighting load_scene_lighting(uint buf_idx) {
     light.sun_direction_intensity  = asfloat(buf.Load4(16));
     light.sun_color                = asfloat(buf.Load4(32));
     light.ambient_color_intensity  = asfloat(buf.Load4(48));
+    light.light_vp_col0            = asfloat(buf.Load4(64));
+    light.light_vp_col1            = asfloat(buf.Load4(80));
+    light.light_vp_col2            = asfloat(buf.Load4(96));
+    light.light_vp_col3            = asfloat(buf.Load4(112));
+    uint4 shadow_meta              = buf.Load4(128);
+    light.shadow_map_texture       = shadow_meta.x;
+    light.shadow_map_sampler       = shadow_meta.y;
+    light.shadow_bias              = asfloat(shadow_meta.z);
+    light.shadow_strength          = asfloat(shadow_meta.w);
     return light;
+}
+
+float sample_shadow_pcf(float3 world_pos, float3 N, float3 L, SceneLighting light) {
+    if (light.shadow_map_texture == BINDLESS_INVALID
+        || light.shadow_map_sampler == BINDLESS_INVALID
+        || light.shadow_strength <= 0.0) {
+        return 1.0;
+    }
+
+    float4 p = float4(world_pos + N * 0.015, 1.0);
+    float4 clip = light.light_vp_col0 * p.x
+                + light.light_vp_col1 * p.y
+                + light.light_vp_col2 * p.z
+                + light.light_vp_col3 * p.w;
+    if (abs(clip.w) < 1e-6) {
+        return 1.0;
+    }
+    float3 ndc = clip.xyz / clip.w;
+    float2 uv  = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    Texture2D shadow_tex = g_textures[NonUniformResourceIndex(light.shadow_map_texture)];
+    SamplerState smp     = g_samplers[NonUniformResourceIndex(light.shadow_map_sampler)];
+    uint w, h;
+    shadow_tex.GetDimensions(w, h);
+    float2 texel_size = float2(1.0 / float(max(w, 1u)), 1.0 / float(max(h, 1u)));
+
+    float slope_bias = light.shadow_bias * max(1.0 - dot(N, L), 0.15);
+    float compare_depth = ndc.z - slope_bias;
+
+    float lit = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            float sample_depth = shadow_tex.SampleLevel(
+                smp,
+                uv + float2(float(dx), float(dy)) * texel_size,
+                0.0
+            ).r;
+            lit += (compare_depth <= sample_depth) ? 1.0 : 0.0;
+        }
+    }
+    float visibility = lit * (1.0 / 9.0);
+    return lerp(1.0, visibility, saturate(light.shadow_strength));
 }
 
 // Perturbs geometric normal `N` using screen-space derivative cotangent frame (Schuler).
@@ -271,8 +344,9 @@ float4 fs_main(VertexOutput input, bool is_front_face : SV_IsFrontFace) : SV_Tar
     float3 k_d      = (1.0 - F) * (1.0 - metallic);
     float3 diffuse  = k_d * albedo.rgb / PI;
 
+    float  shadow   = sample_shadow_pcf(input.world_pos, N, L, light);
     float3 radiance = light.sun_color.rgb * light.sun_direction_intensity.w;
-    float3 direct   = (diffuse + specular) * radiance * n_dot_l;
+    float3 direct   = (diffuse + specular) * radiance * n_dot_l * shadow;
 
     // Simple hemisphere ambient approximation weighted by AO.
     float hemi = 0.5 + 0.5 * N.y;
@@ -280,6 +354,10 @@ float4 fs_main(VertexOutput input, bool is_front_face : SV_IsFrontFace) : SV_Tar
     float3 ambient = lerp(ambient_color * 0.45, ambient_color, hemi) * albedo.rgb * (1.0 - 0.5 * metallic) * ao;
 
     float3 hdr = direct + ambient + emissive;
+    if ((pbr_pc.flags & PBR_FLAG_OUTPUT_LINEAR_HDR) != 0u) {
+        return float4(hdr, albedo.a);
+    }
+
     float  exposure = max(light.camera_position_exposure.w, 1e-3);
     float3 ldr = aces_tonemap(hdr * exposure);
 

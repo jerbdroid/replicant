@@ -5,7 +5,7 @@ use crate::handles::{
     BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
     SwapchainId, TextureId,
 };
-use crate::pipeline::GraphicsPipelineDesc;
+use crate::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc};
 use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
@@ -186,6 +186,23 @@ impl MetalDevice {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
             detail: "MTLRenderPipelineState release pending",
+        })
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        _desc: &ComputePipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLComputePipelineState creation pending",
+        })
+    }
+
+    pub fn destroy_compute_pipeline(&mut self, _id: PipelineId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLComputePipelineState release pending",
         })
     }
 

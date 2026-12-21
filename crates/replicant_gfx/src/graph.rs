@@ -2,11 +2,14 @@ use std::collections::HashMap;
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
-    Backend, BarrierBatch, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
+    Backend, BarrierBatch, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
     CommandEncoder, ComputePassEncoder, DepthAttachmentDesc, Device, LoadOp, RenderPassDesc,
     RenderPassEncoder, ResourceState, RhiError, RhiResult, StoreOp, TextureBarrier, TextureDesc,
     TextureFormat, TextureId, TextureUsage, TransferEncoder,
 };
+
+use crate::transient_pool::{TransientBufferKey, TransientResourcePool, TransientTextureKey};
 
 const DEFAULT_RENDER_PASS_WEIGHT: u32 = 100;
 const DEFAULT_COMPUTE_PASS_WEIGHT: u32 = 80;
@@ -61,17 +64,111 @@ pub struct CompiledPassPlan {
     pub buffer_transitions: Vec<VirtualBufferTransition>,
 }
 
+/// Resolved physical handle and optional bindless descriptor indices for a [`GraphTexture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGraphTexture {
+    pub id: TextureId,
+    pub sampled_index: Option<BindlessTextureIndex>,
+    pub storage_index: Option<BindlessStorageTextureIndex>,
+}
+
+/// Resolved physical handle and optional bindless descriptor index for a [`GraphBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGraphBuffer {
+    pub id: BufferId,
+    pub storage_index: Option<BindlessStorageBufferIndex>,
+}
+
+/// Read-only, `Send + Sync` lookup table mapping virtual [`GraphTexture`] / [`GraphBuffer`]
+/// handles to their materialized physical RHI handles and global bindless descriptor indices.
+///
+/// Built once per frame after transient materialization/pooling and passed into every pass
+/// recording closure (including parallel `TaskGraph` pass workers).
+#[derive(Debug, Clone, Default)]
+pub struct GraphResources {
+    textures: Vec<ResolvedGraphTexture>,
+    buffers: Vec<ResolvedGraphBuffer>,
+}
+
+impl GraphResources {
+    #[inline]
+    #[must_use]
+    pub fn texture(&self, handle: GraphTexture) -> ResolvedGraphTexture {
+        self.textures[handle.0]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn texture_id(&self, handle: GraphTexture) -> TextureId {
+        self.textures[handle.0].id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn texture_sampled_index(&self, handle: GraphTexture) -> Option<BindlessTextureIndex> {
+        self.textures[handle.0].sampled_index
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn texture_storage_index(
+        &self,
+        handle: GraphTexture,
+    ) -> Option<BindlessStorageTextureIndex> {
+        self.textures[handle.0].storage_index
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn buffer(&self, handle: GraphBuffer) -> ResolvedGraphBuffer {
+        self.buffers[handle.0]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn buffer_id(&self, handle: GraphBuffer) -> BufferId {
+        self.buffers[handle.0].id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn buffer_storage_index(&self, handle: GraphBuffer) -> Option<BindlessStorageBufferIndex> {
+        self.buffers[handle.0].storage_index
+    }
+
+    #[cfg(test)]
+    fn from_raw_ids(textures: &[TextureId], buffers: &[BufferId]) -> Self {
+        Self {
+            textures: textures
+                .iter()
+                .map(|&id| ResolvedGraphTexture {
+                    id,
+                    sampled_index: None,
+                    storage_index: None,
+                })
+                .collect(),
+            buffers: buffers
+                .iter()
+                .map(|&id| ResolvedGraphBuffer {
+                    id,
+                    storage_index: None,
+                })
+                .collect(),
+        }
+    }
+}
+
 enum PassCallback {
     Render {
         color_attachments: Vec<(GraphTexture, LoadOp<[f32; 4]>, StoreOp)>,
         depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp)>,
-        record: Box<dyn FnOnce(&mut RenderPassEncoder<'_>) + Send>,
+        record: Box<dyn FnOnce(&mut RenderPassEncoder<'_>, &GraphResources) + Send>,
     },
     Compute {
-        record: Box<dyn FnOnce(&mut ComputePassEncoder<'_>) + Send>,
+        record: Box<dyn FnOnce(&mut ComputePassEncoder<'_>, &GraphResources) + Send>,
     },
     Transfer {
-        record: Box<dyn FnOnce(&mut TransferEncoder<'_>) + Send>,
+        record: Box<dyn FnOnce(&mut TransferEncoder<'_>, &GraphResources) + Send>,
     },
 }
 
@@ -169,7 +266,7 @@ impl RenderGraph {
     pub fn add_render_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut RenderPassBuilder) -> R,
-        R: FnOnce(&mut RenderPassEncoder<'_>) + Send + 'static,
+        R: FnOnce(&mut RenderPassEncoder<'_>, &GraphResources) + Send + 'static,
     {
         let mut builder = RenderPassBuilder::new();
         let record = setup(&mut builder);
@@ -189,7 +286,7 @@ impl RenderGraph {
     pub fn add_compute_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut ComputePassBuilder) -> R,
-        R: FnOnce(&mut ComputePassEncoder<'_>) + Send + 'static,
+        R: FnOnce(&mut ComputePassEncoder<'_>, &GraphResources) + Send + 'static,
     {
         let mut builder = ComputePassBuilder::new();
         let record = setup(&mut builder);
@@ -207,7 +304,7 @@ impl RenderGraph {
     pub fn add_transfer_pass<F, R>(&mut self, name: impl Into<String>, setup: F)
     where
         F: FnOnce(&mut TransferPassBuilder) -> R,
-        R: FnOnce(&mut TransferEncoder<'_>) + Send + 'static,
+        R: FnOnce(&mut TransferEncoder<'_>, &GraphResources) + Send + 'static,
     {
         let mut builder = TransferPassBuilder::new();
         let record = setup(&mut builder);
@@ -254,6 +351,8 @@ impl RenderGraph {
 
         let mut tex_hazards = vec![ResourceHazardTracker::default(); self.textures.len()];
         let mut buf_hazards = vec![ResourceHazardTracker::default(); self.buffers.len()];
+        let mut tex_lifetimes: Vec<Option<(usize, usize)>> = vec![None; self.textures.len()];
+        let mut buf_lifetimes: Vec<Option<(usize, usize)>> = vec![None; self.buffers.len()];
         let mut pass_dependencies: Vec<(usize, usize)> = Vec::new();
 
         let mut plans = Vec::with_capacity(self.passes.len());
@@ -261,7 +360,15 @@ impl RenderGraph {
         for (pass_idx, pass) in self.passes.iter().enumerate() {
             let mut texture_transitions = Vec::new();
             for &(tex, required_state) in &pass.texture_usages {
-                tex_hazards[tex.0].record_access(pass_idx, is_write_state(required_state), &mut pass_dependencies);
+                tex_lifetimes[tex.0] = Some(match tex_lifetimes[tex.0] {
+                    Some((first, _)) => (first, pass_idx),
+                    None => (pass_idx, pass_idx),
+                });
+                tex_hazards[tex.0].record_access(
+                    pass_idx,
+                    is_write_state(required_state),
+                    &mut pass_dependencies,
+                );
                 let prev_state = tex_states
                     .get(&tex)
                     .copied()
@@ -278,7 +385,15 @@ impl RenderGraph {
 
             let mut buffer_transitions = Vec::new();
             for &(buf, required_state) in &pass.buffer_usages {
-                buf_hazards[buf.0].record_access(pass_idx, is_write_state(required_state), &mut pass_dependencies);
+                buf_lifetimes[buf.0] = Some(match buf_lifetimes[buf.0] {
+                    Some((first, _)) => (first, pass_idx),
+                    None => (pass_idx, pass_idx),
+                });
+                buf_hazards[buf.0].record_access(
+                    pass_idx,
+                    is_write_state(required_state),
+                    &mut pass_dependencies,
+                );
                 let prev_state = buf_states
                     .get(&buf)
                     .copied()
@@ -300,6 +415,13 @@ impl RenderGraph {
                 buffer_transitions,
             });
         }
+
+        // Greedy intra-frame aliasing: transient resources with identical canonical keys
+        // and disjoint `[first_pass, last_pass]` intervals share the same physical slot.
+        let (texture_alias_slots, transient_texture_descs) =
+            assign_transient_texture_slots(&self.textures, &tex_lifetimes);
+        let (buffer_alias_slots, transient_buffer_descs) =
+            assign_transient_buffer_slots(&self.buffers, &buf_lifetimes);
 
         pass_dependencies.sort_unstable();
         pass_dependencies.dedup();
@@ -329,12 +451,108 @@ impl RenderGraph {
         CompiledRenderGraph {
             textures: self.textures,
             buffers: self.buffers,
+            texture_alias_slots,
+            buffer_alias_slots,
+            transient_texture_descs,
+            transient_buffer_descs,
             passes: self.passes,
             plans,
             pass_dependencies,
             final_texture_transitions,
         }
     }
+}
+
+fn assign_transient_texture_slots(
+    textures: &[TextureBacking],
+    lifetimes: &[Option<(usize, usize)>],
+) -> (Vec<Option<usize>>, Vec<TextureDesc>) {
+    let mut alias_slots = vec![None; textures.len()];
+    let mut slot_descs: Vec<TextureDesc> = Vec::new();
+    let mut slot_keys: Vec<(TransientTextureKey, Vec<(usize, usize)>)> = Vec::new();
+
+    for (idx, backing) in textures.iter().enumerate() {
+        let TextureBacking::Transient(desc) = backing else {
+            continue;
+        };
+        let key = TransientTextureKey::from(desc);
+        let interval = lifetimes[idx];
+
+        let mut reused = None;
+        if let Some((first, last)) = interval {
+            for (slot_idx, (slot_key, ranges)) in slot_keys.iter_mut().enumerate() {
+                if *slot_key == key
+                    && ranges
+                        .iter()
+                        .all(|&(a, b)| last < a || b < first)
+                {
+                    ranges.push((first, last));
+                    reused = Some(slot_idx);
+                    break;
+                }
+            }
+        }
+
+        let slot_idx = match reused {
+            Some(s) => s,
+            None => {
+                let s = slot_descs.len();
+                slot_descs.push(desc.clone());
+                let ranges = interval.into_iter().collect();
+                slot_keys.push((key, ranges));
+                s
+            }
+        };
+        alias_slots[idx] = Some(slot_idx);
+    }
+
+    (alias_slots, slot_descs)
+}
+
+fn assign_transient_buffer_slots(
+    buffers: &[BufferBacking],
+    lifetimes: &[Option<(usize, usize)>],
+) -> (Vec<Option<usize>>, Vec<BufferDesc>) {
+    let mut alias_slots = vec![None; buffers.len()];
+    let mut slot_descs: Vec<BufferDesc> = Vec::new();
+    let mut slot_keys: Vec<(TransientBufferKey, Vec<(usize, usize)>)> = Vec::new();
+
+    for (idx, backing) in buffers.iter().enumerate() {
+        let BufferBacking::Transient(desc) = backing else {
+            continue;
+        };
+        let key = TransientBufferKey::from(desc);
+        let interval = lifetimes[idx];
+
+        let mut reused = None;
+        if let Some((first, last)) = interval {
+            for (slot_idx, (slot_key, ranges)) in slot_keys.iter_mut().enumerate() {
+                if *slot_key == key
+                    && ranges
+                        .iter()
+                        .all(|&(a, b)| last < a || b < first)
+                {
+                    ranges.push((first, last));
+                    reused = Some(slot_idx);
+                    break;
+                }
+            }
+        }
+
+        let slot_idx = match reused {
+            Some(s) => s,
+            None => {
+                let s = slot_descs.len();
+                slot_descs.push(desc.clone());
+                let ranges = interval.into_iter().collect();
+                slot_keys.push((key, ranges));
+                s
+            }
+        };
+        alias_slots[idx] = Some(slot_idx);
+    }
+
+    (alias_slots, slot_descs)
 }
 
 #[derive(Default, Clone)]
@@ -552,6 +770,10 @@ impl TransferPassBuilder {
 pub struct CompiledRenderGraph {
     textures: Vec<TextureBacking>,
     buffers: Vec<BufferBacking>,
+    texture_alias_slots: Vec<Option<usize>>,
+    buffer_alias_slots: Vec<Option<usize>>,
+    transient_texture_descs: Vec<TextureDesc>,
+    transient_buffer_descs: Vec<BufferDesc>,
     passes: Vec<PassNode>,
     plans: Vec<CompiledPassPlan>,
     pass_dependencies: Vec<(usize, usize)>,
@@ -576,40 +798,90 @@ impl CompiledRenderGraph {
         &self.final_texture_transitions
     }
 
+    /// Number of physical transient textures required after intra-frame lifetime aliasing.
+    #[inline]
+    #[must_use]
+    pub fn physical_transient_texture_count(&self) -> usize {
+        self.transient_texture_descs.len()
+    }
+
+    /// Number of physical transient buffers required after intra-frame lifetime aliasing.
+    #[inline]
+    #[must_use]
+    pub fn physical_transient_buffer_count(&self) -> usize {
+        self.transient_buffer_descs.len()
+    }
+
     fn materialize_resources(
         textures: Vec<TextureBacking>,
         buffers: Vec<BufferBacking>,
+        texture_alias_slots: Vec<Option<usize>>,
+        buffer_alias_slots: Vec<Option<usize>>,
+        transient_texture_descs: Vec<TextureDesc>,
+        transient_buffer_descs: Vec<BufferDesc>,
         device: &mut Device,
-    ) -> RhiResult<(Vec<TextureId>, Vec<BufferId>, TransientAllocations)> {
-        let mut physical_textures = Vec::with_capacity(textures.len());
-        let mut owned_textures = Vec::new();
-        for backing in textures {
-            match backing {
-                TextureBacking::Transient(desc) => {
+        mut pool: Option<&mut TransientResourcePool>,
+    ) -> RhiResult<(GraphResources, TransientAllocations)> {
+        let mut owned_textures = Vec::with_capacity(transient_texture_descs.len());
+        let mut slot_tex_ids = Vec::with_capacity(transient_texture_descs.len());
+        for desc in transient_texture_descs {
+            let (key, id) = match pool.as_deref_mut() {
+                Some(p) => p.acquire_texture(device, desc)?,
+                None => {
+                    let key = TransientTextureKey::from(&desc);
                     let id = device.create_texture(desc)?;
-                    physical_textures.push(id);
-                    owned_textures.push(id);
+                    (key, id)
                 }
-                TextureBacking::Imported { id, .. } => physical_textures.push(id),
-            }
+            };
+            slot_tex_ids.push(id);
+            owned_textures.push((key, id));
         }
 
-        let mut physical_buffers = Vec::with_capacity(buffers.len());
-        let mut owned_buffers = Vec::new();
-        for backing in buffers {
-            match backing {
-                BufferBacking::Transient(desc) => {
+        let mut owned_buffers = Vec::with_capacity(transient_buffer_descs.len());
+        let mut slot_buf_ids = Vec::with_capacity(transient_buffer_descs.len());
+        for desc in transient_buffer_descs {
+            let (key, id) = match pool.as_deref_mut() {
+                Some(p) => p.acquire_buffer(device, desc)?,
+                None => {
+                    let key = TransientBufferKey::from(&desc);
                     let id = device.create_buffer(desc)?;
-                    physical_buffers.push(id);
-                    owned_buffers.push(id);
+                    (key, id)
                 }
-                BufferBacking::Imported { id, .. } => physical_buffers.push(id),
-            }
+            };
+            slot_buf_ids.push(id);
+            owned_buffers.push((key, id));
+        }
+
+        let mut resolved_textures = Vec::with_capacity(textures.len());
+        for (idx, backing) in textures.into_iter().enumerate() {
+            let id = match backing {
+                TextureBacking::Transient(_) => slot_tex_ids[texture_alias_slots[idx].unwrap()],
+                TextureBacking::Imported { id, .. } => id,
+            };
+            let sampled_index = device.texture_bindless_index(id).ok().flatten();
+            let storage_index = device.texture_storage_index(id).ok().flatten();
+            resolved_textures.push(ResolvedGraphTexture {
+                id,
+                sampled_index,
+                storage_index,
+            });
+        }
+
+        let mut resolved_buffers = Vec::with_capacity(buffers.len());
+        for (idx, backing) in buffers.into_iter().enumerate() {
+            let id = match backing {
+                BufferBacking::Transient(_) => slot_buf_ids[buffer_alias_slots[idx].unwrap()],
+                BufferBacking::Imported { id, .. } => id,
+            };
+            let storage_index = device.buffer_storage_index(id).ok().flatten();
+            resolved_buffers.push(ResolvedGraphBuffer { id, storage_index });
         }
 
         Ok((
-            physical_textures,
-            physical_buffers,
+            GraphResources {
+                textures: resolved_textures,
+                buffers: resolved_buffers,
+            },
             TransientAllocations {
                 textures: owned_textures,
                 buffers: owned_buffers,
@@ -620,17 +892,42 @@ impl CompiledRenderGraph {
     /// Materializes transient GPU resources on `Device` and records barriers and pass scopes
     /// serially into a single `CommandBuffer`.
     pub fn encode(self, device: &mut Device) -> RhiResult<(CommandBuffer, TransientAllocations)> {
+        self.encode_internal(device, None)
+    }
+
+    /// Materializes transient GPU resources via `pool` and records barriers and pass scopes
+    /// serially into a single `CommandBuffer`.
+    pub fn encode_with_pool(
+        self,
+        device: &mut Device,
+        pool: &mut TransientResourcePool,
+    ) -> RhiResult<(CommandBuffer, TransientAllocations)> {
+        self.encode_internal(device, Some(pool))
+    }
+
+    fn encode_internal(
+        self,
+        device: &mut Device,
+        pool: Option<&mut TransientResourcePool>,
+    ) -> RhiResult<(CommandBuffer, TransientAllocations)> {
         let backend = device.backend();
-        let (physical_textures, physical_buffers, transients) =
-            Self::materialize_resources(self.textures, self.buffers, device)?;
+        let (resources, transients) = Self::materialize_resources(
+            self.textures,
+            self.buffers,
+            self.texture_alias_slots,
+            self.buffer_alias_slots,
+            self.transient_texture_descs,
+            self.transient_buffer_descs,
+            device,
+            pool,
+        )?;
 
         let cmd_buffer = record_serial_commands(
             backend,
             self.passes,
             self.plans,
             self.final_texture_transitions,
-            &physical_textures,
-            &physical_buffers,
+            &resources,
         );
 
         Ok((cmd_buffer, transients))
@@ -638,11 +935,6 @@ impl CompiledRenderGraph {
 
     /// Materializes transient GPU resources on `Device`, then records every pass concurrently
     /// across `pool` using the reusable `task_graph`.
-    ///
-    /// Each pass records its synthesized `BarrierBatch` + pass commands into its own
-    /// `CommandEncoder` on a worker thread, and the resulting `CommandBuffer`s are returned
-    /// in deterministic topological pass order (followed by any trailing `Present` barrier)
-    /// ready for `Device::submit(&cmd_buffers, ...)`.
     pub fn encode_parallel(
         self,
         device: &mut Device,
@@ -654,11 +946,6 @@ impl CompiledRenderGraph {
 
     /// Like [`encode_parallel`](Self::encode_parallel), with an optional [`ExternalGate`]
     /// representing GPU readiness of the target `frames_in_flight` slot.
-    ///
-    /// When `submit_gate` is `Some(gate)` and `task_graph` runs at top-level, all independent
-    /// CPU pass-recording tasks execute immediately in parallel while a lightweight
-    /// `frame_slot_ready` barrier node waits on `gate`—overlapping CPU recording for frame `N`
-    /// with GPU completion of frame `N - frames_in_flight`.
     pub fn encode_parallel_with_gate(
         self,
         device: &mut Device,
@@ -666,17 +953,48 @@ impl CompiledRenderGraph {
         task_graph: &mut TaskGraph,
         submit_gate: Option<&ExternalGate>,
     ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
+        self.encode_parallel_internal(device, None, pool, task_graph, submit_gate)
+    }
+
+    /// Like [`encode_parallel_with_gate`](Self::encode_parallel_with_gate), acquiring transient
+    /// resources from `transient_pool` for cross-frame reuse and stable bindless indices.
+    pub fn encode_parallel_with_gate_and_pool(
+        self,
+        device: &mut Device,
+        transient_pool: &mut TransientResourcePool,
+        pool: &TaskPool,
+        task_graph: &mut TaskGraph,
+        submit_gate: Option<&ExternalGate>,
+    ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
+        self.encode_parallel_internal(device, Some(transient_pool), pool, task_graph, submit_gate)
+    }
+
+    fn encode_parallel_internal(
+        self,
+        device: &mut Device,
+        transient_pool: Option<&mut TransientResourcePool>,
+        pool: &TaskPool,
+        task_graph: &mut TaskGraph,
+        submit_gate: Option<&ExternalGate>,
+    ) -> RhiResult<(Vec<CommandBuffer>, TransientAllocations)> {
         let backend = device.backend();
-        let (physical_textures, physical_buffers, transients) =
-            Self::materialize_resources(self.textures, self.buffers, device)?;
+        let (resources, transients) = Self::materialize_resources(
+            self.textures,
+            self.buffers,
+            self.texture_alias_slots,
+            self.buffer_alias_slots,
+            self.transient_texture_descs,
+            self.transient_buffer_descs,
+            device,
+            transient_pool,
+        )?;
 
         let cmd_buffers = record_parallel_commands(
             backend,
             self.passes,
             self.plans,
             self.final_texture_transitions,
-            &physical_textures,
-            &physical_buffers,
+            &resources,
             pool,
             task_graph,
             submit_gate,
@@ -686,22 +1004,18 @@ impl CompiledRenderGraph {
     }
 }
 
-fn build_barrier_batch(
-    plan: CompiledPassPlan,
-    physical_textures: &[TextureId],
-    physical_buffers: &[BufferId],
-) -> BarrierBatch {
+fn build_barrier_batch(plan: CompiledPassPlan, resources: &GraphResources) -> BarrierBatch {
     BarrierBatch {
         textures: plan
             .texture_transitions
             .into_iter()
-            .map(|t| TextureBarrier::whole(physical_textures[t.texture.0], t.before, t.after))
+            .map(|t| TextureBarrier::whole(resources.texture_id(t.texture), t.before, t.after))
             .collect(),
         buffers: plan
             .buffer_transitions
             .into_iter()
             .map(|b| BufferBarrier {
-                buffer: physical_buffers[b.buffer.0],
+                buffer: resources.buffer_id(b.buffer),
                 before: b.before,
                 after: b.after,
             })
@@ -713,7 +1027,7 @@ fn record_pass_into_encoder(
     encoder: &mut CommandEncoder,
     pass: PassNode,
     barriers: &BarrierBatch,
-    physical_textures: &[TextureId],
+    resources: &GraphResources,
 ) {
     encoder.pipeline_barriers(barriers);
 
@@ -728,41 +1042,41 @@ fn record_pass_into_encoder(
                 color_attachments: color_attachments
                     .into_iter()
                     .map(|(tex, load_op, store_op)| ColorAttachmentDesc {
-                        texture: physical_textures[tex.0],
+                        texture: resources.texture_id(tex),
                         load_op,
                         store_op,
                     })
                     .collect(),
                 depth_attachment: depth_attachment.map(|(tex, load_op, store_op)| {
                     DepthAttachmentDesc {
-                        texture: physical_textures[tex.0],
+                        texture: resources.texture_id(tex),
                         load_op,
                         store_op,
                     }
                 }),
             };
             let mut rpass = encoder.begin_render_pass(desc);
-            record(&mut rpass);
+            record(&mut rpass, resources);
         }
         PassCallback::Compute { record } => {
             let mut cpass = encoder.begin_compute_pass();
-            record(&mut cpass);
+            record(&mut cpass, resources);
         }
         PassCallback::Transfer { record } => {
             let mut xpass = encoder.begin_transfer_pass();
-            record(&mut xpass);
+            record(&mut xpass, resources);
         }
     }
 }
 
 fn build_final_present_barriers(
     final_texture_transitions: Vec<VirtualTextureTransition>,
-    physical_textures: &[TextureId],
+    resources: &GraphResources,
 ) -> BarrierBatch {
     BarrierBatch {
         textures: final_texture_transitions
             .into_iter()
-            .map(|t| TextureBarrier::whole(physical_textures[t.texture.0], t.before, t.after))
+            .map(|t| TextureBarrier::whole(resources.texture_id(t.texture), t.before, t.after))
             .collect(),
         buffers: Vec::new(),
     }
@@ -773,19 +1087,17 @@ fn record_serial_commands(
     passes: Vec<PassNode>,
     plans: Vec<CompiledPassPlan>,
     final_texture_transitions: Vec<VirtualTextureTransition>,
-    physical_textures: &[TextureId],
-    physical_buffers: &[BufferId],
+    resources: &GraphResources,
 ) -> CommandBuffer {
     let mut encoder = CommandEncoder::new(backend);
 
     for (pass, plan) in passes.into_iter().zip(plans.into_iter()) {
-        let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
-        record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+        let barriers = build_barrier_batch(plan, resources);
+        record_pass_into_encoder(&mut encoder, pass, &barriers, resources);
     }
 
     if !final_texture_transitions.is_empty() {
-        let present_barriers =
-            build_final_present_barriers(final_texture_transitions, physical_textures);
+        let present_barriers = build_final_present_barriers(final_texture_transitions, resources);
         encoder.pipeline_barriers(&present_barriers);
     }
 
@@ -798,8 +1110,7 @@ fn record_parallel_commands(
     passes: Vec<PassNode>,
     plans: Vec<CompiledPassPlan>,
     final_texture_transitions: Vec<VirtualTextureTransition>,
-    physical_textures: &[TextureId],
-    physical_buffers: &[BufferId],
+    resources: &GraphResources,
     pool: &TaskPool,
     task_graph: &mut TaskGraph,
     submit_gate: Option<&ExternalGate>,
@@ -824,7 +1135,7 @@ fn record_parallel_commands(
             .into_iter()
             .zip(plans.into_iter())
             .map(|(pass, plan)| {
-                let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
+                let barriers = build_barrier_batch(plan, resources);
                 SyncPassSlot(std::cell::UnsafeCell::new(Some((pass, barriers))))
             })
             .collect();
@@ -837,7 +1148,7 @@ fn record_parallel_commands(
             let (pass, barriers) = unsafe { (*inputs[idx].0.get()).take() }
                 .expect("pass input slot claimed more than once");
             let mut encoder = CommandEncoder::new(backend);
-            record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+            record_pass_into_encoder(&mut encoder, pass, &barriers, resources);
             unsafe {
                 *outputs[idx].0.get() = Some(encoder.finish());
             }
@@ -855,11 +1166,11 @@ fn record_parallel_commands(
                     .zip(plans.into_iter())
                     .zip(pass_outputs.iter_mut())
                 {
-                    let barriers = build_barrier_batch(plan, physical_textures, physical_buffers);
+                    let barriers = build_barrier_batch(plan, resources);
                     let weight = pass.weight;
                     let tid = scope.spawn_weighted(weight, move || {
                         let mut encoder = CommandEncoder::new(backend);
-                        record_pass_into_encoder(&mut encoder, pass, &barriers, physical_textures);
+                        record_pass_into_encoder(&mut encoder, pass, &barriers, resources);
                         *out_slot = Some(encoder.finish());
                     });
                     pass_tasks.push(tid);
@@ -890,8 +1201,7 @@ fn record_parallel_commands(
 
     if !final_texture_transitions.is_empty() {
         let mut present_encoder = CommandEncoder::new(backend);
-        let present_barriers =
-            build_final_present_barriers(final_texture_transitions, physical_textures);
+        let present_barriers = build_final_present_barriers(final_texture_transitions, resources);
         present_encoder.pipeline_barriers(&present_barriers);
         cmd_buffers.push(present_encoder.finish());
     }
@@ -900,16 +1210,27 @@ fn record_parallel_commands(
 }
 
 pub struct TransientAllocations {
-    textures: Vec<TextureId>,
-    buffers: Vec<BufferId>,
+    textures: Vec<(TransientTextureKey, TextureId)>,
+    buffers: Vec<(TransientBufferKey, BufferId)>,
 }
 
 impl TransientAllocations {
+    /// Returns all transient allocations to `pool` for reuse in future frames.
+    pub fn release_to_pool(self, pool: &mut TransientResourcePool, completed_frame: u64) {
+        for (key, tex) in self.textures {
+            pool.return_texture(key, tex, completed_frame);
+        }
+        for (key, buf) in self.buffers {
+            pool.return_buffer(key, buf, completed_frame);
+        }
+    }
+
+    /// Immediately destroys all transient allocations on `device`.
     pub fn release(self, device: &mut Device) -> RhiResult<()> {
-        for tex in self.textures {
+        for (_, tex) in self.textures {
             device.destroy_texture(tex)?;
         }
-        for buf in self.buffers {
+        for (_, buf) in self.buffers {
             device.destroy_buffer(buf)?;
         }
         Ok(())
@@ -931,7 +1252,7 @@ mod tests {
 
         graph.add_render_pass("opaque_forward", |b| {
             b.write_color(hdr, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
-            move |pass| {
+            move |pass, _res| {
                 pass.draw(3, 1, 0, 0);
             }
         });
@@ -939,7 +1260,7 @@ mod tests {
         graph.add_compute_pass("tonemap", |b| {
             b.read_texture(hdr);
             b.write_storage_texture(ldr);
-            move |pass| {
+            move |pass, _res| {
                 pass.dispatch(120, 68, 1);
             }
         });
@@ -986,7 +1307,7 @@ mod tests {
                 LoadOp::Clear([0.1, 0.2, 0.3, 1.0]),
                 StoreOp::Store,
             );
-            move |_pass| {}
+            move |_pass, _res| {}
         });
 
         let compiled = graph.compile();
@@ -1016,26 +1337,26 @@ mod tests {
         // Pass 0 writes tex
         graph.add_render_pass("write_0", |b| {
             b.write_color(tex, LoadOp::Clear([0.0; 4]), StoreOp::Store);
-            move |_| {}
+            move |_, _| {}
         });
         // Pass 1 & Pass 2 read tex (RAW from 0, independent of each other)
         graph.add_compute_pass("read_1", |b| {
             b.read_texture(tex);
-            move |_| {}
+            move |_, _| {}
         });
         graph.add_compute_pass("read_2", |b| {
             b.read_texture(tex);
-            move |_| {}
+            move |_, _| {}
         });
         // Pass 3 writes tex again (WAR from 1 & 2)
         graph.add_compute_pass("write_3", |b| {
             b.write_storage_texture(tex);
-            move |_| {}
+            move |_, _| {}
         });
         // Pass 4 writes tex again (WAW from 3)
         graph.add_compute_pass("write_4", |b| {
             b.write_storage_texture(tex);
-            move |_| {}
+            move |_, _| {}
         });
 
         let compiled = graph.compile();
@@ -1056,7 +1377,7 @@ mod tests {
             graph.add_render_pass("gbuffer", |b| {
                 b.weight(300);
                 b.write_color(hdr, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
-                move |enc| {
+                move |enc, _res| {
                     enc.draw(36, 4, 0, 0);
                 }
             });
@@ -1064,7 +1385,7 @@ mod tests {
                 b.weight(150);
                 b.read_texture(hdr);
                 b.write_storage_texture(bloom);
-                move |enc| {
+                move |enc, _res| {
                     enc.dispatch(64, 36, 1);
                 }
             });
@@ -1073,7 +1394,7 @@ mod tests {
                 b.read_texture(hdr);
                 b.read_texture(bloom);
                 b.write_color(backbuffer, LoadOp::DontCare, StoreOp::Store);
-                move |enc| {
+                move |enc, _res| {
                     enc.draw(3, 1, 0, 0);
                 }
             });
@@ -1081,11 +1402,14 @@ mod tests {
             graph.compile()
         };
 
-        let physical_textures = [
-            TextureId::new(10, 1),
-            TextureId::new(11, 1),
-            TextureId::new(12, 1),
-        ];
+        let resources = GraphResources::from_raw_ids(
+            &[
+                TextureId::new(10, 1),
+                TextureId::new(11, 1),
+                TextureId::new(12, 1),
+            ],
+            &[],
+        );
 
         let serial_compiled = build_graph();
         let serial_cb = record_serial_commands(
@@ -1093,8 +1417,7 @@ mod tests {
             serial_compiled.passes,
             serial_compiled.plans,
             serial_compiled.final_texture_transitions,
-            &physical_textures,
-            &[],
+            &resources,
         );
 
         let pool = TaskPool::with_threads(4);
@@ -1105,8 +1428,7 @@ mod tests {
             parallel_compiled.passes,
             parallel_compiled.plans,
             parallel_compiled.final_texture_transitions,
-            &physical_textures,
-            &[],
+            &resources,
             &pool,
             &mut task_graph,
             None,
@@ -1137,14 +1459,14 @@ mod tests {
 
         graph.add_render_pass("shadow_cascade_0", |b| {
             b.write_color(t0, LoadOp::Clear([1.0; 4]), StoreOp::Store);
-            move |enc| {
+            move |enc, _res| {
                 b0.wait();
                 enc.draw(3, 1, 0, 0);
             }
         });
         graph.add_render_pass("shadow_cascade_1", |b| {
             b.write_color(t1, LoadOp::Clear([1.0; 4]), StoreOp::Store);
-            move |enc| {
+            move |enc, _res| {
                 b1.wait();
                 enc.draw(6, 1, 0, 0);
             }
@@ -1153,14 +1475,14 @@ mod tests {
         let compiled = graph.compile();
         let pool = TaskPool::with_threads(2);
         let mut task_graph = TaskGraph::with_name("concurrent_test");
+        let resources = GraphResources::from_raw_ids(&[TextureId::new(0, 1), TextureId::new(1, 1)], &[]);
 
         let cbs = record_parallel_commands(
             Backend::Vulkan,
             compiled.passes,
             compiled.plans,
             compiled.final_texture_transitions,
-            &[TextureId::new(0, 1), TextureId::new(1, 1)],
-            &[],
+            &resources,
             &pool,
             &mut task_graph,
             None,
@@ -1188,23 +1510,24 @@ mod tests {
             let t1 = graph.import_texture(TextureId::new(1, 1), ResourceState::Undefined);
             graph.add_render_pass("pass_a", |b| {
                 b.write_color(t0, LoadOp::Clear([0.0; 4]), StoreOp::Store);
-                move |enc| enc.draw(3, 1, 0, 0)
+                move |enc, _res| enc.draw(3, 1, 0, 0)
             });
             graph.add_compute_pass("pass_b", |b| {
                 b.read_texture(t0);
                 b.write_storage_texture(t1);
-                move |enc| enc.dispatch(8, 8, 1)
+                move |enc, _res| enc.dispatch(8, 8, 1)
             });
 
             let compiled = graph.compile();
             let mut tg = TaskGraph::with_name("nested_test");
+            let resources =
+                GraphResources::from_raw_ids(&[TextureId::new(0, 1), TextureId::new(1, 1)], &[]);
             let cbs = record_parallel_commands(
                 Backend::Vulkan,
                 compiled.passes,
                 compiled.plans,
                 compiled.final_texture_transitions,
-                &[TextureId::new(0, 1), TextureId::new(1, 1)],
-                &[],
+                &resources,
                 &pool_for_sys,
                 &mut tg,
                 None,
@@ -1235,7 +1558,7 @@ mod tests {
         // `frame_slot_ready` barrier node can finish.
         graph.add_render_pass("overlap_pass", |b| {
             b.write_color(t0, LoadOp::Clear([0.0; 4]), StoreOp::Store);
-            move |enc| {
+            move |enc, _res| {
                 assert!(!gate_for_pass.is_signaled());
                 enc.draw(3, 1, 0, 0);
                 pass_recorded_flag.store(true, Ordering::Release);
@@ -1246,14 +1569,14 @@ mod tests {
         let compiled = graph.compile();
         let pool = TaskPool::with_threads(2);
         let mut tg = TaskGraph::with_name("gated_test");
+        let resources = GraphResources::from_raw_ids(&[TextureId::new(0, 1)], &[]);
 
         let cbs = record_parallel_commands(
             Backend::Vulkan,
             compiled.passes,
             compiled.plans,
             compiled.final_texture_transitions,
-            &[TextureId::new(0, 1)],
-            &[],
+            &resources,
             &pool,
             &mut tg,
             Some(&gate),
@@ -1371,29 +1694,28 @@ mod tests {
             graph.add_render_pass("opaque", |b| {
                 b.weight_from_draw_list(&opaque);
                 b.write_color(backbuffer, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
-                move |enc| {
+                move |enc, _res| {
                     opaque.replay(enc);
                 }
             });
             graph.add_render_pass("transparent", |b| {
                 b.weight_from_draw_list(&trans);
                 b.write_color(backbuffer, LoadOp::Load, StoreOp::Store);
-                move |enc| {
+                move |enc, _res| {
                     trans.replay(enc);
                 }
             });
             graph.compile()
         };
 
-        let physical_textures = [TextureId::new(0, 1)];
+        let resources = GraphResources::from_raw_ids(&[TextureId::new(0, 1)], &[]);
         let serial_compiled = build_graph(Arc::clone(&opaque_list), Arc::clone(&trans_list));
         let serial_cb = record_serial_commands(
             Backend::Vulkan,
             serial_compiled.passes,
             serial_compiled.plans,
             serial_compiled.final_texture_transitions,
-            &physical_textures,
-            &[],
+            &resources,
         );
 
         let pool = TaskPool::with_threads(2);
@@ -1404,8 +1726,7 @@ mod tests {
             parallel_compiled.passes,
             parallel_compiled.plans,
             parallel_compiled.final_texture_transitions,
-            &physical_textures,
-            &[],
+            &resources,
             &pool,
             &mut task_graph,
             None,
@@ -1435,12 +1756,12 @@ mod tests {
 
         graph.add_transfer_pass("upload_albedo", |pass| {
             pass.write_texture_copy(tex);
-            |_enc| {}
+            |_enc, _res| {}
         });
         graph.add_render_pass("sample_albedo", |pass| {
             pass.read_texture(tex);
             pass.write_color(backbuffer, LoadOp::Clear([0.0, 0.0, 0.0, 1.0]), StoreOp::Store);
-            |_enc| {}
+            |_enc, _res| {}
         });
 
         let compiled = graph.compile();
@@ -1469,5 +1790,36 @@ mod tests {
             ]
         );
         assert!(compiled.pass_dependencies().contains(&(0, 1)));
+    }
+
+    #[test]
+    fn aliases_non_overlapping_transients_with_identical_descriptors() {
+        let mut graph = RenderGraph::new();
+        let a = graph.create_color_target("temp_a", 512, 512, TextureFormat::Rgba16Float);
+        let b = graph.create_color_target("temp_b", 512, 512, TextureFormat::Rgba16Float);
+        let c = graph.create_color_target("temp_c", 512, 512, TextureFormat::Rgba16Float);
+
+        // Pass 0 writes `a`, Pass 1 reads `a` and writes `b` (so `a` and `b` overlap at pass 1).
+        graph.add_render_pass("pass_0", |p| {
+            p.write_color(a, LoadOp::Clear([0.0; 4]), StoreOp::Store);
+            |_, _| {}
+        });
+        graph.add_compute_pass("pass_1", |p| {
+            p.read_texture(a);
+            p.write_storage_texture(b);
+            |_, _| {}
+        });
+        // Pass 2 reads `b` and writes `c` (`a`'s lifetime ended at pass 1 < 2, so `c` aliases `a`!).
+        graph.add_compute_pass("pass_2", |p| {
+            p.read_texture(b);
+            p.write_storage_texture(c);
+            |_, _| {}
+        });
+
+        let compiled = graph.compile();
+        // 3 virtual transient textures collapse into 2 physical transient slots!
+        assert_eq!(compiled.physical_transient_texture_count(), 2);
+        assert_eq!(compiled.texture_alias_slots[a.0], compiled.texture_alias_slots[c.0]);
+        assert_ne!(compiled.texture_alias_slots[a.0], compiled.texture_alias_slots[b.0]);
     }
 }

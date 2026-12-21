@@ -12,7 +12,7 @@ use crate::handles::{
     BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
     SwapchainId, TextureId,
 };
-use crate::pipeline::GraphicsPipelineDesc;
+use crate::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc};
 use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
@@ -346,6 +346,31 @@ impl BackendDevice {
             Self::Dx12(dev) => dev.destroy_graphics_pipeline(id),
             #[cfg(feature = "metal")]
             Self::Metal(dev) => dev.destroy_graphics_pipeline(id),
+        }
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        desc: &ComputePipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_compute_pipeline(desc),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_compute_pipeline(desc),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_compute_pipeline(desc),
+        }
+    }
+
+    pub fn destroy_compute_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_compute_pipeline(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_compute_pipeline(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_compute_pipeline(id),
         }
     }
 

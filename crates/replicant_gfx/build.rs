@@ -54,6 +54,27 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "mesh_pbr.vs_depth.spv",
         env_var: "REPLICANT_SHADER_MESH_PBR_DEPTH_VS",
     },
+    ShaderEntry {
+        source_rel: "shaders/bloom_extract.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "bloom_extract.cs_main.spv",
+        env_var: "REPLICANT_SHADER_BLOOM_EXTRACT_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/tonemap.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "tonemap.vs_main.spv",
+        env_var: "REPLICANT_SHADER_TONEMAP_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/tonemap.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "tonemap.fs_main.spv",
+        env_var: "REPLICANT_SHADER_TONEMAP_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

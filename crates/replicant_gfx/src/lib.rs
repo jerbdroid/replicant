@@ -6,9 +6,11 @@
 
 pub mod draw_list;
 pub mod graph;
+pub mod hdr_pipeline;
 pub mod material;
 pub mod mesh;
 pub mod texture;
+pub mod transient_pool;
 
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -23,31 +25,37 @@ pub use draw_list::{
     VertexStreamBinding, ViewId,
 };
 pub use graph::{
-    CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphTexture,
-    RenderGraph, RenderPassBuilder, TransferPassBuilder, TransientAllocations,
-    VirtualBufferTransition, VirtualTextureTransition,
+    CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphResources,
+    GraphTexture, RenderGraph, RenderPassBuilder, ResolvedGraphBuffer, ResolvedGraphTexture,
+    TransferPassBuilder, TransientAllocations, VirtualBufferTransition, VirtualTextureTransition,
 };
+pub use hdr_pipeline::{HdrForwardPipeline, HdrForwardPipelineConfig, SHADOW_VIEW_ID};
 pub use material::{
-    BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline, FrameInstanceBufferPool,
-    FrameSceneLightingPool, InstanceBuffer, InstanceData, MaterialDesc, MaterialPushConstants,
-    MaterialRegistry, MeshVertex, PBR_FLAG_ALPHA_MASK, PbrMaterialPushConstants,
-    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, SceneLightingUniforms,
-    ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary, ShaderProgramDesc, ShaderProgramId,
-    ShaderProgramTag, VertexLayoutRegistry, builtin_shaders, instance_buffer_layout,
-    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances, pack_vertices,
-    vertex_layout_hash,
+    BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
+    FrameInstanceBufferPool, FrameSceneLightingPool, InstanceBuffer, InstanceData, MaterialDesc,
+    MaterialPushConstants, MaterialRegistry, MeshVertex, PBR_FLAG_ALPHA_MASK,
+    PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, PhasePipelineTemplate, PhaseTargetTable,
+    PipelineKey, PipelineRegistry, SceneLightingUniforms, ShaderAsset, ShaderAssetTag, ShaderId,
+    ShaderLibrary, ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, TonemapPushConstants,
+    VertexLayoutRegistry, builtin_shaders, instance_buffer_layout, instanced_mesh_vertex_layouts,
+    mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
 };
 pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,
     TextureRegistry, mip_level_count,
 };
+pub use transient_pool::{
+    DEFAULT_TRANSIENT_IDLE_TTL_FRAMES, TransientBufferKey, TransientPoolStats,
+    TransientResourcePool, TransientTextureKey,
+};
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, AddressMode, ApiVersion, Backend, BackendPreference, BackendReport,
     BindlessHeapConfig, BindlessSamplerIndex, BindlessStorageBufferIndex,
     BindlessStorageTextureIndex, BindlessTextureIndex, BlendFactor, BlendOp, BorderColor,
     BufferDesc, BufferId, BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState,
-    CompareOp, CullMode, DepthStencilStateDesc, FilterMode, FrontFace, GraphicsPipelineDesc,
+    CompareOp, ComputePipelineDesc, CullMode, DepthStencilStateDesc, FilterMode, FrontFace,
+    GraphicsPipelineDesc,
     HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES,
     MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode, PrimitiveTopology,
     PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult, SamplerDesc,
@@ -183,7 +191,7 @@ pub fn record_viewport_draw_lists_pass(
         if let Some(depth) = depth_target {
             pass.write_depth(depth, LoadOp::Clear(1.0), StoreOp::DontCare);
         }
-        move |encoder| {
+        move |encoder, _resources| {
             let viewport = Viewport::new(0.0, 0.0, dimensions.0 as f32, dimensions.1 as f32);
             let scissor = ScissorRect::new(0, 0, dimensions.0, dimensions.1);
             if lists.is_empty() {
@@ -266,6 +274,7 @@ enum RetiredResource {
     Sampler(SamplerId),
     ShaderModule(ShaderModuleId),
     GraphicsPipeline(PipelineId),
+    ComputePipeline(PipelineId),
 }
 
 impl RetiredResource {
@@ -276,6 +285,7 @@ impl RetiredResource {
             RetiredResource::Sampler(id) => device.destroy_sampler(id),
             RetiredResource::ShaderModule(id) => device.destroy_shader_module(id),
             RetiredResource::GraphicsPipeline(id) => device.destroy_graphics_pipeline(id),
+            RetiredResource::ComputePipeline(id) => device.destroy_compute_pipeline(id),
         }
     }
 }
@@ -396,6 +406,7 @@ pub struct GraphicsEngine {
     frame_number: u64,
     frames_in_flight: usize,
     frame_slots: Vec<FrameSlot>,
+    transient_pool: TransientResourcePool,
     pending_retirements: Vec<(u64, RetiredResource)>,
     task_pool: Option<TaskPool>,
     render_task_graph: TaskGraph,
@@ -437,6 +448,7 @@ impl GraphicsEngine {
             frame_number: 0,
             frames_in_flight,
             frame_slots,
+            transient_pool: TransientResourcePool::default(),
             pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
@@ -504,6 +516,7 @@ impl GraphicsEngine {
             frame_number: 0,
             frames_in_flight,
             frame_slots,
+            transient_pool: TransientResourcePool::default(),
             pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
@@ -606,6 +619,13 @@ impl GraphicsEngine {
 
     pub fn completed_frame(&self) -> RhiResult<u64> {
         self.device.fence_value(self.frame_fence)
+    }
+
+    /// Returns telemetry counters for the cross-frame `RenderGraph` transient resource pool.
+    #[inline]
+    #[must_use]
+    pub fn transient_pool_stats(&self) -> TransientPoolStats {
+        self.transient_pool.stats()
     }
 
     // -------------------------------------------------------------------------
@@ -1050,6 +1070,19 @@ impl GraphicsEngine {
         self.device.destroy_graphics_pipeline(id)
     }
 
+    /// Creates a compute pipeline state object (PSO) on the active device.
+    pub fn create_compute_pipeline(&mut self, desc: &ComputePipelineDesc) -> RhiResult<PipelineId> {
+        self.device.create_compute_pipeline(desc)
+    }
+
+    /// Immediately destroys a compute pipeline on the active device.
+    ///
+    /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
+    /// Prefer [`Self::retire_compute_pipeline`] during active rendering.
+    pub fn destroy_compute_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.device.destroy_compute_pipeline(id)
+    }
+
     /// Retires a buffer for destruction once all currently submitted GPU frames complete.
     /// If no frames are currently in flight, destroys the buffer immediately.
     pub fn retire_buffer(&mut self, id: BufferId) -> RhiResult<()> {
@@ -1078,6 +1111,12 @@ impl GraphicsEngine {
     /// If no frames are currently in flight, destroys the pipeline immediately.
     pub fn retire_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
         self.retire_resource(RetiredResource::GraphicsPipeline(id))
+    }
+
+    /// Retires a compute pipeline for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the pipeline immediately.
+    pub fn retire_compute_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::ComputePipeline(id))
     }
 
     /// Returns the number of retired persistent resources waiting for GPU frame completion.
@@ -1120,7 +1159,7 @@ impl GraphicsEngine {
         for slot in &mut self.frame_slots {
             if slot.submitted_frame > 0 && completed >= slot.submitted_frame {
                 if let Some(transients) = slot.transients.take() {
-                    transients.release(&mut self.device)?;
+                    transients.release_to_pool(&mut self.transient_pool, completed);
                 }
                 slot.submitted_frame = 0;
                 slot.gate.signal();
@@ -1128,6 +1167,8 @@ impl GraphicsEngine {
             }
         }
         self.reclaim_retired_resources(completed)?;
+        self.transient_pool
+            .evict_stale(&mut self.device, self.frame_number)?;
         Ok(reclaimed)
     }
 
@@ -1148,6 +1189,7 @@ impl GraphicsEngine {
             slot.submitted_frame = 0;
             slot.gate.signal();
         }
+        self.transient_pool.clear(&mut self.device)?;
         for (_, resource) in self.pending_retirements.drain(..) {
             resource.destroy(&mut self.device)?;
         }
@@ -1162,7 +1204,7 @@ impl GraphicsEngine {
             let completed = self.device.fence_value(self.frame_fence)?;
             if completed >= slot.submitted_frame {
                 if let Some(transients) = slot.transients.take() {
-                    transients.release(&mut self.device)?;
+                    transients.release_to_pool(&mut self.transient_pool, completed);
                 }
                 slot.submitted_frame = 0;
                 slot.gate.signal();
@@ -1174,13 +1216,13 @@ impl GraphicsEngine {
     fn commit_slot(&mut self, slot_idx: usize, frame_number: u64, transients: TransientAllocations) -> RhiResult<()> {
         let completed = self.device.fence_value(self.frame_fence)?;
         let slot = &mut self.frame_slots[slot_idx];
-        // Release any previous slot transients if the slot was still occupied after wait.
+        // Return any previous slot transients if the slot was still occupied after wait.
         if let Some(prev) = slot.transients.take() {
-            prev.release(&mut self.device)?;
+            prev.release_to_pool(&mut self.transient_pool, completed);
         }
         if completed >= frame_number {
-            // Backend completed synchronously during `submit`; release immediately and keep gate signaled.
-            transients.release(&mut self.device)?;
+            // Backend completed synchronously during `submit`; return to pool immediately and keep gate signaled.
+            transients.release_to_pool(&mut self.transient_pool, frame_number);
             slot.submitted_frame = 0;
             slot.gate.signal();
         } else {
@@ -1207,8 +1249,9 @@ impl GraphicsEngine {
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
         {
-            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate(
+            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate_and_pool(
                 &mut self.device,
+                &mut self.transient_pool,
                 pool,
                 &mut self.render_task_graph,
                 Some(&slot_gate),
@@ -1217,7 +1260,8 @@ impl GraphicsEngine {
                 .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
             transients
         } else {
-            let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
+            let (cmd_buffer, transients) =
+                compiled.encode_with_pool(&mut self.device, &mut self.transient_pool)?;
             self.device
                 .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
             transients
@@ -1278,8 +1322,9 @@ impl GraphicsEngine {
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
         {
-            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate(
+            let (cmd_buffers, transients) = compiled.encode_parallel_with_gate_and_pool(
                 &mut self.device,
+                &mut self.transient_pool,
                 pool,
                 &mut self.render_task_graph,
                 Some(&slot_gate),
@@ -1288,7 +1333,8 @@ impl GraphicsEngine {
                 .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
             transients
         } else {
-            let (cmd_buffer, transients) = compiled.encode(&mut self.device)?;
+            let (cmd_buffer, transients) =
+                compiled.encode_with_pool(&mut self.device, &mut self.transient_pool)?;
             self.device
                 .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
             transients

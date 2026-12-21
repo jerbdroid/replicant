@@ -11,6 +11,9 @@ rust_library(
         "//shaders:mesh_pbr_vs_main_spv",
         "//shaders:mesh_pbr_fs_main_spv",
         "//shaders:mesh_pbr_vs_depth_spv",
+        "//shaders:bloom_extract_cs_main_spv",
+        "//shaders:tonemap_vs_main_spv",
+        "//shaders:tonemap_fs_main_spv",
     ],
     edition = "2024",
     rustc_env = {
@@ -20,6 +23,9 @@ rust_library(
         "REPLICANT_SHADER_MESH_PBR_VS": "$(execpath //shaders:mesh_pbr_vs_main_spv)",
         "REPLICANT_SHADER_MESH_PBR_FS": "$(execpath //shaders:mesh_pbr_fs_main_spv)",
         "REPLICANT_SHADER_MESH_PBR_DEPTH_VS": "$(execpath //shaders:mesh_pbr_vs_depth_spv)",
+        "REPLICANT_SHADER_BLOOM_EXTRACT_CS": "$(execpath //shaders:bloom_extract_cs_main_spv)",
+        "REPLICANT_SHADER_TONEMAP_VS": "$(execpath //shaders:tonemap_vs_main_spv)",
+        "REPLICANT_SHADER_TONEMAP_FS": "$(execpath //shaders:tonemap_fs_main_spv)",
     },
     visibility = ["//visibility:public"],
     deps = [

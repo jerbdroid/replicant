@@ -25,12 +25,12 @@ use std::time::Instant;
 
 use replicant::cerberus::ecs::{Entity, QueryView};
 use replicant::cerberus::events::EventReader;
-use replicant::cerberus::scheduler::{Res, ResMut};
+use replicant::cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant::gfx::{
-    CompiledFrameDrawLists, DrawPhase, FrameInstanceBufferPool, FrameSceneLightingPool,
-    GraphicsConfig, GraphicsEngine, MaterialRegistry, MeshRegistry, PresentMode,
-    SceneLightingUniforms, TextureFormat, TextureRegistry, ViewId, ViewportDrawConfig,
-    primitives, record_viewport_draw_lists_pass,
+    CompiledFrameDrawLists, DrawPhaseMask, FrameInstanceBufferPool, FrameSceneLightingPool,
+    GraphicsConfig, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig, MaterialRegistry,
+    MeshRegistry, PresentMode, RhiError, SHADOW_VIEW_ID, SceneLightingUniforms, SurfaceFrameStatus,
+    TextureFormat, TextureRegistry, ViewportSurface, primitives,
 };
 use replicant::gltf::{
     GltfAssetId, GltfLoadEvent, GltfLoader, GltfUploadContext, poll_gltf_io_system,
@@ -39,14 +39,13 @@ use replicant::gltf::{
 use replicant::io::{IoPriority, MemoryBackend, NativeFsBackend, StorageDomain, VfsPath};
 use replicant::platform::{ActionMap, InputBinding, KeyCode, LogicalSize, Platform, WindowDesc};
 use replicant::runtime::{
-    EngineRuntime, ViewportRenderSettings, check_quit_action_system, clear_draw_lists_system,
+    EngineRuntime, FrameControl, check_quit_action_system, clear_draw_lists_system,
     handle_window_events_system, poll_io_completions_system, pump_platform_events_system,
-    render_viewport_draw_lists_system,
 };
 use replicant::scene::{
-    Camera, SpawnGltfOptions, Transform, compile_scene_draw_lists_system, extract_scene_system,
-    propagate_transforms_system, spawn_gltf_scene, spawn_spatial, sync_camera_aspect_system,
-    upload_frame_instances_system,
+    Camera, GlobalTransform, Projection, SpawnGltfOptions, Transform,
+    compile_scene_draw_lists_system, extract_scene_system, propagate_transforms_system,
+    spawn_gltf_scene, spawn_spatial, sync_camera_aspect_system, upload_frame_instances_system,
 };
 use replicant::{Quat, Vec3};
 
@@ -147,10 +146,11 @@ fn build_demo_pbr_glb() -> Vec<u8> {
         r#"{{
             "asset": {{ "version": "2.0" }},
             "scene": 0,
-            "scenes": [{{ "name": "pbr_showcase", "nodes": [0] }}],
+            "scenes": [{{ "name": "pbr_showcase", "nodes": [0, 2] }}],
             "nodes": [
                 {{ "name": "gold_center", "mesh": 0, "children": [1] }},
-                {{ "name": "cyan_satellite", "translation": [1.8, 0.4, 0.0], "scale": [0.45, 0.45, 0.45], "mesh": 1 }}
+                {{ "name": "cyan_satellite", "translation": [1.8, 0.4, 0.0], "scale": [0.45, 0.45, 0.45], "mesh": 1 }},
+                {{ "name": "shadow_floor", "translation": [0.0, -1.25, 0.0], "scale": [8.0, 0.2, 8.0], "mesh": 1 }}
             ],
             "materials": [
                 {{
@@ -318,6 +318,53 @@ fn main() -> Result<(), String> {
     run_windowed(runtime, cli.max_frames, &label)
 }
 
+fn spawn_directional_shadow_camera(
+    runtime: &mut EngineRuntime,
+    sun_direction_toward_light: Vec3,
+) -> replicant::Mat4 {
+    let sun_dir = sun_direction_toward_light.normalize_or(Vec3::Y);
+    let shadow_tf = Transform::from_translation(sun_dir * 8.0).looking_at(Vec3::ZERO, Vec3::Y);
+    let shadow_cam = Camera {
+        view_id: SHADOW_VIEW_ID,
+        projection: Projection::Orthographic {
+            half_height: 4.5,
+            near: 0.5,
+            far: 25.0,
+        },
+        aspect_ratio: 1.0,
+        phases: DrawPhaseMask::SHADOW,
+        ..Camera::default()
+    };
+    let light_vp = shadow_cam.view_projection(&GlobalTransform::from(shadow_tf));
+    let shadow_entity = spawn_spatial(runtime.world_mut(), shadow_tf);
+    runtime
+        .world_mut()
+        .add_component(shadow_entity, shadow_cam)
+        .unwrap();
+    light_vp
+}
+
+fn render_hdr_viewport_system(
+    mut engine: NonSendMut<GraphicsEngine>,
+    mut viewport: NonSendMut<ViewportSurface>,
+    hdr_pipeline: NonSendMut<HdrForwardPipeline>,
+    draw_lists: Res<CompiledFrameDrawLists>,
+    mut frame: ResMut<FrameControl>,
+) -> Result<(), RhiError> {
+    if !frame.should_continue() {
+        return Ok(());
+    }
+    let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
+        hdr_pipeline.record_graph(graph, backbuffer, dimensions, &draw_lists);
+    })?;
+    frame.last_frame_status = Some(status);
+    if let SurfaceFrameStatus::Presented { frame_number } = status {
+        frame.frame_number = frame_number;
+        frame.presented_frames += 1;
+    }
+    Ok(())
+}
+
 fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<(), String> {
     let mut engine = GraphicsEngine::new(GraphicsConfig {
         application_name: "replicant_gltf_viewer_headless".to_string(),
@@ -326,20 +373,44 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
     })
     .map_err(|e| e.to_string())?;
 
+    let hdr_pipeline = HdrForwardPipeline::new(
+        &mut engine,
+        TextureFormat::Rgba8Unorm,
+        HdrForwardPipelineConfig {
+            shadow_map_resolution: 512,
+            ..HdrForwardPipelineConfig::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let sun_dir = Vec3::new(0.5, 1.0, 0.4).normalize();
+    let light_vp = spawn_directional_shadow_camera(&mut runtime, sun_dir);
+
     let mut lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
         .map_err(|e| e.to_string())?;
     let scene_buf = lighting_pool
         .upload_next(
             &mut engine,
-            &SceneLightingUniforms::default().with_camera_position(Vec3::new(0.0, 1.5, 4.5)),
+            &SceneLightingUniforms::default()
+                .with_camera_position(Vec3::new(0.0, 1.5, 4.5))
+                .with_sun(sun_dir, [1.0, 0.98, 0.95], 3.0)
+                .with_shadow(
+                    light_vp,
+                    hdr_pipeline.shadow_map_bindless(),
+                    hdr_pipeline.shadow_sampler_bindless(),
+                    0.0025,
+                    0.85,
+                ),
         )
         .map_err(|e| e.to_string())?;
 
     let mut upload_ctx = GltfUploadContext::for_viewport(
-        TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba16Float,
         Some(TextureFormat::Depth32Float),
     );
     upload_ctx.config.scene_lighting_buffer = scene_buf;
+    upload_ctx.config.output_linear_hdr = true;
+    upload_ctx.config.cast_shadows = true;
 
     let inst_pool = FrameInstanceBufferPool::new(&mut engine, 1, 64, Some("viewer_instances"))
         .map_err(|e| e.to_string())?;
@@ -392,12 +463,6 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
         runtime.step(&mut schedule).map_err(|e| e.to_string())?;
         maybe_spawn_loaded_scene(&mut runtime);
 
-        let draw_cfg = ViewportDrawConfig {
-            view: ViewId(0),
-            clear_color: [0.05, 0.06, 0.09, 1.0],
-            phases: &[DrawPhase::Opaque, DrawPhase::AlphaMask, DrawPhase::Transparent],
-            depth_format: Some(TextureFormat::Depth32Float),
-        };
         let mut engine = runtime
             .world_mut()
             .remove_non_send_resource::<GraphicsEngine>()
@@ -415,7 +480,7 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
                         256,
                         TextureFormat::Rgba8Unorm,
                     );
-                    record_viewport_draw_lists_pass(graph, color, (256, 256), compiled, &draw_cfg);
+                    hdr_pipeline.record_graph(graph, color, (256, 256), compiled);
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -423,9 +488,15 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
         rendered_frames += 1;
     }
 
+    if let Some(engine) = runtime
+        .world_mut()
+        .non_send_resource_mut::<GraphicsEngine>()
+    {
+        let _ = hdr_pipeline.retire(engine);
+    }
     retire_viewer_resources(&mut runtime, lighting_pool);
     runtime.shutdown_headless()?;
-    println!("Headless gltf_viewer rendered {rendered_frames} frame(s) of {label}.");
+    println!("Headless gltf_viewer rendered {rendered_frames} HDR multi-pass frame(s) of {label}.");
     Ok(())
 }
 
@@ -461,20 +532,41 @@ fn run_windowed(
     };
     let (vw, vh) = viewport.dimensions();
     let aspect = (vw.max(1) as f32) / (vh.max(1) as f32);
-    let color_format = viewport.format();
+    let swapchain_format = viewport.format();
     let depth_format = Some(TextureFormat::Depth32Float);
+
+    let hdr_pipeline = HdrForwardPipeline::new(
+        &mut engine,
+        swapchain_format,
+        HdrForwardPipelineConfig::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let sun_dir = Vec3::new(0.5, 1.0, 0.4).normalize();
+    let light_vp = spawn_directional_shadow_camera(&mut runtime, sun_dir);
 
     let mut lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
         .map_err(|e| e.to_string())?;
     let scene_buf = lighting_pool
         .upload_next(
             &mut engine,
-            &SceneLightingUniforms::default().with_camera_position(Vec3::new(0.0, 1.5, 4.5)),
+            &SceneLightingUniforms::default()
+                .with_camera_position(Vec3::new(0.0, 1.5, 4.5))
+                .with_sun(sun_dir, [1.0, 0.98, 0.95], 3.0)
+                .with_shadow(
+                    light_vp,
+                    hdr_pipeline.shadow_map_bindless(),
+                    hdr_pipeline.shadow_sampler_bindless(),
+                    0.0025,
+                    0.85,
+                ),
         )
         .map_err(|e| e.to_string())?;
 
-    let mut upload_ctx = GltfUploadContext::for_viewport(color_format, depth_format);
+    let mut upload_ctx = GltfUploadContext::for_viewport(TextureFormat::Rgba16Float, depth_format);
     upload_ctx.config.scene_lighting_buffer = scene_buf;
+    upload_ctx.config.output_linear_hdr = true;
+    upload_ctx.config.cast_shadows = true;
 
     let inst_pool = FrameInstanceBufferPool::new(&mut engine, 1, 128, Some("viewer_instances"))
         .map_err(|e| e.to_string())?;
@@ -482,13 +574,6 @@ fn run_windowed(
     {
         let actions = runtime.world_mut().resource_mut::<ActionMap>().unwrap();
         actions.bind_action("quit", InputBinding::Key(KeyCode::Escape));
-
-        let settings = runtime
-            .world_mut()
-            .resource_mut::<ViewportRenderSettings>()
-            .unwrap();
-        settings.clear_color = [0.05, 0.06, 0.09, 1.0];
-        settings.depth_format = depth_format;
     }
 
     runtime.world_mut().insert_resource(upload_ctx);
@@ -496,6 +581,7 @@ fn run_windowed(
     runtime.world_mut().insert_resource(MaterialRegistry::new());
     runtime.world_mut().insert_resource(TextureRegistry::new());
     runtime.world_mut().insert_resource(inst_pool);
+    runtime.world_mut().insert_non_send_resource(hdr_pipeline);
 
     let cam_entity = spawn_spatial(
         runtime.world_mut(),
@@ -526,7 +612,7 @@ fn run_windowed(
     let extract = builder.add_system(extract_scene_system);
     let upload_inst = builder.add_system(upload_frame_instances_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
-    let render = builder.add_system(render_viewport_draw_lists_system);
+    let render = builder.add_system(render_hdr_viewport_system);
 
     builder
         .before(pump, handle_window)
@@ -552,6 +638,15 @@ fn run_windowed(
         maybe_spawn_loaded_scene(&mut runtime);
     }
 
+    if let Some(hdr_pipeline) = runtime
+        .world_mut()
+        .remove_non_send_resource::<HdrForwardPipeline>()
+        && let Some(engine) = runtime
+            .world_mut()
+            .non_send_resource_mut::<GraphicsEngine>()
+    {
+        let _ = hdr_pipeline.retire(engine);
+    }
     retire_viewer_resources(&mut runtime, lighting_pool);
     runtime.shutdown_windowed()?;
     Ok(())

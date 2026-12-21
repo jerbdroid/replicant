@@ -127,6 +127,12 @@ pub struct GltfUploadConfig {
     pub scene_lighting_buffer: BindlessStorageBufferIndex,
     pub generate_mipmaps: bool,
     pub max_uploads_per_frame: usize,
+    /// When `true`, compiled PBR materials output linear HDR radiance (skipping inline ACES
+    /// tonemapping) for use with multi-pass HDR pipelines such as [`replicant_gfx::HdrForwardPipeline`].
+    pub output_linear_hdr: bool,
+    /// When `true` and `targets` includes `DrawPhase::Shadow`, opaque and alpha-mask materials
+    /// also participate in `DrawPhaseMask::SHADOW`.
+    pub cast_shadows: bool,
 }
 
 impl GltfUploadConfig {
@@ -143,7 +149,21 @@ impl GltfUploadConfig {
             scene_lighting_buffer: BindlessStorageBufferIndex::INVALID,
             generate_mipmaps: true,
             max_uploads_per_frame: 4,
+            output_linear_hdr: false,
+            cast_shadows: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_linear_hdr_output(mut self, enabled: bool) -> Self {
+        self.output_linear_hdr = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cast_shadows(mut self, enabled: bool) -> Self {
+        self.cast_shadows = enabled;
+        self
     }
 
     #[must_use]
@@ -836,13 +856,25 @@ fn upload_decoded_scene(
             .with_normal_texture(n_tex, n_smp, mat.normal_scale)
             .with_occlusion_texture(occ_tex, occ_smp, mat.occlusion_strength)
             .with_emissive_texture(em_tex, em_smp)
-            .with_scene_buffer(config.scene_lighting_buffer);
+            .with_scene_buffer(config.scene_lighting_buffer)
+            .with_linear_hdr_output(config.output_linear_hdr);
+
+        let shadow_mask = if config.cast_shadows
+            && config
+                .targets
+                .get(replicant_gfx::DrawPhase::Shadow)
+                .is_some()
+        {
+            DrawPhaseMask::SHADOW
+        } else {
+            DrawPhaseMask::EMPTY
+        };
 
         let phases = match mat.alpha_mode {
-            DecodedAlphaMode::Opaque => DrawPhaseMask::OPAQUE,
+            DecodedAlphaMode::Opaque => DrawPhaseMask::OPAQUE | shadow_mask,
             DecodedAlphaMode::Mask { cutoff } => {
                 pbr_pc = pbr_pc.with_alpha_mask(cutoff);
-                DrawPhaseMask::ALPHA_MASK
+                DrawPhaseMask::ALPHA_MASK | shadow_mask
             }
             DecodedAlphaMode::Blend => DrawPhaseMask::TRANSPARENT,
         };

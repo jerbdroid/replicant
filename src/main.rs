@@ -333,7 +333,7 @@ fn run_headless(cli: &CliOptions) -> Result<(), String> {
 
                 graph.add_render_pass("opaque_forward", |pass| {
                     pass.write_color(hdr, LoadOp::Clear([0.02, 0.02, 0.05, 1.0]), StoreOp::Store);
-                    move |encoder| {
+                    move |encoder, _res| {
                         encoder.draw(3, 1, 0, 0);
                     }
                 });
@@ -341,7 +341,7 @@ fn run_headless(cli: &CliOptions) -> Result<(), String> {
                 graph.add_compute_pass("tonemap_cs", |pass| {
                     pass.read_texture(hdr);
                     pass.write_storage_texture(ldr);
-                    move |encoder| {
+                    move |encoder, _res| {
                         encoder.dispatch(80, 45, 1);
                     }
                 });

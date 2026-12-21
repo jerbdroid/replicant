@@ -5,7 +5,7 @@ use crate::handles::{
     BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
     SwapchainId, TextureId,
 };
-use crate::pipeline::GraphicsPipelineDesc;
+use crate::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc};
 use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
@@ -186,6 +186,23 @@ impl Dx12Device {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
             detail: "ID3D12PipelineState release pending",
+        })
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        _desc: &ComputePipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12Device::CreateComputePipelineState pending",
+        })
+    }
+
+    pub fn destroy_compute_pipeline(&mut self, _id: PipelineId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12PipelineState compute release pending",
         })
     }
 

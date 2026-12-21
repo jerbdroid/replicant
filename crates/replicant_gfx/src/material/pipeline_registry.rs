@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use replicant_rhi::{
-    ColorTargetState, CullMode, DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, Handle,
-    HandlePool, PipelineId, PolygonMode, PrimitiveTopology, RhiError, RhiResult, TextureFormat,
+    ColorTargetState, ComputePipelineDesc, CullMode, DepthStencilStateDesc, FrontFace,
+    GraphicsPipelineDesc, Handle, HandlePool, PipelineId, PolygonMode, PrimitiveTopology,
+    RhiError, RhiResult, TextureFormat,
 };
 
 use crate::GraphicsEngine;
@@ -139,10 +140,11 @@ pub struct CachedPipeline {
     pub push_constant_bytes: u32,
 }
 
-/// Main-thread graphics pipeline registry & deduplication cache.
+/// Main-thread graphics & compute pipeline registry and deduplication cache.
 pub struct PipelineRegistry {
     programs: HandlePool<ShaderProgramTag, ShaderProgramDesc>,
     cache: HashMap<PipelineKey, CachedPipeline>,
+    compute_cache: HashMap<ShaderId, PipelineId>,
     next_sort_id: u16,
 }
 
@@ -158,6 +160,7 @@ impl PipelineRegistry {
         Self {
             programs: HandlePool::new(),
             cache: HashMap::new(),
+            compute_cache: HashMap::new(),
             next_sort_id: 1,
         }
     }
@@ -211,6 +214,43 @@ impl PipelineRegistry {
     #[must_use]
     pub fn cached_pipeline_count(&self) -> usize {
         self.cache.len()
+    }
+
+    #[must_use]
+    pub fn cached_compute_pipeline_count(&self) -> usize {
+        self.compute_cache.len()
+    }
+
+    /// Looks up `shader` in the compute PSO cache or compiles a new backend compute pipeline.
+    pub fn get_or_create_compute_pipeline(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        shaders: &mut ShaderLibrary,
+        shader: ShaderId,
+    ) -> RhiResult<PipelineId> {
+        if let Some(&id) = self.compute_cache.get(&shader) {
+            return Ok(id);
+        }
+
+        let (label, push_constant_bytes) = {
+            let asset = shaders.get(shader).ok_or(RhiError::InvalidHandle {
+                resource_kind: "shader_asset",
+            })?;
+            (
+                Some(asset.name().to_string()),
+                asset.reflection().push_constant_bytes,
+            )
+        };
+
+        let cs_module = shaders.ensure_module(shader, engine)?;
+        let desc = ComputePipelineDesc {
+            label,
+            compute_shader: cs_module,
+            push_constant_bytes,
+        };
+        let id = engine.create_compute_pipeline(&desc)?;
+        self.compute_cache.insert(shader, id);
+        Ok(id)
     }
 
     /// Looks up `key` in the PSO cache or compiles a new backend graphics pipeline via `engine`.
@@ -298,11 +338,16 @@ impl PipelineRegistry {
     }
 
     /// Retires all cached GPU pipelines via [`GraphicsEngine::retire_graphics_pipeline`]
-    /// (e.g., on swapchain format change or shader hot-reload) and clears the cache.
+    /// and [`GraphicsEngine::retire_compute_pipeline`] (e.g., on swapchain format change
+    /// or shader hot-reload) and clears the caches.
     pub fn invalidate_all(&mut self, engine: &mut GraphicsEngine) -> RhiResult<usize> {
         let mut count = 0usize;
         for (_, cached) in self.cache.drain() {
             engine.retire_graphics_pipeline(cached.id)?;
+            count += 1;
+        }
+        for (_, id) in self.compute_cache.drain() {
+            engine.retire_compute_pipeline(id)?;
             count += 1;
         }
         Ok(count)

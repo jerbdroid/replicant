@@ -82,6 +82,12 @@ pub mod builtin_shaders {
     /// Size in bytes of `PbrMaterialPushConstants` in `shaders/mesh_pbr.slang`.
     pub const MESH_PBR_PUSH_CONSTANT_BYTES: u32 = 96;
 
+    /// Size in bytes of `BloomExtractPushConstants` in `shaders/bloom_extract.slang`.
+    pub const BLOOM_EXTRACT_PUSH_CONSTANT_BYTES: u32 = 32;
+
+    /// Size in bytes of `TonemapPushConstants` in `shaders/tonemap.slang`.
+    pub const TONEMAP_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -91,6 +97,10 @@ pub mod builtin_shaders {
     const MESH_PBR_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_PBR_FS"));
     const MESH_PBR_DEPTH_VS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_MESH_PBR_DEPTH_VS"));
+
+    const BLOOM_EXTRACT_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_BLOOM_EXTRACT_CS"));
+    const TONEMAP_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_TONEMAP_VS"));
+    const TONEMAP_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_TONEMAP_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -178,6 +188,51 @@ pub mod builtin_shaders {
             ShaderReflectionLayout {
                 push_constant_bytes: 0,
                 bind_group_count: 0,
+            },
+        )
+    }
+
+    /// Built-in half-resolution HDR bloom bright-pass compute shader (`shaders/bloom_extract.slang::cs_main`).
+    #[must_use]
+    pub fn bloom_extract_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "bloom_extract_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            BLOOM_EXTRACT_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: BLOOM_EXTRACT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in fullscreen-triangle tonemap vertex shader (`shaders/tonemap.slang::vs_main`).
+    #[must_use]
+    pub fn tonemap_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "tonemap_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            TONEMAP_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: TONEMAP_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in ACES filmic tonemap + bloom composite fragment shader (`shaders/tonemap.slang::fs_main`).
+    #[must_use]
+    pub fn tonemap_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "tonemap_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            TONEMAP_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: TONEMAP_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
             },
         )
     }

@@ -14,8 +14,8 @@ use crate::handles::{
     SwapchainId, SwapchainTag, TextureId, TextureTag,
 };
 use crate::pipeline::{
-    BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, GraphicsPipelineDesc, PolygonMode,
-    PrimitiveTopology, VertexFormat, VertexStepMode,
+    BlendFactor, BlendOp, CompareOp, ComputePipelineDesc, CullMode, FrontFace,
+    GraphicsPipelineDesc, PolygonMode, PrimitiveTopology, VertexFormat, VertexStepMode,
 };
 use crate::sampler::{AddressMode, BorderColor, FilterMode, MipmapMode, SamplerDesc};
 use crate::shader::{ShaderStage, SlangShaderPackage};
@@ -1130,6 +1130,7 @@ struct VulkanShaderModule {
 struct VulkanPipeline {
     handle: vk::Pipeline,
     layout: vk::PipelineLayout,
+    bind_point: vk::PipelineBindPoint,
     push_constant_size: u32,
     push_constant_stages: vk::ShaderStageFlags,
 }
@@ -2112,12 +2113,129 @@ impl VulkanDevice {
         Ok(self.pipelines.insert(VulkanPipeline {
             handle,
             layout,
+            bind_point: vk::PipelineBindPoint::GRAPHICS,
             push_constant_size: desc.push_constant_bytes,
             push_constant_stages,
         }))
     }
 
     pub fn destroy_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        let pipeline = self.pipelines.remove(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "pipeline",
+        })?;
+        self.teardown_pipeline(pipeline);
+        Ok(())
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        desc: &ComputePipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        if desc.push_constant_bytes as usize > MAX_PUSH_CONSTANT_BYTES {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "compute pipeline push_constant_bytes ({}) exceeds MAX_PUSH_CONSTANT_BYTES ({MAX_PUSH_CONSTANT_BYTES})",
+                    desc.push_constant_bytes
+                ),
+            });
+        }
+        if !desc.push_constant_bytes.is_multiple_of(4) {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "compute pipeline push_constant_bytes ({}) must be a multiple of 4",
+                    desc.push_constant_bytes
+                ),
+            });
+        }
+
+        let cs = self
+            .shaders
+            .get(desc.compute_shader)
+            .ok_or(RhiError::InvalidHandle {
+                resource_kind: "shader_module",
+            })?;
+        if cs.stage != ShaderStage::Compute {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "create_compute_pipeline compute_shader must have ShaderStage::Compute, got {:?}",
+                    cs.stage
+                ),
+            });
+        }
+
+        let stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(cs.module)
+            .name(cs.entry_point.as_c_str());
+
+        let push_constant_stages = vk::ShaderStageFlags::COMPUTE;
+        let push_constant_ranges = if desc.push_constant_bytes > 0 {
+            vec![vk::PushConstantRange {
+                stage_flags: push_constant_stages,
+                offset: 0,
+                size: desc.push_constant_bytes,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let set_layouts: Vec<vk::DescriptorSetLayout> = self
+            .bindless
+            .as_ref()
+            .map(|heap| vec![heap.set_layout])
+            .unwrap_or_default();
+
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+
+        // SAFETY: `self.device` is valid and `layout_info` lives for the call.
+        let layout = unsafe {
+            self.device
+                .create_pipeline_layout(&layout_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreatePipelineLayout (compute) failed: {err}"),
+                })?
+        };
+
+        let pipeline_info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(layout);
+
+        // SAFETY: Shader module and pipeline layout remain valid for the call.
+        let handle = match unsafe {
+            self.device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+        } {
+            Ok(mut pipelines) => pipelines.remove(0),
+            Err((_partial, err)) => {
+                unsafe { self.device.destroy_pipeline_layout(layout, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateComputePipelines failed: {err}"),
+                });
+            }
+        };
+
+        if let Some(label) = desc.label.as_deref() {
+            self.set_object_name(handle, label);
+            self.set_object_name(layout, &format!("{label}/layout"));
+        }
+
+        Ok(self.pipelines.insert(VulkanPipeline {
+            handle,
+            layout,
+            bind_point: vk::PipelineBindPoint::COMPUTE,
+            push_constant_size: desc.push_constant_bytes,
+            push_constant_stages,
+        }))
+    }
+
+    pub fn destroy_compute_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
         let pipeline = self.pipelines.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "pipeline",
         })?;
@@ -2605,8 +2723,12 @@ impl VulkanDevice {
     unsafe fn record_vk_commands(&self, command_buffers: &[CommandBuffer]) -> RhiResult<()> {
         let mut active_dynamic_rendering = false;
         let mut active_render_pass_label = false;
+        let mut active_compute_pass = false;
         let mut bound_pipeline: Option<(vk::PipelineLayout, u32, vk::ShaderStageFlags)> = None;
+        let mut bound_compute_pipeline: Option<(vk::PipelineLayout, u32, vk::ShaderStageFlags)> =
+            None;
         let mut bindless_bound = false;
+        let mut compute_bindless_bound = false;
 
         for cb in command_buffers {
             for cmd in cb.recorded_commands() {
@@ -2934,6 +3056,13 @@ impl VulkanDevice {
                                 resource_kind: "pipeline",
                             })?;
                         if active_dynamic_rendering {
+                            if pipe.bind_point != vk::PipelineBindPoint::GRAPHICS {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: "attempted to bind a non-graphics pipeline inside a render pass"
+                                        .to_string(),
+                                });
+                            }
                             unsafe {
                                 self.device.cmd_bind_pipeline(
                                     self.primary_cmd_buffer,
@@ -2957,14 +3086,62 @@ impl VulkanDevice {
                                 }
                                 bindless_bound = true;
                             }
-                            bound_pipeline =
-                                Some((pipe.layout, pipe.push_constant_size, pipe.push_constant_stages));
+                            bound_pipeline = Some((
+                                pipe.layout,
+                                pipe.push_constant_size,
+                                pipe.push_constant_stages,
+                            ));
+                        } else if active_compute_pass {
+                            if pipe.bind_point != vk::PipelineBindPoint::COMPUTE {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: "attempted to bind a non-compute pipeline inside a compute pass"
+                                        .to_string(),
+                                });
+                            }
+                            unsafe {
+                                self.device.cmd_bind_pipeline(
+                                    self.primary_cmd_buffer,
+                                    vk::PipelineBindPoint::COMPUTE,
+                                    pipe.handle,
+                                );
+                            }
+                            if !compute_bindless_bound
+                                && let Some(heap) = &self.bindless
+                            {
+                                // SAFETY: Set 0 matches `heap.set_layout` on every pipeline layout.
+                                unsafe {
+                                    self.device.cmd_bind_descriptor_sets(
+                                        self.primary_cmd_buffer,
+                                        vk::PipelineBindPoint::COMPUTE,
+                                        pipe.layout,
+                                        0,
+                                        &[heap.descriptor_set],
+                                        &[],
+                                    );
+                                }
+                                compute_bindless_bound = true;
+                            }
+                            bound_compute_pipeline = Some((
+                                pipe.layout,
+                                pipe.push_constant_size,
+                                pipe.push_constant_stages,
+                            ));
                         }
                     }
                     RecordedCommand::SetPushConstants(pc) => {
-                        if active_dynamic_rendering && !pc.is_empty() {
+                        let active_binding = if active_dynamic_rendering {
+                            Some(bound_pipeline)
+                        } else if active_compute_pass {
+                            Some(bound_compute_pipeline)
+                        } else {
+                            None
+                        };
+                        if let Some(binding) = active_binding
+                            && !pc.is_empty()
+                        {
                             let (layout, max_size, stages) =
-                                bound_pipeline.ok_or_else(|| RhiError::ApiError {
+                                binding.ok_or_else(|| RhiError::ApiError {
                                     backend: Backend::Vulkan,
                                     message: "set_push_constants called without a bound pipeline"
                                         .to_string(),
@@ -3471,11 +3648,33 @@ impl VulkanDevice {
                             );
                         }
                     }
-                    RecordedCommand::BeginComputePass
-                    | RecordedCommand::EndComputePass
-                    | RecordedCommand::BeginTransferPass
-                    | RecordedCommand::EndTransferPass
-                    | RecordedCommand::Dispatch { .. } => {}
+                    RecordedCommand::BeginComputePass => {
+                        active_compute_pass = true;
+                        bound_compute_pipeline = None;
+                        compute_bindless_bound = false;
+                    }
+                    RecordedCommand::EndComputePass => {
+                        active_compute_pass = false;
+                        bound_compute_pipeline = None;
+                    }
+                    RecordedCommand::Dispatch {
+                        group_count_x,
+                        group_count_y,
+                        group_count_z,
+                    } => {
+                        if active_compute_pass && bound_compute_pipeline.is_some() {
+                            // SAFETY: A valid compute pipeline (and bindless set 0 if enabled) is bound.
+                            unsafe {
+                                self.device.cmd_dispatch(
+                                    self.primary_cmd_buffer,
+                                    *group_count_x,
+                                    *group_count_y,
+                                    *group_count_z,
+                                );
+                            }
+                        }
+                    }
+                    RecordedCommand::BeginTransferPass | RecordedCommand::EndTransferPass => {}
                 }
             }
         }

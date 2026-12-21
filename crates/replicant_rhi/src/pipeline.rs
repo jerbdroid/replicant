@@ -239,6 +239,39 @@ impl GraphicsPipelineDesc {
     }
 }
 
+/// Descriptor for creating a backend-native compute pipeline state object (PSO).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputePipelineDesc {
+    pub label: Option<String>,
+    pub compute_shader: ShaderModuleId,
+    /// Size of inline push constants in bytes (must be a multiple of 4 and `<= MAX_PUSH_CONSTANT_BYTES`).
+    pub push_constant_bytes: u32,
+}
+
+impl ComputePipelineDesc {
+    /// Creates a `ComputePipelineDesc` with no push constants.
+    #[must_use]
+    pub fn new(compute_shader: ShaderModuleId) -> Self {
+        Self {
+            label: None,
+            compute_shader,
+            push_constant_bytes: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_push_constants(mut self, push_constant_bytes: u32) -> Self {
+        self.push_constant_bytes = push_constant_bytes;
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
