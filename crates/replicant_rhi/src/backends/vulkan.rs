@@ -10,14 +10,14 @@ use crate::error::{RhiError, RhiResult};
 use crate::handles::{
     BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId,
-    PipelineTag, SamplerId, ShaderModuleId, ShaderModuleTag, SurfaceId, SurfaceTag, SwapchainId,
-    SwapchainTag, TextureId, TextureTag,
+    PipelineTag, SamplerId, SamplerTag, ShaderModuleId, ShaderModuleTag, SurfaceId, SurfaceTag,
+    SwapchainId, SwapchainTag, TextureId, TextureTag,
 };
 use crate::pipeline::{
     BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, GraphicsPipelineDesc, PolygonMode,
     PrimitiveTopology, VertexFormat, VertexStepMode,
 };
-use crate::sampler::SamplerDesc;
+use crate::sampler::{AddressMode, BorderColor, FilterMode, MipmapMode, SamplerDesc};
 use crate::shader::{ShaderStage, SlangShaderPackage};
 use crate::surface::{
     AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
@@ -324,23 +324,100 @@ impl VulkanInstance {
         }
 
         let mut supports_dynamic_rendering = false;
+        let mut supports_bindless = false;
+        let mut supports_sampler_anisotropy = false;
+        let mut enabled_features = vk::PhysicalDeviceFeatures::default();
+        let mut enabled_vk12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut enabled_vk13 = vk::PhysicalDeviceVulkan13Features::default();
-        if chosen.info.api_version >= ApiVersion::new(1, 3, 0) {
+
+        if chosen.info.api_version >= ApiVersion::new(1, 2, 0) {
+            let mut queried_vk12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut queried_vk13 = vk::PhysicalDeviceVulkan13Features::default();
-            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut queried_vk13);
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut queried_vk12);
+            if chosen.info.api_version >= ApiVersion::new(1, 3, 0) {
+                features2 = features2.push_next(&mut queried_vk13);
+            }
             unsafe {
                 self.instance
                     .get_physical_device_features2(chosen.handle, &mut features2);
             }
-            if queried_vk13.dynamic_rendering == vk::TRUE {
+
+            if features2.features.sampler_anisotropy == vk::TRUE {
+                supports_sampler_anisotropy = true;
+                enabled_features = enabled_features.sampler_anisotropy(true);
+            }
+
+            if queried_vk12.descriptor_indexing == vk::TRUE
+                && queried_vk12.runtime_descriptor_array == vk::TRUE
+                && queried_vk12.descriptor_binding_partially_bound == vk::TRUE
+                && queried_vk12.descriptor_binding_update_unused_while_pending == vk::TRUE
+                && queried_vk12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+                && queried_vk12.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE
+                && queried_vk12.descriptor_binding_storage_image_update_after_bind == vk::TRUE
+                && queried_vk12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+                && queried_vk12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE
+                && queried_vk12.shader_storage_image_array_non_uniform_indexing == vk::TRUE
+            {
+                supports_bindless = true;
+                enabled_vk12 = enabled_vk12
+                    .descriptor_indexing(true)
+                    .runtime_descriptor_array(true)
+                    .descriptor_binding_partially_bound(true)
+                    .descriptor_binding_update_unused_while_pending(true)
+                    .descriptor_binding_sampled_image_update_after_bind(true)
+                    .descriptor_binding_storage_buffer_update_after_bind(true)
+                    .descriptor_binding_storage_image_update_after_bind(true)
+                    .shader_sampled_image_array_non_uniform_indexing(true)
+                    .shader_storage_buffer_array_non_uniform_indexing(true)
+                    .shader_storage_image_array_non_uniform_indexing(true);
+            }
+
+            if chosen.info.api_version >= ApiVersion::new(1, 3, 0)
+                && queried_vk13.dynamic_rendering == vk::TRUE
+            {
                 supports_dynamic_rendering = true;
                 enabled_vk13 = enabled_vk13.dynamic_rendering(true);
             }
+        } else {
+            let queried = unsafe { self.instance.get_physical_device_features(chosen.handle) };
+            if queried.sampler_anisotropy == vk::TRUE {
+                supports_sampler_anisotropy = true;
+                enabled_features = enabled_features.sampler_anisotropy(true);
+            }
         }
+
+        let mut queried_vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
+        let max_sampler_anisotropy = if chosen.info.api_version >= ApiVersion::new(1, 2, 0) {
+            let mut props2 =
+                vk::PhysicalDeviceProperties2::default().push_next(&mut queried_vk12_props);
+            unsafe {
+                self.instance
+                    .get_physical_device_properties2(chosen.handle, &mut props2);
+            }
+            props2.properties.limits.max_sampler_anisotropy.max(1.0)
+        } else {
+            let props = unsafe { self.instance.get_physical_device_properties(chosen.handle) };
+            props.limits.max_sampler_anisotropy.max(1.0)
+        };
+
+        let effective_bindless_capacities = if supports_bindless {
+            clamp_bindless_capacities(desc.bindless_heap, &queried_vk12_props)
+        } else {
+            BindlessHeapConfig {
+                max_sampled_textures: 0,
+                max_samplers: 0,
+                max_storage_buffers: 0,
+                max_storage_textures: 0,
+            }
+        };
 
         let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&device_extensions);
+            .enabled_extension_names(&device_extensions)
+            .enabled_features(&enabled_features);
+        if supports_bindless {
+            device_create_info = device_create_info.push_next(&mut enabled_vk12);
+        }
         if supports_dynamic_rendering {
             device_create_info = device_create_info.push_next(&mut enabled_vk13);
         }
@@ -401,6 +478,21 @@ impl VulkanInstance {
                 .get_physical_device_memory_properties(chosen.handle)
         };
 
+        let bindless = if supports_bindless {
+            match VulkanBindlessHeap::new(&device, effective_bindless_capacities) {
+                Ok(heap) => Some(heap),
+                Err(err) => {
+                    unsafe {
+                        device.destroy_command_pool(command_pool, None);
+                        device.destroy_device(None);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         let debug_utils_device = self
             .debug_utils_loader
             .as_ref()
@@ -410,16 +502,20 @@ impl VulkanInstance {
             physical_device: chosen.handle,
             memory_properties,
             adapter_info: chosen.info,
-            bindless_capacities: desc.bindless_heap,
+            bindless_capacities: effective_bindless_capacities,
             supports_dynamic_rendering,
+            supports_sampler_anisotropy,
+            max_sampler_anisotropy,
             device,
             debug_utils_device,
             swapchain_loader,
             queue,
             command_pool,
             primary_cmd_buffer: cmd_buffer,
+            bindless,
             buffers: HandlePool::new(),
             textures: HandlePool::new(),
+            samplers: HandlePool::new(),
             shaders: HandlePool::new(),
             pipelines: HandlePool::new(),
             fences: HandlePool::new(),
@@ -437,6 +533,14 @@ impl VulkanInstance {
                 vk_device.primary_cmd_buffer,
                 &format!("{label}/primary_cmd_buffer"),
             );
+            if let Some(ref heap) = vk_device.bindless {
+                vk_device.set_object_name(heap.set_layout, &format!("{label}/bindless_set_layout"));
+                vk_device.set_object_name(heap.pool, &format!("{label}/bindless_descriptor_pool"));
+                vk_device.set_object_name(
+                    heap.descriptor_set,
+                    &format!("{label}/bindless_descriptor_set"),
+                );
+            }
         }
 
         Ok(vk_device)
@@ -619,11 +723,320 @@ fn create_platform_vk_surface(
     })
 }
 
+const BINDLESS_SAMPLED_IMAGE_BINDING: u32 = 0;
+const BINDLESS_SAMPLER_BINDING: u32 = 1;
+const BINDLESS_STORAGE_BUFFER_BINDING: u32 = 2;
+const BINDLESS_STORAGE_IMAGE_BINDING: u32 = 3;
+
+fn clamp_bindless_capacities(
+    requested: BindlessHeapConfig,
+    vk12_props: &vk::PhysicalDeviceVulkan12Properties<'_>,
+) -> BindlessHeapConfig {
+    let max_sampled = vk12_props
+        .max_descriptor_set_update_after_bind_sampled_images
+        .min(vk12_props.max_per_stage_descriptor_update_after_bind_sampled_images)
+        .max(1);
+    let max_samplers = vk12_props
+        .max_descriptor_set_update_after_bind_samplers
+        .min(vk12_props.max_per_stage_descriptor_update_after_bind_samplers)
+        .max(1);
+    let max_storage_buffers = vk12_props
+        .max_descriptor_set_update_after_bind_storage_buffers
+        .min(vk12_props.max_per_stage_descriptor_update_after_bind_storage_buffers)
+        .max(1);
+    let max_storage_images = vk12_props
+        .max_descriptor_set_update_after_bind_storage_images
+        .min(vk12_props.max_per_stage_descriptor_update_after_bind_storage_images)
+        .max(1);
+
+    BindlessHeapConfig {
+        max_sampled_textures: requested.max_sampled_textures.clamp(1, max_sampled),
+        max_samplers: requested.max_samplers.clamp(1, max_samplers),
+        max_storage_buffers: requested.max_storage_buffers.clamp(1, max_storage_buffers),
+        max_storage_textures: requested.max_storage_textures.clamp(1, max_storage_images),
+    }
+}
+
+struct BindlessSlotAllocator {
+    next: u32,
+    capacity: u32,
+    free_list: Vec<u32>,
+}
+
+impl BindlessSlotAllocator {
+    fn new(capacity: u32) -> Self {
+        Self {
+            next: 0,
+            capacity,
+            free_list: Vec::new(),
+        }
+    }
+
+    fn allocate(&mut self, kind: &'static str) -> RhiResult<u32> {
+        if let Some(slot) = self.free_list.pop() {
+            return Ok(slot);
+        }
+        if self.next < self.capacity {
+            let slot = self.next;
+            self.next += 1;
+            return Ok(slot);
+        }
+        Err(RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!(
+                "bindless {kind} descriptor heap exhausted (capacity {})",
+                self.capacity
+            ),
+        })
+    }
+
+    fn free(&mut self, slot: u32) {
+        if slot < self.next {
+            self.free_list.push(slot);
+        }
+    }
+}
+
+struct VulkanBindlessHeap {
+    set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    descriptor_set: vk::DescriptorSet,
+    sampled_images: BindlessSlotAllocator,
+    samplers: BindlessSlotAllocator,
+    storage_buffers: BindlessSlotAllocator,
+    storage_images: BindlessSlotAllocator,
+}
+
+impl VulkanBindlessHeap {
+    fn new(device: &ash::Device, capacities: BindlessHeapConfig) -> RhiResult<Self> {
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_SAMPLED_IMAGE_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(capacities.max_sampled_textures)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_SAMPLER_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(capacities.max_samplers)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_STORAGE_BUFFER_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(capacities.max_storage_buffers)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_STORAGE_IMAGE_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(capacities.max_storage_textures)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+        ];
+
+        let binding_flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 4];
+
+        let mut flags_info =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+            .bindings(&bindings)
+            .push_next(&mut flags_info);
+
+        // SAFETY: `device` is valid and `layout_info` / `flags_info` live for the call.
+        let set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(&layout_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateDescriptorSetLayout (bindless) failed: {err}"),
+                })?
+        };
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: capacities.max_sampled_textures,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: capacities.max_samplers,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: capacities.max_storage_buffers,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: capacities.max_storage_textures,
+            },
+        ];
+
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+
+        let pool = match unsafe { device.create_descriptor_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(err) => {
+                unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateDescriptorPool (bindless) failed: {err}"),
+                });
+            }
+        };
+
+        let set_layouts = [set_layout];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&set_layouts);
+
+        let descriptor_set = match unsafe { device.allocate_descriptor_sets(&alloc_info) } {
+            Ok(mut sets) => sets.remove(0),
+            Err(err) => {
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkAllocateDescriptorSets (bindless) failed: {err}"),
+                });
+            }
+        };
+
+        Ok(Self {
+            set_layout,
+            pool,
+            descriptor_set,
+            sampled_images: BindlessSlotAllocator::new(capacities.max_sampled_textures),
+            samplers: BindlessSlotAllocator::new(capacities.max_samplers),
+            storage_buffers: BindlessSlotAllocator::new(capacities.max_storage_buffers),
+            storage_images: BindlessSlotAllocator::new(capacities.max_storage_textures),
+        })
+    }
+
+    fn register_sampled_texture(
+        &mut self,
+        device: &ash::Device,
+        view: vk::ImageView,
+    ) -> RhiResult<BindlessTextureIndex> {
+        let slot = self.sampled_images.allocate("sampled_texture")?;
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_SAMPLED_IMAGE_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `view` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessTextureIndex::new(slot))
+    }
+
+    fn unregister_sampled_texture(&mut self, index: BindlessTextureIndex) {
+        if index.is_valid() {
+            self.sampled_images.free(index.raw());
+        }
+    }
+
+    fn register_storage_texture(
+        &mut self,
+        device: &ash::Device,
+        view: vk::ImageView,
+    ) -> RhiResult<BindlessStorageTextureIndex> {
+        let slot = self.storage_images.allocate("storage_texture")?;
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_STORAGE_IMAGE_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `view` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessStorageTextureIndex::new(slot))
+    }
+
+    fn unregister_storage_texture(&mut self, index: BindlessStorageTextureIndex) {
+        if index.is_valid() {
+            self.storage_images.free(index.raw());
+        }
+    }
+
+    fn register_sampler(
+        &mut self,
+        device: &ash::Device,
+        sampler: vk::Sampler,
+    ) -> RhiResult<BindlessSamplerIndex> {
+        let slot = self.samplers.allocate("sampler")?;
+        let image_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_SAMPLER_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `sampler` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessSamplerIndex::new(slot))
+    }
+
+    fn unregister_sampler(&mut self, index: BindlessSamplerIndex) {
+        if index.is_valid() {
+            self.samplers.free(index.raw());
+        }
+    }
+
+    fn register_storage_buffer(
+        &mut self,
+        device: &ash::Device,
+        buffer: vk::Buffer,
+    ) -> RhiResult<BindlessStorageBufferIndex> {
+        let slot = self.storage_buffers.allocate("storage_buffer")?;
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_STORAGE_BUFFER_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffer_info);
+        // SAFETY: `self.descriptor_set` and `buffer` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessStorageBufferIndex::new(slot))
+    }
+
+    fn unregister_storage_buffer(&mut self, index: BindlessStorageBufferIndex) {
+        if index.is_valid() {
+            self.storage_buffers.free(index.raw());
+        }
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: Caller has waited for GPU idle and destroyed all pipelines referencing `set_layout`.
+        unsafe {
+            device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
 struct VulkanBuffer {
     desc: BufferDesc,
     handle: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped_ptr: Option<*mut u8>,
+    storage_index: Option<BindlessStorageBufferIndex>,
 }
 
 enum VulkanTexture {
@@ -636,12 +1049,19 @@ enum VulkanTexture {
         extent: vk::Extent2D,
         mip_levels: u32,
         array_layers: u32,
+        sampled_index: Option<BindlessTextureIndex>,
+        storage_index: Option<BindlessStorageTextureIndex>,
     },
     SwapchainImage {
         image: vk::Image,
         view: vk::ImageView,
         extent: vk::Extent2D,
     },
+}
+
+struct VulkanSampler {
+    handle: vk::Sampler,
+    bindless_index: BindlessSamplerIndex,
 }
 
 impl VulkanTexture {
@@ -727,14 +1147,18 @@ pub struct VulkanDevice {
     adapter_info: AdapterInfo,
     bindless_capacities: BindlessHeapConfig,
     supports_dynamic_rendering: bool,
+    supports_sampler_anisotropy: bool,
+    max_sampler_anisotropy: f32,
     device: ash::Device,
     debug_utils_device: Option<ash::ext::debug_utils::Device>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     primary_cmd_buffer: vk::CommandBuffer,
+    bindless: Option<VulkanBindlessHeap>,
     buffers: HandlePool<BufferTag, VulkanBuffer>,
     textures: HandlePool<TextureTag, VulkanTexture>,
+    samplers: HandlePool<SamplerTag, VulkanSampler>,
     shaders: HandlePool<ShaderModuleTag, VulkanShaderModule>,
     pipelines: HandlePool<PipelineTag, VulkanPipeline>,
     fences: HandlePool<FenceTag, u64>,
@@ -896,6 +1320,28 @@ impl VulkanDevice {
             }
         };
 
+        let storage_index = if desc.usage.contains(BufferUsage::STORAGE) {
+            if let Some(heap) = self.bindless.as_mut() {
+                match heap.register_storage_buffer(&self.device, handle) {
+                    Ok(idx) => Some(idx),
+                    Err(err) => {
+                        unsafe {
+                            if mapped_ptr.is_some() {
+                                self.device.unmap_memory(memory);
+                            }
+                            self.device.destroy_buffer(handle, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if let Some(label) = desc.label.as_deref() {
             self.set_object_name(handle, label);
             self.set_object_name(memory, &format!("{label}/memory"));
@@ -906,6 +1352,7 @@ impl VulkanDevice {
             handle,
             memory,
             mapped_ptr,
+            storage_index,
         }))
     }
 
@@ -958,6 +1405,9 @@ impl VulkanDevice {
         let buffer = self.buffers.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "buffer",
         })?;
+        if let (Some(idx), Some(heap)) = (buffer.storage_index, self.bindless.as_mut()) {
+            heap.unregister_storage_buffer(idx);
+        }
         self.teardown_buffer(buffer);
         Ok(())
     }
@@ -1100,6 +1550,49 @@ impl VulkanDevice {
             }
         };
 
+        let sampled_index = if desc.usage.contains(TextureUsage::SAMPLED) {
+            if let Some(heap) = self.bindless.as_mut() {
+                match heap.register_sampled_texture(&self.device, view) {
+                    Ok(idx) => Some(idx),
+                    Err(err) => {
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            self.device.destroy_image(image, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let storage_index = if desc.usage.contains(TextureUsage::STORAGE) {
+            if let Some(heap) = self.bindless.as_mut() {
+                match heap.register_storage_texture(&self.device, view) {
+                    Ok(idx) => Some(idx),
+                    Err(err) => {
+                        if let Some(idx) = sampled_index {
+                            heap.unregister_sampled_texture(idx);
+                        }
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            self.device.destroy_image(image, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if let Some(label) = desc.label.as_deref() {
             self.set_object_name(image, label);
             self.set_object_name(view, &format!("{label}/view"));
@@ -1115,6 +1608,8 @@ impl VulkanDevice {
             extent,
             mip_levels,
             array_layers,
+            sampled_index,
+            storage_index,
         }))
     }
 
@@ -1135,58 +1630,152 @@ impl VulkanDevice {
         }
 
         let tex = self.textures.remove(id).expect("validated texture slot");
+        if let VulkanTexture::Allocated {
+            sampled_index,
+            storage_index,
+            ..
+        } = &tex
+            && let Some(heap) = self.bindless.as_mut()
+        {
+            if let Some(idx) = *sampled_index {
+                heap.unregister_sampled_texture(idx);
+            }
+            if let Some(idx) = *storage_index {
+                heap.unregister_storage_texture(idx);
+            }
+        }
         self.teardown_texture(tex);
         Ok(())
     }
 
-    pub fn create_sampler(&mut self, _desc: &SamplerDesc) -> RhiResult<SamplerId> {
-        Err(RhiError::BackendNotImplemented {
-            backend: Backend::Vulkan,
-            detail: "Vulkan VkSampler creation pending Milestone 2",
-        })
+    pub fn create_sampler(&mut self, desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        let (anisotropy_enable, max_anisotropy) = match desc.max_anisotropy {
+            Some(aniso) if self.supports_sampler_anisotropy && aniso > 1.0 => {
+                (true, aniso.clamp(1.0, self.max_sampler_anisotropy))
+            }
+            _ => (false, 1.0),
+        };
+
+        let max_lod = if !desc.max_lod.is_finite() || desc.max_lod >= vk::LOD_CLAMP_NONE {
+            vk::LOD_CLAMP_NONE
+        } else {
+            desc.max_lod.max(desc.min_lod)
+        };
+
+        let (compare_enable, compare_op) = match desc.compare {
+            Some(op) => (true, map_compare_op(op)),
+            None => (false, vk::CompareOp::ALWAYS),
+        };
+
+        let create_info = vk::SamplerCreateInfo::default()
+            .mag_filter(map_filter_mode(desc.mag_filter))
+            .min_filter(map_filter_mode(desc.min_filter))
+            .mipmap_mode(map_mipmap_mode(desc.mipmap_mode))
+            .address_mode_u(map_address_mode(desc.address_u))
+            .address_mode_v(map_address_mode(desc.address_v))
+            .address_mode_w(map_address_mode(desc.address_w))
+            .mip_lod_bias(desc.mip_lod_bias)
+            .anisotropy_enable(anisotropy_enable)
+            .max_anisotropy(max_anisotropy)
+            .compare_enable(compare_enable)
+            .compare_op(compare_op)
+            .min_lod(desc.min_lod)
+            .max_lod(max_lod)
+            .border_color(map_border_color(desc.border_color))
+            .unnormalized_coordinates(false);
+
+        // SAFETY: `self.device` is valid and `create_info` lives for the call.
+        let handle = unsafe {
+            self.device
+                .create_sampler(&create_info, None)
+                .map_err(|err| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkCreateSampler failed: {err}"),
+                })?
+        };
+
+        let bindless_index = if let Some(heap) = self.bindless.as_mut() {
+            match heap.register_sampler(&self.device, handle) {
+                Ok(idx) => idx,
+                Err(err) => {
+                    unsafe { self.device.destroy_sampler(handle, None) };
+                    return Err(err);
+                }
+            }
+        } else {
+            BindlessSamplerIndex::INVALID
+        };
+
+        if let Some(label) = desc.label.as_deref() {
+            self.set_object_name(handle, label);
+        }
+
+        Ok(self.samplers.insert(VulkanSampler {
+            handle,
+            bindless_index,
+        }))
     }
 
-    pub fn destroy_sampler(&mut self, _id: SamplerId) -> RhiResult<()> {
-        Err(RhiError::BackendNotImplemented {
-            backend: Backend::Vulkan,
-            detail: "Vulkan VkSampler destruction pending Milestone 2",
-        })
+    pub fn destroy_sampler(&mut self, id: SamplerId) -> RhiResult<()> {
+        let sampler = self.samplers.remove(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "sampler",
+        })?;
+        if let Some(heap) = self.bindless.as_mut() {
+            heap.unregister_sampler(sampler.bindless_index);
+        }
+        // SAFETY: Sampler is no longer referenced by caller handles and belongs to `self.device`.
+        unsafe { self.device.destroy_sampler(sampler.handle, None) };
+        Ok(())
     }
 
     pub fn texture_bindless_index(
         &self,
         id: TextureId,
     ) -> RhiResult<Option<BindlessTextureIndex>> {
-        let _ = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+        let tex = self.textures.get(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "texture",
         })?;
-        Ok(None)
+        Ok(match tex {
+            VulkanTexture::Allocated { sampled_index, .. } => *sampled_index,
+            VulkanTexture::SwapchainImage { .. } => None,
+        })
     }
 
     pub fn texture_storage_index(
         &self,
         id: TextureId,
     ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
-        let _ = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+        let tex = self.textures.get(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "texture",
         })?;
-        Ok(None)
+        Ok(match tex {
+            VulkanTexture::Allocated { storage_index, .. } => *storage_index,
+            VulkanTexture::SwapchainImage { .. } => None,
+        })
     }
 
-    pub fn sampler_bindless_index(&self, _id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
-        Err(RhiError::InvalidHandle {
+    pub fn sampler_bindless_index(&self, id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        let sampler = self.samplers.get(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "sampler",
-        })
+        })?;
+        if !sampler.bindless_index.is_valid() {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "bindless descriptor heap is not supported by this Vulkan adapter"
+                    .to_string(),
+            });
+        }
+        Ok(sampler.bindless_index)
     }
 
     pub fn buffer_storage_index(
         &self,
         id: BufferId,
     ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
-        let _ = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
+        let buf = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "buffer",
         })?;
-        Ok(None)
+        Ok(buf.storage_index)
     }
 
     fn teardown_texture(&self, tex: VulkanTexture) {
@@ -1449,8 +2038,15 @@ impl VulkanDevice {
             Vec::new()
         };
 
-        let layout_info =
-            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_constant_ranges);
+        let set_layouts: Vec<vk::DescriptorSetLayout> = self
+            .bindless
+            .as_ref()
+            .map(|heap| vec![heap.set_layout])
+            .unwrap_or_default();
+
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
 
         // SAFETY: `self.device` is valid and `layout_info` lives for the call.
         let layout = unsafe {
@@ -1993,6 +2589,7 @@ impl VulkanDevice {
         let mut active_dynamic_rendering = false;
         let mut active_render_pass_label = false;
         let mut bound_pipeline: Option<(vk::PipelineLayout, u32, vk::ShaderStageFlags)> = None;
+        let mut bindless_bound = false;
 
         for cb in command_buffers {
             for cmd in cb.recorded_commands() {
@@ -2066,6 +2663,7 @@ impl VulkanDevice {
                         }
                     }
                     RecordedCommand::BeginRenderPass(desc) => {
+                        bindless_bound = false;
                         if let Some(label) = desc.label.as_deref() {
                             active_render_pass_label =
                                 self.begin_cmd_label(label, [0.2, 0.6, 0.9, 1.0]);
@@ -2287,6 +2885,22 @@ impl VulkanDevice {
                                     vk::PipelineBindPoint::GRAPHICS,
                                     pipe.handle,
                                 );
+                            }
+                            if !bindless_bound
+                                && let Some(heap) = &self.bindless
+                            {
+                                // SAFETY: Set 0 matches `heap.set_layout` on every pipeline layout.
+                                unsafe {
+                                    self.device.cmd_bind_descriptor_sets(
+                                        self.primary_cmd_buffer,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        pipe.layout,
+                                        0,
+                                        &[heap.descriptor_set],
+                                        &[],
+                                    );
+                                }
+                                bindless_bound = true;
                             }
                             bound_pipeline =
                                 Some((pipe.layout, pipe.push_constant_size, pipe.push_constant_stages));
@@ -2518,6 +3132,7 @@ impl VulkanDevice {
                             active_render_pass_label = false;
                         }
                         bound_pipeline = None;
+                        bindless_bound = false;
                     }
                     RecordedCommand::CopyBufferToTexture { .. } => {
                         return Err(RhiError::BackendNotImplemented {
@@ -2629,8 +3244,14 @@ impl Drop for VulkanDevice {
             self.teardown_pipeline(pipe);
         }
         unsafe {
+            for sampler in self.samplers.drain_values() {
+                self.device.destroy_sampler(sampler.handle, None);
+            }
             for shader in self.shaders.drain_values() {
                 self.device.destroy_shader_module(shader.module, None);
+            }
+            if let Some(heap) = self.bindless.take() {
+                heap.destroy(&self.device);
             }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
@@ -2890,6 +3511,37 @@ fn map_blend_op(op: BlendOp) -> vk::BlendOp {
         BlendOp::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
         BlendOp::Min => vk::BlendOp::MIN,
         BlendOp::Max => vk::BlendOp::MAX,
+    }
+}
+
+fn map_filter_mode(filter: FilterMode) -> vk::Filter {
+    match filter {
+        FilterMode::Nearest => vk::Filter::NEAREST,
+        FilterMode::Linear => vk::Filter::LINEAR,
+    }
+}
+
+fn map_mipmap_mode(mode: MipmapMode) -> vk::SamplerMipmapMode {
+    match mode {
+        MipmapMode::Nearest => vk::SamplerMipmapMode::NEAREST,
+        MipmapMode::Linear => vk::SamplerMipmapMode::LINEAR,
+    }
+}
+
+fn map_address_mode(mode: AddressMode) -> vk::SamplerAddressMode {
+    match mode {
+        AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
+        AddressMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        AddressMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    }
+}
+
+fn map_border_color(color: BorderColor) -> vk::BorderColor {
+    match color {
+        BorderColor::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
     }
 }
 
@@ -3733,5 +4385,212 @@ mod tests {
         device.destroy_buffer(buf).unwrap();
         device.wait_idle().unwrap();
         drop(device);
+    }
+
+    #[test]
+    fn bindless_slot_allocator_recycles_freed_slots_and_enforces_capacity() {
+        let mut alloc = BindlessSlotAllocator::new(2);
+        assert_eq!(alloc.allocate("sampler").unwrap(), 0);
+        assert_eq!(alloc.allocate("sampler").unwrap(), 1);
+        assert!(alloc.allocate("sampler").is_err());
+
+        alloc.free(0);
+        assert_eq!(alloc.allocate("sampler").unwrap(), 0);
+        assert!(alloc.allocate("sampler").is_err());
+
+        alloc.free(1);
+        alloc.free(0);
+        assert_eq!(alloc.allocate("sampler").unwrap(), 0);
+        assert_eq!(alloc.allocate("sampler").unwrap(), 1);
+    }
+
+    #[test]
+    fn maps_sampler_enums() {
+        assert_eq!(map_filter_mode(FilterMode::Nearest), vk::Filter::NEAREST);
+        assert_eq!(map_filter_mode(FilterMode::Linear), vk::Filter::LINEAR);
+        assert_eq!(
+            map_mipmap_mode(MipmapMode::Nearest),
+            vk::SamplerMipmapMode::NEAREST
+        );
+        assert_eq!(
+            map_mipmap_mode(MipmapMode::Linear),
+            vk::SamplerMipmapMode::LINEAR
+        );
+        assert_eq!(
+            map_address_mode(AddressMode::Repeat),
+            vk::SamplerAddressMode::REPEAT
+        );
+        assert_eq!(
+            map_address_mode(AddressMode::MirroredRepeat),
+            vk::SamplerAddressMode::MIRRORED_REPEAT
+        );
+        assert_eq!(
+            map_address_mode(AddressMode::ClampToEdge),
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        );
+        assert_eq!(
+            map_address_mode(AddressMode::ClampToBorder),
+            vk::SamplerAddressMode::CLAMP_TO_BORDER
+        );
+        assert_eq!(
+            map_border_color(BorderColor::TransparentBlack),
+            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        );
+        assert_eq!(
+            map_border_color(BorderColor::OpaqueBlack),
+            vk::BorderColor::FLOAT_OPAQUE_BLACK
+        );
+        assert_eq!(
+            map_border_color(BorderColor::OpaqueWhite),
+            vk::BorderColor::FLOAT_OPAQUE_WHITE
+        );
+    }
+
+    #[test]
+    fn vulkan_bindless_heap_registers_recycles_and_clamps_capacities() {
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc {
+            application_name: "replicant_bindless_test".to_string(),
+            enable_validation: true,
+            surface_display: None,
+        }) else {
+            return;
+        };
+
+        let requested = BindlessHeapConfig {
+            max_sampled_textures: 64,
+            max_samplers: 16,
+            max_storage_buffers: 32,
+            max_storage_textures: 16,
+        };
+
+        let Ok(mut device) = instance.create_device(&DeviceDesc {
+            adapter_index: 0,
+            label: Some("bindless_test_device".to_string()),
+            compatible_surface: None,
+            bindless_heap: requested,
+        }) else {
+            return;
+        };
+
+        if device.bindless.is_none() {
+            // Adapter does not support Vulkan 1.2 descriptor indexing; skip GPU bindless assertions.
+            return;
+        }
+
+        let caps = device.bindless_capacities();
+        assert!(caps.max_sampled_textures >= 1 && caps.max_sampled_textures <= 64);
+        assert!(caps.max_samplers >= 1 && caps.max_samplers <= 16);
+        assert!(caps.max_storage_buffers >= 1 && caps.max_storage_buffers <= 32);
+        assert!(caps.max_storage_textures >= 1 && caps.max_storage_textures <= 16);
+
+        // Texture with both SAMPLED and STORAGE gets slots in both tables.
+        let tex_a = device
+            .create_texture(TextureDesc {
+                label: Some("bindless_tex_a".to_string()),
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+            })
+            .expect("sampled+storage texture creation should succeed");
+        let sampled_a = device
+            .texture_bindless_index(tex_a)
+            .unwrap()
+            .expect("SAMPLED texture must have a bindless sampled index");
+        let storage_a = device
+            .texture_storage_index(tex_a)
+            .unwrap()
+            .expect("STORAGE texture must have a bindless storage index");
+        assert!(sampled_a.is_valid());
+        assert!(storage_a.is_valid());
+
+        // Render-target-only texture does not allocate bindless slots.
+        let rt_only = device
+            .create_texture(TextureDesc {
+                label: Some("rt_only".to_string()),
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET,
+            })
+            .unwrap();
+        assert_eq!(device.texture_bindless_index(rt_only).unwrap(), None);
+        assert_eq!(device.texture_storage_index(rt_only).unwrap(), None);
+
+        // Storage buffer registers in binding 2; vertex-only buffer does not.
+        let ssbo = device
+            .create_buffer(BufferDesc {
+                label: Some("bindless_ssbo".to_string()),
+                size_bytes: 256,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .unwrap();
+        let ssbo_idx = device
+            .buffer_storage_index(ssbo)
+            .unwrap()
+            .expect("STORAGE buffer must have a bindless storage index");
+        assert!(ssbo_idx.is_valid());
+
+        let vb = device
+            .create_buffer(BufferDesc {
+                label: Some("vb_only".to_string()),
+                size_bytes: 64,
+                usage: BufferUsage::VERTEX,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .unwrap();
+        assert_eq!(device.buffer_storage_index(vb).unwrap(), None);
+
+        // Samplers (linear, anisotropic, shadow PCF) register in binding 1 and recycle on destroy.
+        let smp_a = device
+            .create_sampler(&SamplerDesc::anisotropic_repeat(8.0).with_label("aniso_8x"))
+            .unwrap();
+        let smp_b = device
+            .create_sampler(&SamplerDesc::shadow_pcf().with_label("shadow_pcf"))
+            .unwrap();
+        let smp_a_idx = device.sampler_bindless_index(smp_a).unwrap();
+        let smp_b_idx = device.sampler_bindless_index(smp_b).unwrap();
+        assert!(smp_a_idx.is_valid());
+        assert!(smp_b_idx.is_valid());
+        assert_ne!(smp_a_idx, smp_b_idx);
+
+        // Destroy and recreate sampler to verify free-list slot recycling.
+        device.destroy_sampler(smp_a).unwrap();
+        assert!(matches!(
+            device.sampler_bindless_index(smp_a),
+            Err(RhiError::InvalidHandle {
+                resource_kind: "sampler"
+            })
+        ));
+        let smp_c = device.create_sampler(&SamplerDesc::nearest_clamp()).unwrap();
+        assert_eq!(device.sampler_bindless_index(smp_c).unwrap(), smp_a_idx);
+
+        // Destroy and recreate texture to verify texture slot recycling.
+        device.destroy_texture(tex_a).unwrap();
+        let tex_b = device
+            .create_texture(TextureDesc {
+                label: Some("bindless_tex_b".to_string()),
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8UnormSrgb,
+                usage: TextureUsage::SAMPLED,
+            })
+            .unwrap();
+        assert_eq!(device.texture_bindless_index(tex_b).unwrap(), Some(sampled_a));
+
+        device.destroy_texture(tex_b).unwrap();
+        device.destroy_texture(rt_only).unwrap();
+        device.destroy_buffer(ssbo).unwrap();
+        device.destroy_buffer(vb).unwrap();
+        device.destroy_sampler(smp_b).unwrap();
+        device.destroy_sampler(smp_c).unwrap();
+        device.wait_idle().unwrap();
     }
 }
