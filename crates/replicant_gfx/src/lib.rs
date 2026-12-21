@@ -24,16 +24,20 @@ pub use graph::{
 };
 pub use material::ShaderAsset;
 pub use replicant_rhi::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport,
-    HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES, PresentMode,
-    PushConstantBytes, QueueCapabilities, RhiError, ScissorRect, SlangShaderPackage, SlangTarget,
-    StoreOp, TextureFormat, Viewport,
+    AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BlendFactor,
+    BlendOp, BufferDesc, BufferId, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,
+    CullMode, DepthStencilStateDesc, FrontFace, GraphicsPipelineDesc, HasDisplayHandle,
+    HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES, MemoryLocation, PipelineId,
+    PolygonMode, PresentMode, PrimitiveTopology, PushConstantBytes, QueueCapabilities,
+    ResourceState, RhiError, RhiResult, ScissorRect, ShaderModuleId, SlangShaderPackage,
+    SlangTarget, StoreOp, TextureDesc, TextureFormat, TextureId, TextureUsage,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode, Viewport,
 };
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
-    AcquireOutcome, Device, DeviceDesc, FenceId, Instance, InstanceDesc, PresentOutcome, RhiResult,
-    SurfaceId, SwapchainDesc, SwapchainId,
+    AcquireOutcome, BarrierBatch, BufferBarrier, CommandEncoder, Device, DeviceDesc, FenceId,
+    Instance, InstanceDesc, PresentOutcome, SurfaceId, SwapchainDesc, SwapchainId,
 };
 
 /// Engine startup configuration for graphics initialization and runtime backend selection.
@@ -74,6 +78,10 @@ impl ViewportSurface {
 
     pub fn present_mode(&self) -> PresentMode {
         self.desc.present_mode
+    }
+
+    pub fn format(&self) -> TextureFormat {
+        self.desc.preferred_format
     }
 }
 
@@ -134,10 +142,41 @@ impl FrameSlot {
     }
 }
 
+/// Persistent GPU resource queued for deferred destruction once its last-used frame completes.
+enum RetiredResource {
+    Buffer(BufferId),
+    Texture(TextureId),
+    ShaderModule(ShaderModuleId),
+    GraphicsPipeline(PipelineId),
+}
+
+impl RetiredResource {
+    fn destroy(self, device: &mut Device) -> RhiResult<()> {
+        match self {
+            RetiredResource::Buffer(id) => device.destroy_buffer(id),
+            RetiredResource::Texture(id) => device.destroy_texture(id),
+            RetiredResource::ShaderModule(id) => device.destroy_shader_module(id),
+            RetiredResource::GraphicsPipeline(id) => device.destroy_graphics_pipeline(id),
+        }
+    }
+}
+
+fn default_post_upload_buffer_state(usage: BufferUsage) -> Option<ResourceState> {
+    if usage.contains(BufferUsage::VERTEX) || usage.contains(BufferUsage::INDEX) {
+        Some(ResourceState::VertexOrIndexRead)
+    } else if usage.contains(BufferUsage::UNIFORM) {
+        Some(ResourceState::UniformRead)
+    } else if usage.contains(BufferUsage::STORAGE) {
+        Some(ResourceState::ShaderRead)
+    } else {
+        None
+    }
+}
+
 /// High-level Engine Graphics runtime owning the selected RHI `Device`, `Instance`,
 /// frame timeline, ring-buffered `frames_in_flight` transient reclamation slots,
-/// and an optional shared Cerberus `TaskPool` + reusable `TaskGraph` for parallel
-/// `RenderGraph` pass recording.
+/// deferred persistent resource retirements, and an optional shared Cerberus `TaskPool`
+/// + reusable `TaskGraph` for parallel `RenderGraph` pass recording.
 pub struct GraphicsEngine {
     // Field drop order matters: `device` MUST drop before `instance` so `VkDevice`
     // and swapchains are destroyed prior to `VkSurfaceKHR` and `VkInstance`.
@@ -147,6 +186,7 @@ pub struct GraphicsEngine {
     frame_number: u64,
     frames_in_flight: usize,
     frame_slots: Vec<FrameSlot>,
+    pending_retirements: Vec<(u64, RetiredResource)>,
     task_pool: Option<TaskPool>,
     render_task_graph: TaskGraph,
 }
@@ -186,6 +226,7 @@ impl GraphicsEngine {
             frame_number: 0,
             frames_in_flight,
             frame_slots,
+            pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
         })
@@ -251,6 +292,7 @@ impl GraphicsEngine {
             frame_number: 0,
             frames_in_flight,
             frame_slots,
+            pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
         };
@@ -350,9 +392,225 @@ impl GraphicsEngine {
         self.device.fence_value(self.frame_fence)
     }
 
-    /// Reclaims transient allocations from all `frames_in_flight` slots whose GPU
-    /// timeline fence has completed (`submitted_frame <= completed_frame`), signaling
-    /// their [`ExternalGate`]s. Returns the number of reclaimed slots.
+    // -------------------------------------------------------------------------
+    // Persistent GPU resource creation, upload, and lifecycle management
+    // -------------------------------------------------------------------------
+
+    /// Allocates a persistent GPU buffer on the active device.
+    pub fn create_buffer(&mut self, desc: BufferDesc) -> RhiResult<BufferId> {
+        self.device.create_buffer(desc)
+    }
+
+    /// Writes CPU bytes directly into a host-visible buffer
+    /// (`MemoryLocation::CpuToGpu` or `MemoryLocation::GpuToCpu`).
+    pub fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) -> RhiResult<()> {
+        self.device.write_buffer(id, offset, data)
+    }
+
+    /// Creates a persistent GPU buffer initialized with `data`.
+    ///
+    /// - For `MemoryLocation::CpuToGpu` and `MemoryLocation::GpuToCpu`, allocates the buffer
+    ///   and writes `data` directly via [`Self::write_buffer`].
+    /// - For `MemoryLocation::GpuOnly`, automatically adds [`BufferUsage::COPY_DST`], uploads
+    ///   `data` through a temporary `CpuToGpu | COPY_SRC` staging buffer, submits a transfer
+    ///   copy and post-copy barrier, and retires the staging buffer once the GPU transfer completes.
+    pub fn create_buffer_with_data(
+        &mut self,
+        label: Option<String>,
+        usage: BufferUsage,
+        memory: MemoryLocation,
+        data: &[u8],
+    ) -> RhiResult<BufferId> {
+        let size_bytes = data.len() as u64;
+        match memory {
+            MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu => {
+                let id = self.device.create_buffer(BufferDesc {
+                    label,
+                    size_bytes,
+                    usage,
+                    memory,
+                })?;
+                if let Err(err) = self.device.write_buffer(id, 0, data) {
+                    let _ = self.device.destroy_buffer(id);
+                    return Err(err);
+                }
+                Ok(id)
+            }
+            MemoryLocation::GpuOnly => {
+                let dst = self.device.create_buffer(BufferDesc {
+                    label: label.clone(),
+                    size_bytes,
+                    usage: usage | BufferUsage::COPY_DST,
+                    memory: MemoryLocation::GpuOnly,
+                })?;
+
+                let staging = match self.device.create_buffer(BufferDesc {
+                    label: label.map(|l| format!("{l}_staging")),
+                    size_bytes,
+                    usage: BufferUsage::COPY_SRC,
+                    memory: MemoryLocation::CpuToGpu,
+                }) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let _ = self.device.destroy_buffer(dst);
+                        return Err(err);
+                    }
+                };
+
+                if let Err(err) = self.device.write_buffer(staging, 0, data) {
+                    let _ = self.device.destroy_buffer(staging);
+                    let _ = self.device.destroy_buffer(dst);
+                    return Err(err);
+                }
+
+                let mut encoder = CommandEncoder::new(self.device.backend());
+                {
+                    let mut xfer = encoder.begin_transfer_pass();
+                    xfer.copy_buffer(staging, dst, 0, 0, size_bytes);
+                }
+                if let Some(after) = default_post_upload_buffer_state(usage) {
+                    let mut barriers = BarrierBatch::default();
+                    barriers.buffers.push(BufferBarrier {
+                        buffer: dst,
+                        before: ResourceState::CopyDst,
+                        after,
+                    });
+                    encoder.pipeline_barriers(&barriers);
+                }
+                let cmd_buffer = encoder.finish();
+
+                let upload_frame = self.frame_number + 1;
+                if let Err(err) = self
+                    .device
+                    .submit(&[cmd_buffer], Some((self.frame_fence, upload_frame)))
+                {
+                    let _ = self.device.destroy_buffer(staging);
+                    let _ = self.device.destroy_buffer(dst);
+                    return Err(err);
+                }
+                self.frame_number = upload_frame;
+                self.retire_buffer(staging)?;
+                Ok(dst)
+            }
+        }
+    }
+
+    /// Immediately destroys a buffer on the active device.
+    ///
+    /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
+    /// Prefer [`Self::retire_buffer`] during active rendering.
+    pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
+        self.device.destroy_buffer(id)
+    }
+
+    /// Allocates a persistent GPU texture on the active device.
+    pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
+        self.device.create_texture(desc)
+    }
+
+    /// Immediately destroys a texture on the active device.
+    ///
+    /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
+    /// Prefer [`Self::retire_texture`] during active rendering.
+    pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
+        self.device.destroy_texture(id)
+    }
+
+    /// Creates a native shader module from a multi-target [`SlangShaderPackage`].
+    pub fn create_shader_module(
+        &mut self,
+        package: &SlangShaderPackage,
+    ) -> RhiResult<ShaderModuleId> {
+        self.device.create_shader_module(package)
+    }
+
+    /// Instantiates a [`ShaderAsset`] for the currently active graphics backend.
+    pub fn create_shader_asset(&mut self, asset: &ShaderAsset) -> RhiResult<ShaderModuleId> {
+        asset.instantiate_on_device(&mut self.device)
+    }
+
+    /// Immediately destroys a shader module on the active device.
+    ///
+    /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
+    /// Prefer [`Self::retire_shader_module`] during active rendering.
+    pub fn destroy_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
+        self.device.destroy_shader_module(id)
+    }
+
+    /// Creates a graphics pipeline state object (PSO) on the active device.
+    pub fn create_graphics_pipeline(
+        &mut self,
+        desc: &GraphicsPipelineDesc,
+    ) -> RhiResult<PipelineId> {
+        self.device.create_graphics_pipeline(desc)
+    }
+
+    /// Immediately destroys a graphics pipeline on the active device.
+    ///
+    /// Callers must ensure no in-flight GPU work references `id` (e.g., via [`Self::wait_idle`]).
+    /// Prefer [`Self::retire_graphics_pipeline`] during active rendering.
+    pub fn destroy_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.device.destroy_graphics_pipeline(id)
+    }
+
+    /// Retires a buffer for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the buffer immediately.
+    pub fn retire_buffer(&mut self, id: BufferId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::Buffer(id))
+    }
+
+    /// Retires a texture for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the texture immediately.
+    pub fn retire_texture(&mut self, id: TextureId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::Texture(id))
+    }
+
+    /// Retires a shader module for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the shader module immediately.
+    pub fn retire_shader_module(&mut self, id: ShaderModuleId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::ShaderModule(id))
+    }
+
+    /// Retires a graphics pipeline for destruction once all currently submitted GPU frames complete.
+    /// If no frames are currently in flight, destroys the pipeline immediately.
+    pub fn retire_graphics_pipeline(&mut self, id: PipelineId) -> RhiResult<()> {
+        self.retire_resource(RetiredResource::GraphicsPipeline(id))
+    }
+
+    /// Returns the number of retired persistent resources waiting for GPU frame completion.
+    #[inline]
+    pub fn pending_retirement_count(&self) -> usize {
+        self.pending_retirements.len()
+    }
+
+    fn retire_resource(&mut self, resource: RetiredResource) -> RhiResult<()> {
+        let completed = self.device.fence_value(self.frame_fence)?;
+        if completed >= self.frame_number {
+            resource.destroy(&mut self.device)?;
+        } else {
+            self.pending_retirements.push((self.frame_number, resource));
+        }
+        Ok(())
+    }
+
+    fn reclaim_retired_resources(&mut self, completed_frame: u64) -> RhiResult<usize> {
+        let mut reclaimed = 0usize;
+        let mut idx = 0usize;
+        while idx < self.pending_retirements.len() {
+            if completed_frame >= self.pending_retirements[idx].0 {
+                let (_, resource) = self.pending_retirements.swap_remove(idx);
+                resource.destroy(&mut self.device)?;
+                reclaimed += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Reclaims transient allocations from all `frames_in_flight` slots (and any retired
+    /// persistent resources) whose GPU timeline fence has completed (`submitted_frame <= completed_frame`),
+    /// signaling their [`ExternalGate`]s. Returns the number of reclaimed frame slots.
     pub fn reclaim_completed_frames(&mut self) -> RhiResult<usize> {
         let completed = self.device.fence_value(self.frame_fence)?;
         let mut reclaimed = 0usize;
@@ -366,6 +624,7 @@ impl GraphicsEngine {
                 reclaimed += 1;
             }
         }
+        self.reclaim_retired_resources(completed)?;
         Ok(reclaimed)
     }
 
@@ -385,6 +644,9 @@ impl GraphicsEngine {
             }
             slot.submitted_frame = 0;
             slot.gate.signal();
+        }
+        for (_, resource) in self.pending_retirements.drain(..) {
+            resource.destroy(&mut self.device)?;
         }
         Ok(())
     }
@@ -600,5 +862,115 @@ mod tests {
         let selected = select_best_adapter(&adapters).unwrap();
         assert_eq!(selected.adapter_index, 2);
         assert_eq!(selected.name, "Discrete RTX");
+    }
+
+    #[test]
+    fn default_post_upload_buffer_state_maps_usage_flags() {
+        assert_eq!(
+            default_post_upload_buffer_state(BufferUsage::VERTEX),
+            Some(ResourceState::VertexOrIndexRead)
+        );
+        assert_eq!(
+            default_post_upload_buffer_state(BufferUsage::INDEX),
+            Some(ResourceState::VertexOrIndexRead)
+        );
+        assert_eq!(
+            default_post_upload_buffer_state(BufferUsage::UNIFORM),
+            Some(ResourceState::UniformRead)
+        );
+        assert_eq!(
+            default_post_upload_buffer_state(BufferUsage::STORAGE),
+            Some(ResourceState::ShaderRead)
+        );
+        assert_eq!(
+            default_post_upload_buffer_state(BufferUsage::COPY_DST),
+            None
+        );
+    }
+
+    #[test]
+    fn headless_resource_crud_and_upload_lifecycle() {
+        let config = GraphicsConfig {
+            application_name: "replicant_gfx_resource_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            // Skip gracefully on headless CI hosts without a usable GPU adapter.
+            return;
+        };
+
+        // Host-visible buffer: create + write + immediate destroy.
+        let host_buf = engine
+            .create_buffer(BufferDesc {
+                label: Some("host_vb".to_string()),
+                size_bytes: 64,
+                usage: BufferUsage::VERTEX,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .expect("create_buffer(CpuToGpu) should succeed");
+        engine
+            .write_buffer(host_buf, 0, &[1u8, 2, 3, 4])
+            .expect("write_buffer should succeed");
+        engine
+            .destroy_buffer(host_buf)
+            .expect("destroy_buffer should succeed");
+
+        // Convenience host-visible upload + retire.
+        let host_uploaded = engine
+            .create_buffer_with_data(
+                Some("host_uploaded".to_string()),
+                BufferUsage::UNIFORM,
+                MemoryLocation::CpuToGpu,
+                &[0xAAu8; 32],
+            )
+            .expect("create_buffer_with_data(CpuToGpu) should succeed");
+        engine
+            .retire_buffer(host_uploaded)
+            .expect("retire_buffer should succeed");
+
+        // Convenience GPU-only staged upload + retire.
+        let gpu_uploaded = engine
+            .create_buffer_with_data(
+                Some("gpu_vb".to_string()),
+                BufferUsage::VERTEX,
+                MemoryLocation::GpuOnly,
+                &[0x55u8; 48],
+            )
+            .expect("create_buffer_with_data(GpuOnly) should succeed");
+        engine
+            .retire_buffer(gpu_uploaded)
+            .expect("retire_buffer(gpu_uploaded) should succeed");
+
+        // Empty payload fails cleanly without leaking handles.
+        assert!(
+            engine
+                .create_buffer_with_data(
+                    Some("empty".to_string()),
+                    BufferUsage::VERTEX,
+                    MemoryLocation::CpuToGpu,
+                    &[],
+                )
+                .is_err()
+        );
+
+        // Persistent texture create + retire.
+        let tex = engine
+            .create_texture(TextureDesc {
+                label: Some("persistent_tex".to_string()),
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            })
+            .expect("create_texture should succeed");
+        engine
+            .retire_texture(tex)
+            .expect("retire_texture should succeed");
+
+        engine.wait_idle().expect("wait_idle should succeed");
+        assert_eq!(engine.pending_retirement_count(), 0);
     }
 }

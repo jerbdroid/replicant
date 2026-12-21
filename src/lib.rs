@@ -19,11 +19,16 @@ pub use replicant_rhi as rhi;
 
 pub use gfx::{
     AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference, BackendReport,
-    CacheId, CompiledDrawList, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
-    DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, GraphicsConfig, GraphicsEngine,
-    HighLevelDrawList, MaterialId, MaterialResolver, MeshId, MeshResolver, NoOpPacketCache,
-    PacketCache, PresentMode, RenderGraph, ResolvedMaterial, ResolvedMesh, SlangShaderPackage,
-    SlangTarget, SurfaceFrameStatus, ViewId, ViewportSurface, enumerate_adapters, probe_backends,
+    BlendFactor, BlendOp, BufferDesc, BufferId, BufferUsage, CacheId, ColorBlendState,
+    ColorTargetState, CompareOp, CompiledDrawList, CompiledFrameDrawLists, CullMode,
+    DepthStencilStateDesc, DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase,
+    DrawPhaseMask, FrameDrawLists, FrontFace, GraphicsConfig, GraphicsEngine,
+    GraphicsPipelineDesc, HighLevelDrawList, MaterialId, MaterialResolver, MemoryLocation, MeshId,
+    MeshResolver, NoOpPacketCache, PacketCache, PipelineId, PolygonMode, PresentMode,
+    PrimitiveTopology, RenderGraph, ResolvedMaterial, ResolvedMesh, ResourceState, RhiResult,
+    ShaderAsset, ShaderModuleId, SlangShaderPackage, SlangTarget, SurfaceFrameStatus, TextureDesc,
+    TextureFormat, TextureId, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
+    VertexFormat, VertexStepMode, ViewId, ViewportSurface, enumerate_adapters, probe_backends,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
