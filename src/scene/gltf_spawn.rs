@@ -5,7 +5,7 @@ use replicant_gltf::{GltfCameraProjection, LoadedGltf};
 
 use super::camera::{Camera, Projection};
 use super::hierarchy::{set_parent, spawn_spatial};
-use super::mesh_renderer::MeshRenderer;
+use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::transform::{Name, Transform};
 
 /// Configuration for instantiating a [`LoadedGltf`] scene into a `cerberus::ecs::World`.
@@ -155,6 +155,9 @@ fn spawn_node_recursive(
                 world
                     .add_component(entity, mr)
                     .expect("freshly spawned node entity must be alive");
+                world
+                    .add_component(entity, WorldBounds::new())
+                    .expect("freshly spawned node entity must be alive");
             }
             many => {
                 for (prim_idx, prim) in many.iter().enumerate() {
@@ -166,6 +169,9 @@ fn spawn_node_recursive(
                         .with_phases(prim.phases);
                     world
                         .add_component(prim_entity, mr)
+                        .expect("freshly spawned primitive entity must be alive");
+                    world
+                        .add_component(prim_entity, WorldBounds::new())
                         .expect("freshly spawned primitive entity must be alive");
                     let prim_label = node
                         .name

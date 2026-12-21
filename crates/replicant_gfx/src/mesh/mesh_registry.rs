@@ -210,6 +210,21 @@ impl MeshRegistry {
         self.meshes.get(id).map(|slot| slot.bounds)
     }
 
+    /// Returns the local-space [`Aabb`] of `(id, submesh)`, if present.
+    ///
+    /// Uses the submesh's tight per-submesh [`SubmeshRange::bounds`] when valid, otherwise
+    /// falls back to the mesh-level [`MeshData::bounds`].
+    #[must_use]
+    pub fn submesh_bounds(&self, id: MeshId, submesh: u16) -> Option<Aabb> {
+        let slot = self.meshes.get(id)?;
+        let range = slot.submeshes.get(usize::from(submesh))?;
+        if range.bounds.is_valid() {
+            Some(range.bounds)
+        } else {
+            Some(slot.bounds)
+        }
+    }
+
     /// Returns the number of submeshes in `id`, if present.
     #[must_use]
     pub fn submesh_count(&self, id: MeshId) -> Option<usize> {

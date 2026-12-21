@@ -2,6 +2,17 @@ use glam::{Mat4, Vec3, Vec4};
 
 use super::mesh_data::Aabb;
 
+/// Result of testing a bounding volume against a [`Frustum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrustumIntersection {
+    /// Strictly outside at least one enabled frustum plane.
+    Outside,
+    /// Straddles at least one enabled frustum plane (partially inside).
+    Intersecting,
+    /// Strictly inside all enabled frustum planes.
+    Inside,
+}
+
 /// Six-plane view frustum in world space for right-handed `[0, 1]` NDC depth projections.
 ///
 /// Each plane is stored as `Vec4(nx, ny, nz, d)` with an inward-pointing unit normal such that
@@ -68,6 +79,53 @@ impl Frustum {
         true
     }
 
+    /// Classifies the world-space `aabb` against the subset of planes enabled in `plane_mask`.
+    ///
+    /// - [`FrustumIntersection::Outside`]: strictly outside at least one enabled plane.
+    /// - [`FrustumIntersection::Inside`]: strictly inside every enabled plane.
+    /// - [`FrustumIntersection::Intersecting`]: straddles at least one enabled plane (candidate
+    ///   for tighter [`Self::intersects_obb_masked`] refinement).
+    ///
+    /// Invalid/empty AABBs (`!aabb.is_valid()`) fail-safe to [`FrustumIntersection::Inside`].
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb_masked(&self, aabb: &Aabb, plane_mask: u8) -> FrustumIntersection {
+        if !aabb.is_valid() {
+            return FrustumIntersection::Inside;
+        }
+        let center = aabb.center();
+        let extents = aabb.half_extents();
+        let mut intersecting = false;
+
+        for (i, plane) in self.planes.iter().enumerate() {
+            if (plane_mask & (1u8 << i)) == 0 {
+                continue;
+            }
+            let normal = plane.truncate();
+            let dist = normal.dot(center) + plane.w;
+            let radius = normal.abs().dot(extents);
+            if dist + radius < 0.0 {
+                return FrustumIntersection::Outside;
+            }
+            if dist - radius < 0.0 {
+                intersecting = true;
+            }
+        }
+
+        if intersecting {
+            FrustumIntersection::Intersecting
+        } else {
+            FrustumIntersection::Inside
+        }
+    }
+
+    /// Classifies the world-space `aabb` against all 6 frustum planes.
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb(&self, aabb: &Aabb) -> FrustumIntersection {
+        self.classify_aabb_masked(aabb, Self::ALL_PLANES)
+    }
+
     /// Returns `true` if the world-space `aabb` intersects or lies inside this frustum.
     ///
     /// Invalid/empty AABBs (`!aabb.is_valid()`) fail-safe to `true` so uninitialized or
@@ -83,19 +141,42 @@ impl Frustum {
     #[inline]
     #[must_use]
     pub fn intersects_aabb_masked(&self, aabb: &Aabb, plane_mask: u8) -> bool {
-        if !aabb.is_valid() {
+        self.classify_aabb_masked(aabb, plane_mask) != FrustumIntersection::Outside
+    }
+
+    /// Tests a mesh-local [`Aabb`] transformed by an affine `model` matrix as an exact
+    /// world-space oriented bounding box (OBB) against all 6 frustum planes.
+    ///
+    /// Eliminates AABB-inflation false positives for elongated rotated objects.
+    #[inline]
+    #[must_use]
+    pub fn intersects_obb(&self, local_aabb: &Aabb, model: Mat4) -> bool {
+        self.intersects_obb_masked(local_aabb, model, Self::ALL_PLANES)
+    }
+
+    /// Tests a mesh-local [`Aabb`] transformed by an affine `model` matrix as an exact
+    /// world-space oriented bounding box (OBB) against the planes enabled in `plane_mask`.
+    #[inline]
+    #[must_use]
+    pub fn intersects_obb_masked(&self, local_aabb: &Aabb, model: Mat4, plane_mask: u8) -> bool {
+        if !local_aabb.is_valid() {
             return true;
         }
-        let center = aabb.center();
-        let extents = aabb.half_extents();
+        let world_center = model.transform_point3(local_aabb.center());
+        let extents = local_aabb.half_extents();
+        let axis_x = model.x_axis.truncate() * extents.x;
+        let axis_y = model.y_axis.truncate() * extents.y;
+        let axis_z = model.z_axis.truncate() * extents.z;
 
         for (i, plane) in self.planes.iter().enumerate() {
             if (plane_mask & (1u8 << i)) == 0 {
                 continue;
             }
             let normal = plane.truncate();
-            let dist = normal.dot(center) + plane.w;
-            let radius = normal.abs().dot(extents);
+            let dist = normal.dot(world_center) + plane.w;
+            let radius = normal.dot(axis_x).abs()
+                + normal.dot(axis_y).abs()
+                + normal.dot(axis_z).abs();
             if dist + radius < 0.0 {
                 return false;
             }
@@ -231,5 +312,64 @@ mod tests {
         assert!(!Aabb::EMPTY.transformed(model).is_valid());
         let frustum = Frustum::from_view_projection(perspective_vp(true));
         assert!(frustum.intersects_aabb(&Aabb::EMPTY));
+    }
+
+    #[test]
+    fn classify_aabb_and_obb_refinement_reject_inflated_rotated_aabb_false_positives() {
+        // Orthographic box: x in [-5, 5], y in [-3, 3], z in [-10, 9].
+        let frustum = Frustum::from_view_projection(ortho_vp(true));
+
+        let inside = Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5));
+        let straddling = Aabb::from_center_extents(Vec3::new(5.0, 0.0, 0.0), Vec3::splat(0.5));
+        let outside = Aabb::from_center_extents(Vec3::new(8.0, 0.0, 0.0), Vec3::splat(0.5));
+        assert_eq!(frustum.classify_aabb(&inside), FrustumIntersection::Inside);
+        assert_eq!(
+            frustum.classify_aabb(&straddling),
+            FrustumIntersection::Intersecting
+        );
+        assert_eq!(
+            frustum.classify_aabb(&outside),
+            FrustumIntersection::Outside
+        );
+
+        // Long thin beam along local X (half-extents 5.0 x 0.1 x 0.1), rotated 45 deg around Z,
+        // placed just outside the top-right corner of the ortho box at (7.0, 5.0, 0.0).
+        // World AABB half-extents are ~3.6 x 3.6, so AABB reaches x=3.4, y=1.4 -> Intersecting!
+        // Yet the rotated beam itself lies along y - x = -2 (passes through (7,5) with slope +1),
+        // whose closest point to the ortho box corner (5,3) is (5,3) -- wait, shift to (7.5, 5.0)
+        // or rotate -45 deg? Let's place at (7.5, 4.5, 0.0) rotated -45 deg so the beam runs
+        // parallel to the top-right corner outside x + y = 12 (ortho max x + y = 5 + 3 = 8).
+        // Even better: tilt against a perspective frustum side plane or place at (7.5, 5.5, 0.0)
+        // with +45 deg? For ortho planes (axis-aligned normals), an OBB's projection onto X/Y/Z
+        // equals its world AABB's projection! OBB refinement shines against angled planes
+        // (perspective frustum side/top/bottom planes)!
+        let persp = Frustum::from_view_projection(perspective_vp(true));
+        // Perspective camera at (0,0,5) looking -Z, fov_y = 60 deg -> top plane has normal
+        // tilted 30 deg from -Y toward -Z: n = (0, -cos(30), -sin(30)) = (0, -0.866, -0.5).
+        // At z = 0 (dist 5), top frustum boundary is y = 5 * tan(30) ~= 2.887.
+        // Place a thin beam (half-extents 0.1 x 0.1 x 6.0) rotated -30 deg around X so it lies
+        // parallel to the top frustum plane, just outside it at (0, 3.6, 0).
+        // Its world AABB inflates vertically by 6 * sin(30) = 3.0 -> min.y ~= 0.5 < 2.887 (straddles!),
+        // whereas the OBB thickness perpendicular to the top plane is only 0.1 -> strictly outside!
+        let beam_local = Aabb::from_center_extents(Vec3::ZERO, Vec3::new(0.1, 0.1, 6.0));
+        let beam_model = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            Quat::from_rotation_x(30.0_f32.to_radians()),
+            Vec3::new(0.0, 3.6, 0.0),
+        );
+        let beam_world_aabb = beam_local.transformed(beam_model);
+        assert_eq!(
+            persp.classify_aabb(&beam_world_aabb),
+            FrustumIntersection::Intersecting
+        );
+        assert!(!persp.intersects_obb(&beam_local, beam_model));
+
+        // Moving the same rotated beam slightly inside (y = 2.5) must pass OBB test.
+        let beam_inside_model = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            Quat::from_rotation_x(30.0_f32.to_radians()),
+            Vec3::new(0.0, 2.5, 0.0),
+        );
+        assert!(persp.intersects_obb(&beam_local, beam_inside_model));
     }
 }

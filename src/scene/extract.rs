@@ -3,15 +3,16 @@ use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut, TaskPool};
 use replicant_gfx::{
     CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawMobility, DrawPhase,
-    DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum, GraphicsEngine, InstanceData,
-    MaterialRegistry, MeshRegistry, NoOpPacketCache, RhiError, ViewId,
+    DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum, FrustumIntersection,
+    GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry, NoOpPacketCache, RhiError,
+    ViewId,
 };
 use replicant_platform::WindowEvent;
 
 use crate::runtime::FrameControl;
 
 use super::camera::{Camera, Projection};
-use super::mesh_renderer::MeshRenderer;
+use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::transform::GlobalTransform;
 
 /// Per-frame culling and submission telemetry populated by [`extract_scene_system`].
@@ -20,6 +21,11 @@ pub struct SceneExtractionStats {
     pub active_views: u32,
     pub tested_renderers: u32,
     pub culled_renderers: u32,
+    /// Subset of `culled_renderers` whose world AABB straddled a frustum plane but was
+    /// rejected by tighter OBB-vs-frustum refinement.
+    pub obb_culled_renderers: u32,
+    /// Number of frustum tests that reused a fresh cached [`WorldBounds`] AABB.
+    pub cached_bounds_hits: u32,
     pub submitted_instances: u32,
 }
 
@@ -119,15 +125,59 @@ pub fn sync_camera_aspect_system(
     }
 }
 
+/// Worker-eligible system that keeps cached [`WorldBounds`] components synchronized with
+/// [`GlobalTransform`] and [`MeshRegistry::submesh_bounds`].
+///
+/// Only recomputes `Aabb::transformed` when an entity's world matrix, `(mesh, submesh)`, or
+/// mesh [`replicant_gfx::AssetEpoch`] changes—eliminating redundant AABB transforms for static
+/// geometry across frames and across multiple camera/shadow views.
+///
+/// Should run after [`super::propagate_transforms_system`] and before [`extract_scene_system`].
+pub fn update_world_bounds_system(
+    mut query: QueryView<(&GlobalTransform, &MeshRenderer, &mut WorldBounds)>,
+    meshes: Res<MeshRegistry>,
+) {
+    query.for_each_slices(|_, (transforms, renderers, bounds_slice)| {
+        for ((tf, mr), wb) in transforms
+            .iter()
+            .zip(renderers.iter())
+            .zip(bounds_slice.iter_mut())
+        {
+            let Some(epoch) = meshes.mesh_epoch(mr.mesh) else {
+                wb.invalidate();
+                continue;
+            };
+            let model = tf.to_mat4();
+            if wb.is_fresh(model, mr.mesh, mr.submesh, epoch) {
+                continue;
+            }
+            if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
+                wb.update(
+                    local_bounds.transformed(model),
+                    model,
+                    mr.mesh,
+                    mr.submesh,
+                    epoch,
+                );
+            } else {
+                wb.invalidate();
+            }
+        }
+    });
+}
+
 /// Worker-eligible system that extracts visible `(&GlobalTransform, &MeshRenderer)` entities
 /// against active `(&GlobalTransform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1
-/// [`FrameDrawLists`], performing CPU frustum culling using each mesh's local [`replicant_gfx::Aabb`]
-/// stored in [`MeshRegistry`].
+/// [`FrameDrawLists`], performing two-stage CPU frustum culling (world-space AABB with optional
+/// [`WorldBounds`] cache reuse, followed by OBB-vs-frustum refinement on straddling bounds)
+/// using each submesh's local [`replicant_gfx::Aabb`] stored in [`MeshRegistry`].
 ///
-/// Must run after [`super::propagate_transforms_system`].
+/// Must run after [`super::propagate_transforms_system`] (and after
+/// [`update_world_bounds_system`] if using cached [`WorldBounds`]).
 pub fn extract_scene_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera)>,
     mut renderers: QueryView<(&GlobalTransform, &MeshRenderer)>,
+    world_bounds: QueryView<&WorldBounds>,
     meshes: Res<MeshRegistry>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
@@ -178,13 +228,22 @@ pub fn extract_scene_system(
 
                 let model = tf.to_mat4();
 
-                // Frustum-cull against the mesh's local AABB transformed to world space
+                // Two-stage frustum culling against tight per-submesh AABB + OBB refinement
                 // (bypassing screen-space overlay-only entries).
                 if cam.frustum_culling && mr.frustum_culled && overlapping != DrawPhaseMask::OVERLAY
                 {
                     stats.tested_renderers += 1;
-                    if let Some(local_bounds) = meshes.bounds(mr.mesh) {
-                        let world_bounds = local_bounds.transformed(model);
+                    if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
+                        let world_aabb = if let Some(wb) = world_bounds.get_ref(entity)
+                            && let Some(epoch) = meshes.mesh_epoch(mr.mesh)
+                            && wb.is_fresh(model, mr.mesh, mr.submesh, epoch)
+                        {
+                            stats.cached_bounds_hits += 1;
+                            wb.aabb
+                        } else {
+                            local_bounds.transformed(model)
+                        };
+
                         // For orthographic shadow views, skip the near plane so casters behind
                         // the shadow camera's near plane still project shadows into the frustum.
                         let plane_mask = if is_ortho && overlapping == DrawPhaseMask::SHADOW {
@@ -192,9 +251,21 @@ pub fn extract_scene_system(
                         } else {
                             Frustum::ALL_PLANES
                         };
-                        if !frustum.intersects_aabb_masked(&world_bounds, plane_mask) {
-                            stats.culled_renderers += 1;
-                            continue;
+
+                        match frustum.classify_aabb_masked(&world_aabb, plane_mask) {
+                            FrustumIntersection::Outside => {
+                                stats.culled_renderers += 1;
+                                continue;
+                            }
+                            FrustumIntersection::Intersecting => {
+                                if !frustum.intersects_obb_masked(&local_bounds, model, plane_mask)
+                                {
+                                    stats.culled_renderers += 1;
+                                    stats.obb_culled_renderers += 1;
+                                    continue;
+                                }
+                            }
+                            FrustumIntersection::Inside => {}
                         }
                     }
                 }

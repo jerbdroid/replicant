@@ -20,13 +20,14 @@ pub mod transform;
 pub use camera::{Camera, Projection};
 pub use extract::{
     FrameInstanceStaging, SceneExtractionStats, compile_scene_draw_lists_system,
-    extract_scene_system, sync_camera_aspect_system, upload_frame_instances_system,
+    extract_scene_system, sync_camera_aspect_system, update_world_bounds_system,
+    upload_frame_instances_system,
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
     Children, Parent, propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
 };
-pub use mesh_renderer::MeshRenderer;
+pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use transform::{GlobalTransform, Name, Transform};
 
 #[cfg(test)]
@@ -301,6 +302,169 @@ mod tests {
         assert_eq!(shadow_stats.tested_renderers, 2);
         assert_eq!(shadow_stats.culled_renderers, 1); // far_right culled, behind kept
         assert_eq!(shadow_stats.submitted_instances, 1);
+    }
+
+    #[test]
+    fn phase2_submesh_bounds_world_bounds_cache_and_obb_refinement() {
+        use replicant_gfx::{Aabb, BufferId, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+
+        // Multi-submesh mesh: submesh 0 sits near origin; submesh 1 sits far off at x = 30.
+        // Mesh-level bounds span [-0.5, 30.5], so without per-submesh bounds submesh 1 would
+        // falsely appear inside the frustum.
+        let sub0_bounds = Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5));
+        let sub1_bounds = Aabb::from_center_extents(Vec3::new(30.0, 0.0, 0.0), Vec3::splat(0.5));
+        let combined_bounds = Aabb::new(sub0_bounds.min, sub1_bounds.max);
+        let multi_mesh = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![
+                SubmeshRange::new(0, 18, 0).with_bounds(sub0_bounds),
+                SubmeshRange::new(18, 18, 0).with_bounds(sub1_bounds),
+            ],
+            combined_bounds,
+            1,
+        );
+
+        // Elongated beam along local Z for OBB refinement testing.
+        let beam_mesh = meshes.register_external(
+            BufferId::new(2, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0).with_bounds(Aabb::from_center_extents(
+                Vec3::ZERO,
+                Vec3::new(0.1, 0.1, 6.0),
+            ))],
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::new(0.1, 0.1, 6.0)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let mat_id = MaterialId::new(1, 1);
+
+        // Two active views: main perspective camera + orthographic shadow camera.
+        let main_cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                main_cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0)
+                    .with_view_id(ViewId(0))
+                    .with_phases(DrawPhaseMask::OPAQUE),
+            )
+            .unwrap();
+
+        let shadow_cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                shadow_cam,
+                Camera::orthographic(5.0, 1.0, 1.0, 20.0)
+                    .with_view_id(ViewId(1))
+                    .with_phases(DrawPhaseMask::SHADOW),
+            )
+            .unwrap();
+
+        // Spawn submesh 0 (inside both views) and submesh 1 (outside both views) with WorldBounds.
+        let e_sub0 = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                e_sub0,
+                MeshRenderer::new(multi_mesh, mat_id)
+                    .with_submesh(0)
+                    .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_sub0, WorldBounds::new())
+            .unwrap();
+
+        let e_sub1 = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                e_sub1,
+                MeshRenderer::new(multi_mesh, mat_id)
+                    .with_submesh(1)
+                    .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_sub1, WorldBounds::new())
+            .unwrap();
+
+        // Spawn rotated elongated beam parallel to perspective top plane (AABB straddles, OBB outside).
+        let e_beam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 3.6, 0.0)
+                .with_rotation(Quat::from_rotation_x(30.0_f32.to_radians())),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                e_beam,
+                MeshRenderer::new(beam_mesh, mat_id).with_phases(DrawPhaseMask::OPAQUE),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_beam, WorldBounds::new())
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("phase2_cull_test");
+        let clear = builder.add_system(clear_draw_lists_system);
+        let propagate = builder.add_system(propagate_transforms_system);
+        let bounds = builder.add_system(update_world_bounds_system);
+        let extract = builder.add_system(extract_scene_system);
+        builder
+            .before(clear, extract)
+            .before(propagate, bounds)
+            .before(bounds, extract);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let stats = *runtime
+            .world()
+            .resource::<SceneExtractionStats>()
+            .unwrap();
+        assert_eq!(stats.active_views, 2);
+        // Main view tests: e_sub0, e_sub1, e_beam (3). Shadow view tests: e_sub0, e_sub1 (2). Total = 5.
+        assert_eq!(stats.tested_renderers, 5);
+        // All 5 tests reuse cached WorldBounds populated by update_world_bounds_system.
+        assert_eq!(stats.cached_bounds_hits, 5);
+        // Culled: e_sub1 in main + e_sub1 in shadow + e_beam via OBB in main = 3.
+        assert_eq!(stats.culled_renderers, 3);
+        assert_eq!(stats.obb_culled_renderers, 1);
+        // Submitted: e_sub0 in main + e_sub0 in shadow = 2.
+        assert_eq!(stats.submitted_instances, 2);
+
+        // Moving e_sub0 far away must invalidate/update its WorldBounds cache on the next step.
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(e_sub0)
+            .unwrap()
+            .translation = Vec3::new(0.0, 0.0, -50.0);
+        runtime.step(&mut schedule).unwrap();
+
+        let stats_moved = *runtime
+            .world()
+            .resource::<SceneExtractionStats>()
+            .unwrap();
+        assert_eq!(stats_moved.cached_bounds_hits, 5);
+        assert_eq!(stats_moved.culled_renderers, 5);
+        assert_eq!(stats_moved.submitted_instances, 0);
     }
 
     #[test]

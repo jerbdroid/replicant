@@ -10,7 +10,7 @@ pub mod mesh_data;
 pub mod mesh_registry;
 pub mod primitives;
 
-pub use frustum::Frustum;
+pub use frustum::{Frustum, FrustumIntersection};
 pub use mesh_data::{Aabb, MeshData, SubmeshRange, pack_indices};
 pub use mesh_registry::MeshRegistry;
 
@@ -132,6 +132,28 @@ mod tests {
             }
         );
         assert!(reg.resolve_mesh(mesh_id, 1).is_none());
+
+        // Per-submesh bounds fall back to mesh-level bounds when SubmeshRange::bounds is EMPTY,
+        // and return tight submesh bounds when explicitly set.
+        assert_eq!(
+            reg.submesh_bounds(mesh_id, 0),
+            Some(Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)))
+        );
+        let tight_a = Aabb::new(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 1.0));
+        let tight_b = Aabb::new(Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 1.0, 1.0));
+        let multi_id = reg.register_external(
+            vb,
+            Some(ib),
+            vec![
+                SubmeshRange::new(0, 18, 0).with_bounds(tight_a),
+                SubmeshRange::new(18, 18, 0).with_bounds(tight_b),
+            ],
+            Aabb::new(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(11.0, 1.0, 1.0)),
+            layout_hash,
+        );
+        assert_eq!(reg.submesh_bounds(multi_id, 0), Some(tight_a));
+        assert_eq!(reg.submesh_bounds(multi_id, 1), Some(tight_b));
+        assert_eq!(reg.submesh_bounds(multi_id, 2), None);
 
         let epoch_before = reg.global_epoch();
         reg.set_instance_stream(Some(crate::draw_list::VertexStreamBinding {

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use glam::{Quat, Vec3};
 use replicant_gfx::{
-    AddressMode, FilterMode, MeshData, MeshVertex, MipmapMode, PrimitiveTopology, SamplerDesc,
-    SubmeshRange, TextureFormat,
+    Aabb, AddressMode, FilterMode, MeshData, MeshVertex, MipmapMode, PrimitiveTopology,
+    SamplerDesc, SubmeshRange, TextureFormat,
 };
 use replicant_io::VfsPath;
 
@@ -558,13 +558,13 @@ fn decode_mesh(mesh: &gltf::Mesh<'_>, buffers: &[Vec<u8>]) -> Result<DecodedMesh
             ));
         }
 
+        let prim_bounds = Aabb::from_positions(&positions);
         let index_count = prim_indices.len() as u32;
         builder.indices.append(&mut prim_indices);
-        builder.submeshes.push(SubmeshRange::new(
-            first_index,
-            index_count,
-            base_vertex as i32,
-        ));
+        builder.submeshes.push(
+            SubmeshRange::new(first_index, index_count, base_vertex as i32)
+                .with_bounds(prim_bounds),
+        );
         builder.primitives.push(DecodedPrimitive {
             submesh: submesh_idx,
             material_index: prim.material().index(),

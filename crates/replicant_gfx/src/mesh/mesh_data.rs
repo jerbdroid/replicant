@@ -28,6 +28,18 @@ impl Aabb {
     }
 
     #[must_use]
+    pub fn from_positions(positions: &[[f32; 3]]) -> Self {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for &pos in positions {
+            let p = Vec3::from_array(pos);
+            min = min.min(p);
+            max = max.max(p);
+        }
+        Self { min, max }
+    }
+
+    #[must_use]
     pub fn from_vertices(vertices: &[MeshVertex]) -> Self {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -105,11 +117,14 @@ impl Aabb {
 /// - For indexed meshes (`MeshData::indices.is_some()`): `first_element` is `first_index`,
 ///   `element_count` is `index_count`, and `vertex_offset` is added to each index.
 /// - For non-indexed meshes: `first_element` is `first_vertex` and `element_count` is `vertex_count`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// - `bounds` optionally stores a tight local-space [`Aabb`] for this submesh; when empty
+///   ([`Aabb::EMPTY`]), [`crate::mesh::MeshRegistry::submesh_bounds`] falls back to [`MeshData::bounds`].
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubmeshRange {
     pub first_element: u32,
     pub element_count: u32,
     pub vertex_offset: i32,
+    pub bounds: Aabb,
 }
 
 impl SubmeshRange {
@@ -120,7 +135,15 @@ impl SubmeshRange {
             first_element,
             element_count,
             vertex_offset,
+            bounds: Aabb::EMPTY,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_bounds(mut self, bounds: Aabb) -> Self {
+        self.bounds = bounds;
+        self
     }
 }
 
@@ -145,7 +168,7 @@ impl MeshData {
             None => vertices.len() as u32,
         };
         let submeshes = if element_count > 0 {
-            vec![SubmeshRange::new(0, element_count, 0)]
+            vec![SubmeshRange::new(0, element_count, 0).with_bounds(bounds)]
         } else {
             Vec::new()
         };
