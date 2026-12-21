@@ -129,3 +129,117 @@ impl Transform {
         self.rotation * Vec3::Y
     }
 }
+
+/// World-space 4×4 transform matrix computed from [`Transform`] and the [`super::Parent`]/[`super::Children`]
+/// hierarchy by [`super::propagate_transforms_system`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobalTransform(Mat4);
+
+impl Default for GlobalTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl GlobalTransform {
+    pub const IDENTITY: Self = Self(Mat4::IDENTITY);
+
+    #[inline]
+    #[must_use]
+    pub const fn from_mat4(matrix: Mat4) -> Self {
+        Self(matrix)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_transform(transform: &Transform) -> Self {
+        Self(transform.to_mat4())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_mat4(&self) -> Mat4 {
+        self.0
+    }
+
+    /// World-space translation (column 3 of the matrix).
+    #[inline]
+    #[must_use]
+    pub fn translation(&self) -> Vec3 {
+        self.0.w_axis.truncate()
+    }
+
+    /// World-space normalized right direction (`+X` basis vector).
+    #[inline]
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.0.x_axis.truncate().normalize_or(Vec3::X)
+    }
+
+    /// World-space normalized up direction (`+Y` basis vector).
+    #[inline]
+    #[must_use]
+    pub fn up(&self) -> Vec3 {
+        self.0.y_axis.truncate().normalize_or(Vec3::Y)
+    }
+
+    /// World-space normalized forward direction (`-Z` basis vector in right-handed coordinates).
+    #[inline]
+    #[must_use]
+    pub fn forward(&self) -> Vec3 {
+        (-self.0.z_axis.truncate()).normalize_or(Vec3::NEG_Z)
+    }
+}
+
+impl From<Transform> for GlobalTransform {
+    #[inline]
+    fn from(transform: Transform) -> Self {
+        Self::from_transform(&transform)
+    }
+}
+
+impl From<Mat4> for GlobalTransform {
+    #[inline]
+    fn from(matrix: Mat4) -> Self {
+        Self(matrix)
+    }
+}
+
+/// Human-readable debug/scene-node name ECS component (e.g., glTF node names).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct Name(pub String);
+
+impl Name {
+    #[inline]
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Name {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for Name {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for Name {
+    #[inline]
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}

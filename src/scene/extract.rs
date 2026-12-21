@@ -12,7 +12,7 @@ use crate::runtime::FrameControl;
 
 use super::camera::Camera;
 use super::mesh_renderer::MeshRenderer;
-use super::transform::Transform;
+use super::transform::GlobalTransform;
 
 /// Per-frame CPU staging buffer of [`InstanceData`] records populated by [`extract_scene_system`]
 /// and uploaded to the GPU by [`upload_frame_instances_system`].
@@ -110,11 +110,14 @@ pub fn sync_camera_aspect_system(
     }
 }
 
-/// Worker-eligible system that extracts visible `(&Transform, &MeshRenderer)` entities against
-/// active `(&Transform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1 [`FrameDrawLists`].
+/// Worker-eligible system that extracts visible `(&GlobalTransform, &MeshRenderer)` entities
+/// against active `(&GlobalTransform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1
+/// [`FrameDrawLists`].
+///
+/// Must run after [`super::propagate_transforms_system`].
 pub fn extract_scene_system(
-    mut cameras: QueryView<(&Transform, &Camera)>,
-    mut renderers: QueryView<(&Transform, &MeshRenderer)>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera)>,
+    mut renderers: QueryView<(&GlobalTransform, &MeshRenderer)>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
 ) {
@@ -160,7 +163,7 @@ pub fn extract_scene_system(
                 let mvp = *view_proj * model;
                 let instance_index =
                     staging.push(InstanceData::from_mvp_and_model(mvp, model).with_tint(mr.tint));
-                let sort_depth = cam.normalized_depth(cam_tf, tf.translation);
+                let sort_depth = cam.normalized_depth(cam_tf, tf.translation());
 
                 let mut entry = DrawEntry::new(mr.mesh, mr.material)
                     .with_submesh(mr.submesh)

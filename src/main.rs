@@ -21,7 +21,8 @@ use replicant::runtime::{
 };
 use replicant::scene::{
     Camera, MeshRenderer, Transform, compile_scene_draw_lists_system, extract_scene_system,
-    sync_camera_aspect_system, upload_frame_instances_system,
+    propagate_transforms_system, spawn_spatial, sync_camera_aspect_system,
+    upload_frame_instances_system,
 };
 use replicant::trace::EngineTraceSink;
 use replicant::{Quat, Vec3};
@@ -547,13 +548,10 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     // Spawn main camera, spinning center cube, orbiting sphere, and ground plane.
     {
         let world = runtime.world_mut();
-        let cam_entity = world.spawn();
-        world
-            .add_component(
-                cam_entity,
-                Transform::from_xyz(0.0, 1.8, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
-            )
-            .unwrap();
+        let cam_entity = spawn_spatial(
+            world,
+            Transform::from_xyz(0.0, 1.8, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
+        );
         world
             .add_component(
                 cam_entity,
@@ -561,10 +559,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             )
             .unwrap();
 
-        let teapot_entity = world.spawn();
-        world
-            .add_component(teapot_entity, Transform::from_xyz(0.0, 0.15, 0.0))
-            .unwrap();
+        let teapot_entity = spawn_spatial(world, Transform::from_xyz(0.0, 0.15, 0.0));
         world
             .add_component(teapot_entity, MeshRenderer::new(teapot_mesh, unlit_mat))
             .unwrap();
@@ -572,10 +567,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             .add_component(teapot_entity, SpinTag { speed: 0.7 })
             .unwrap();
 
-        let sphere_entity = world.spawn();
-        world
-            .add_component(sphere_entity, Transform::from_xyz(2.0, 0.8, 0.0))
-            .unwrap();
+        let sphere_entity = spawn_spatial(world, Transform::from_xyz(2.0, 0.8, 0.0));
         world
             .add_component(sphere_entity, MeshRenderer::new(sphere_mesh, unlit_mat))
             .unwrap();
@@ -590,10 +582,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             )
             .unwrap();
 
-        let ground_entity = world.spawn();
-        world
-            .add_component(ground_entity, Transform::from_xyz(0.0, -0.8, 0.0))
-            .unwrap();
+        let ground_entity = spawn_spatial(world, Transform::from_xyz(0.0, -0.8, 0.0));
         world
             .add_component(ground_entity, MeshRenderer::new(plane_mesh, ground_mat))
             .unwrap();
@@ -610,6 +599,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     let update_camera = builder.add_system(update_demo_camera_system);
     let animate_spinners = builder.add_system(animate_spinners_system);
     let animate_orbiters = builder.add_system(animate_orbiters_system);
+    let propagate_transforms = builder.add_system(propagate_transforms_system);
     let extract = builder.add_system(extract_scene_system);
     let upload_instances = builder.add_system(upload_frame_instances_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
@@ -623,9 +613,10 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         .before(pump, update_camera)
         .before(update_camera, animate_spinners)
         .before(animate_spinners, animate_orbiters)
+        .before(animate_orbiters, propagate_transforms)
+        .before(propagate_transforms, extract)
         .before(sync_aspect, extract)
         .before(clear_lists, extract)
-        .before(animate_orbiters, extract)
         .before(extract, upload_instances)
         .before(upload_instances, compile)
         .before(handle_window, render)

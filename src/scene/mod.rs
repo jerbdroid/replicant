@@ -1,6 +1,9 @@
 //! 3D Scene & Camera ECS components and extraction systems for Replicant.
 //!
-//! - [`Transform`]: right-handed Y-up `TRS` spatial component.
+//! - [`Transform`], [`GlobalTransform`], [`Name`]: right-handed Y-up local TRS & propagated
+//!   world-space matrix components.
+//! - [`Parent`], [`Children`], [`propagate_transforms_system`], [`set_parent`], [`remove_parent`],
+//!   [`spawn_spatial`]: ECS parent-child transform hierarchy.
 //! - [`Camera`] & [`Projection`]: perspective/orthographic view + `[0, 1]` depth projection.
 //! - [`MeshRenderer`]: renderable mesh/material component.
 //! - [`FrameInstanceStaging`], [`extract_scene_system`], [`upload_frame_instances_system`],
@@ -9,6 +12,7 @@
 
 pub mod camera;
 pub mod extract;
+pub mod hierarchy;
 pub mod mesh_renderer;
 pub mod transform;
 
@@ -17,8 +21,11 @@ pub use extract::{
     FrameInstanceStaging, compile_scene_draw_lists_system, extract_scene_system,
     sync_camera_aspect_system, upload_frame_instances_system,
 };
+pub use hierarchy::{
+    Children, Parent, propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
+};
 pub use mesh_renderer::MeshRenderer;
-pub use transform::Transform;
+pub use transform::{GlobalTransform, Name, Transform};
 
 #[cfg(test)]
 mod tests {
@@ -40,8 +47,9 @@ mod tests {
         assert!((cam_tf.right() - Vec3::X).length() < 1e-5);
         assert!((cam_tf.up() - Vec3::Y).length() < 1e-5);
 
+        let cam_global = GlobalTransform::from(cam_tf);
         let cam = Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-        let vp = cam.view_projection(&cam_tf);
+        let vp = cam.view_projection(&cam_global);
 
         // Origin at z = 0 (distance 5.0 from camera) must map inside NDC x=0, y=0, z in (0, 1).
         let clip_origin = vp * Vec4::new(0.0, 0.0, 0.0, 1.0);
@@ -62,14 +70,77 @@ mod tests {
         assert!((clip_far.z / clip_far.w - 1.0).abs() < 1e-4);
 
         // Normalized depth ordering: closer object has smaller sort_depth than farther object.
-        let d_near = cam.normalized_depth(&cam_tf, Vec3::new(0.0, 0.0, 2.0));
-        let d_far = cam.normalized_depth(&cam_tf, Vec3::new(0.0, 0.0, -10.0));
+        let d_near = cam.normalized_depth(&cam_global, Vec3::new(0.0, 0.0, 2.0));
+        let d_far = cam.normalized_depth(&cam_global, Vec3::new(0.0, 0.0, -10.0));
         assert!(d_near < d_far);
 
         let rot_tf = Transform::from_xyz(1.0, 2.0, 3.0)
             .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
             .with_scale(Vec3::splat(2.0));
         assert_ne!(rot_tf.to_mat4(), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn propagate_transforms_computes_nested_hierarchy_reparenting_and_cycle_safety() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        let world = runtime.world_mut();
+
+        // Root at (10, 0, 0) rotated 90 degrees around +Y, scaled by 2.
+        let root = spawn_spatial(
+            world,
+            Transform::from_xyz(10.0, 0.0, 0.0)
+                .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                .with_scale(Vec3::splat(2.0)),
+        );
+        // Child at local (1, 0, 0) -> rotated +90 deg around Y maps +X to -Z, scaled by 2 -> (10, 0, -2).
+        let child = spawn_spatial(world, Transform::from_xyz(1.0, 0.0, 0.0));
+        // Grandchild at local (0, 3, 0) -> scaled by 2 -> (10, 6, -2).
+        let grandchild = spawn_spatial(world, Transform::from_xyz(0.0, 3.0, 0.0));
+
+        set_parent(world, child, root).unwrap();
+        set_parent(world, grandchild, child).unwrap();
+
+        let mut builder = runtime.schedule_builder("hierarchy_test");
+        builder.add_system(propagate_transforms_system);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let g_root = runtime.world().get::<GlobalTransform>(root).unwrap();
+        let g_child = runtime.world().get::<GlobalTransform>(child).unwrap();
+        let g_grand = runtime.world().get::<GlobalTransform>(grandchild).unwrap();
+        assert!((g_root.translation() - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((g_child.translation() - Vec3::new(10.0, 0.0, -2.0)).length() < 1e-4);
+        assert!((g_grand.translation() - Vec3::new(10.0, 6.0, -2.0)).length() < 1e-4);
+
+        // Detach child -> child becomes root at (1, 0, 0), grandchild moves to (1, 3, 0).
+        assert!(remove_parent(runtime.world_mut(), child));
+        assert!(!remove_parent(runtime.world_mut(), child));
+        assert!(runtime.world().get::<Children>(root).unwrap().is_empty());
+
+        runtime.step(&mut schedule).unwrap();
+        let g_child2 = runtime.world().get::<GlobalTransform>(child).unwrap();
+        let g_grand2 = runtime.world().get::<GlobalTransform>(grandchild).unwrap();
+        assert!((g_child2.translation() - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((g_grand2.translation() - Vec3::new(1.0, 3.0, 0.0)).length() < 1e-4);
+
+        // Non-spatial intermediate node passes parent transform through to spatial descendant.
+        let group = runtime.world_mut().spawn();
+        set_parent(runtime.world_mut(), group, root).unwrap();
+        set_parent(runtime.world_mut(), child, group).unwrap();
+        runtime.step(&mut schedule).unwrap();
+        let g_child3 = runtime.world().get::<GlobalTransform>(child).unwrap();
+        assert!((g_child3.translation() - Vec3::new(10.0, 0.0, -2.0)).length() < 1e-4);
+
+        // Accidental cycle between root and child does not infinite-loop.
+        runtime
+            .world_mut()
+            .get_mut::<Children>(child)
+            .unwrap()
+            .0
+            .push(root);
+        runtime.step(&mut schedule).unwrap();
     }
 
     #[test]
@@ -128,14 +199,10 @@ mod tests {
         runtime.world_mut().insert_resource(inst_pool);
 
         // Spawn camera entity.
-        let cam_entity = runtime.world_mut().spawn();
-        runtime
-            .world_mut()
-            .add_component(
-                cam_entity,
-                Transform::from_xyz(0.0, 1.5, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
-            )
-            .unwrap();
+        let cam_entity = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 1.5, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
         runtime
             .world_mut()
             .add_component(
@@ -144,13 +211,11 @@ mod tests {
             )
             .unwrap();
 
-        // Spawn two visible cubes and one hidden cube.
+        // Spawn two visible cubes (one parented under a root) and one hidden cube.
+        let root_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
         for (x, visible) in [(-1.0, true), (1.0, true), (3.0, false)] {
-            let e = runtime.world_mut().spawn();
-            runtime
-                .world_mut()
-                .add_component(e, Transform::from_xyz(x, 0.0, 0.0))
-                .unwrap();
+            let e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(x, 0.0, 0.0));
+            set_parent(runtime.world_mut(), e, root_e).unwrap();
             runtime
                 .world_mut()
                 .add_component(e, MeshRenderer::new(cube_id, mat_id).with_visible(visible))
@@ -159,12 +224,14 @@ mod tests {
 
         let mut builder = runtime.schedule_builder("scene_e2e_frame");
         let clear = builder.add_system(clear_draw_lists_system);
+        let propagate = builder.add_system(propagate_transforms_system);
         let extract = builder.add_system(extract_scene_system);
         let upload = builder.add_system(upload_frame_instances_system);
         let compile = builder.add_system(compile_scene_draw_lists_system);
 
         builder
             .before(clear, extract)
+            .before(propagate, extract)
             .before(extract, upload)
             .before(upload, compile);
 

@@ -57,9 +57,10 @@ pub use runtime::{
     pump_platform_events_system, render_viewport_draw_lists_system,
 };
 pub use scene::{
-    Camera, FrameInstanceStaging, MeshRenderer, Projection, Transform,
-    compile_scene_draw_lists_system, extract_scene_system, sync_camera_aspect_system,
-    upload_frame_instances_system,
+    Camera, Children, FrameInstanceStaging, GlobalTransform, MeshRenderer, Name, Parent,
+    Projection, Transform, compile_scene_draw_lists_system, extract_scene_system,
+    propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
+    sync_camera_aspect_system, upload_frame_instances_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

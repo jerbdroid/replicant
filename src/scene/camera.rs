@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 use replicant_gfx::{DrawPhaseMask, ViewId};
 
-use super::transform::Transform;
+use super::transform::GlobalTransform;
 
 /// Projection model for a [`Camera`] ECS component (right-handed, `[0, 1]` NDC depth).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,7 +75,8 @@ impl Projection {
     }
 }
 
-/// Camera ECS component paired with a [`Transform`] to define a renderable [`ViewId`].
+/// Camera ECS component paired with a [`GlobalTransform`] (and [`super::Transform`]) to define
+/// a renderable [`ViewId`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     pub view_id: ViewId,
@@ -160,11 +161,11 @@ impl Camera {
         self
     }
 
-    /// Computes the right-handed view matrix from the camera's world [`Transform`].
+    /// Computes the right-handed view matrix from the camera's world [`GlobalTransform`].
     #[inline]
     #[must_use]
-    pub fn view_matrix(transform: &Transform) -> Mat4 {
-        Mat4::look_to_rh(transform.translation, transform.forward(), transform.up())
+    pub fn view_matrix(transform: &GlobalTransform) -> Mat4 {
+        Mat4::look_to_rh(transform.translation(), transform.forward(), transform.up())
     }
 
     /// Computes the camera's projection matrix.
@@ -177,17 +178,17 @@ impl Camera {
     /// Computes `projection * view`.
     #[inline]
     #[must_use]
-    pub fn view_projection(&self, transform: &Transform) -> Mat4 {
+    pub fn view_projection(&self, transform: &GlobalTransform) -> Mat4 {
         self.projection_matrix() * Self::view_matrix(transform)
     }
 
     /// Computes normalized view-space depth in `[0.0, 1.0]` for draw-list sorting.
     #[inline]
     #[must_use]
-    pub fn normalized_depth(&self, transform: &Transform, world_position: Vec3) -> f32 {
+    pub fn normalized_depth(&self, transform: &GlobalTransform, world_position: Vec3) -> f32 {
         let (near, far) = self.projection.near_far();
         let span = (far - near).max(1e-5);
-        let dist = (world_position - transform.translation).dot(transform.forward());
+        let dist = (world_position - transform.translation()).dot(transform.forward());
         ((dist - near) / span).clamp(0.0, 1.0)
     }
 }
