@@ -98,3 +98,57 @@ slang_spirv_shader(
     stage = "compute",
     out = "cluster_light_cull.cs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "ibl_brdf_lut_cs_main_spv",
+    src = "ibl_brdf_lut.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "ibl_brdf_lut.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "ibl_procedural_sky_cube_cs_main_spv",
+    src = "ibl_procedural_sky_cube.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "ibl_procedural_sky_cube.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "ibl_irradiance_cs_main_spv",
+    src = "ibl_irradiance.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "ibl_irradiance.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "ibl_prefilter_cs_main_spv",
+    src = "ibl_prefilter.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "ibl_prefilter.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "skybox_vs_main_spv",
+    src = "skybox.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "skybox.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "skybox_fs_main_spv",
+    src = "skybox.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "skybox.fs_main.spv",
+)

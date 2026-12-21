@@ -94,6 +94,21 @@ pub mod builtin_shaders {
     /// Size in bytes of `ClusterCullPushConstants` in `shaders/cluster_light_cull.slang`.
     pub const CLUSTER_CULL_PUSH_CONSTANT_BYTES: u32 = 100;
 
+    /// Size in bytes of `BrdfLutPushConstants` in `shaders/ibl_brdf_lut.slang`.
+    pub const IBL_BRDF_LUT_PUSH_CONSTANT_BYTES: u32 = 16;
+
+    /// Size in bytes of `ProceduralSkyCubePushConstants` in `shaders/ibl_procedural_sky_cube.slang`.
+    pub const IBL_PROCEDURAL_SKY_PUSH_CONSTANT_BYTES: u32 = 80;
+
+    /// Size in bytes of `IrradiancePushConstants` in `shaders/ibl_irradiance.slang`.
+    pub const IBL_IRRADIANCE_PUSH_CONSTANT_BYTES: u32 = 16;
+
+    /// Size in bytes of `PrefilterPushConstants` in `shaders/ibl_prefilter.slang`.
+    pub const IBL_PREFILTER_PUSH_CONSTANT_BYTES: u32 = 32;
+
+    /// Size in bytes of `SkyboxPushConstants` in `shaders/skybox.slang`.
+    pub const SKYBOX_PUSH_CONSTANT_BYTES: u32 = 96;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -111,6 +126,14 @@ pub mod builtin_shaders {
         include_bytes!(env!("REPLICANT_SHADER_CLUSTER_BUILD_BOUNDS_CS"));
     const CLUSTER_LIGHT_CULL_CS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_CLUSTER_LIGHT_CULL_CS"));
+    const IBL_BRDF_LUT_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_IBL_BRDF_LUT_CS"));
+    const IBL_PROCEDURAL_SKY_CUBE_CS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_IBL_PROCEDURAL_SKY_CUBE_CS"));
+    const IBL_IRRADIANCE_CS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_IBL_IRRADIANCE_CS"));
+    const IBL_PREFILTER_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_IBL_PREFILTER_CS"));
+    const SKYBOX_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SKYBOX_VS"));
+    const SKYBOX_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SKYBOX_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -272,6 +295,96 @@ pub mod builtin_shaders {
             CLUSTER_LIGHT_CULL_CS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: CLUSTER_CULL_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in split-sum GGX BRDF LUT compute shader (`shaders/ibl_brdf_lut.slang::cs_main`).
+    #[must_use]
+    pub fn ibl_brdf_lut_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "ibl_brdf_lut_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            IBL_BRDF_LUT_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: IBL_BRDF_LUT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in procedural HDR sky cubemap baker (`shaders/ibl_procedural_sky_cube.slang::cs_main`).
+    #[must_use]
+    pub fn ibl_procedural_sky_cube_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "ibl_procedural_sky_cube_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            IBL_PROCEDURAL_SKY_CUBE_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: IBL_PROCEDURAL_SKY_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in diffuse IBL irradiance cubemap convolution compute shader (`shaders/ibl_irradiance.slang::cs_main`).
+    #[must_use]
+    pub fn ibl_irradiance_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "ibl_irradiance_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            IBL_IRRADIANCE_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: IBL_IRRADIANCE_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in specular GGX prefiltered cubemap compute shader (`shaders/ibl_prefilter.slang::cs_main`).
+    #[must_use]
+    pub fn ibl_prefilter_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "ibl_prefilter_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            IBL_PREFILTER_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: IBL_PREFILTER_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in fullscreen-triangle HDR skybox vertex shader (`shaders/skybox.slang::vs_main`).
+    #[must_use]
+    pub fn skybox_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "skybox_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            SKYBOX_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SKYBOX_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in fullscreen-triangle HDR skybox fragment shader (`shaders/skybox.slang::fs_main`).
+    #[must_use]
+    pub fn skybox_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "skybox_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            SKYBOX_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SKYBOX_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

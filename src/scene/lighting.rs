@@ -14,8 +14,8 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use glam::{Mat4, Vec3};
 use replicant_gfx::{
     BindlessCubemapIndex, BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex,
-    ClusterCullInputs, FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine, RhiError,
-    SHADOW_VIEW_ID, SceneLightingUniforms, ViewId,
+    ClusterCullInputs, FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine,
+    IblEnvironment, RhiError, SHADOW_VIEW_ID, SceneLightingUniforms, SkyboxInputs, ViewId,
 };
 
 use super::camera::Camera;
@@ -282,6 +282,21 @@ impl Default for SceneEnvironment {
     }
 }
 
+impl SceneEnvironment {
+    /// Applies baked native cubemap IBL + skybox handles from an [`IblEnvironment`].
+    pub fn apply_ibl(&mut self, ibl: &IblEnvironment) {
+        self.skybox = SkyboxMode::EnvironmentCubemap {
+            cubemap: ibl.env_cubemap_bindless,
+            rotation_y: self.env_rotation_y,
+        };
+        self.ibl_irradiance_cubemap = ibl.irradiance_bindless;
+        self.ibl_prefiltered_cubemap = ibl.prefiltered_bindless;
+        self.ibl_brdf_lut_texture = ibl.brdf_lut_bindless;
+        self.ibl_sampler = ibl.sampler_bindless;
+        self.ibl_prefiltered_mip_count = ibl.prefilter_mip_levels;
+    }
+}
+
 /// Per-frame light culling and submission telemetry populated by [`extract_lighting_system`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LightingExtractionStats {
@@ -316,6 +331,8 @@ pub struct FrameLightingStaging {
     pub viewport_dimensions: (u32, u32),
     /// Main camera view matrix captured during [`extract_lighting_system`].
     pub camera_view_matrix: Mat4,
+    /// Main camera projection matrix captured during [`extract_lighting_system`].
+    pub camera_projection_matrix: Mat4,
     /// Main camera inverse projection matrix captured during [`extract_lighting_system`].
     pub camera_inv_projection: Mat4,
     /// Main camera near/far clip planes captured during [`extract_lighting_system`].
@@ -340,6 +357,7 @@ impl Default for FrameLightingStaging {
             cluster_dims: [0; 3],
             viewport_dimensions: (1280, 720),
             camera_view_matrix: Mat4::IDENTITY,
+            camera_projection_matrix: Mat4::IDENTITY,
             camera_inv_projection: Mat4::IDENTITY,
             camera_near_far: (0.1, 1000.0),
             main_view: ViewId(0),
@@ -399,6 +417,25 @@ impl FrameLightingStaging {
         })
     }
 
+    /// Builds [`SkyboxInputs`] for [`replicant_gfx::HdrForwardPipeline::record_graph_full`]
+    /// when `env.skybox` is configured with a valid cubemap.
+    #[must_use]
+    pub fn skybox_inputs(&self, env: &SceneEnvironment) -> Option<SkyboxInputs> {
+        match env.skybox {
+            SkyboxMode::EnvironmentCubemap {
+                cubemap,
+                rotation_y,
+            } if cubemap.is_valid() => Some(SkyboxInputs::from_camera(
+                self.camera_projection_matrix,
+                self.camera_view_matrix,
+                cubemap,
+                env.skybox_intensity,
+                rotation_y,
+            )),
+            _ => None,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn punctual_lights(&self) -> &[GpuPunctualLight] {
@@ -434,6 +471,7 @@ pub fn extract_lighting_system(
 
     let mut cam_pos = Vec3::new(0.0, 1.5, 4.0);
     let mut cam_view = Mat4::IDENTITY;
+    let mut cam_proj = Mat4::IDENTITY;
     let mut cam_inv_proj = Mat4::IDENTITY;
     let mut cam_near_far = (0.1_f32, 1000.0_f32);
     let mut found_main_cam = false;
@@ -449,7 +487,8 @@ pub fn extract_lighting_system(
                 found_main_cam = true;
                 cam_pos = tf.translation();
                 cam_view = Camera::view_matrix(tf);
-                cam_inv_proj = cam.projection_matrix().inverse();
+                cam_proj = cam.projection_matrix();
+                cam_inv_proj = cam_proj.inverse();
                 cam_near_far = cam.projection.near_far();
                 if cam.frustum_culling {
                     main_frustum = Some(cam.frustum(tf));
@@ -461,6 +500,7 @@ pub fn extract_lighting_system(
     });
 
     staging.camera_view_matrix = cam_view;
+    staging.camera_projection_matrix = cam_proj;
     staging.camera_inv_projection = cam_inv_proj;
     staging.camera_near_far = cam_near_far;
 

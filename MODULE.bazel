@@ -37,6 +37,7 @@ crate.spec(
     features = [
         "names",
         "utils",
+        "KHR_lights_punctual",
     ],
 )
 crate.spec(

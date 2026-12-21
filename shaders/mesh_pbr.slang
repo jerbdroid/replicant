@@ -399,6 +399,17 @@ float3 fresnel_schlick(float cos_theta, float3 f0) {
     return f0 + (1.0 - f0) * f;
 }
 
+float3 fresnel_schlick_roughness(float cos_theta, float3 f0, float roughness) {
+    float f = pow(saturate(1.0 - cos_theta), 5.0);
+    return f0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0) - f0) * f;
+}
+
+float3 rotate_env_y(float3 v, float angle) {
+    float c = cos(angle);
+    float s = sin(angle);
+    return float3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
 float3 aces_tonemap(float3 x) {
     const float a = 2.51;
     const float b = 0.03;
@@ -524,11 +535,37 @@ float4 fs_main(VertexOutput input, bool is_front_face : SV_IsFrontFace) : SV_Tar
         }
     }
 
-    // Hemisphere ambient approximation weighted by AO (replaced by IBL in Phase 3 when bound).
-    float hemi = 0.5 + 0.5 * N.y;
-    float3 ambient_sky = light.ambient_color_intensity.rgb * light.ambient_color_intensity.w;
-    float3 ambient_ground = light.ambient_ground_color.rgb * light.ambient_color_intensity.w;
-    float3 ambient = lerp(ambient_ground, ambient_sky, hemi) * albedo.rgb * (1.0 - 0.5 * metallic) * ao;
+    // Split-sum Image-Based Lighting (native cubemaps + BRDF LUT) with hemisphere fallback.
+    float3 ambient;
+    if (light.ibl_irradiance_cubemap != BINDLESS_INVALID
+        && light.ibl_prefiltered_cubemap != BINDLESS_INVALID
+        && light.ibl_brdf_lut_texture != BINDLESS_INVALID
+        && light.ibl_sampler != BINDLESS_INVALID) {
+        SamplerState ibl_smp = g_samplers[NonUniformResourceIndex(light.ibl_sampler)];
+        float3 F_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+        float3 k_d_ibl = (1.0 - F_ibl) * (1.0 - metallic);
+
+        float3 N_env = abs(light.env_rotation_y) > 1e-5 ? rotate_env_y(N, light.env_rotation_y) : N;
+        float3 R = reflect(-V, N);
+        float3 R_env = abs(light.env_rotation_y) > 1e-5 ? rotate_env_y(R, light.env_rotation_y) : R;
+
+        float3 irradiance = g_cubemaps[NonUniformResourceIndex(light.ibl_irradiance_cubemap)]
+            .SampleLevel(ibl_smp, N_env, 0.0).rgb;
+        float max_mip = float(max(light.ibl_prefiltered_mip_count, 1u) - 1u);
+        float3 prefiltered = g_cubemaps[NonUniformResourceIndex(light.ibl_prefiltered_cubemap)]
+            .SampleLevel(ibl_smp, R_env, roughness * max_mip).rgb;
+        float2 brdf = g_textures[NonUniformResourceIndex(light.ibl_brdf_lut_texture)]
+            .SampleLevel(ibl_smp, float2(n_dot_v, roughness), 0.0).rg;
+
+        float3 diffuse_ibl  = irradiance * albedo.rgb * k_d_ibl * light.ibl_diffuse_intensity;
+        float3 specular_ibl = prefiltered * (F_ibl * brdf.x + brdf.y) * light.ibl_specular_intensity;
+        ambient = (diffuse_ibl + specular_ibl) * ao;
+    } else {
+        float hemi = 0.5 + 0.5 * N.y;
+        float3 ambient_sky = light.ambient_color_intensity.rgb * light.ambient_color_intensity.w;
+        float3 ambient_ground = light.ambient_ground_color.rgb * light.ambient_color_intensity.w;
+        ambient = lerp(ambient_ground, ambient_sky, hemi) * albedo.rgb * (1.0 - 0.5 * metallic) * ao;
+    }
 
     float3 hdr = direct + ambient + emissive;
     if ((pbr_pc.flags & PBR_FLAG_OUTPUT_LINEAR_HDR) != 0u) {

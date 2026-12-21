@@ -89,6 +89,48 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "cluster_light_cull.cs_main.spv",
         env_var: "REPLICANT_SHADER_CLUSTER_LIGHT_CULL_CS",
     },
+    ShaderEntry {
+        source_rel: "shaders/ibl_brdf_lut.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "ibl_brdf_lut.cs_main.spv",
+        env_var: "REPLICANT_SHADER_IBL_BRDF_LUT_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/ibl_procedural_sky_cube.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "ibl_procedural_sky_cube.cs_main.spv",
+        env_var: "REPLICANT_SHADER_IBL_PROCEDURAL_SKY_CUBE_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/ibl_irradiance.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "ibl_irradiance.cs_main.spv",
+        env_var: "REPLICANT_SHADER_IBL_IRRADIANCE_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/ibl_prefilter.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "ibl_prefilter.cs_main.spv",
+        env_var: "REPLICANT_SHADER_IBL_PREFILTER_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/skybox.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "skybox.vs_main.spv",
+        env_var: "REPLICANT_SHADER_SKYBOX_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/skybox.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "skybox.fs_main.spv",
+        env_var: "REPLICANT_SHADER_SKYBOX_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

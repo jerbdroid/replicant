@@ -28,9 +28,10 @@ use replicant::cerberus::events::EventReader;
 use replicant::cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant::gfx::{
     CompiledFrameDrawLists, DrawPhaseMask, FrameInstanceBufferPool, FrameSceneLightingPool,
-    GraphicsConfig, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig, MaterialRegistry,
-    MeshRegistry, PresentMode, RhiError, SHADOW_VIEW_ID, SceneLightingUniforms, SurfaceFrameStatus,
-    TextureFormat, TextureRegistry, ViewportSurface, primitives,
+    GraphicsConfig, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig, IblBakeConfig,
+    IblBaker, MaterialRegistry, MeshRegistry, PresentMode, ProceduralSkyDesc,
+    RhiError, SHADOW_VIEW_ID, SurfaceFrameStatus, TextureFormat, TextureRegistry, ViewportSurface,
+    primitives,
 };
 use replicant::gltf::{
     GltfAssetId, GltfLoadEvent, GltfLoader, GltfUploadContext, poll_gltf_io_system,
@@ -43,9 +44,11 @@ use replicant::runtime::{
     handle_window_events_system, poll_io_completions_system, pump_platform_events_system,
 };
 use replicant::scene::{
-    Camera, GlobalTransform, Projection, SpawnGltfOptions, Transform,
-    compile_scene_draw_lists_system, extract_scene_system, propagate_transforms_system,
-    spawn_gltf_scene, spawn_spatial, sync_camera_aspect_system, upload_frame_instances_system,
+    Camera, DirectionalLight, FrameLightingStaging, PointLight, Projection,
+    SceneEnvironment, SpawnGltfOptions, SpotLight, Transform, compile_scene_draw_lists_system,
+    extract_lighting_system, extract_scene_system, propagate_transforms_system, spawn_gltf_scene,
+    spawn_spatial, sync_camera_aspect_system, upload_frame_instances_system,
+    upload_frame_lighting_system,
 };
 use replicant::{Quat, Vec3};
 
@@ -318,10 +321,10 @@ fn main() -> Result<(), String> {
     run_windowed(runtime, cli.max_frames, &label)
 }
 
-fn spawn_directional_shadow_camera(
+fn spawn_viewer_lights_and_shadow_camera(
     runtime: &mut EngineRuntime,
     sun_direction_toward_light: Vec3,
-) -> replicant::Mat4 {
+) {
     let sun_dir = sun_direction_toward_light.normalize_or(Vec3::Y);
     let shadow_tf = Transform::from_translation(sun_dir * 8.0).looking_at(Vec3::ZERO, Vec3::Y);
     let shadow_cam = Camera {
@@ -335,13 +338,45 @@ fn spawn_directional_shadow_camera(
         phases: DrawPhaseMask::SHADOW,
         ..Camera::default()
     };
-    let light_vp = shadow_cam.view_projection(&GlobalTransform::from(shadow_tf));
     let shadow_entity = spawn_spatial(runtime.world_mut(), shadow_tf);
     runtime
         .world_mut()
         .add_component(shadow_entity, shadow_cam)
         .unwrap();
-    light_vp
+    // Primary shadow-casting directional sun (shines along shadow_tf.forward()).
+    runtime
+        .world_mut()
+        .add_component(
+            shadow_entity,
+            DirectionalLight::new([1.0, 0.96, 0.90], 3.0).with_shadow_params(0.0025, 0.85, 25.0),
+        )
+        .unwrap();
+
+    // Warm punctual point light near the scene.
+    let warm_pt = spawn_spatial(runtime.world_mut(), Transform::from_xyz(-2.4, 1.4, 1.8));
+    runtime
+        .world_mut()
+        .add_component(warm_pt, PointLight::new([1.0, 0.55, 0.22], 14.0, 12.0))
+        .unwrap();
+
+    // Cool rim spot light aimed at the origin.
+    let cool_spot = spawn_spatial(
+        runtime.world_mut(),
+        Transform::from_xyz(2.8, 2.6, -2.0).looking_at(Vec3::ZERO, Vec3::Y),
+    );
+    runtime
+        .world_mut()
+        .add_component(
+            cool_spot,
+            SpotLight::new(
+                [0.25, 0.65, 1.0],
+                22.0,
+                16.0,
+                18.0_f32.to_radians(),
+                38.0_f32.to_radians(),
+            ),
+        )
+        .unwrap();
 }
 
 fn render_hdr_viewport_system(
@@ -349,13 +384,25 @@ fn render_hdr_viewport_system(
     mut viewport: NonSendMut<ViewportSurface>,
     hdr_pipeline: NonSendMut<HdrForwardPipeline>,
     draw_lists: Res<CompiledFrameDrawLists>,
+    env: Res<SceneEnvironment>,
+    mut lighting_staging: ResMut<FrameLightingStaging>,
     mut frame: ResMut<FrameControl>,
 ) -> Result<(), RhiError> {
     if !frame.should_continue() {
         return Ok(());
     }
+    let cluster_inputs = lighting_staging.cluster_cull_inputs();
+    let skybox_inputs = lighting_staging.skybox_inputs(&env);
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
-        hdr_pipeline.record_graph(graph, backbuffer, dimensions, &draw_lists);
+        lighting_staging.viewport_dimensions = dimensions;
+        hdr_pipeline.record_graph_full(
+            graph,
+            backbuffer,
+            dimensions,
+            &draw_lists,
+            cluster_inputs.as_ref(),
+            skybox_inputs.as_ref(),
+        );
     })?;
     frame.last_frame_status = Some(status);
     if let SurfaceFrameStatus::Presented { frame_number } = status {
@@ -384,31 +431,58 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
     .map_err(|e| e.to_string())?;
 
     let sun_dir = Vec3::new(0.5, 1.0, 0.4).normalize();
-    let light_vp = spawn_directional_shadow_camera(&mut runtime, sun_dir);
-
-    let mut lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
-        .map_err(|e| e.to_string())?;
-    let scene_buf = lighting_pool
-        .upload_next(
+    let ibl_baker = IblBaker::new(&mut engine).map_err(|e| e.to_string())?;
+    let ibl_env = ibl_baker
+        .bake_procedural_sky(
             &mut engine,
-            &SceneLightingUniforms::default()
-                .with_camera_position(Vec3::new(0.0, 1.5, 4.5))
-                .with_sun(sun_dir, [1.0, 0.98, 0.95], 3.0)
-                .with_shadow(
-                    light_vp,
-                    hdr_pipeline.shadow_map_bindless(),
-                    hdr_pipeline.shadow_sampler_bindless(),
-                    0.0025,
-                    0.85,
-                ),
+            &ProceduralSkyDesc {
+                sun_direction: sun_dir,
+                ..ProceduralSkyDesc::default()
+            },
+            IblBakeConfig {
+                env_cubemap_size: 128,
+                irradiance_size: 16,
+                prefilter_size: 64,
+                prefilter_mip_levels: 4,
+                prefilter_samples: 32,
+                brdf_lut_size: 128,
+            },
         )
         .map_err(|e| e.to_string())?;
+    ibl_baker.retire(&mut engine).map_err(|e| e.to_string())?;
+
+    spawn_viewer_lights_and_shadow_camera(&mut runtime, sun_dir);
+    runtime
+        .world_mut()
+        .resource_mut::<SceneEnvironment>()
+        .unwrap()
+        .apply_ibl(&ibl_env);
+    {
+        let staging = runtime
+            .world_mut()
+            .resource_mut::<FrameLightingStaging>()
+            .unwrap();
+        staging.set_shadow_map(
+            hdr_pipeline.shadow_map_bindless(),
+            hdr_pipeline.shadow_sampler_bindless(),
+        );
+        staging.set_cluster_grid(
+            hdr_pipeline.cluster_grid_bindless(),
+            hdr_pipeline.cluster_indices_bindless(),
+            hdr_pipeline.cluster_dims(),
+        );
+        staging.viewport_dimensions = (256, 256);
+    }
+
+    let lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
+        .map_err(|e| e.to_string())?;
+    let initial_scene_buf = lighting_pool.current_bindless_index();
 
     let mut upload_ctx = GltfUploadContext::for_viewport(
         TextureFormat::Rgba16Float,
         Some(TextureFormat::Depth32Float),
     );
-    upload_ctx.config.scene_lighting_buffer = scene_buf;
+    upload_ctx.config.scene_lighting_buffer = initial_scene_buf;
     upload_ctx.config.output_linear_hdr = true;
     upload_ctx.config.cast_shadows = true;
 
@@ -421,6 +495,7 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
     runtime.world_mut().insert_resource(MaterialRegistry::new());
     runtime.world_mut().insert_resource(TextureRegistry::new());
     runtime.world_mut().insert_resource(inst_pool);
+    runtime.world_mut().insert_resource(lighting_pool);
 
     let cam_entity = spawn_spatial(
         runtime.world_mut(),
@@ -443,7 +518,9 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
     let clear = builder.add_system(clear_draw_lists_system);
     let propagate = builder.add_system(propagate_transforms_system);
     let extract = builder.add_system(extract_scene_system);
+    let extract_lights = builder.add_system(extract_lighting_system);
     let upload_inst = builder.add_system(upload_frame_instances_system);
+    let upload_lights = builder.add_system(upload_frame_lighting_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
 
     builder
@@ -453,7 +530,9 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
         .before(spin, propagate)
         .before(clear, extract)
         .before(propagate, extract)
+        .before(propagate, extract_lights)
         .before(extract, upload_inst)
+        .before(extract_lights, upload_lights)
         .before(upload_inst, compile);
 
     let mut schedule = builder.build().map_err(|e| e.to_string())?;
@@ -462,6 +541,20 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
     for _ in 0..frames {
         runtime.step(&mut schedule).map_err(|e| e.to_string())?;
         maybe_spawn_loaded_scene(&mut runtime);
+
+        let cluster_inputs = runtime
+            .world()
+            .resource::<FrameLightingStaging>()
+            .unwrap()
+            .cluster_cull_inputs();
+        let skybox_inputs = {
+            let env = runtime.world().resource::<SceneEnvironment>().unwrap();
+            runtime
+                .world()
+                .resource::<FrameLightingStaging>()
+                .unwrap()
+                .skybox_inputs(env)
+        };
 
         let mut engine = runtime
             .world_mut()
@@ -480,7 +573,14 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
                         256,
                         TextureFormat::Rgba8Unorm,
                     );
-                    hdr_pipeline.record_graph(graph, color, (256, 256), compiled);
+                    hdr_pipeline.record_graph_full(
+                        graph,
+                        color,
+                        (256, 256),
+                        compiled,
+                        cluster_inputs.as_ref(),
+                        skybox_inputs.as_ref(),
+                    );
                 })
                 .map_err(|e| e.to_string())?;
         }
@@ -493,10 +593,13 @@ fn run_headless(mut runtime: EngineRuntime, frames: u64, label: &str) -> Result<
         .non_send_resource_mut::<GraphicsEngine>()
     {
         let _ = hdr_pipeline.retire(engine);
+        let _ = ibl_env.retire(engine);
     }
-    retire_viewer_resources(&mut runtime, lighting_pool);
+    retire_viewer_resources(&mut runtime);
     runtime.shutdown_headless()?;
-    println!("Headless gltf_viewer rendered {rendered_frames} HDR multi-pass frame(s) of {label}.");
+    println!(
+        "Headless gltf_viewer rendered {rendered_frames} Clustered Forward+ HDR/IBL frame(s) of {label}."
+    );
     Ok(())
 }
 
@@ -543,28 +646,48 @@ fn run_windowed(
     .map_err(|e| e.to_string())?;
 
     let sun_dir = Vec3::new(0.5, 1.0, 0.4).normalize();
-    let light_vp = spawn_directional_shadow_camera(&mut runtime, sun_dir);
-
-    let mut lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
-        .map_err(|e| e.to_string())?;
-    let scene_buf = lighting_pool
-        .upload_next(
+    let ibl_baker = IblBaker::new(&mut engine).map_err(|e| e.to_string())?;
+    let ibl_env = ibl_baker
+        .bake_procedural_sky(
             &mut engine,
-            &SceneLightingUniforms::default()
-                .with_camera_position(Vec3::new(0.0, 1.5, 4.5))
-                .with_sun(sun_dir, [1.0, 0.98, 0.95], 3.0)
-                .with_shadow(
-                    light_vp,
-                    hdr_pipeline.shadow_map_bindless(),
-                    hdr_pipeline.shadow_sampler_bindless(),
-                    0.0025,
-                    0.85,
-                ),
+            &ProceduralSkyDesc {
+                sun_direction: sun_dir,
+                ..ProceduralSkyDesc::default()
+            },
+            IblBakeConfig::default(),
         )
         .map_err(|e| e.to_string())?;
+    ibl_baker.retire(&mut engine).map_err(|e| e.to_string())?;
+
+    spawn_viewer_lights_and_shadow_camera(&mut runtime, sun_dir);
+    runtime
+        .world_mut()
+        .resource_mut::<SceneEnvironment>()
+        .unwrap()
+        .apply_ibl(&ibl_env);
+    {
+        let staging = runtime
+            .world_mut()
+            .resource_mut::<FrameLightingStaging>()
+            .unwrap();
+        staging.set_shadow_map(
+            hdr_pipeline.shadow_map_bindless(),
+            hdr_pipeline.shadow_sampler_bindless(),
+        );
+        staging.set_cluster_grid(
+            hdr_pipeline.cluster_grid_bindless(),
+            hdr_pipeline.cluster_indices_bindless(),
+            hdr_pipeline.cluster_dims(),
+        );
+        staging.viewport_dimensions = (vw.max(1), vh.max(1));
+    }
+
+    let lighting_pool = FrameSceneLightingPool::new(&mut engine, Some("viewer_lighting"))
+        .map_err(|e| e.to_string())?;
+    let initial_scene_buf = lighting_pool.current_bindless_index();
 
     let mut upload_ctx = GltfUploadContext::for_viewport(TextureFormat::Rgba16Float, depth_format);
-    upload_ctx.config.scene_lighting_buffer = scene_buf;
+    upload_ctx.config.scene_lighting_buffer = initial_scene_buf;
     upload_ctx.config.output_linear_hdr = true;
     upload_ctx.config.cast_shadows = true;
 
@@ -581,6 +704,7 @@ fn run_windowed(
     runtime.world_mut().insert_resource(MaterialRegistry::new());
     runtime.world_mut().insert_resource(TextureRegistry::new());
     runtime.world_mut().insert_resource(inst_pool);
+    runtime.world_mut().insert_resource(lighting_pool);
     runtime.world_mut().insert_non_send_resource(hdr_pipeline);
 
     let cam_entity = spawn_spatial(
@@ -610,7 +734,9 @@ fn run_windowed(
     let clear = builder.add_system(clear_draw_lists_system);
     let propagate = builder.add_system(propagate_transforms_system);
     let extract = builder.add_system(extract_scene_system);
+    let extract_lights = builder.add_system(extract_lighting_system);
     let upload_inst = builder.add_system(upload_frame_instances_system);
+    let upload_lights = builder.add_system(upload_frame_lighting_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
     let render = builder.add_system(render_hdr_viewport_system);
 
@@ -624,11 +750,15 @@ fn run_windowed(
         .before(spin, propagate)
         .before(clear, extract)
         .before(propagate, extract)
+        .before(propagate, extract_lights)
         .before(sync_aspect, extract)
+        .before(sync_aspect, extract_lights)
         .before(extract, upload_inst)
+        .before(extract_lights, upload_lights)
         .before(upload_inst, compile)
         .before(handle_window, render)
         .before(check_quit, render)
+        .before(upload_lights, render)
         .before(compile, render);
 
     let mut schedule = builder.build().map_err(|e| e.to_string())?;
@@ -646,8 +776,9 @@ fn run_windowed(
             .non_send_resource_mut::<GraphicsEngine>()
     {
         let _ = hdr_pipeline.retire(engine);
+        let _ = ibl_env.retire(engine);
     }
-    retire_viewer_resources(&mut runtime, lighting_pool);
+    retire_viewer_resources(&mut runtime);
     runtime.shutdown_windowed()?;
     Ok(())
 }
@@ -682,7 +813,7 @@ fn maybe_spawn_loaded_scene(runtime: &mut EngineRuntime) {
     }
 }
 
-fn retire_viewer_resources(runtime: &mut EngineRuntime, lighting_pool: FrameSceneLightingPool) {
+fn retire_viewer_resources(runtime: &mut EngineRuntime) {
     let mut loader = runtime.world_mut().remove_resource::<GltfLoader>();
     let mut meshes = runtime.world_mut().remove_resource::<MeshRegistry>();
     let mut materials = runtime.world_mut().remove_resource::<MaterialRegistry>();
@@ -691,6 +822,9 @@ fn retire_viewer_resources(runtime: &mut EngineRuntime, lighting_pool: FrameScen
     let inst_pool = runtime
         .world_mut()
         .remove_resource::<FrameInstanceBufferPool>();
+    let lighting_pool = runtime
+        .world_mut()
+        .remove_resource::<FrameSceneLightingPool>();
 
     if let Some(engine) = runtime
         .world_mut()
@@ -710,6 +844,8 @@ fn retire_viewer_resources(runtime: &mut EngineRuntime, lighting_pool: FrameScen
         if let Some(p) = inst_pool {
             let _ = p.retire(engine);
         }
-        let _ = lighting_pool.retire(engine);
+        if let Some(lp) = lighting_pool {
+            let _ = lp.retire(engine);
+        }
     }
 }

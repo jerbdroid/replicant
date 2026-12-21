@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use glam::Mat4;
 use replicant_rhi::{
-    BindlessRwStorageBufferIndex, BindlessSamplerIndex, BindlessStorageBufferIndex,
-    BindlessTextureIndex, BufferDesc, BufferId, BufferUsage, ColorTargetState, ComputePipelineDesc,
-    CullMode, FrontFace, GraphicsPipelineDesc, LoadOp, MemoryLocation, PipelineId, PolygonMode,
-    PrimitiveTopology, ResourceState, RhiError, RhiResult, SamplerDesc, SamplerId, ScissorRect,
-    ShaderModuleId, StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage,
-    Viewport,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessTextureIndex, BufferDesc, BufferId, BufferUsage,
+    ColorTargetState, CompareOp, ComputePipelineDesc, CullMode, DepthStencilStateDesc, FrontFace,
+    GraphicsPipelineDesc, LoadOp, MemoryLocation, PipelineId, PolygonMode, PrimitiveTopology,
+    ResourceState, RhiError, RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId,
+    StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage, Viewport,
 };
 
 use crate::draw_list::{CompiledDrawList, CompiledFrameDrawLists, DrawPhase, ViewId};
@@ -47,6 +47,62 @@ pub struct ClusterCullInputs {
     pub z_far: f32,
     pub punctual_light_buffer: BindlessStorageBufferIndex,
     pub punctual_light_count: u32,
+}
+
+/// Per-frame skybox rendering inputs consumed by [`HdrForwardPipeline::record_graph_full`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyboxInputs {
+    /// Inverse of `projection * view_rotation_only` (translation removed from view matrix).
+    pub inv_view_proj_no_translation: Mat4,
+    /// Bindless environment cubemap (`binding 5`).
+    pub env_cubemap: BindlessCubemapIndex,
+    /// Linear HDR skybox brightness multiplier.
+    pub skybox_intensity: f32,
+    /// Y-axis environment rotation in radians.
+    pub env_rotation_y: f32,
+    /// Fallback linear RGB color if `env_cubemap` is `INVALID`.
+    pub fallback_color: [f32; 4],
+}
+
+impl SkyboxInputs {
+    /// Builds [`SkyboxInputs`] from a camera `projection` and `view` matrix.
+    #[must_use]
+    pub fn from_camera(
+        projection: Mat4,
+        view: Mat4,
+        env_cubemap: BindlessCubemapIndex,
+        skybox_intensity: f32,
+        env_rotation_y: f32,
+    ) -> Self {
+        let mut view_rot = view;
+        view_rot.w_axis = glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
+        Self {
+            inv_view_proj_no_translation: (projection * view_rot).inverse(),
+            env_cubemap,
+            skybox_intensity,
+            env_rotation_y,
+            fallback_color: [0.02, 0.03, 0.05, 1.0],
+        }
+    }
+
+    fn to_push_constants(self, linear_sampler: BindlessSamplerIndex) -> [u8; 96] {
+        let mut out = [0u8; 96];
+        let mut offset = 0;
+        for col in self.inv_view_proj_no_translation.to_cols_array_2d() {
+            for v in col {
+                out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
+        }
+        out[64..68].copy_from_slice(&self.env_cubemap.raw().to_le_bytes());
+        out[68..72].copy_from_slice(&linear_sampler.raw().to_le_bytes());
+        out[72..76].copy_from_slice(&self.skybox_intensity.to_le_bytes());
+        out[76..80].copy_from_slice(&self.env_rotation_y.to_le_bytes());
+        for (i, v) in self.fallback_color.iter().enumerate() {
+            out[80 + i * 4..80 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
 }
 
 /// Configuration for [`HdrForwardPipeline`].
@@ -229,6 +285,7 @@ pub struct HdrForwardPipeline {
     clusters: ClusteredLightBuffers,
     cluster_build_pipeline: PipelineId,
     cluster_cull_pipeline: PipelineId,
+    skybox_pipeline: PipelineId,
     bloom_compute_pipeline: PipelineId,
     tonemap_pipeline: PipelineId,
     shader_modules: Vec<ShaderModuleId>,
@@ -272,6 +329,8 @@ impl HdrForwardPipeline {
             engine.create_shader_asset(&builtin_shaders::cluster_build_bounds_cs())?;
         let cluster_cull_cs_mod =
             engine.create_shader_asset(&builtin_shaders::cluster_light_cull_cs())?;
+        let skybox_vs_mod = engine.create_shader_asset(&builtin_shaders::skybox_vs())?;
+        let skybox_fs_mod = engine.create_shader_asset(&builtin_shaders::skybox_fs())?;
         let bloom_cs_mod = engine.create_shader_asset(&builtin_shaders::bloom_extract_cs())?;
         let tonemap_vs_mod = engine.create_shader_asset(&builtin_shaders::tonemap_vs())?;
         let tonemap_fs_mod = engine.create_shader_asset(&builtin_shaders::tonemap_fs())?;
@@ -293,6 +352,23 @@ impl HdrForwardPipeline {
                 .with_label("hdr_cluster_light_cull_cs")
                 .with_push_constants(builtin_shaders::CLUSTER_CULL_PUSH_CONSTANT_BYTES),
         )?;
+
+        let mut skybox_desc = GraphicsPipelineDesc::new(skybox_vs_mod);
+        skybox_desc.label = Some("hdr_skybox_fullscreen".to_string());
+        skybox_desc.fragment_shader = Some(skybox_fs_mod);
+        skybox_desc.topology = PrimitiveTopology::TriangleList;
+        skybox_desc.cull_mode = CullMode::None;
+        skybox_desc.front_face = FrontFace::CounterClockwise;
+        skybox_desc.polygon_mode = PolygonMode::Fill;
+        skybox_desc.depth_stencil = Some(DepthStencilStateDesc {
+            format: config.depth_format,
+            depth_test_enable: true,
+            depth_write_enable: false,
+            depth_compare_op: CompareOp::LessOrEqual,
+        });
+        skybox_desc.color_targets = vec![ColorTargetState::opaque(config.hdr_format)];
+        skybox_desc.push_constant_bytes = builtin_shaders::SKYBOX_PUSH_CONSTANT_BYTES;
+        let skybox_pipeline = engine.create_graphics_pipeline(&skybox_desc)?;
 
         let bloom_compute_pipeline = engine.create_compute_pipeline(
             &ComputePipelineDesc::new(bloom_cs_mod)
@@ -323,11 +399,14 @@ impl HdrForwardPipeline {
             clusters,
             cluster_build_pipeline,
             cluster_cull_pipeline,
+            skybox_pipeline,
             bloom_compute_pipeline,
             tonemap_pipeline,
             shader_modules: vec![
                 cluster_build_cs_mod,
                 cluster_cull_cs_mod,
+                skybox_vs_mod,
+                skybox_fs_mod,
                 bloom_cs_mod,
                 tonemap_vs_mod,
                 tonemap_fs_mod,
@@ -404,6 +483,28 @@ impl HdrForwardPipeline {
         dimensions: (u32, u32),
         draw_lists: &CompiledFrameDrawLists,
         cluster_inputs: Option<&ClusterCullInputs>,
+    ) {
+        self.record_graph_full(
+            graph,
+            output_target,
+            dimensions,
+            draw_lists,
+            cluster_inputs,
+            None,
+        );
+    }
+
+    /// Appends all HDR Forward+ passes (Shadow Map + optional Clustered Light Culling →
+    /// HDR Opaque/AlphaMask → optional Skybox → HDR Transparent → Compute Bloom Extract →
+    /// Fullscreen Tonemap + Overlay) into `graph`.
+    pub fn record_graph_full(
+        &self,
+        graph: &mut RenderGraph,
+        output_target: GraphTexture,
+        dimensions: (u32, u32),
+        draw_lists: &CompiledFrameDrawLists,
+        cluster_inputs: Option<&ClusterCullInputs>,
+        skybox_inputs: Option<&SkyboxInputs>,
     ) {
         let width = dimensions.0.max(1);
         let height = dimensions.1.max(1);
@@ -538,26 +639,28 @@ impl HdrForwardPipeline {
         });
 
         // ---------------------------------------------------------------------
-        // Pass 2: HDR Lit Forward Pass (Graphics -> Rgba16Float + Depth32Float)
+        // Pass 2: HDR Lit Forward Pass (Opaque + AlphaMask -> Skybox -> Transparent)
         // ---------------------------------------------------------------------
-        let forward_phases = [
-            DrawPhase::Opaque,
-            DrawPhase::AlphaMask,
-            DrawPhase::Transparent,
-        ];
-        let forward_lists: Vec<Arc<CompiledDrawList>> = forward_phases
+        let pre_skybox_lists: Vec<Arc<CompiledDrawList>> = [DrawPhase::Opaque, DrawPhase::AlphaMask]
             .iter()
             .filter_map(|&phase| draw_lists.get(self.config.main_view, phase))
             .filter(|list| !list.is_empty())
             .collect();
-        let forward_weight = if forward_lists.is_empty() {
-            20
-        } else {
-            forward_lists
-                .iter()
-                .fold(0u32, |acc, l| acc.saturating_add(l.estimated_cpu_weight()))
-        };
+        let transparent_list = draw_lists
+            .get(self.config.main_view, DrawPhase::Transparent)
+            .filter(|list| !list.is_empty());
+        let forward_weight = pre_skybox_lists
+            .iter()
+            .fold(0u32, |acc, l| acc.saturating_add(l.estimated_cpu_weight()))
+            .saturating_add(
+                transparent_list
+                    .as_ref()
+                    .map_or(0, |l| l.estimated_cpu_weight()),
+            )
+            .max(20);
         let clear_color = self.config.clear_color;
+        let skybox_pipeline = self.skybox_pipeline;
+        let skybox_pc = skybox_inputs.map(|sb| sb.to_push_constants(self.linear_sampler_bindless));
 
         graph.add_render_pass("hdr_forward", |pass| {
             pass.weight(forward_weight);
@@ -571,13 +674,23 @@ impl HdrForwardPipeline {
             move |encoder, _resources| {
                 let vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
                 let sc = ScissorRect::new(0, 0, width, height);
-                if forward_lists.is_empty() {
+                encoder.set_viewport(vp);
+                encoder.set_scissor(sc);
+
+                for list in &pre_skybox_lists {
+                    list.replay_with_default_viewport(encoder, vp, sc);
+                }
+
+                if let Some(pc_bytes) = skybox_pc {
                     encoder.set_viewport(vp);
                     encoder.set_scissor(sc);
-                } else {
-                    for list in &forward_lists {
-                        list.replay_with_default_viewport(encoder, vp, sc);
-                    }
+                    encoder.set_pipeline(skybox_pipeline);
+                    encoder.set_push_constants(&pc_bytes);
+                    encoder.draw(3, 1, 0, 0);
+                }
+
+                if let Some(list) = &transparent_list {
+                    list.replay_with_default_viewport(encoder, vp, sc);
                 }
             }
         });
@@ -673,6 +786,7 @@ impl HdrForwardPipeline {
         self.clusters.retire(engine)?;
         engine.retire_compute_pipeline(self.cluster_build_pipeline)?;
         engine.retire_compute_pipeline(self.cluster_cull_pipeline)?;
+        engine.retire_graphics_pipeline(self.skybox_pipeline)?;
         engine.retire_compute_pipeline(self.bloom_compute_pipeline)?;
         engine.retire_graphics_pipeline(self.tonemap_pipeline)?;
         for module in self.shader_modules {

@@ -258,6 +258,23 @@ impl RenderGraph {
         handle
     }
 
+    /// Imports an external texture and guarantees a trailing barrier into `final_state`
+    /// after all passes complete (e.g., transitioning freshly baked IBL maps to `ShaderRead`).
+    pub fn import_texture_with_final_state(
+        &mut self,
+        id: TextureId,
+        initial_state: ResourceState,
+        final_state: ResourceState,
+    ) -> GraphTexture {
+        let handle = GraphTexture(self.textures.len());
+        self.textures.push(TextureBacking::Imported {
+            id,
+            initial_state,
+            required_final_state: Some(final_state),
+        });
+        handle
+    }
+
     /// Imports an acquired swapchain backbuffer (`Undefined -> ... -> Present`).
     pub fn import_swapchain_target(&mut self, id: TextureId) -> GraphTexture {
         let handle = GraphTexture(self.textures.len());

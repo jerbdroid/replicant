@@ -7,6 +7,7 @@
 pub mod draw_list;
 pub mod graph;
 pub mod hdr_pipeline;
+pub mod ibl;
 pub mod material;
 pub mod mesh;
 pub mod texture;
@@ -31,8 +32,9 @@ pub use graph::{
 };
 pub use hdr_pipeline::{
     ClusterCullInputs, DEFAULT_CLUSTER_DIMS, DEFAULT_MAX_LIGHTS_PER_CLUSTER, HdrForwardPipeline,
-    HdrForwardPipelineConfig, SHADOW_VIEW_ID,
+    HdrForwardPipelineConfig, SHADOW_VIEW_ID, SkyboxInputs,
 };
+pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
     ClusterBuildPushConstants, ClusterCullPushConstants, FrameInstanceBufferPool,
