@@ -5,10 +5,12 @@
 //! - [`MeshRegistry`]: concrete `Send + Sync` [`crate::draw_list::MeshResolver`] owning uploaded
 //!   GPU vertex/index `BufferId`s with deferred retirement.
 
+pub mod frustum;
 pub mod mesh_data;
 pub mod mesh_registry;
 pub mod primitives;
 
+pub use frustum::Frustum;
 pub use mesh_data::{Aabb, MeshData, SubmeshRange, pack_indices};
 pub use mesh_registry::MeshRegistry;
 

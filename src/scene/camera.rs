@@ -1,5 +1,5 @@
 use glam::{Mat4, Vec3};
-use replicant_gfx::{DrawPhaseMask, ViewId};
+use replicant_gfx::{DrawPhaseMask, Frustum, ViewId};
 
 use super::transform::GlobalTransform;
 
@@ -86,6 +86,8 @@ pub struct Camera {
     pub phases: DrawPhaseMask,
     /// Negates clip-space Y in the projection matrix (enabled by default for Vulkan).
     pub flip_y: bool,
+    /// Enables CPU frustum culling against mesh AABBs during scene extraction (enabled by default).
+    pub frustum_culling: bool,
     pub active: bool,
 }
 
@@ -101,6 +103,7 @@ impl Default for Camera {
                 | DrawPhaseMask::TRANSPARENT
                 | DrawPhaseMask::OVERLAY,
             flip_y: true,
+            frustum_culling: true,
             active: true,
         }
     }
@@ -161,6 +164,13 @@ impl Camera {
         self
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn with_frustum_culling(mut self, enabled: bool) -> Self {
+        self.frustum_culling = enabled;
+        self
+    }
+
     /// Computes the right-handed view matrix from the camera's world [`GlobalTransform`].
     #[inline]
     #[must_use]
@@ -180,6 +190,13 @@ impl Camera {
     #[must_use]
     pub fn view_projection(&self, transform: &GlobalTransform) -> Mat4 {
         self.projection_matrix() * Self::view_matrix(transform)
+    }
+
+    /// Extracts the world-space view [`Frustum`] from `projection * view`.
+    #[inline]
+    #[must_use]
+    pub fn frustum(&self, transform: &GlobalTransform) -> Frustum {
+        Frustum::from_view_projection(self.view_projection(transform))
     }
 
     /// Computes normalized view-space depth in `[0.0, 1.0]` for draw-list sorting.

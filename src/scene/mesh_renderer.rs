@@ -11,6 +11,10 @@ pub struct MeshRenderer {
     pub layer: u8,
     pub mobility: DrawMobility,
     pub visible: bool,
+    /// When `true` (default), this renderer's mesh AABB is tested against active camera frustums
+    /// during [`super::extract_scene_system`]. Set to `false` for skyboxes, vertex-displaced
+    /// geometry without conservative bounds, or screen-space overlays.
+    pub frustum_culled: bool,
 }
 
 impl MeshRenderer {
@@ -26,6 +30,7 @@ impl MeshRenderer {
             layer: 0,
             mobility: DrawMobility::Dynamic,
             visible: true,
+            frustum_culled: true,
         }
     }
 
@@ -68,6 +73,13 @@ impl MeshRenderer {
     #[must_use]
     pub const fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
+        self.frustum_culled = frustum_culled;
         self
     }
 }

@@ -19,8 +19,8 @@ pub mod transform;
 
 pub use camera::{Camera, Projection};
 pub use extract::{
-    FrameInstanceStaging, compile_scene_draw_lists_system, extract_scene_system,
-    sync_camera_aspect_system, upload_frame_instances_system,
+    FrameInstanceStaging, SceneExtractionStats, compile_scene_draw_lists_system,
+    extract_scene_system, sync_camera_aspect_system, upload_frame_instances_system,
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
@@ -143,6 +143,164 @@ mod tests {
             .0
             .push(root);
         runtime.step(&mut schedule).unwrap();
+    }
+
+    #[test]
+    fn extract_scene_system_frustum_culls_aabbs_and_respects_overrides() {
+        use replicant_gfx::{Aabb, BufferId, FrameDrawLists, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let unit_cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let mat_id = MaterialId::new(1, 1);
+
+        // Main perspective camera at z = 5 looking toward -Z (near = 1, far = 20 -> visible z in [-15, 4]).
+        let cam_entity = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam_entity,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0),
+            )
+            .unwrap();
+
+        // 1. Inside frustum (origin).
+        let inside = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(inside, MeshRenderer::new(unit_cube, mat_id))
+            .unwrap();
+
+        // 2. Behind camera -> culled.
+        let behind = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 10.0));
+        runtime
+            .world_mut()
+            .add_component(behind, MeshRenderer::new(unit_cube, mat_id))
+            .unwrap();
+
+        // 3. Far to the right -> culled.
+        let far_right = spawn_spatial(runtime.world_mut(), Transform::from_xyz(25.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(far_right, MeshRenderer::new(unit_cube, mat_id))
+            .unwrap();
+
+        // 4. Outside frustum, but opt-out via `frustum_culled = false` -> kept.
+        let opt_out = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, -50.0));
+        runtime
+            .world_mut()
+            .add_component(
+                opt_out,
+                MeshRenderer::new(unit_cube, mat_id).with_frustum_culled(false),
+            )
+            .unwrap();
+
+        // 5. Outside frustum, but Overlay-only phase -> bypasses 3D culling.
+        let overlay = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 50.0));
+        runtime
+            .world_mut()
+            .add_component(
+                overlay,
+                MeshRenderer::new(unit_cube, mat_id).with_phases(DrawPhaseMask::OVERLAY),
+            )
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("frustum_cull_test");
+        let clear = builder.add_system(clear_draw_lists_system);
+        let propagate = builder.add_system(propagate_transforms_system);
+        let extract = builder.add_system(extract_scene_system);
+        builder
+            .before(clear, extract)
+            .before(propagate, extract);
+        let mut schedule = builder.build().unwrap();
+        // Extraction with MeshRegistry must remain off-main-thread.
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let stats = *runtime
+            .world()
+            .resource::<SceneExtractionStats>()
+            .unwrap();
+        assert_eq!(stats.active_views, 1);
+        assert_eq!(stats.tested_renderers, 3); // inside, behind, far_right
+        assert_eq!(stats.culled_renderers, 2); // behind, far_right
+        assert_eq!(stats.submitted_instances, 3); // inside, opt_out, overlay
+
+        let staging = runtime.world().resource::<FrameInstanceStaging>().unwrap();
+        assert_eq!(staging.len(), 3);
+        let draw_lists = runtime.world().resource::<FrameDrawLists>().unwrap();
+        assert_eq!(draw_lists.list(ViewId(0), DrawPhase::Opaque).unwrap().len(), 2);
+        assert_eq!(draw_lists.list(ViewId(0), DrawPhase::Overlay).unwrap().len(), 1);
+
+        // Disabling camera frustum culling submits all 5 visible renderers.
+        runtime
+            .world_mut()
+            .get_mut::<Camera>(cam_entity)
+            .unwrap()
+            .frustum_culling = false;
+        runtime.step(&mut schedule).unwrap();
+
+        let stats_uncull = *runtime
+            .world()
+            .resource::<SceneExtractionStats>()
+            .unwrap();
+        assert_eq!(stats_uncull.tested_renderers, 0);
+        assert_eq!(stats_uncull.culled_renderers, 0);
+        assert_eq!(stats_uncull.submitted_instances, 5);
+
+        // Orthographic shadow view keeps casters behind its near plane, but culls out-of-X/Y/Far.
+        runtime
+            .world_mut()
+            .get_mut::<Camera>(cam_entity)
+            .unwrap()
+            .active = false;
+        let shadow_cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                shadow_cam,
+                Camera::orthographic(5.0, 1.0, 1.0, 20.0)
+                    .with_view_id(ViewId(1))
+                    .with_phases(DrawPhaseMask::SHADOW),
+            )
+            .unwrap();
+
+        // Mark `behind` (z=10, behind near plane at z=4) and `far_right` (x=25) as shadow casters.
+        runtime
+            .world_mut()
+            .get_mut::<MeshRenderer>(behind)
+            .unwrap()
+            .phases = DrawPhaseMask::SHADOW;
+        runtime
+            .world_mut()
+            .get_mut::<MeshRenderer>(far_right)
+            .unwrap()
+            .phases = DrawPhaseMask::SHADOW;
+
+        runtime.step(&mut schedule).unwrap();
+        let shadow_stats = *runtime
+            .world()
+            .resource::<SceneExtractionStats>()
+            .unwrap();
+        assert_eq!(shadow_stats.active_views, 1);
+        assert_eq!(shadow_stats.tested_renderers, 2);
+        assert_eq!(shadow_stats.culled_renderers, 1); // far_right culled, behind kept
+        assert_eq!(shadow_stats.submitted_instances, 1);
     }
 
     #[test]

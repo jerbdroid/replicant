@@ -27,7 +27,8 @@ pub use gfx::{
     CachedPipeline, CachedSampler, ColorBlendState, ColorTargetState, CompareOp, CompiledDrawList,
     CompiledFrameDrawLists, CullMode, DEFAULT_VIEWPORT_DRAW_PHASES, DepthStencilStateDesc,
     DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask,
-    FrameDrawLists, FrameInstanceBufferPool, FrameSceneLightingPool, FrontFace, GraphicsConfig,
+    FrameDrawLists, FrameInstanceBufferPool, FrameSceneLightingPool, FrontFace, Frustum,
+    GraphicsConfig,
     GraphicsEngine, GraphicsPipelineDesc, HighLevelDrawList, InstanceBuffer, InstanceData,
     MaterialDesc, MaterialId, MaterialPushConstants, MaterialRegistry, MaterialResolver,
     MemoryLocation, MeshData, MeshId, MeshRegistry, MeshResolver, MeshVertex, NoOpPacketCache,
@@ -65,9 +66,10 @@ pub use runtime::{
 };
 pub use scene::{
     Camera, Children, FrameInstanceStaging, GlobalTransform, MeshRenderer, Name, Parent,
-    Projection, SpawnGltfOptions, SpawnedGltfScene, Transform, compile_scene_draw_lists_system,
-    extract_scene_system, propagate_transforms_system, remove_parent, set_parent,
-    spawn_gltf_scene, spawn_spatial, sync_camera_aspect_system, upload_frame_instances_system,
+    Projection, SceneExtractionStats, SpawnGltfOptions, SpawnedGltfScene, Transform,
+    compile_scene_draw_lists_system, extract_scene_system, propagate_transforms_system,
+    remove_parent, set_parent, spawn_gltf_scene, spawn_spatial, sync_camera_aspect_system,
+    upload_frame_instances_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

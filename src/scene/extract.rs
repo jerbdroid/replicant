@@ -3,16 +3,25 @@ use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut, TaskPool};
 use replicant_gfx::{
     CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawMobility, DrawPhase,
-    FrameDrawLists, FrameInstanceBufferPool, GraphicsEngine, InstanceData, MaterialRegistry,
-    MeshRegistry, NoOpPacketCache, RhiError, ViewId,
+    DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum, GraphicsEngine, InstanceData,
+    MaterialRegistry, MeshRegistry, NoOpPacketCache, RhiError, ViewId,
 };
 use replicant_platform::WindowEvent;
 
 use crate::runtime::FrameControl;
 
-use super::camera::Camera;
+use super::camera::{Camera, Projection};
 use super::mesh_renderer::MeshRenderer;
 use super::transform::GlobalTransform;
+
+/// Per-frame culling and submission telemetry populated by [`extract_scene_system`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SceneExtractionStats {
+    pub active_views: u32,
+    pub tested_renderers: u32,
+    pub culled_renderers: u32,
+    pub submitted_instances: u32,
+}
 
 /// Per-frame CPU staging buffer of [`InstanceData`] records populated by [`extract_scene_system`]
 /// and uploaded to the GPU by [`upload_frame_instances_system`].
@@ -112,57 +121,88 @@ pub fn sync_camera_aspect_system(
 
 /// Worker-eligible system that extracts visible `(&GlobalTransform, &MeshRenderer)` entities
 /// against active `(&GlobalTransform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1
-/// [`FrameDrawLists`].
+/// [`FrameDrawLists`], performing CPU frustum culling using each mesh's local [`replicant_gfx::Aabb`]
+/// stored in [`MeshRegistry`].
 ///
 /// Must run after [`super::propagate_transforms_system`].
 pub fn extract_scene_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera)>,
     mut renderers: QueryView<(&GlobalTransform, &MeshRenderer)>,
+    meshes: Res<MeshRegistry>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
+    mut stats: ResMut<SceneExtractionStats>,
 ) {
     staging.clear();
+    *stats = SceneExtractionStats::default();
 
     let mut active_views = Vec::new();
     cameras.for_each_slices(|_, (transforms, cams)| {
         for (tf, cam) in transforms.iter().zip(cams.iter()) {
             if cam.active {
-                active_views.push((*tf, *cam, cam.view_projection(tf)));
+                let view_proj = cam.view_projection(tf);
+                let frustum = Frustum::from_view_projection(view_proj);
+                active_views.push((*tf, *cam, view_proj, frustum));
             }
         }
     });
 
+    stats.active_views = active_views.len() as u32;
     if active_views.is_empty() {
         return;
     }
 
-    for (cam_tf, cam, view_proj) in &active_views {
-        renderers.for_each_slices(|entities, (transforms, meshes)| {
+    for (cam_tf, cam, view_proj, frustum) in &active_views {
+        let is_ortho = matches!(cam.projection, Projection::Orthographic { .. });
+
+        renderers.for_each_slices(|entities, (transforms, renderer_slice)| {
             for ((&entity, tf), mr) in entities
                 .iter()
                 .zip(transforms.iter())
-                .zip(meshes.iter())
+                .zip(renderer_slice.iter())
             {
                 if !mr.visible {
                     continue;
                 }
 
-                // Check if any phase overlaps between camera and mesh renderer.
-                let mut any_phase = false;
+                // Compute overlapping draw phases between this camera and mesh renderer.
+                let mut overlapping = DrawPhaseMask::EMPTY;
                 for phase in DrawPhase::ALL {
                     if cam.phases.contains(phase) && mr.phases.contains(phase) {
-                        any_phase = true;
-                        break;
+                        overlapping = overlapping.union(DrawPhaseMask::from_phase(phase));
                     }
                 }
-                if !any_phase {
+                if overlapping.is_empty() {
                     continue;
                 }
 
                 let model = tf.to_mat4();
+
+                // Frustum-cull against the mesh's local AABB transformed to world space
+                // (bypassing screen-space overlay-only entries).
+                if cam.frustum_culling && mr.frustum_culled && overlapping != DrawPhaseMask::OVERLAY
+                {
+                    stats.tested_renderers += 1;
+                    if let Some(local_bounds) = meshes.bounds(mr.mesh) {
+                        let world_bounds = local_bounds.transformed(model);
+                        // For orthographic shadow views, skip the near plane so casters behind
+                        // the shadow camera's near plane still project shadows into the frustum.
+                        let plane_mask = if is_ortho && overlapping == DrawPhaseMask::SHADOW {
+                            Frustum::WITHOUT_NEAR
+                        } else {
+                            Frustum::ALL_PLANES
+                        };
+                        if !frustum.intersects_aabb_masked(&world_bounds, plane_mask) {
+                            stats.culled_renderers += 1;
+                            continue;
+                        }
+                    }
+                }
+
                 let mvp = *view_proj * model;
                 let instance_index =
                     staging.push(InstanceData::from_mvp_and_model(mvp, model).with_tint(mr.tint));
+                stats.submitted_instances += 1;
                 let sort_depth = cam.normalized_depth(cam_tf, tf.translation());
 
                 let mut entry = DrawEntry::new(mr.mesh, mr.material)
@@ -181,7 +221,7 @@ pub fn extract_scene_system(
                 }
 
                 for phase in DrawPhase::ALL {
-                    if cam.phases.contains(phase) && mr.phases.contains(phase) {
+                    if overlapping.contains(phase) {
                         draw_lists.list_mut(cam.view_id, phase).push(entry);
                     }
                 }

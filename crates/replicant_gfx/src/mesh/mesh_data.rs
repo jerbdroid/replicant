@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 use crate::material::MeshVertex;
 
@@ -62,6 +62,40 @@ impl Aabb {
             (self.max - self.min) * 0.5
         } else {
             Vec3::ZERO
+        }
+    }
+
+    /// Constructs an [`Aabb`] from its center and non-negative half-extents.
+    #[inline]
+    #[must_use]
+    pub fn from_center_extents(center: Vec3, half_extents: Vec3) -> Self {
+        let extents = half_extents.abs();
+        Self {
+            min: center - extents,
+            max: center + extents,
+        }
+    }
+
+    /// Transforms this local-space [`Aabb`] by an affine matrix into a tight enclosing
+    /// world-space [`Aabb`] using Arvo's method (handles rotation, non-uniform/negative scale,
+    /// and shear without transforming all 8 corners).
+    #[inline]
+    #[must_use]
+    pub fn transformed(&self, matrix: Mat4) -> Self {
+        if !self.is_valid() {
+            return Self::EMPTY;
+        }
+        let center = self.center();
+        let extents = self.half_extents();
+
+        let world_center = matrix.transform_point3(center);
+        let world_extents = matrix.x_axis.truncate().abs() * extents.x
+            + matrix.y_axis.truncate().abs() * extents.y
+            + matrix.z_axis.truncate().abs() * extents.z;
+
+        Self {
+            min: world_center - world_extents,
+            max: world_center + world_extents,
         }
     }
 }

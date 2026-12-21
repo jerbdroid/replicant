@@ -40,7 +40,7 @@ pub use material::{
     VertexLayoutRegistry, builtin_shaders, instance_buffer_layout, instanced_mesh_vertex_layouts,
     mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
 };
-pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
+pub use mesh::{Aabb, Frustum, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,
     TextureRegistry, mip_level_count,
