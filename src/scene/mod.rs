@@ -12,6 +12,7 @@
 
 pub mod camera;
 pub mod extract;
+pub mod gltf_spawn;
 pub mod hierarchy;
 pub mod mesh_renderer;
 pub mod transform;
@@ -21,6 +22,7 @@ pub use extract::{
     FrameInstanceStaging, compile_scene_draw_lists_system, extract_scene_system,
     sync_camera_aspect_system, upload_frame_instances_system,
 };
+pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
     Children, Parent, propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
 };
@@ -292,6 +294,267 @@ mod tests {
         inst_pool.retire(&mut engine).unwrap();
         pipelines.invalidate_all(&mut engine).unwrap();
         shaders.retire_all(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn headless_gltf_load_spawn_propagate_and_render_pbr_offscreen() {
+        use std::sync::Arc;
+
+        use replicant_gfx::{
+            FrameSceneLightingPool, SceneLightingUniforms, TextureRegistry,
+        };
+        use replicant_gltf::{
+            GltfLoadState, GltfLoader, GltfUploadContext, poll_gltf_io_system,
+            upload_gltf_assets_system,
+        };
+        use replicant_io::{IoPriority, MemoryBackend, StorageDomain, VfsPath};
+
+        use crate::runtime::poll_io_completions_system;
+
+        let config = GraphicsConfig {
+            application_name: "replicant_gltf_scene_e2e_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+
+        // Build a minimal valid GLB with 2 nodes (parent translated + child mesh with 2 primitives).
+        let positions: [[f32; 3]; 3] = [
+            [0.0, 0.5, 0.0],
+            [-0.5, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+        ];
+        let indices: [u16; 3] = [0, 1, 2];
+        let mut bin = Vec::new();
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for idx in indices {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "scene": 0,
+                "scenes": [{{ "name": "demo_scene", "nodes": [0] }}],
+                "nodes": [
+                    {{ "name": "parent", "translation": [0.0, 0.2, 0.0], "children": [1] }},
+                    {{ "name": "child_mesh", "translation": [0.0, -0.2, 0.0], "mesh": 0 }}
+                ],
+                "materials": [
+                    {{ "name": "gold", "pbrMetallicRoughness": {{ "baseColorFactor": [0.9, 0.7, 0.2, 1.0], "metallicFactor": 0.9, "roughnessFactor": 0.25 }} }},
+                    {{ "name": "matte", "pbrMetallicRoughness": {{ "baseColorFactor": [0.2, 0.6, 0.8, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.8 }} }}
+                ],
+                "meshes": [{{
+                    "name": "dual_tri",
+                    "primitives": [
+                        {{ "attributes": {{ "POSITION": 0 }}, "indices": 1, "material": 0 }},
+                        {{ "attributes": {{ "POSITION": 0 }}, "indices": 1, "material": 1 }}
+                    ]
+                }}],
+                "accessors": [
+                    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, -0.5, 0.0], "max": [0.5, 0.5, 0.0] }},
+                    {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+                ],
+                "bufferViews": [
+                    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+                    {{ "buffer": 0, "byteOffset": 36, "byteLength": 6 }}
+                ],
+                "buffers": [{{ "byteLength": {} }}]
+            }}"#,
+            bin.len()
+        );
+        let mut json_bytes = json.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut lighting_pool =
+            FrameSceneLightingPool::new(&mut engine, Some("gltf_e2e_lighting")).unwrap();
+        let scene_buf = lighting_pool
+            .upload_next(&mut engine, &SceneLightingUniforms::default())
+            .unwrap();
+        let mut upload_ctx = GltfUploadContext::for_viewport(
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Depth32Float),
+        );
+        upload_ctx.config.scene_lighting_buffer = scene_buf;
+
+        let inst_pool =
+            FrameInstanceBufferPool::new(&mut engine, 1, 16, Some("gltf_e2e_instances")).unwrap();
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.attach_headless(engine);
+        runtime.file_system().mount(
+            StorageDomain::Assets,
+            0,
+            Arc::new(
+                MemoryBackend::new_read_only()
+                    .with_file("scenes/dual.glb", glb)
+                    .unwrap(),
+            ),
+        );
+        let mut loader = GltfLoader::new_inline();
+        let asset_id = loader.load(
+            runtime.file_system(),
+            StorageDomain::Assets,
+            VfsPath::new("scenes/dual.glb").unwrap(),
+            IoPriority::Critical,
+        );
+        runtime.world_mut().insert_resource(loader);
+        runtime.world_mut().insert_resource(upload_ctx);
+        runtime.world_mut().insert_resource(MeshRegistry::new());
+        runtime.world_mut().insert_resource(MaterialRegistry::new());
+        runtime.world_mut().insert_resource(TextureRegistry::new());
+        runtime.world_mut().insert_resource(inst_pool);
+
+        // Frame 1: poll I/O -> decode -> upload glTF GPU assets.
+        let mut load_builder = runtime.schedule_builder("gltf_load_frame");
+        let poll_io = load_builder.add_system(poll_io_completions_system);
+        let poll_gltf = load_builder.add_system(poll_gltf_io_system);
+        let upload_gltf = load_builder.add_system(upload_gltf_assets_system);
+        load_builder
+            .before(poll_io, poll_gltf)
+            .before(poll_gltf, upload_gltf);
+        let mut load_schedule = load_builder.build().unwrap();
+        runtime.step(&mut load_schedule).unwrap();
+
+        let loaded_clone = {
+            let loader = runtime.world().resource::<GltfLoader>().unwrap();
+            assert_eq!(loader.state(asset_id), Some(GltfLoadState::Loaded));
+            loader.get(asset_id).unwrap().clone()
+        };
+
+        // Spawn camera + glTF scene hierarchy.
+        let cam_entity = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam_entity,
+                Camera::perspective(60.0_f32.to_radians(), 1.0, 0.1, 100.0),
+            )
+            .unwrap();
+
+        let spawned = spawn_gltf_scene(
+            runtime.world_mut(),
+            &loaded_clone,
+            &SpawnGltfOptions::default(),
+        )
+        .expect("spawn glTF scene");
+        assert_eq!(spawned.node_entities.len(), 2);
+        // Root + 2 nodes + 2 multi-primitive child entities = 5 entities.
+        assert_eq!(spawned.all_entities.len(), 5);
+
+        // Frame 2: propagate transforms -> extract -> upload instances -> compile draw lists.
+        let mut render_builder = runtime.schedule_builder("gltf_render_frame");
+        let clear = render_builder.add_system(clear_draw_lists_system);
+        let propagate = render_builder.add_system(propagate_transforms_system);
+        let extract = render_builder.add_system(extract_scene_system);
+        let upload_inst = render_builder.add_system(upload_frame_instances_system);
+        let compile = render_builder.add_system(compile_scene_draw_lists_system);
+        render_builder
+            .before(clear, extract)
+            .before(propagate, extract)
+            .before(extract, upload_inst)
+            .before(upload_inst, compile);
+        let mut render_schedule = render_builder.build().unwrap();
+        runtime.step(&mut render_schedule).unwrap();
+
+        // Child mesh world position should be (0, 0.2, 0) + (0, -0.2, 0) = (0, 0, 0).
+        let child_entity = spawned.node_entities[&1];
+        let child_global = runtime
+            .world()
+            .get::<GlobalTransform>(child_entity)
+            .unwrap();
+        assert!(child_global.translation().length() < 1e-4);
+
+        let compiled_len = runtime
+            .world()
+            .resource::<CompiledFrameDrawLists>()
+            .unwrap()
+            .get(ViewId(0), DrawPhase::Opaque)
+            .unwrap()
+            .len();
+        assert_eq!(compiled_len, 2);
+
+        // Render offscreen via RenderGraph.
+        let mut engine = runtime
+            .world_mut()
+            .remove_non_send_resource::<GraphicsEngine>()
+            .unwrap();
+        let draw_cfg = ViewportDrawConfig {
+            view: ViewId(0),
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+            phases: &[DrawPhase::Opaque],
+            depth_format: Some(TextureFormat::Depth32Float),
+        };
+        {
+            let compiled = runtime
+                .world()
+                .resource::<CompiledFrameDrawLists>()
+                .unwrap();
+            engine
+                .execute_frame(|graph| {
+                    let color = graph.create_color_target(
+                        "gltf_e2e_offscreen",
+                        128,
+                        128,
+                        TextureFormat::Rgba8Unorm,
+                    );
+                    record_viewport_draw_lists_pass(graph, color, (128, 128), compiled, &draw_cfg);
+                })
+                .expect("execute glTF PBR offscreen render pass");
+        }
+
+        // Teardown.
+        let mut loader = runtime.world_mut().remove_resource::<GltfLoader>().unwrap();
+        let mut meshes = runtime.world_mut().remove_resource::<MeshRegistry>().unwrap();
+        let mut materials = runtime
+            .world_mut()
+            .remove_resource::<MaterialRegistry>()
+            .unwrap();
+        let mut textures = runtime
+            .world_mut()
+            .remove_resource::<TextureRegistry>()
+            .unwrap();
+        let mut upload_ctx = runtime
+            .world_mut()
+            .remove_resource::<GltfUploadContext>()
+            .unwrap();
+        let inst_pool = runtime
+            .world_mut()
+            .remove_resource::<FrameInstanceBufferPool>()
+            .unwrap();
+
+        loader
+            .retire_all(&mut engine, &mut meshes, &mut materials, &mut textures)
+            .unwrap();
+        upload_ctx.retire_all(&mut engine).unwrap();
+        inst_pool.retire(&mut engine).unwrap();
+        lighting_pool.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();
     }
 }

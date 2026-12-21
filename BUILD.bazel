@@ -7,6 +7,7 @@ rust_library(
         "src/runtime.rs",
         "src/scene/camera.rs",
         "src/scene/extract.rs",
+        "src/scene/gltf_spawn.rs",
         "src/scene/hierarchy.rs",
         "src/scene/mesh_renderer.rs",
         "src/scene/mod.rs",
@@ -60,6 +61,15 @@ rust_binary(
 rust_binary(
     name = "draw_list_pipeline_example",
     srcs = ["examples/draw_list_pipeline.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
+
+rust_binary(
+    name = "gltf_viewer_example",
+    srcs = ["examples/gltf_viewer.rs"],
     edition = "2024",
     deps = [
         ":replicant_lib",
