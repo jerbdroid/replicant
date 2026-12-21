@@ -477,6 +477,7 @@ impl VulkanInstance {
             self.instance
                 .get_physical_device_memory_properties(chosen.handle)
         };
+        let linear_blit_formats = query_linear_blit_formats(&self.instance, chosen.handle);
 
         let bindless = if supports_bindless {
             match VulkanBindlessHeap::new(&device, effective_bindless_capacities) {
@@ -506,6 +507,7 @@ impl VulkanInstance {
             supports_dynamic_rendering,
             supports_sampler_anisotropy,
             max_sampler_anisotropy,
+            linear_blit_formats,
             device,
             debug_utils_device,
             swapchain_loader,
@@ -1041,7 +1043,7 @@ struct VulkanBuffer {
 
 enum VulkanTexture {
     Allocated {
-        _desc: TextureDesc,
+        desc: TextureDesc,
         image: vk::Image,
         memory: vk::DeviceMemory,
         view: vk::ImageView,
@@ -1103,6 +1105,20 @@ impl VulkanTexture {
             Self::SwapchainImage { .. } => 1,
         }
     }
+
+    fn format(&self) -> Option<TextureFormat> {
+        match self {
+            Self::Allocated { desc, .. } => Some(desc.format),
+            Self::SwapchainImage { .. } => None,
+        }
+    }
+
+    fn mip_extent(&self, mip_level: u32) -> (u32, u32) {
+        let e = self.extent();
+        let w = e.width.checked_shr(mip_level).unwrap_or(0).max(1);
+        let h = e.height.checked_shr(mip_level).unwrap_or(0).max(1);
+        (w, h)
+    }
 }
 
 struct VulkanShaderModule {
@@ -1149,6 +1165,7 @@ pub struct VulkanDevice {
     supports_dynamic_rendering: bool,
     supports_sampler_anisotropy: bool,
     max_sampler_anisotropy: f32,
+    linear_blit_formats: Vec<TextureFormat>,
     device: ash::Device,
     debug_utils_device: Option<ash::ext::debug_utils::Device>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
@@ -1600,7 +1617,7 @@ impl VulkanDevice {
         }
 
         Ok(self.textures.insert(VulkanTexture::Allocated {
-            _desc: desc,
+            desc,
             image,
             memory,
             view,
@@ -2632,6 +2649,44 @@ impl VulkanDevice {
                                 let (new_layout, dst_access, dst_stage) =
                                     map_resource_state(tex_barrier.after);
 
+                                let (base_mip_level, level_count, base_array_layer, layer_count) =
+                                    match tex_barrier.subresource_range {
+                                        Some(range) => {
+                                            let mip_end = range
+                                                .base_mip_level
+                                                .checked_add(range.mip_level_count);
+                                            let layer_end = range
+                                                .base_array_layer
+                                                .checked_add(range.array_layer_count);
+                                            if range.mip_level_count == 0
+                                                || range.array_layer_count == 0
+                                                || mip_end.is_none_or(|end| end > tex.mip_levels())
+                                                || layer_end
+                                                    .is_none_or(|end| end > tex.array_layers())
+                                            {
+                                                return Err(RhiError::ApiError {
+                                                    backend: Backend::Vulkan,
+                                                    message: format!(
+                                                        "texture barrier subresource range (mips {}+{}, layers {}+{}) exceeds texture bounds ({} mips, {} layers)",
+                                                        range.base_mip_level,
+                                                        range.mip_level_count,
+                                                        range.base_array_layer,
+                                                        range.array_layer_count,
+                                                        tex.mip_levels(),
+                                                        tex.array_layers(),
+                                                    ),
+                                                });
+                                            }
+                                            (
+                                                range.base_mip_level,
+                                                range.mip_level_count,
+                                                range.base_array_layer,
+                                                range.array_layer_count,
+                                            )
+                                        }
+                                        None => (0, tex.mip_levels(), 0, tex.array_layers()),
+                                    };
+
                                 let img_barrier = vk::ImageMemoryBarrier::default()
                                     .old_layout(old_layout)
                                     .new_layout(new_layout)
@@ -2642,10 +2697,10 @@ impl VulkanDevice {
                                     .dst_access_mask(dst_access)
                                     .subresource_range(vk::ImageSubresourceRange {
                                         aspect_mask: tex.aspect(),
-                                        base_mip_level: 0,
-                                        level_count: tex.mip_levels(),
-                                        base_array_layer: 0,
-                                        layer_count: tex.array_layers(),
+                                        base_mip_level,
+                                        level_count,
+                                        base_array_layer,
+                                        layer_count,
                                     });
 
                                 unsafe {
@@ -3134,17 +3189,287 @@ impl VulkanDevice {
                         bound_pipeline = None;
                         bindless_bound = false;
                     }
-                    RecordedCommand::CopyBufferToTexture { .. } => {
-                        return Err(RhiError::BackendNotImplemented {
+                    RecordedCommand::CopyBufferToTexture { src, dst, region } => {
+                        let src_buf = self.buffers.get(*src).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        let dst_tex = self.textures.get(*dst).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "texture",
+                        })?;
+                        let dst_format = dst_tex.format().ok_or_else(|| RhiError::ApiError {
                             backend: Backend::Vulkan,
-                            detail: "Vulkan CopyBufferToTexture replay pending Milestone 3",
-                        });
+                            message: "copy_buffer_to_texture cannot target a swapchain image"
+                                .to_string(),
+                        })?;
+
+                        if region.layer_count == 0
+                            || region.texture_extent[0] == 0
+                            || region.texture_extent[1] == 0
+                            || region.texture_extent[2] == 0
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message:
+                                    "copy_buffer_to_texture extent and layer_count must be non-zero"
+                                        .to_string(),
+                            });
+                        }
+
+                        if region.mip_level >= dst_tex.mip_levels() {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_buffer_to_texture mip_level ({}) >= texture mip_levels ({})",
+                                    region.mip_level,
+                                    dst_tex.mip_levels()
+                                ),
+                            });
+                        }
+
+                        let layer_end = region
+                            .base_array_layer
+                            .checked_add(region.layer_count)
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_buffer_to_texture array layer overflow".to_string(),
+                            })?;
+                        if layer_end > dst_tex.array_layers() {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_buffer_to_texture layers [{}..{}) exceed texture array_layers ({})",
+                                    region.base_array_layer,
+                                    layer_end,
+                                    dst_tex.array_layers()
+                                ),
+                            });
+                        }
+
+                        let (mip_w, mip_h) = dst_tex.mip_extent(region.mip_level);
+                        let end_x = region.texture_offset[0].checked_add(region.texture_extent[0]);
+                        let end_y = region.texture_offset[1].checked_add(region.texture_extent[1]);
+                        let end_z = region.texture_offset[2].checked_add(region.texture_extent[2]);
+                        if end_x.is_none_or(|x| x > mip_w)
+                            || end_y.is_none_or(|y| y > mip_h)
+                            || end_z.is_none_or(|z| z > 1)
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_buffer_to_texture region ({:?} + {:?}) exceeds mip {} extent ({}x{}x1)",
+                                    region.texture_offset,
+                                    region.texture_extent,
+                                    region.mip_level,
+                                    mip_w,
+                                    mip_h
+                                ),
+                            });
+                        }
+
+                        let row_texels = if region.buffer_row_length == 0 {
+                            region.texture_extent[0]
+                        } else {
+                            if region.buffer_row_length < region.texture_extent[0] {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "copy_buffer_to_texture buffer_row_length ({}) < texture_extent[0] ({})",
+                                        region.buffer_row_length, region.texture_extent[0]
+                                    ),
+                                });
+                            }
+                            region.buffer_row_length
+                        };
+                        let image_rows = if region.buffer_image_height == 0 {
+                            region.texture_extent[1]
+                        } else {
+                            if region.buffer_image_height < region.texture_extent[1] {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "copy_buffer_to_texture buffer_image_height ({}) < texture_extent[1] ({})",
+                                        region.buffer_image_height, region.texture_extent[1]
+                                    ),
+                                });
+                            }
+                            region.buffer_image_height
+                        };
+
+                        let required_bytes = u64::from(row_texels)
+                            .checked_mul(u64::from(image_rows))
+                            .and_then(|v| v.checked_mul(u64::from(region.texture_extent[2])))
+                            .and_then(|v| v.checked_mul(u64::from(region.layer_count)))
+                            .and_then(|v| v.checked_mul(u64::from(dst_format.bytes_per_pixel())))
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_buffer_to_texture byte size overflow".to_string(),
+                            })?;
+                        let src_end = region
+                            .buffer_offset
+                            .checked_add(required_bytes)
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_buffer_to_texture buffer_offset + size overflow"
+                                    .to_string(),
+                            })?;
+                        if src_end > src_buf.desc.size_bytes {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_buffer_to_texture out of bounds (src [{}..{}] exceeds buffer size {})",
+                                    region.buffer_offset, src_end, src_buf.desc.size_bytes
+                                ),
+                            });
+                        }
+
+                        let vk_region = vk::BufferImageCopy {
+                            buffer_offset: region.buffer_offset,
+                            buffer_row_length: region.buffer_row_length,
+                            buffer_image_height: region.buffer_image_height,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: dst_tex.aspect(),
+                                mip_level: region.mip_level,
+                                base_array_layer: region.base_array_layer,
+                                layer_count: region.layer_count,
+                            },
+                            image_offset: vk::Offset3D {
+                                x: region.texture_offset[0] as i32,
+                                y: region.texture_offset[1] as i32,
+                                z: region.texture_offset[2] as i32,
+                            },
+                            image_extent: vk::Extent3D {
+                                width: region.texture_extent[0],
+                                height: region.texture_extent[1],
+                                depth: region.texture_extent[2],
+                            },
+                        };
+
+                        // SAFETY: Validated buffer/image handles and subresource bounds; caller transitions image to CopyDst.
+                        unsafe {
+                            self.device.cmd_copy_buffer_to_image(
+                                self.primary_cmd_buffer,
+                                src_buf.handle,
+                                dst_tex.image(),
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &[vk_region],
+                            );
+                        }
                     }
-                    RecordedCommand::BlitTexture { .. } => {
-                        return Err(RhiError::BackendNotImplemented {
-                            backend: Backend::Vulkan,
-                            detail: "Vulkan BlitTexture replay pending Milestone 3",
-                        });
+                    RecordedCommand::BlitTexture {
+                        src,
+                        dst,
+                        region,
+                        filter,
+                    } => {
+                        let src_tex = self.textures.get(*src).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "texture",
+                        })?;
+                        let dst_tex = self.textures.get(*dst).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "texture",
+                        })?;
+
+                        if region.layer_count == 0 {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "blit_texture layer_count must be greater than 0"
+                                    .to_string(),
+                            });
+                        }
+
+                        if region.src_mip_level >= src_tex.mip_levels()
+                            || region.dst_mip_level >= dst_tex.mip_levels()
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "blit_texture mip levels (src {} of {}, dst {} of {}) out of bounds",
+                                    region.src_mip_level,
+                                    src_tex.mip_levels(),
+                                    region.dst_mip_level,
+                                    dst_tex.mip_levels()
+                                ),
+                            });
+                        }
+
+                        let src_layer_end = region.src_base_array_layer.checked_add(region.layer_count);
+                        let dst_layer_end = region.dst_base_array_layer.checked_add(region.layer_count);
+                        if src_layer_end.is_none_or(|e| e > src_tex.array_layers())
+                            || dst_layer_end.is_none_or(|e| e > dst_tex.array_layers())
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "blit_texture array layer range out of bounds".to_string(),
+                            });
+                        }
+
+                        let (src_w, src_h) = src_tex.mip_extent(region.src_mip_level);
+                        let (dst_w, dst_h) = dst_tex.mip_extent(region.dst_mip_level);
+                        validate_blit_offsets("src", region.src_offsets, src_w, src_h)?;
+                        validate_blit_offsets("dst", region.dst_offsets, dst_w, dst_h)?;
+
+                        if *filter == FilterMode::Linear
+                            && let Some(src_fmt) = src_tex.format()
+                            && !self.linear_blit_formats.contains(&src_fmt)
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "blit_texture with FilterMode::Linear is not supported for format {src_fmt:?} on this Vulkan adapter"
+                                ),
+                            });
+                        }
+
+                        let vk_region = vk::ImageBlit {
+                            src_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: src_tex.aspect(),
+                                mip_level: region.src_mip_level,
+                                base_array_layer: region.src_base_array_layer,
+                                layer_count: region.layer_count,
+                            },
+                            src_offsets: [
+                                vk::Offset3D {
+                                    x: region.src_offsets[0][0],
+                                    y: region.src_offsets[0][1],
+                                    z: region.src_offsets[0][2],
+                                },
+                                vk::Offset3D {
+                                    x: region.src_offsets[1][0],
+                                    y: region.src_offsets[1][1],
+                                    z: region.src_offsets[1][2],
+                                },
+                            ],
+                            dst_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: dst_tex.aspect(),
+                                mip_level: region.dst_mip_level,
+                                base_array_layer: region.dst_base_array_layer,
+                                layer_count: region.layer_count,
+                            },
+                            dst_offsets: [
+                                vk::Offset3D {
+                                    x: region.dst_offsets[0][0],
+                                    y: region.dst_offsets[0][1],
+                                    z: region.dst_offsets[0][2],
+                                },
+                                vk::Offset3D {
+                                    x: region.dst_offsets[1][0],
+                                    y: region.dst_offsets[1][1],
+                                    z: region.dst_offsets[1][2],
+                                },
+                            ],
+                        };
+
+                        // SAFETY: Validated image handles, bounds, and filter support; caller transitions src->CopySrc and dst->CopyDst.
+                        unsafe {
+                            self.device.cmd_blit_image(
+                                self.primary_cmd_buffer,
+                                src_tex.image(),
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                dst_tex.image(),
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &[vk_region],
+                                map_filter_mode(*filter),
+                            );
+                        }
                     }
                     RecordedCommand::BeginComputePass
                     | RecordedCommand::EndComputePass
@@ -3543,6 +3868,65 @@ fn map_border_color(color: BorderColor) -> vk::BorderColor {
         BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
         BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
     }
+}
+
+fn query_linear_blit_formats(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Vec<TextureFormat> {
+    const ALL_FORMATS: [TextureFormat; 7] = [
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgba16Float,
+        TextureFormat::R32Float,
+        TextureFormat::Depth32Float,
+    ];
+    let mut supported = Vec::with_capacity(ALL_FORMATS.len());
+    for fmt in ALL_FORMATS {
+        // SAFETY: `physical_device` is valid on `instance`.
+        let props = unsafe {
+            instance.get_physical_device_format_properties(physical_device, map_texture_format(fmt))
+        };
+        if props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        {
+            supported.push(fmt);
+        }
+    }
+    supported
+}
+
+fn validate_blit_offsets(
+    side: &str,
+    offsets: [[i32; 3]; 2],
+    mip_w: u32,
+    mip_h: u32,
+) -> RhiResult<()> {
+    let max_x = mip_w as i32;
+    let max_y = mip_h as i32;
+    for pt in offsets {
+        if pt[0] < 0 || pt[0] > max_x || pt[1] < 0 || pt[1] > max_y || pt[2] < 0 || pt[2] > 1 {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "blit_texture {side} offset {pt:?} out of bounds for mip extent ({mip_w}x{mip_h}x1)"
+                ),
+            });
+        }
+    }
+    if offsets[0][0] == offsets[1][0]
+        || offsets[0][1] == offsets[1][1]
+        || offsets[0][2] == offsets[1][2]
+    {
+        return Err(RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!("blit_texture {side} offsets {offsets:?} must have non-zero extent"),
+        });
+    }
+    Ok(())
 }
 
 fn map_buffer_usage(usage: BufferUsage) -> vk::BufferUsageFlags {
@@ -4591,6 +4975,204 @@ mod tests {
         device.destroy_buffer(vb).unwrap();
         device.destroy_sampler(smp_b).unwrap();
         device.destroy_sampler(smp_c).unwrap();
+        device.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn vulkan_texture_upload_and_gpu_mipmap_blit_with_validation() {
+        use crate::command::{BufferTextureCopy, CommandEncoder, TextureBlitRegion};
+        use crate::types::{BarrierBatch, TextureBarrier, TextureSubresourceRange};
+
+        let Ok(instance) = VulkanInstance::new(&InstanceDesc {
+            application_name: "replicant_tex_upload_test".to_string(),
+            enable_validation: true,
+            surface_display: None,
+        }) else {
+            return;
+        };
+        let Ok(mut device) = instance.create_device(&DeviceDesc {
+            adapter_index: 0,
+            label: Some("tex_upload_test_device".to_string()),
+            compatible_surface: None,
+            ..DeviceDesc::default()
+        }) else {
+            return;
+        };
+
+        let width = 16u32;
+        let height = 16u32;
+        let mip_levels = 5u32; // 16 -> 8 -> 4 -> 2 -> 1
+
+        let tex = device
+            .create_texture(TextureDesc {
+                label: Some("checker_mip_tex".to_string()),
+                width,
+                height,
+                depth_or_array_layers: 1,
+                mip_levels,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_SRC | TextureUsage::COPY_DST,
+            })
+            .expect("mipmapped texture creation should succeed");
+
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let bright = ((x / 4 + y / 4) % 2) == 0;
+                pixels[idx..idx + 4].copy_from_slice(if bright {
+                    &[255, 255, 255, 255]
+                } else {
+                    &[32, 64, 128, 255]
+                });
+            }
+        }
+
+        let staging = device
+            .create_buffer(BufferDesc {
+                label: Some("checker_staging".to_string()),
+                size_bytes: pixels.len() as u64,
+                usage: BufferUsage::COPY_SRC,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .expect("staging buffer creation should succeed");
+        device.write_buffer(staging, 0, &pixels).unwrap();
+
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::subresource(
+                tex,
+                ResourceState::Undefined,
+                ResourceState::CopyDst,
+                TextureSubresourceRange::single_mip(0, 1),
+            )],
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(staging, tex, BufferTextureCopy::full_2d(width, height));
+        }
+
+        let mut mip_w = width;
+        let mut mip_h = height;
+        for mip in 0..(mip_levels - 1) {
+            encoder.pipeline_barriers(&BarrierBatch {
+                buffers: Vec::new(),
+                textures: vec![
+                    TextureBarrier::subresource(
+                        tex,
+                        ResourceState::CopyDst,
+                        ResourceState::CopySrc,
+                        TextureSubresourceRange::single_mip(mip, 1),
+                    ),
+                    TextureBarrier::subresource(
+                        tex,
+                        ResourceState::Undefined,
+                        ResourceState::CopyDst,
+                        TextureSubresourceRange::single_mip(mip + 1, 1),
+                    ),
+                ],
+            });
+            {
+                let mut xfer = encoder.begin_transfer_pass();
+                xfer.blit_texture(
+                    tex,
+                    tex,
+                    TextureBlitRegion::mip_downsample_2d(mip, mip_w, mip_h, 1),
+                    FilterMode::Linear,
+                );
+            }
+            mip_w = (mip_w / 2).max(1);
+            mip_h = (mip_h / 2).max(1);
+        }
+
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![
+                TextureBarrier::subresource(
+                    tex,
+                    ResourceState::CopySrc,
+                    ResourceState::ShaderRead,
+                    TextureSubresourceRange::mip_range(0, mip_levels - 1, 1),
+                ),
+                TextureBarrier::subresource(
+                    tex,
+                    ResourceState::CopyDst,
+                    ResourceState::ShaderRead,
+                    TextureSubresourceRange::single_mip(mip_levels - 1, 1),
+                ),
+            ],
+        });
+
+        device
+            .submit(&[encoder.finish()], None)
+            .expect("mip 0 upload + GPU mipmap blit chain should succeed");
+
+        // Error case 1: staging buffer too small for requested copy region.
+        let tiny_buf = device
+            .create_buffer(BufferDesc {
+                label: Some("tiny_staging".to_string()),
+                size_bytes: 16,
+                usage: BufferUsage::COPY_SRC,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .unwrap();
+        let mut bad_copy = CommandEncoder::new(Backend::Vulkan);
+        {
+            let mut xfer = bad_copy.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(tiny_buf, tex, BufferTextureCopy::full_2d(width, height));
+        }
+        assert!(matches!(
+            device.submit(&[bad_copy.finish()], None),
+            Err(RhiError::ApiError { .. })
+        ));
+
+        // Error case 2: out-of-bounds mip level in CopyBufferToTexture.
+        let mut bad_mip = CommandEncoder::new(Backend::Vulkan);
+        {
+            let mut xfer = bad_mip.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(staging, tex, BufferTextureCopy::mip_2d(mip_levels, 1, 1));
+        }
+        assert!(matches!(
+            device.submit(&[bad_mip.finish()], None),
+            Err(RhiError::ApiError { .. })
+        ));
+
+        // Error case 3: out-of-bounds subresource barrier.
+        let mut bad_barrier = CommandEncoder::new(Backend::Vulkan);
+        bad_barrier.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::subresource(
+                tex,
+                ResourceState::ShaderRead,
+                ResourceState::CopyDst,
+                TextureSubresourceRange::single_mip(mip_levels, 1),
+            )],
+        });
+        assert!(matches!(
+            device.submit(&[bad_barrier.finish()], None),
+            Err(RhiError::ApiError { .. })
+        ));
+
+        // Error case 4: out-of-bounds blit destination mip.
+        let mut bad_blit = CommandEncoder::new(Backend::Vulkan);
+        {
+            let mut xfer = bad_blit.begin_transfer_pass();
+            xfer.blit_texture(
+                tex,
+                tex,
+                TextureBlitRegion::mip_downsample_2d(mip_levels - 1, 1, 1, 1),
+                FilterMode::Linear,
+            );
+        }
+        assert!(matches!(
+            device.submit(&[bad_blit.finish()], None),
+            Err(RhiError::ApiError { .. })
+        ));
+
+        device.destroy_buffer(tiny_buf).unwrap();
+        device.destroy_buffer(staging).unwrap();
+        device.destroy_texture(tex).unwrap();
         device.wait_idle().unwrap();
     }
 }
