@@ -156,9 +156,10 @@ pub fn extract_scene_system(
                     continue;
                 }
 
-                let mvp = *view_proj * tf.to_mat4();
+                let model = tf.to_mat4();
+                let mvp = *view_proj * model;
                 let instance_index =
-                    staging.push(InstanceData::from_mat4(mvp).with_tint(mr.tint));
+                    staging.push(InstanceData::from_mvp_and_model(mvp, model).with_tint(mr.tint));
                 let sort_depth = cam.normalized_depth(cam_tf, tf.translation);
 
                 let mut entry = DrawEntry::new(mr.mesh, mr.material)

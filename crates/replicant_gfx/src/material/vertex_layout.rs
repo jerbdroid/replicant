@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use replicant_rhi::{
-    BindlessSamplerIndex, BindlessTextureIndex, BufferDesc, BufferId, BufferUsage, MemoryLocation,
-    PushConstantBytes, RhiError, RhiResult, VertexAttributeDesc, VertexBufferLayoutDesc,
-    VertexFormat, VertexStepMode,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex, BufferDesc, BufferId,
+    BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult, VertexAttributeDesc,
+    VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 
 use crate::GraphicsEngine;
@@ -86,15 +86,19 @@ pub fn pack_vertices(vertices: &[MeshVertex]) -> Vec<u8> {
     bytes
 }
 
-/// Standard per-instance payload matching `shaders/mesh_unlit.slang` (slot 1, 80 bytes).
+/// Standard per-instance payload matching `shaders/mesh_unlit.slang` and `shaders/mesh_pbr.slang`
+/// (slot 1, 144 bytes).
 ///
-/// Stores a column-major 4x4 `mvp` matrix (`[[f32; 4]; 4]`, 64 bytes) and a per-instance
-/// RGBA `tint` multiplier (16 bytes).
+/// Layout:
+/// - `mvp`:   `[[f32; 4]; 4]` column-major clip transform at locations `4..7`, offsets `0..64`
+/// - `tint`:  `[f32; 4]` RGBA multiplier at location `8`, offset `64..80`
+/// - `model`: `[[f32; 4]; 4]` column-major world transform at locations `9..12`, offsets `80..144`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InstanceData {
     pub mvp: [[f32; 4]; 4],
     pub tint: [f32; 4],
+    pub model: [[f32; 4]; 4],
 }
 
 impl Default for InstanceData {
@@ -104,19 +108,22 @@ impl Default for InstanceData {
 }
 
 impl InstanceData {
-    pub const STRIDE: u32 = 80;
+    pub const STRIDE: u32 = 144;
+
+    const IDENTITY_MAT4: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
 
     #[inline]
     #[must_use]
     pub const fn identity() -> Self {
         Self {
-            mvp: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
+            mvp: Self::IDENTITY_MAT4,
             tint: [1.0, 1.0, 1.0, 1.0],
+            model: Self::IDENTITY_MAT4,
         }
     }
 
@@ -126,6 +133,7 @@ impl InstanceData {
         Self {
             mvp,
             tint: [1.0, 1.0, 1.0, 1.0],
+            model: Self::IDENTITY_MAT4,
         }
     }
 
@@ -137,14 +145,31 @@ impl InstanceData {
 
     #[inline]
     #[must_use]
+    pub fn from_mvp_and_model(mvp: Mat4, model: Mat4) -> Self {
+        Self {
+            mvp: mvp.to_cols_array_2d(),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            model: model.to_cols_array_2d(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn with_tint(mut self, tint: [f32; 4]) -> Self {
         self.tint = tint;
         self
     }
 
+    #[inline]
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 80] {
-        let mut out = [0u8; 80];
+    pub fn with_model(mut self, model: Mat4) -> Self {
+        self.model = model.to_cols_array_2d();
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 144] {
+        let mut out = [0u8; 144];
         let mut offset = 0;
         for col in self.mvp {
             for v in col {
@@ -155,6 +180,12 @@ impl InstanceData {
         for v in self.tint {
             out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
             offset += 4;
+        }
+        for col in self.model {
+            for v in col {
+                out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
         }
         out
     }
@@ -244,6 +275,386 @@ impl MaterialPushConstants {
     }
 }
 
+/// Flag bit in [`PbrMaterialPushConstants::flags`] enabling alpha-mask discard when
+/// `albedo.a < alpha_cutoff`.
+pub const PBR_FLAG_ALPHA_MASK: u32 = 1 << 0;
+
+/// Material-scoped push-constant block matching `PbrMaterialPushConstants` in
+/// `shaders/mesh_pbr.slang` (96 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrMaterialPushConstants {
+    pub base_color_factor: [f32; 4],
+    pub emissive_factor: [f32; 3],
+    pub alpha_cutoff: f32,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    pub base_color_texture: BindlessTextureIndex,
+    pub base_color_sampler: BindlessSamplerIndex,
+    pub metallic_roughness_texture: BindlessTextureIndex,
+    pub metallic_roughness_sampler: BindlessSamplerIndex,
+    pub normal_texture: BindlessTextureIndex,
+    pub normal_sampler: BindlessSamplerIndex,
+    pub occlusion_texture: BindlessTextureIndex,
+    pub occlusion_sampler: BindlessSamplerIndex,
+    pub emissive_texture: BindlessTextureIndex,
+    pub emissive_sampler: BindlessSamplerIndex,
+    pub scene_buffer: BindlessStorageBufferIndex,
+    pub flags: u32,
+}
+
+impl Default for PbrMaterialPushConstants {
+    fn default() -> Self {
+        Self {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_cutoff: 0.5,
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            base_color_texture: BindlessTextureIndex::INVALID,
+            base_color_sampler: BindlessSamplerIndex::INVALID,
+            metallic_roughness_texture: BindlessTextureIndex::INVALID,
+            metallic_roughness_sampler: BindlessSamplerIndex::INVALID,
+            normal_texture: BindlessTextureIndex::INVALID,
+            normal_sampler: BindlessSamplerIndex::INVALID,
+            occlusion_texture: BindlessTextureIndex::INVALID,
+            occlusion_sampler: BindlessSamplerIndex::INVALID,
+            emissive_texture: BindlessTextureIndex::INVALID,
+            emissive_sampler: BindlessSamplerIndex::INVALID,
+            scene_buffer: BindlessStorageBufferIndex::INVALID,
+            flags: 0,
+        }
+    }
+}
+
+impl PbrMaterialPushConstants {
+    pub const SIZE_BYTES: u32 = 96;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_base_color(base_color_factor: [f32; 4]) -> Self {
+        Self {
+            base_color_factor,
+            emissive_factor: [0.0, 0.0, 0.0],
+            alpha_cutoff: 0.5,
+            metallic_factor: 0.0,
+            roughness_factor: 0.5,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            base_color_texture: BindlessTextureIndex::INVALID,
+            base_color_sampler: BindlessSamplerIndex::INVALID,
+            metallic_roughness_texture: BindlessTextureIndex::INVALID,
+            metallic_roughness_sampler: BindlessSamplerIndex::INVALID,
+            normal_texture: BindlessTextureIndex::INVALID,
+            normal_sampler: BindlessSamplerIndex::INVALID,
+            occlusion_texture: BindlessTextureIndex::INVALID,
+            occlusion_sampler: BindlessSamplerIndex::INVALID,
+            emissive_texture: BindlessTextureIndex::INVALID,
+            emissive_sampler: BindlessSamplerIndex::INVALID,
+            scene_buffer: BindlessStorageBufferIndex::INVALID,
+            flags: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_metallic_roughness(mut self, metallic: f32, roughness: f32) -> Self {
+        self.metallic_factor = metallic;
+        self.roughness_factor = roughness;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_emissive_factor(mut self, emissive: [f32; 3]) -> Self {
+        self.emissive_factor = emissive;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_alpha_mask(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = cutoff;
+        self.flags |= PBR_FLAG_ALPHA_MASK;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_base_color_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+    ) -> Self {
+        self.base_color_texture = texture;
+        self.base_color_sampler = sampler;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_metallic_roughness_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+    ) -> Self {
+        self.metallic_roughness_texture = texture;
+        self.metallic_roughness_sampler = sampler;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_normal_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+        scale: f32,
+    ) -> Self {
+        self.normal_texture = texture;
+        self.normal_sampler = sampler;
+        self.normal_scale = scale;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_occlusion_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+        strength: f32,
+    ) -> Self {
+        self.occlusion_texture = texture;
+        self.occlusion_sampler = sampler;
+        self.occlusion_strength = strength;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_emissive_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+    ) -> Self {
+        self.emissive_texture = texture;
+        self.emissive_sampler = sampler;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_scene_buffer(mut self, scene_buffer: BindlessStorageBufferIndex) -> Self {
+        self.scene_buffer = scene_buffer;
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 96] {
+        let mut out = [0u8; 96];
+        for (i, v) in self.base_color_factor.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.emissive_factor.iter().enumerate() {
+            out[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[28..32].copy_from_slice(&self.alpha_cutoff.to_le_bytes());
+        out[32..36].copy_from_slice(&self.metallic_factor.to_le_bytes());
+        out[36..40].copy_from_slice(&self.roughness_factor.to_le_bytes());
+        out[40..44].copy_from_slice(&self.normal_scale.to_le_bytes());
+        out[44..48].copy_from_slice(&self.occlusion_strength.to_le_bytes());
+        out[48..52].copy_from_slice(&self.base_color_texture.raw().to_le_bytes());
+        out[52..56].copy_from_slice(&self.base_color_sampler.raw().to_le_bytes());
+        out[56..60].copy_from_slice(&self.metallic_roughness_texture.raw().to_le_bytes());
+        out[60..64].copy_from_slice(&self.metallic_roughness_sampler.raw().to_le_bytes());
+        out[64..68].copy_from_slice(&self.normal_texture.raw().to_le_bytes());
+        out[68..72].copy_from_slice(&self.normal_sampler.raw().to_le_bytes());
+        out[72..76].copy_from_slice(&self.occlusion_texture.raw().to_le_bytes());
+        out[76..80].copy_from_slice(&self.occlusion_sampler.raw().to_le_bytes());
+        out[80..84].copy_from_slice(&self.emissive_texture.raw().to_le_bytes());
+        out[84..88].copy_from_slice(&self.emissive_sampler.raw().to_le_bytes());
+        out[88..92].copy_from_slice(&self.scene_buffer.raw().to_le_bytes());
+        out[92..96].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    #[must_use]
+    pub fn to_push_constants(self) -> PushConstantBytes {
+        PushConstantBytes::new(&self.to_le_bytes())
+    }
+}
+
+/// Per-frame scene lighting & camera globals read by `shaders/mesh_pbr.slang` from the
+/// global bindless storage-buffer heap (`g_buffers[scene_buffer]`, 64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneLightingUniforms {
+    /// `xyz`: camera world-space position, `w`: exposure multiplier.
+    pub camera_position_exposure: [f32; 4],
+    /// `xyz`: normalized world-space direction *toward* the directional light, `w`: intensity.
+    pub sun_direction_intensity: [f32; 4],
+    /// `rgb`: linear directional light color, `a`: unused.
+    pub sun_color: [f32; 4],
+    /// `rgb`: linear ambient/hemisphere sky color, `a`: ambient intensity.
+    pub ambient_color_intensity: [f32; 4],
+}
+
+impl Default for SceneLightingUniforms {
+    fn default() -> Self {
+        let dir = Vec3::new(0.5, 1.0, 0.4).normalize();
+        Self {
+            camera_position_exposure: [0.0, 1.5, 4.0, 1.0],
+            sun_direction_intensity: [dir.x, dir.y, dir.z, 3.0],
+            sun_color: [1.0, 0.98, 0.95, 1.0],
+            ambient_color_intensity: [0.22, 0.25, 0.30, 0.35],
+        }
+    }
+}
+
+impl SceneLightingUniforms {
+    pub const SIZE_BYTES: u64 = 64;
+
+    #[must_use]
+    pub fn with_camera_position(mut self, pos: Vec3) -> Self {
+        self.camera_position_exposure[0] = pos.x;
+        self.camera_position_exposure[1] = pos.y;
+        self.camera_position_exposure[2] = pos.z;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: f32) -> Self {
+        self.camera_position_exposure[3] = exposure;
+        self
+    }
+
+    #[must_use]
+    pub fn with_sun(mut self, direction_toward_light: Vec3, color: [f32; 3], intensity: f32) -> Self {
+        let dir = direction_toward_light.normalize_or(Vec3::Y);
+        self.sun_direction_intensity = [dir.x, dir.y, dir.z, intensity];
+        self.sun_color = [color[0], color[1], color[2], 1.0];
+        self
+    }
+
+    #[must_use]
+    pub const fn with_ambient(mut self, color: [f32; 3], intensity: f32) -> Self {
+        self.ambient_color_intensity = [color[0], color[1], color[2], intensity];
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (i, v) in self.camera_position_exposure.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.sun_direction_intensity.iter().enumerate() {
+            out[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.sun_color.iter().enumerate() {
+            out[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.ambient_color_intensity.iter().enumerate() {
+            out[48 + i * 4..48 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Ring-buffered pool of host-visible bindless storage buffers holding [`SceneLightingUniforms`]
+/// (one slot per `engine.frames_in_flight()`).
+#[derive(Debug)]
+pub struct FrameSceneLightingPool {
+    buffers: Vec<(BufferId, BindlessStorageBufferIndex)>,
+    cursor: usize,
+}
+
+impl FrameSceneLightingPool {
+    /// Allocates one `CpuToGpu | BufferUsage::STORAGE` buffer per in-flight frame slot.
+    pub fn new(engine: &mut GraphicsEngine, label_prefix: Option<&str>) -> RhiResult<Self> {
+        let count = engine.frames_in_flight().max(1);
+        let mut buffers = Vec::with_capacity(count);
+        for i in 0..count {
+            let label = label_prefix.map(|p| format!("{p}_slot{i}"));
+            let id = match engine.create_buffer(BufferDesc {
+                label,
+                size_bytes: SceneLightingUniforms::SIZE_BYTES,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryLocation::CpuToGpu,
+            }) {
+                Ok(id) => id,
+                Err(err) => {
+                    for (prev, _) in buffers {
+                        let _ = engine.retire_buffer(prev);
+                    }
+                    return Err(err);
+                }
+            };
+            let bindless = match engine.buffer_storage_index(id) {
+                Ok(Some(idx)) => idx,
+                Ok(None) => {
+                    let _ = engine.retire_buffer(id);
+                    for (prev, _) in buffers {
+                        let _ = engine.retire_buffer(prev);
+                    }
+                    return Err(RhiError::ApiError {
+                        backend: engine.active_backend(),
+                        message: "STORAGE buffer did not receive a bindless storage-buffer index"
+                            .to_string(),
+                    });
+                }
+                Err(err) => {
+                    let _ = engine.retire_buffer(id);
+                    for (prev, _) in buffers {
+                        let _ = engine.retire_buffer(prev);
+                    }
+                    return Err(err);
+                }
+            };
+            buffers.push((id, bindless));
+        }
+        Ok(Self { buffers, cursor: 0 })
+    }
+
+    /// Writes `uniforms` into the next ring slot and returns its [`BindlessStorageBufferIndex`].
+    pub fn upload_next(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        uniforms: &SceneLightingUniforms,
+    ) -> RhiResult<BindlessStorageBufferIndex> {
+        let idx = self.cursor % self.buffers.len();
+        self.cursor = self.cursor.wrapping_add(1);
+        let (buf, bindless) = self.buffers[idx];
+        engine.write_buffer(buf, 0, &uniforms.to_le_bytes())?;
+        Ok(bindless)
+    }
+
+    /// Returns the bindless index of the most recently uploaded slot (or slot 0 before first upload).
+    #[inline]
+    #[must_use]
+    pub fn current_bindless_index(&self) -> BindlessStorageBufferIndex {
+        let idx = if self.cursor == 0 {
+            0
+        } else {
+            self.cursor.wrapping_sub(1) % self.buffers.len()
+        };
+        self.buffers[idx].1
+    }
+
+    /// Retires all backing GPU buffers in the ring.
+    pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        for (buf, _) in self.buffers {
+            engine.retire_buffer(buf)?;
+        }
+        Ok(())
+    }
+}
+
 /// Canonical per-vertex buffer layout for [`MeshVertex`] bound at `slot`.
 #[must_use]
 pub fn mesh_vertex_buffer_layout(slot: u32) -> VertexBufferLayoutDesc {
@@ -308,6 +719,26 @@ pub fn instance_buffer_layout(slot: u32) -> VertexBufferLayoutDesc {
                 location: 8,
                 format: VertexFormat::Float32x4,
                 offset: 64,
+            },
+            VertexAttributeDesc {
+                location: 9,
+                format: VertexFormat::Float32x4,
+                offset: 80,
+            },
+            VertexAttributeDesc {
+                location: 10,
+                format: VertexFormat::Float32x4,
+                offset: 96,
+            },
+            VertexAttributeDesc {
+                location: 11,
+                format: VertexFormat::Float32x4,
+                offset: 112,
+            },
+            VertexAttributeDesc {
+                location: 12,
+                format: VertexFormat::Float32x4,
+                offset: 128,
             },
         ],
     }

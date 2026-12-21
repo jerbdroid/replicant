@@ -33,6 +33,27 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "mesh_unlit.vs_depth.spv",
         env_var: "REPLICANT_SHADER_MESH_UNLIT_DEPTH_VS",
     },
+    ShaderEntry {
+        source_rel: "shaders/mesh_pbr.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "mesh_pbr.vs_main.spv",
+        env_var: "REPLICANT_SHADER_MESH_PBR_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/mesh_pbr.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "mesh_pbr.fs_main.spv",
+        env_var: "REPLICANT_SHADER_MESH_PBR_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/mesh_pbr.slang",
+        entry_point: "vs_depth",
+        stage: "vertex",
+        out_file: "mesh_pbr.vs_depth.spv",
+        env_var: "REPLICANT_SHADER_MESH_PBR_DEPTH_VS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

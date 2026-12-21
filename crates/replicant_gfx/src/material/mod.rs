@@ -18,12 +18,15 @@ pub use pipeline_registry::{
     ShaderProgramDesc, ShaderProgramId, ShaderProgramTag,
 };
 pub use shader_library::{
-    BuiltinMeshUnlitShaders, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary, builtin_shaders,
+    BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, ShaderAsset, ShaderAssetTag, ShaderId,
+    ShaderLibrary, builtin_shaders,
 };
 pub use vertex_layout::{
-    FrameInstanceBufferPool, InstanceBuffer, InstanceData, MaterialPushConstants, MeshVertex,
-    VertexLayoutRegistry, instance_buffer_layout, instanced_mesh_vertex_layouts,
-    mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
+    FrameInstanceBufferPool, FrameSceneLightingPool, InstanceBuffer, InstanceData,
+    MaterialPushConstants, MeshVertex, PBR_FLAG_ALPHA_MASK, PbrMaterialPushConstants,
+    SceneLightingUniforms, VertexLayoutRegistry, instance_buffer_layout,
+    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances, pack_vertices,
+    vertex_layout_hash,
 };
 
 #[cfg(test)]
@@ -48,14 +51,20 @@ mod tests {
 
     #[test]
     fn builtin_slang_shaders_embed_valid_spirv_binaries() {
-        let vs = builtin_shaders::mesh_unlit_vs();
-        let fs = builtin_shaders::mesh_unlit_fs();
-        let depth_vs = builtin_shaders::mesh_unlit_depth_vs();
+        let unlit_vs = builtin_shaders::mesh_unlit_vs();
+        let unlit_fs = builtin_shaders::mesh_unlit_fs();
+        let unlit_depth_vs = builtin_shaders::mesh_unlit_depth_vs();
+        let pbr_vs = builtin_shaders::mesh_pbr_vs();
+        let pbr_fs = builtin_shaders::mesh_pbr_fs();
+        let pbr_depth_vs = builtin_shaders::mesh_pbr_depth_vs();
 
         for (asset, expected_stage, expected_entry) in [
-            (&vs, ShaderStage::Vertex, "vs_main"),
-            (&fs, ShaderStage::Fragment, "fs_main"),
-            (&depth_vs, ShaderStage::Vertex, "vs_depth"),
+            (&unlit_vs, ShaderStage::Vertex, "vs_main"),
+            (&unlit_fs, ShaderStage::Fragment, "fs_main"),
+            (&unlit_depth_vs, ShaderStage::Vertex, "vs_depth"),
+            (&pbr_vs, ShaderStage::Vertex, "vs_main"),
+            (&pbr_fs, ShaderStage::Fragment, "fs_main"),
+            (&pbr_depth_vs, ShaderStage::Vertex, "vs_depth"),
         ] {
             assert_eq!(asset.stage(), expected_stage);
             assert_eq!(asset.entry_point(), expected_entry);
@@ -110,6 +119,148 @@ mod tests {
         let bytes = tex_pc.to_le_bytes();
         assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 5);
         assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 2);
+
+        let pbr_pc = PbrMaterialPushConstants::from_base_color([0.8, 0.2, 0.1, 1.0])
+            .with_metallic_roughness(0.9, 0.25)
+            .with_alpha_mask(0.5)
+            .with_base_color_texture(
+                replicant_rhi::BindlessTextureIndex::new(7),
+                replicant_rhi::BindlessSamplerIndex::new(1),
+            )
+            .with_scene_buffer(replicant_rhi::BindlessStorageBufferIndex::new(4));
+        let pbr_bytes = pbr_pc.to_le_bytes();
+        assert_eq!(pbr_bytes.len(), PbrMaterialPushConstants::SIZE_BYTES as usize);
+        assert_eq!(pbr_pc.to_push_constants().len(), 96);
+        assert_eq!(u32::from_le_bytes(pbr_bytes[48..52].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(pbr_bytes[52..56].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(pbr_bytes[88..92].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(pbr_bytes[92..96].try_into().unwrap()),
+            PBR_FLAG_ALPHA_MASK
+        );
+
+        let lighting = SceneLightingUniforms::default();
+        assert_eq!(lighting.to_le_bytes().len(), SceneLightingUniforms::SIZE_BYTES as usize);
+    }
+
+    #[test]
+    fn headless_pbr_pipeline_renders_offscreen_with_bindless_lighting_and_textures() {
+        let config = GraphicsConfig {
+            application_name: "replicant_pbr_pipeline_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+
+        let mut shaders = ShaderLibrary::new();
+        let mut pipelines = PipelineRegistry::new();
+        let mut layouts = VertexLayoutRegistry::new();
+        let mut materials = MaterialRegistry::new();
+        let mut meshes = crate::MeshRegistry::new();
+        let mut textures = crate::TextureRegistry::new();
+        let mut samplers = crate::SamplerCache::new();
+
+        let pbr_program = pipelines.register_builtin_mesh_pbr_program(&mut shaders);
+        let layout_hash = layouts.register_instanced_mesh_default();
+        let targets = PhaseTargetTable::for_viewport(
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Depth32Float),
+        );
+
+        let white_h = textures.ensure_default_white_srgb(&mut engine).unwrap();
+        let normal_h = textures.ensure_default_flat_normal(&mut engine).unwrap();
+        let sampler = samplers.get_default_linear_repeat(&mut engine).unwrap();
+
+        let mut lighting_pool =
+            FrameSceneLightingPool::new(&mut engine, Some("pbr_test_lighting")).unwrap();
+        let scene_buf = lighting_pool
+            .upload_next(&mut engine, &SceneLightingUniforms::default())
+            .unwrap();
+
+        let pbr_pc = PbrMaterialPushConstants::from_base_color([0.9, 0.7, 0.3, 1.0])
+            .with_metallic_roughness(0.8, 0.3)
+            .with_base_color_texture(
+                textures.bindless_index(white_h).unwrap(),
+                sampler.bindless_index,
+            )
+            .with_normal_texture(
+                textures.bindless_index(normal_h).unwrap(),
+                sampler.bindless_index,
+                1.0,
+            )
+            .with_scene_buffer(scene_buf);
+
+        let mat_id = materials.create_material(
+            MaterialDesc::new(pbr_program)
+                .with_label("pbr_gold")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_pbr_push_constants(pbr_pc),
+        );
+        materials
+            .prepare_material_for_layout(
+                mat_id,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .expect("prepare PBR material");
+
+        let cube_id = meshes
+            .upload_mesh(&mut engine, &crate::primitives::unit_cube(), layout_hash)
+            .expect("upload cube");
+        let mut inst_pool =
+            FrameInstanceBufferPool::new(&mut engine, 1, 4, Some("pbr_test_instances")).unwrap();
+        let binding = inst_pool
+            .upload_next(&mut engine, &[InstanceData::identity()])
+            .unwrap();
+        meshes.set_instance_stream(Some(binding));
+
+        let mut frame_lists = FrameDrawLists::new();
+        frame_lists
+            .list_mut(ViewId(0), DrawPhase::Opaque)
+            .push(DrawEntry::new(cube_id, mat_id).with_instances(0, 1));
+        let pool = TaskPool::with_threads(2);
+        let compiled = DrawListCompiler::compile_frame_parallel(
+            &frame_lists,
+            &meshes,
+            &materials,
+            &NoOpPacketCache,
+            &pool,
+            meshes.global_epoch().max(materials.global_epoch()),
+        );
+        assert_eq!(compiled.get(ViewId(0), DrawPhase::Opaque).unwrap().len(), 1);
+
+        let draw_cfg = ViewportDrawConfig {
+            view: ViewId(0),
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+            phases: &[DrawPhase::Opaque],
+            depth_format: Some(TextureFormat::Depth32Float),
+        };
+        engine
+            .execute_frame(|graph| {
+                let color = graph.create_color_target(
+                    "pbr_offscreen",
+                    128,
+                    128,
+                    TextureFormat::Rgba8Unorm,
+                );
+                record_viewport_draw_lists_pass(graph, color, (128, 128), &compiled, &draw_cfg);
+            })
+            .expect("execute PBR render pass");
+
+        meshes.retire_all(&mut engine).unwrap();
+        textures.retire_all(&mut engine).unwrap();
+        samplers.retire_all(&mut engine).unwrap();
+        inst_pool.retire(&mut engine).unwrap();
+        lighting_pool.retire(&mut engine).unwrap();
+        pipelines.invalidate_all(&mut engine).unwrap();
+        shaders.retire_all(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
     }
 
     #[test]

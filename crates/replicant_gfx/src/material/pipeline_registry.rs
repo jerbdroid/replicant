@@ -182,6 +182,22 @@ impl PipelineRegistry {
         })
     }
 
+    /// Registers the built-in metallic-roughness `mesh_pbr` shaders into `shaders` and
+    /// returns a [`ShaderProgramId`] wired for color + depth-only phases.
+    pub fn register_builtin_mesh_pbr_program(
+        &mut self,
+        shaders: &mut ShaderLibrary,
+    ) -> ShaderProgramId {
+        let handles = shaders.register_builtin_mesh_pbr();
+        self.register_program(ShaderProgramDesc {
+            label: Some("builtin_mesh_pbr".to_string()),
+            vertex: handles.vs,
+            fragment: Some(handles.fs),
+            depth_vertex: Some(handles.depth_vs),
+            push_constant_bytes: builtin_shaders::MESH_PBR_PUSH_CONSTANT_BYTES,
+        })
+    }
+
     #[must_use]
     pub fn get_program(&self, id: ShaderProgramId) -> Option<&ShaderProgramDesc> {
         self.programs.get(id)

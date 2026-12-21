@@ -75,7 +75,11 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         input.uv,
         float4(1.0, 1.0, 1.0, 1.0)
     );
-    return input.color * albedo;
+    float4 out_color = input.color * albedo;
+    if (material_pc.params.x > 0.0 && out_color.a < material_pc.params.x) {
+        discard;
+    }
+    return out_color;
 }
 
 [shader("vertex")]

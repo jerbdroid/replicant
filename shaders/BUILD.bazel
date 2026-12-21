@@ -26,3 +26,30 @@ slang_spirv_shader(
     stage = "vertex",
     out = "mesh_unlit.vs_depth.spv",
 )
+
+slang_spirv_shader(
+    name = "mesh_pbr_vs_main_spv",
+    src = "mesh_pbr.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "mesh_pbr.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "mesh_pbr_fs_main_spv",
+    src = "mesh_pbr.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "mesh_pbr.fs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "mesh_pbr_vs_depth_spv",
+    src = "mesh_pbr.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_depth",
+    stage = "vertex",
+    out = "mesh_pbr.vs_depth.spv",
+)

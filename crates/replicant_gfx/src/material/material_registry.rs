@@ -15,7 +15,9 @@ use super::pipeline_registry::{
     CachedPipeline, PhaseTargetTable, PipelineKey, PipelineRegistry, ShaderProgramId,
 };
 use super::shader_library::ShaderLibrary;
-use super::vertex_layout::{MaterialPushConstants, VertexLayoutRegistry};
+use super::vertex_layout::{
+    MaterialPushConstants, PbrMaterialPushConstants, VertexLayoutRegistry,
+};
 
 /// Engine-level material description stored in [`MaterialRegistry`].
 #[derive(Debug, Clone)]
@@ -98,6 +100,12 @@ impl MaterialDesc {
 
     #[must_use]
     pub fn with_material_push_constants(mut self, pc: MaterialPushConstants) -> Self {
+        self.push_constants = pc.to_push_constants();
+        self
+    }
+
+    #[must_use]
+    pub fn with_pbr_push_constants(mut self, pc: PbrMaterialPushConstants) -> Self {
         self.push_constants = pc.to_push_constants();
         self
     }
@@ -216,6 +224,15 @@ impl MaterialRegistry {
         &mut self,
         id: MaterialId,
         pc: MaterialPushConstants,
+    ) -> bool {
+        self.set_push_constants(id, &pc.to_le_bytes())
+    }
+
+    /// Convenience wrapper around [`Self::set_push_constants`] for [`PbrMaterialPushConstants`].
+    pub fn set_pbr_push_constants(
+        &mut self,
+        id: MaterialId,
+        pc: PbrMaterialPushConstants,
     ) -> bool {
         self.set_push_constants(id, &pc.to_le_bytes())
     }

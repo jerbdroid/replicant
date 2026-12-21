@@ -79,10 +79,18 @@ pub mod builtin_shaders {
     /// Size in bytes of `MaterialPushConstants` in `shaders/mesh_unlit.slang`.
     pub const MESH_UNLIT_PUSH_CONSTANT_BYTES: u32 = 48;
 
+    /// Size in bytes of `PbrMaterialPushConstants` in `shaders/mesh_pbr.slang`.
+    pub const MESH_PBR_PUSH_CONSTANT_BYTES: u32 = 96;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_DEPTH_VS"));
+
+    const MESH_PBR_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_PBR_VS"));
+    const MESH_PBR_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_PBR_FS"));
+    const MESH_PBR_DEPTH_VS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_MESH_PBR_DEPTH_VS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -128,11 +136,64 @@ pub mod builtin_shaders {
             },
         )
     }
+
+    /// Built-in metallic-roughness PBR vertex shader (`shaders/mesh_pbr.slang::vs_main`).
+    #[must_use]
+    pub fn mesh_pbr_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_pbr_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            MESH_PBR_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: MESH_PBR_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in metallic-roughness PBR fragment shader (`shaders/mesh_pbr.slang::fs_main`).
+    #[must_use]
+    pub fn mesh_pbr_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_pbr_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            MESH_PBR_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: MESH_PBR_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in metallic-roughness PBR depth-only vertex shader (`shaders/mesh_pbr.slang::vs_depth`).
+    #[must_use]
+    pub fn mesh_pbr_depth_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_pbr_depth_vs",
+            "vs_depth",
+            ShaderStage::Vertex,
+            MESH_PBR_DEPTH_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: 0,
+                bind_group_count: 0,
+            },
+        )
+    }
 }
 
 /// Handles returned by [`ShaderLibrary::register_builtin_mesh_unlit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinMeshUnlitShaders {
+    pub vs: ShaderId,
+    pub fs: ShaderId,
+    pub depth_vs: ShaderId,
+}
+
+/// Handles returned by [`ShaderLibrary::register_builtin_mesh_pbr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinMeshPbrShaders {
     pub vs: ShaderId,
     pub fs: ShaderId,
     pub depth_vs: ShaderId,
@@ -169,6 +230,15 @@ impl ShaderLibrary {
             vs: self.register(builtin_shaders::mesh_unlit_vs()),
             fs: self.register(builtin_shaders::mesh_unlit_fs()),
             depth_vs: self.register(builtin_shaders::mesh_unlit_depth_vs()),
+        }
+    }
+
+    /// Registers the built-in `mesh_pbr` vertex, fragment, and depth-only shaders.
+    pub fn register_builtin_mesh_pbr(&mut self) -> BuiltinMeshPbrShaders {
+        BuiltinMeshPbrShaders {
+            vs: self.register(builtin_shaders::mesh_pbr_vs()),
+            fs: self.register(builtin_shaders::mesh_pbr_fs()),
+            depth_vs: self.register(builtin_shaders::mesh_pbr_depth_vs()),
         }
     }
 

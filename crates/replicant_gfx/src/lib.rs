@@ -28,16 +28,20 @@ pub use graph::{
     VirtualBufferTransition, VirtualTextureTransition,
 };
 pub use material::{
-    BuiltinMeshUnlitShaders, CachedPipeline, FrameInstanceBufferPool, InstanceBuffer,
-    InstanceData, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshVertex,
-    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, ShaderAsset,
-    ShaderAssetTag, ShaderId, ShaderLibrary, ShaderProgramDesc, ShaderProgramId,
+    BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline, FrameInstanceBufferPool,
+    FrameSceneLightingPool, InstanceBuffer, InstanceData, MaterialDesc, MaterialPushConstants,
+    MaterialRegistry, MeshVertex, PBR_FLAG_ALPHA_MASK, PbrMaterialPushConstants,
+    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, SceneLightingUniforms,
+    ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary, ShaderProgramDesc, ShaderProgramId,
     ShaderProgramTag, VertexLayoutRegistry, builtin_shaders, instance_buffer_layout,
     instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances, pack_vertices,
     vertex_layout_hash,
 };
 pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
-pub use texture::{ProceduralTextureData, mip_level_count};
+pub use texture::{
+    CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,
+    TextureRegistry, mip_level_count,
+};
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, AddressMode, ApiVersion, Backend, BackendPreference, BackendReport,
     BindlessHeapConfig, BindlessSamplerIndex, BindlessStorageBufferIndex,
