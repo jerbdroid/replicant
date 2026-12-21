@@ -4,6 +4,7 @@ rust_library(
     name = "replicant_gfx",
     srcs = glob(["src/**/*.rs"]),
     compile_data = [
+        "src/mesh/utah_teapot_2026.bin",
         "//shaders:mesh_unlit_vs_main_spv",
         "//shaders:mesh_unlit_fs_main_spv",
         "//shaders:mesh_unlit_vs_depth_spv",

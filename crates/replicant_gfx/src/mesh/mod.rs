@@ -82,6 +82,14 @@ mod tests {
         assert!(sphere.index_count() > 0);
         assert!(sphere.bounds.is_valid());
         assert_outward_ccw_winding(&sphere);
+
+        let teapot = primitives::utah_teapot_2026(1.0);
+        assert_eq!(teapot.vertex_count(), 10_676);
+        assert_eq!(teapot.index_count(), 20_196 * 3);
+        assert!(teapot.bounds.is_valid());
+        let height = teapot.bounds.max.y - teapot.bounds.min.y;
+        assert!((height - 1.0).abs() < 1e-3, "expected unit height, got {height}");
+        assert_outward_ccw_winding(&teapot);
     }
 
     #[test]

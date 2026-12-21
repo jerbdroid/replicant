@@ -495,8 +495,8 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-    let cube_mesh = meshes
-        .upload_mesh(&mut engine, &primitives::unit_cube(), layout_hash)
+    let teapot_mesh = meshes
+        .upload_mesh(&mut engine, &primitives::utah_teapot_2026(1.4), layout_hash)
         .map_err(|e| e.to_string())?;
     let sphere_mesh = meshes
         .upload_mesh(&mut engine, &primitives::uv_sphere(0.4, 24, 16), layout_hash)
@@ -561,15 +561,15 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             )
             .unwrap();
 
-        let cube_entity = world.spawn();
+        let teapot_entity = world.spawn();
         world
-            .add_component(cube_entity, Transform::from_xyz(0.0, 0.5, 0.0))
+            .add_component(teapot_entity, Transform::from_xyz(0.0, 0.15, 0.0))
             .unwrap();
         world
-            .add_component(cube_entity, MeshRenderer::new(cube_mesh, unlit_mat))
+            .add_component(teapot_entity, MeshRenderer::new(teapot_mesh, unlit_mat))
             .unwrap();
         world
-            .add_component(cube_entity, SpinTag { speed: 1.1 })
+            .add_component(teapot_entity, SpinTag { speed: 0.7 })
             .unwrap();
 
         let sphere_entity = world.spawn();

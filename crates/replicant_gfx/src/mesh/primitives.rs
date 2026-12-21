@@ -194,3 +194,68 @@ pub fn uv_sphere(radius: f32, sectors: u32, stacks: u32) -> MeshData {
 
     MeshData::new(vertices, Some(indices)).with_label("primitive_uv_sphere")
 }
+
+/// Embedded official Utah Teapot Version 2026 (Cem Yuksel, SIGGRAPH 2026, University of Utah)
+/// generated at resolution 12 with Blinn 0.75 scale, circular profile, curvature-continuous ($G^2$)
+/// exterior, trimmed & chamfered spout/handle junctions, 2026 lightweight interior, round bottom,
+/// and low-distortion UV mapping, converted to right-handed Y-up unit height.
+const UTAH_TEAPOT_2026_BIN: &[u8] = include_bytes!("utah_teapot_2026.bin");
+
+/// Generates the **Utah Teapot (Version 2026 — Cem Yuksel)** centered vertically on `[-0.5, 0.5] * height`
+/// with its body symmetry axis on `(0, y, 0)`, right-handed Y-up outward CCW winding, smooth unit normals,
+/// and low-distortion `[0, 1]` UV coordinates.
+///
+/// `height` sets the total vertical height of the teapot (clamped to `> 0.0`).
+#[must_use]
+pub fn utah_teapot_2026(height: f32) -> MeshData {
+    let scale = if height > 0.0 { height } else { 1.0 };
+    let data = UTAH_TEAPOT_2026_BIN;
+    assert!(
+        data.len() >= 12 && &data[0..4] == b"UT26",
+        "embedded utah_teapot_2026.bin has invalid header"
+    );
+
+    let vertex_count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let index_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let verts_end = 12 + vertex_count * 32;
+    let expected_len = verts_end + index_count * 2;
+    assert_eq!(
+        data.len(),
+        expected_len,
+        "embedded utah_teapot_2026.bin length mismatch"
+    );
+
+    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut off = 12;
+    let read_f32 = |buf: &[u8], o: &mut usize| -> f32 {
+        let v = f32::from_le_bytes(buf[*o..*o + 4].try_into().unwrap());
+        *o += 4;
+        v
+    };
+
+    for _ in 0..vertex_count {
+        let px = read_f32(data, &mut off) * scale;
+        let py = read_f32(data, &mut off) * scale;
+        let pz = read_f32(data, &mut off) * scale;
+        let nx = read_f32(data, &mut off);
+        let ny = read_f32(data, &mut off);
+        let nz = read_f32(data, &mut off);
+        let u = read_f32(data, &mut off);
+        let v = read_f32(data, &mut off);
+        vertices.push(MeshVertex::new(
+            [px, py, pz],
+            [nx, ny, nz],
+            [u, v],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+    }
+
+    let mut indices = Vec::with_capacity(index_count);
+    for _ in 0..index_count {
+        let idx = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
+        off += 2;
+        indices.push(u32::from(idx));
+    }
+
+    MeshData::new(vertices, Some(indices)).with_label("primitive_utah_teapot_2026")
+}
