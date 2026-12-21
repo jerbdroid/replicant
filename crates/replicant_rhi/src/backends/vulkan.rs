@@ -26,6 +26,8 @@ use crate::types::{
     TextureFormat, TextureUsage,
 };
 
+const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
+
 struct PhysicalAdapterEntry {
     handle: vk::PhysicalDevice,
     info: AdapterInfo,
@@ -35,6 +37,8 @@ struct PhysicalAdapterEntry {
 pub struct VulkanInstance {
     entry: ash::Entry,
     instance: ash::Instance,
+    debug_utils_loader: Option<ash::ext::debug_utils::Instance>,
+    debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
     surface_loader: Option<ash::khr::surface::Instance>,
     surfaces: HandlePool<SurfaceTag, vk::SurfaceKHR>,
 }
@@ -59,16 +63,46 @@ impl VulkanInstance {
             .engine_version(vk::make_api_version(0, 0, 1, 0))
             .api_version(vk::API_VERSION_1_3);
 
-        let ext_names = match desc.surface_display {
+        let mut ext_names = match desc.surface_display {
             Some(display) => required_surface_extensions(display)?,
             None => Vec::new(),
         };
 
-        let create_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_extension_names(&ext_names);
+        let mut layer_names: Vec<*const c_char> = Vec::new();
+        let mut debug_utils_enabled = false;
 
-        // SAFETY: `create_info`, `app_info`, and `ext_names` remain valid for `create_instance`.
+        if desc.enable_validation {
+            if is_validation_layer_available(&entry) {
+                layer_names.push(VALIDATION_LAYER_NAME.as_ptr());
+            } else {
+                eprintln!(
+                    "[Vulkan][WARN] validation requested, but layer '{}' is not installed; continuing without validation",
+                    VALIDATION_LAYER_NAME.to_string_lossy()
+                );
+            }
+
+            if is_debug_utils_extension_available(&entry) {
+                ext_names.push(ash::ext::debug_utils::NAME.as_ptr());
+                debug_utils_enabled = true;
+            } else {
+                eprintln!(
+                    "[Vulkan][WARN] validation requested, but extension '{}' is unavailable; continuing without debug messenger or object labels",
+                    ash::ext::debug_utils::NAME.to_string_lossy()
+                );
+            }
+        }
+
+        let mut debug_create_info = debug_messenger_create_info();
+        let mut create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_layer_names(&layer_names)
+            .enabled_extension_names(&ext_names);
+        if debug_utils_enabled {
+            create_info = create_info.push_next(&mut debug_create_info);
+        }
+
+        // SAFETY: `create_info`, `app_info`, `layer_names`, `ext_names`, and `debug_create_info`
+        // remain valid for `create_instance`.
         let instance = unsafe {
             entry
                 .create_instance(&create_info, None)
@@ -78,6 +112,22 @@ impl VulkanInstance {
                 })?
         };
 
+        let (debug_utils_loader, debug_messenger) = if debug_utils_enabled {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            // SAFETY: `debug_create_info` and `instance` are valid; `VK_EXT_debug_utils` is enabled.
+            match unsafe { loader.create_debug_utils_messenger(&debug_create_info, None) } {
+                Ok(messenger) => (Some(loader), Some(messenger)),
+                Err(err) => {
+                    eprintln!(
+                        "[Vulkan][WARN] failed to create VkDebugUtilsMessengerEXT ({err}); continuing without debug messenger"
+                    );
+                    (Some(loader), None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let surface_loader = desc
             .surface_display
             .map(|_| ash::khr::surface::Instance::new(&entry, &instance));
@@ -85,6 +135,8 @@ impl VulkanInstance {
         Ok(Self {
             entry,
             instance,
+            debug_utils_loader,
+            debug_messenger,
             surface_loader,
             surfaces: HandlePool::new(),
         })
@@ -346,12 +398,18 @@ impl VulkanInstance {
                 .get_physical_device_memory_properties(chosen.handle)
         };
 
-        Ok(VulkanDevice {
+        let debug_utils_device = self
+            .debug_utils_loader
+            .as_ref()
+            .map(|_| ash::ext::debug_utils::Device::new(&self.instance, &device));
+
+        let vk_device = VulkanDevice {
             physical_device: chosen.handle,
             memory_properties,
             adapter_info: chosen.info,
             supports_dynamic_rendering,
             device,
+            debug_utils_device,
             swapchain_loader,
             queue,
             command_pool,
@@ -365,7 +423,19 @@ impl VulkanInstance {
             active_acquire: None,
             pending_present: None,
             submission_serial: 0,
-        })
+        };
+
+        if let Some(label) = desc.label.as_deref() {
+            vk_device.set_object_name(vk_device.device.handle(), label);
+            vk_device.set_object_name(vk_device.queue, &format!("{label}/primary_queue"));
+            vk_device.set_object_name(vk_device.command_pool, &format!("{label}/command_pool"));
+            vk_device.set_object_name(
+                vk_device.primary_cmd_buffer,
+                &format!("{label}/primary_cmd_buffer"),
+            );
+        }
+
+        Ok(vk_device)
     }
 }
 
@@ -376,9 +446,106 @@ impl Drop for VulkanInstance {
                 unsafe { loader.destroy_surface(surface, None) };
             }
         }
+        if let (Some(loader), Some(messenger)) = (&self.debug_utils_loader, self.debug_messenger) {
+            // SAFETY: `messenger` was created on `self.instance` and is destroyed before `destroy_instance`.
+            unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
+        }
         // SAFETY: Logical devices must drop before `VulkanInstance`; `self.instance` is owned here.
         unsafe { self.instance.destroy_instance(None) };
     }
+}
+
+fn is_validation_layer_available(entry: &ash::Entry) -> bool {
+    let Ok(layers) = (unsafe { entry.enumerate_instance_layer_properties() }) else {
+        return false;
+    };
+    layers.iter().any(|layer| {
+        // SAFETY: Vulkan guarantees `layer_name` is a null-terminated C string.
+        let name = unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) };
+        name == VALIDATION_LAYER_NAME
+    })
+}
+
+fn is_debug_utils_extension_available(entry: &ash::Entry) -> bool {
+    let Ok(extensions) = (unsafe { entry.enumerate_instance_extension_properties(None) }) else {
+        return false;
+    };
+    extensions.iter().any(|ext| {
+        // SAFETY: Vulkan guarantees `extension_name` is a null-terminated C string.
+        let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+        name == ash::ext::debug_utils::NAME
+    })
+}
+
+fn debug_messenger_create_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
+    vk::DebugUtilsMessengerCreateInfoEXT::default()
+        .message_severity(
+            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+        )
+        .message_type(
+            vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+        )
+        .pfn_user_callback(Some(vulkan_debug_callback))
+}
+
+unsafe extern "system" fn vulkan_debug_callback(
+    message_severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    message_type: vk::DebugUtilsMessageTypeFlagsEXT,
+    p_callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _p_user_data: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    let _ = std::panic::catch_unwind(|| {
+        let severity = if message_severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+            "ERROR"
+        } else if message_severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING) {
+            "WARN"
+        } else if message_severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::INFO) {
+            "INFO"
+        } else {
+            "VERBOSE"
+        };
+
+        let kind = if message_type.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION) {
+            "VALIDATION"
+        } else if message_type.contains(vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE) {
+            "PERF"
+        } else {
+            "GENERAL"
+        };
+
+        let (msg_id, message) = if p_callback_data.is_null() {
+            (String::new(), "<null callback data>".to_string())
+        } else {
+            // SAFETY: Vulkan guarantees `p_callback_data` is valid for the duration of the callback.
+            let data = unsafe { &*p_callback_data };
+            let id = if data.p_message_id_name.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(data.p_message_id_name) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let msg = if data.p_message.is_null() {
+                "<empty message>".to_string()
+            } else {
+                unsafe { CStr::from_ptr(data.p_message) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (id, msg)
+        };
+
+        if msg_id.is_empty() {
+            eprintln!("[Vulkan][{severity}][{kind}] {message}");
+        } else {
+            eprintln!("[Vulkan][{severity}][{kind}][{msg_id}] {message}");
+        }
+    });
+
+    vk::FALSE
 }
 
 fn required_surface_extensions(display: RawDisplayHandle) -> RhiResult<Vec<*const c_char>> {
@@ -556,6 +723,7 @@ pub struct VulkanDevice {
     adapter_info: AdapterInfo,
     supports_dynamic_rendering: bool,
     device: ash::Device,
+    debug_utils_device: Option<ash::ext::debug_utils::Device>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
@@ -574,6 +742,42 @@ pub struct VulkanDevice {
 impl VulkanDevice {
     pub fn adapter_info(&self) -> &AdapterInfo {
         &self.adapter_info
+    }
+
+    fn set_object_name<H: vk::Handle>(&self, handle: H, name: &str) {
+        let Some(debug_utils) = &self.debug_utils_device else {
+            return;
+        };
+        let Ok(c_name) = CString::new(name) else {
+            return;
+        };
+        let name_info = vk::DebugUtilsObjectNameInfoEXT::default()
+            .object_handle(handle)
+            .object_name(c_name.as_c_str());
+        // SAFETY: `handle` belongs to `self.device` and `VK_EXT_debug_utils` is enabled.
+        let _ = unsafe { debug_utils.set_debug_utils_object_name(&name_info) };
+    }
+
+    fn begin_cmd_label(&self, name: &str, color: [f32; 4]) -> bool {
+        let Some(debug_utils) = &self.debug_utils_device else {
+            return false;
+        };
+        let Ok(c_name) = CString::new(name) else {
+            return false;
+        };
+        let label_info = vk::DebugUtilsLabelEXT::default()
+            .label_name(c_name.as_c_str())
+            .color(color);
+        // SAFETY: `self.primary_cmd_buffer` is in the recording state and `VK_EXT_debug_utils` is enabled.
+        unsafe { debug_utils.cmd_begin_debug_utils_label(self.primary_cmd_buffer, &label_info) };
+        true
+    }
+
+    fn end_cmd_label(&self) {
+        if let Some(debug_utils) = &self.debug_utils_device {
+            // SAFETY: Matches a prior `begin_cmd_label` on `self.primary_cmd_buffer`.
+            unsafe { debug_utils.cmd_end_debug_utils_label(self.primary_cmd_buffer) };
+        }
     }
 
     fn find_memory_type(
@@ -682,6 +886,11 @@ impl VulkanDevice {
                 Some(ptr.cast::<u8>())
             }
         };
+
+        if let Some(label) = desc.label.as_deref() {
+            self.set_object_name(handle, label);
+            self.set_object_name(memory, &format!("{label}/memory"));
+        }
 
         Ok(self.buffers.insert(VulkanBuffer {
             desc,
@@ -882,6 +1091,12 @@ impl VulkanDevice {
             }
         };
 
+        if let Some(label) = desc.label.as_deref() {
+            self.set_object_name(image, label);
+            self.set_object_name(view, &format!("{label}/view"));
+            self.set_object_name(memory, &format!("{label}/memory"));
+        }
+
         Ok(self.textures.insert(VulkanTexture::Allocated {
             _desc: desc,
             image,
@@ -967,6 +1182,8 @@ impl VulkanDevice {
                     message: format!("vkCreateShaderModule failed: {err}"),
                 })?
         };
+
+        self.set_object_name(module, &format!("{}:{}", pkg.name, pkg.entry_point));
 
         Ok(self.shaders.insert(VulkanShaderModule {
             module,
@@ -1214,6 +1431,11 @@ impl VulkanDevice {
                 });
             }
         };
+
+        if let Some(label) = desc.label.as_deref() {
+            self.set_object_name(handle, label);
+            self.set_object_name(layout, &format!("{label}/layout"));
+        }
 
         Ok(self.pipelines.insert(VulkanPipeline {
             handle,
@@ -1710,6 +1932,7 @@ impl VulkanDevice {
 
     unsafe fn record_vk_commands(&self, command_buffers: &[CommandBuffer]) -> RhiResult<()> {
         let mut active_dynamic_rendering = false;
+        let mut active_render_pass_label = false;
         let mut bound_pipeline: Option<(vk::PipelineLayout, u32, vk::ShaderStageFlags)> = None;
 
         for cb in command_buffers {
@@ -1784,6 +2007,10 @@ impl VulkanDevice {
                         }
                     }
                     RecordedCommand::BeginRenderPass(desc) => {
+                        if let Some(label) = desc.label.as_deref() {
+                            active_render_pass_label =
+                                self.begin_cmd_label(label, [0.2, 0.6, 0.9, 1.0]);
+                        }
                         let mut vk_attachments = Vec::new();
                         let mut render_extent = vk::Extent2D {
                             width: 0,
@@ -2226,6 +2453,10 @@ impl VulkanDevice {
                                 self.device.cmd_end_rendering(self.primary_cmd_buffer);
                             }
                             active_dynamic_rendering = false;
+                        }
+                        if active_render_pass_label {
+                            self.end_cmd_label();
+                            active_render_pass_label = false;
                         }
                         bound_pipeline = None;
                     }
@@ -3350,6 +3581,85 @@ mod tests {
         }
         assert!(device.submit(&[bad_encoder.finish()], None).is_err());
 
+        drop(device);
+    }
+
+    #[test]
+    fn vulkan_validation_and_debug_labels_initialize_cleanly() {
+        use crate::command::CommandEncoder;
+        use crate::types::{BarrierBatch, ColorAttachmentDesc, RenderPassDesc, TextureBarrier};
+
+        let desc = InstanceDesc {
+            application_name: "replicant_validation_test".to_string(),
+            enable_validation: true,
+            surface_display: None,
+        };
+        let Ok(instance) = VulkanInstance::new(&desc) else {
+            return;
+        };
+        let Ok(adapters) = instance.enumerate_adapters() else {
+            return;
+        };
+        let Some(adapter) = adapters.first() else {
+            return;
+        };
+
+        let mut device = instance
+            .create_device(&DeviceDesc {
+                adapter_index: adapter.adapter_index,
+                label: Some("validation_test_device".to_string()),
+                compatible_surface: None,
+            })
+            .expect("device creation with validation enabled should succeed");
+
+        let buf = device
+            .create_buffer(BufferDesc {
+                label: Some("validation_test_buffer".to_string()),
+                size_bytes: 256,
+                usage: BufferUsage::VERTEX | BufferUsage::COPY_DST,
+                memory: MemoryLocation::CpuToGpu,
+            })
+            .expect("labeled buffer creation should succeed");
+
+        let color_tex = device
+            .create_texture(TextureDesc {
+                label: Some("validation_test_color".to_string()),
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET,
+            })
+            .expect("labeled texture creation should succeed");
+
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier {
+                texture: color_tex,
+                before: ResourceState::Undefined,
+                after: ResourceState::ColorAttachmentWrite,
+            }],
+        });
+        {
+            let _rpass = encoder.begin_render_pass(RenderPassDesc {
+                label: Some("validation_test_pass".to_string()),
+                color_attachments: vec![ColorAttachmentDesc {
+                    texture: color_tex,
+                    load_op: LoadOp::Clear([0.1, 0.2, 0.3, 1.0]),
+                    store_op: StoreOp::Store,
+                }],
+                depth_attachment: None,
+            });
+        }
+        device
+            .submit(&[encoder.finish()], None)
+            .expect("labeled render pass submission should succeed");
+
+        device.destroy_texture(color_tex).unwrap();
+        device.destroy_buffer(buf).unwrap();
+        device.wait_idle().unwrap();
         drop(device);
     }
 }

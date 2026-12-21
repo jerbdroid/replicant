@@ -29,6 +29,7 @@ struct CliOptions {
     preference: BackendPreference,
     probe_only: bool,
     headless: bool,
+    validation: bool,
     max_frames: Option<u64>,
     threads: Option<usize>,
     trace: bool,
@@ -39,6 +40,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     let mut preference = BackendPreference::Auto;
     let mut probe_only = false;
     let mut headless = false;
+    let mut validation = false;
     let mut max_frames = None;
     let mut threads = None;
     let mut trace = false;
@@ -52,6 +54,12 @@ fn parse_cli_args() -> Result<CliOptions, String> {
             }
             "--headless" => {
                 headless = true;
+            }
+            "--validation" => {
+                validation = true;
+            }
+            "--no-validation" => {
+                validation = false;
             }
             "--backend" | "-b" => {
                 let value = args.next().ok_or_else(|| {
@@ -120,6 +128,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        -b, --backend <NAME>     Runtime graphics backend: auto|vulkan|dx12|metal (default: auto)\n\
                            --probe              Probe all backends on this OS and exit\n\
                            --headless           Run offscreen RenderGraph execution without opening a window\n\
+                           --validation         Enable graphics API validation layers and debug labels\n\
                            --max-frames <N>     Exit cleanly after presenting N frames\n\
                            --threads <N>        Worker thread count for the Cerberus TaskPool\n\
                            --trace              Print Cerberus scheduler trace summary on exit\n\
@@ -137,6 +146,7 @@ fn parse_cli_args() -> Result<CliOptions, String> {
         preference,
         probe_only,
         headless,
+        validation,
         max_frames,
         threads,
         trace,
@@ -294,6 +304,7 @@ fn run_headless(cli: &CliOptions) -> Result<(), String> {
     let config = GraphicsConfig {
         application_name: "replicant".to_string(),
         backend_preference: cli.preference,
+        enable_validation: cli.validation,
         ..GraphicsConfig::default()
     };
     let engine = GraphicsEngine::new(config).map_err(|e| e.to_string())?;
@@ -378,6 +389,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         let config = GraphicsConfig {
             application_name: "replicant".to_string(),
             backend_preference: preference,
+            enable_validation: cli.validation,
             present_mode: PresentMode::Fifo,
             ..GraphicsConfig::default()
         };

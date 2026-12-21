@@ -68,7 +68,7 @@ impl Default for GraphicsConfig {
         Self {
             application_name: "replicant".to_string(),
             backend_preference: BackendPreference::Auto,
-            enable_validation: cfg!(debug_assertions),
+            enable_validation: false,
             frames_in_flight: 2,
             present_mode: PresentMode::Fifo,
         }
@@ -211,7 +211,11 @@ pub fn probe_backends(application_name: &str) -> Vec<BackendReport> {
 pub fn enumerate_adapters(
     preference: BackendPreference,
 ) -> RhiResult<(Backend, Vec<AdapterInfo>)> {
-    let instance = Instance::with_preference(preference, &InstanceDesc::default())?;
+    let desc = InstanceDesc {
+        enable_validation: false,
+        ..InstanceDesc::default()
+    };
+    let instance = Instance::with_preference(preference, &desc)?;
     let backend = instance.backend();
     let adapters = instance.enumerate_adapters()?;
     Ok((backend, adapters))

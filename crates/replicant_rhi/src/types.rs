@@ -193,7 +193,7 @@ impl Default for InstanceDesc {
     fn default() -> Self {
         Self {
             application_name: "replicant".to_string(),
-            enable_validation: cfg!(debug_assertions),
+            enable_validation: false,
             surface_display: None,
         }
     }
