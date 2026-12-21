@@ -1,4 +1,4 @@
-// Built-in unlit instanced mesh shader for Replicant.
+// Built-in unlit instanced mesh shader for Replicant with global bindless texturing.
 //
 // Vertex streams:
 //   Slot 0 (per-vertex, stride 48 bytes):
@@ -10,13 +10,21 @@
 //     location 4..7: float4 mvp_col0..mvp_col3 (column-major MVP, offsets 0..48)
 //     location 8:    float4 instance_tint      (offset 64)
 //
-// Push constants (32 bytes <= MAX_PUSH_CONSTANT_BYTES):
-//   float4 base_color (offset 0)
-//   float4 params     (offset 16, reserved for alpha cutoff / material parameters)
+// Push constants (48 bytes <= MAX_PUSH_CONSTANT_BYTES):
+//   float4 base_color     (offset 0)
+//   float4 params         (offset 16, reserved for alpha cutoff / material parameters)
+//   uint   albedo_texture (offset 32, BINDLESS_INVALID = untextured)
+//   uint   albedo_sampler (offset 36, BINDLESS_INVALID = untextured)
+//   uint2  _pad           (offset 40..48)
+
+import bindless;
 
 struct MaterialPushConstants {
     float4 base_color;
     float4 params;
+    uint   albedo_texture;
+    uint   albedo_sampler;
+    uint2  _pad;
 };
 
 [[vk::push_constant]]
@@ -61,7 +69,13 @@ VertexOutput vs_main(VertexInput input) {
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
-    return input.color;
+    float4 albedo = sample_texture_2d(
+        material_pc.albedo_texture,
+        material_pc.albedo_sampler,
+        input.uv,
+        float4(1.0, 1.0, 1.0, 1.0)
+    );
+    return input.color * albedo;
 }
 
 [shader("vertex")]

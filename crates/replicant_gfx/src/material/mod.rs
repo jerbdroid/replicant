@@ -99,7 +99,17 @@ mod tests {
 
         let pc = MaterialPushConstants::from_color([0.2, 0.4, 0.8, 1.0]);
         assert_eq!(pc.to_le_bytes().len(), MaterialPushConstants::SIZE_BYTES as usize);
-        assert_eq!(pc.to_push_constants().len(), 32);
+        assert_eq!(pc.to_push_constants().len(), 48);
+        assert_eq!(pc.albedo_texture, replicant_rhi::BindlessTextureIndex::INVALID);
+        assert_eq!(pc.albedo_sampler, replicant_rhi::BindlessSamplerIndex::INVALID);
+
+        let tex_pc = pc.with_albedo_texture(
+            replicant_rhi::BindlessTextureIndex::new(5),
+            replicant_rhi::BindlessSamplerIndex::new(2),
+        );
+        let bytes = tex_pc.to_le_bytes();
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 2);
     }
 
     #[test]
@@ -438,5 +448,221 @@ mod tests {
         pipelines.invalidate_all(&mut engine).expect("retire pipelines");
         shaders.retire_all(&mut engine).expect("retire shaders");
         engine.wait_idle().expect("wait idle");
+    }
+
+    #[test]
+    fn headless_bindless_textured_and_fallback_mesh_draw_with_validation() {
+        use replicant_rhi::{SamplerDesc, TextureDesc, TextureUsage};
+
+        let config = GraphicsConfig {
+            application_name: "replicant_gfx_bindless_e2e_test".to_string(),
+            enable_validation: true,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+        if engine.bindless_capacities().max_sampled_textures == 0 {
+            return;
+        }
+
+        // Upload a 16x16 mipmapped checkerboard texture and create a sampler.
+        let width = 16u32;
+        let height = 16u32;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let bright = ((x / 4 + y / 4) % 2) == 0;
+                pixels[idx..idx + 4].copy_from_slice(if bright {
+                    &[255, 255, 255, 255]
+                } else {
+                    &[40, 120, 220, 255]
+                });
+            }
+        }
+        let albedo_tex = engine
+            .create_texture_with_data(
+                TextureDesc {
+                    label: Some("checker_albedo".to_string()),
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                    mip_levels: 5,
+                    format: TextureFormat::Rgba8UnormSrgb,
+                    usage: TextureUsage::SAMPLED,
+                },
+                &pixels,
+                true,
+            )
+            .expect("upload checkerboard texture with mipmaps");
+        let tex_idx = engine
+            .texture_bindless_index(albedo_tex)
+            .unwrap()
+            .expect("albedo texture must have a bindless index");
+
+        let sampler = engine
+            .create_sampler(&SamplerDesc::anisotropic_repeat(8.0).with_label("checker_sampler"))
+            .expect("create anisotropic sampler");
+        let smp_idx = engine
+            .sampler_bindless_index(sampler)
+            .expect("sampler must have a bindless index");
+
+        let mut shaders = ShaderLibrary::new();
+        let mut pipelines = PipelineRegistry::new();
+        let mut layouts = VertexLayoutRegistry::new();
+        let mut materials = MaterialRegistry::new();
+
+        let program = pipelines.register_builtin_mesh_unlit_program(&mut shaders);
+        let layout_hash = layouts.register_instanced_mesh_default();
+        let targets = PhaseTargetTable::for_viewport(
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Depth32Float),
+        );
+
+        let mat_textured = materials.create_material(
+            MaterialDesc::new(program)
+                .with_label("textured_checker")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_material_push_constants(
+                    MaterialPushConstants::default().with_albedo_texture(tex_idx, smp_idx),
+                ),
+        );
+        let mat_untextured = materials.create_material(
+            MaterialDesc::new(program)
+                .with_label("untextured_fallback")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_material_push_constants(MaterialPushConstants::from_color([
+                    0.9, 0.3, 0.2, 1.0,
+                ])),
+        );
+
+        materials
+            .prepare_material_for_layout(
+                mat_textured,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .expect("prepare textured material");
+        materials
+            .prepare_material_for_layout(
+                mat_untextured,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .expect("prepare untextured material");
+
+        let quad_verts = [
+            MeshVertex::new([-0.5, -0.5, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0], [1.0; 4]),
+            MeshVertex::new([0.5, -0.5, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0], [1.0; 4]),
+            MeshVertex::new([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0], [1.0; 4]),
+            MeshVertex::new([-0.5, -0.5, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0], [1.0; 4]),
+            MeshVertex::new([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0], [1.0; 4]),
+            MeshVertex::new([-0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0], [1.0; 4]),
+        ];
+        let vb = engine
+            .create_buffer_with_data(
+                Some("quad_vb".to_string()),
+                BufferUsage::VERTEX,
+                MemoryLocation::GpuOnly,
+                &pack_vertices(&quad_verts),
+            )
+            .expect("upload quad vertex buffer");
+
+        let inst_buffer = InstanceBuffer::new(&mut engine, 1, 2, Some("quad_instances".to_string()))
+            .expect("create instance buffer");
+        inst_buffer
+            .write(
+                &mut engine,
+                &[
+                    InstanceData::identity(),
+                    InstanceData::identity().with_tint([0.8, 0.9, 1.0, 1.0]),
+                ],
+            )
+            .expect("write instance data");
+
+        struct QuadMesh {
+            resolved: ResolvedMesh,
+        }
+        impl MeshResolver for QuadMesh {
+            fn resolve_mesh(&self, _mesh: MeshId, _submesh: u16) -> Option<ResolvedMesh> {
+                Some(self.resolved)
+            }
+        }
+
+        let mut streams = [None; MAX_VERTEX_STREAMS];
+        streams[0] = Some(VertexStreamBinding {
+            slot: 0,
+            buffer: vb,
+            offset: 0,
+        });
+        streams[1] = Some(inst_buffer.binding());
+
+        let meshes = QuadMesh {
+            resolved: ResolvedMesh {
+                vertex_streams: streams,
+                index_buffer: None,
+                draw_template: DrawCommand::NonIndexed {
+                    vertex_count: 6,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                vertex_layout_hash: layout_hash,
+                sort_id: 1,
+                epoch: AssetEpoch(1),
+            },
+        };
+
+        let mut frame = FrameDrawLists::new();
+        frame.list_mut(ViewId(0), DrawPhase::Opaque).push(
+            DrawEntry::new(MeshId::new(1, 1), mat_textured)
+                .with_instances(0, 1)
+                .with_depth(0.2),
+        );
+        frame.list_mut(ViewId(0), DrawPhase::Opaque).push(
+            DrawEntry::new(MeshId::new(1, 1), mat_untextured)
+                .with_instances(1, 1)
+                .with_depth(0.5),
+        );
+
+        let compiled = DrawListCompiler::compile_frame(
+            &frame,
+            &meshes,
+            &materials,
+            &NoOpPacketCache,
+            materials.global_epoch(),
+        );
+
+        let draw_cfg = ViewportDrawConfig {
+            view: ViewId(0),
+            clear_color: [0.02, 0.02, 0.04, 1.0],
+            phases: &[DrawPhase::Opaque],
+            depth_format: Some(TextureFormat::Depth32Float),
+        };
+
+        engine
+            .execute_frame(|graph| {
+                let color =
+                    graph.create_color_target("bindless_offscreen", 128, 128, TextureFormat::Rgba8Unorm);
+                record_viewport_draw_lists_pass(graph, color, (128, 128), &compiled, &draw_cfg);
+            })
+            .expect("execute bindless textured + fallback render pass");
+
+        engine.retire_buffer(vb).unwrap();
+        inst_buffer.retire(&mut engine).unwrap();
+        engine.retire_texture(albedo_tex).unwrap();
+        engine.retire_sampler(sampler).unwrap();
+        pipelines.invalidate_all(&mut engine).unwrap();
+        shaders.retire_all(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
     }
 }

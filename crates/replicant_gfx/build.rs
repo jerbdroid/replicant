@@ -71,6 +71,9 @@ fn main() {
     fs::create_dir_all(&out_dir).expect("failed to create OUT_DIR/shaders");
 
     let slangc = find_slangc();
+    let shaders_dir = workspace_root.join("shaders");
+    let bindless_module = shaders_dir.join("bindless.slang");
+    println!("cargo:rerun-if-changed={}", bindless_module.display());
 
     for shader in BUILTIN_SHADERS {
         let src_path = workspace_root.join(shader.source_rel);
@@ -78,6 +81,8 @@ fn main() {
 
         let out_path = out_dir.join(shader.out_file);
         let output = Command::new(&slangc)
+            .arg("-I")
+            .arg(&shaders_dir)
             .arg(&src_path)
             .args([
                 "-target",

@@ -3,6 +3,7 @@ load(":slang.bzl", "slang_spirv_shader")
 slang_spirv_shader(
     name = "mesh_unlit_vs_main_spv",
     src = "mesh_unlit.slang",
+    deps = ["bindless.slang"],
     entry = "vs_main",
     stage = "vertex",
     out = "mesh_unlit.vs_main.spv",
@@ -11,6 +12,7 @@ slang_spirv_shader(
 slang_spirv_shader(
     name = "mesh_unlit_fs_main_spv",
     src = "mesh_unlit.slang",
+    deps = ["bindless.slang"],
     entry = "fs_main",
     stage = "fragment",
     out = "mesh_unlit.fs_main.spv",
@@ -19,6 +21,7 @@ slang_spirv_shader(
 slang_spirv_shader(
     name = "mesh_unlit_vs_depth_spv",
     src = "mesh_unlit.slang",
+    deps = ["bindless.slang"],
     entry = "vs_depth",
     stage = "vertex",
     out = "mesh_unlit.vs_depth.spv",

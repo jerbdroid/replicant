@@ -77,7 +77,7 @@ pub mod builtin_shaders {
     use super::*;
 
     /// Size in bytes of `MaterialPushConstants` in `shaders/mesh_unlit.slang`.
-    pub const MESH_UNLIT_PUSH_CONSTANT_BYTES: u32 = 32;
+    pub const MESH_UNLIT_PUSH_CONSTANT_BYTES: u32 = 48;
 
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
@@ -94,7 +94,7 @@ pub mod builtin_shaders {
             MESH_UNLIT_VS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: MESH_UNLIT_PUSH_CONSTANT_BYTES,
-                bind_group_count: 0,
+                bind_group_count: 1,
             },
         )
     }
@@ -109,7 +109,7 @@ pub mod builtin_shaders {
             MESH_UNLIT_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: MESH_UNLIT_PUSH_CONSTANT_BYTES,
-                bind_group_count: 0,
+                bind_group_count: 1,
             },
         )
     }

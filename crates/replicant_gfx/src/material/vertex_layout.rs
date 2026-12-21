@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use glam::Mat4;
 use replicant_rhi::{
-    BufferDesc, BufferId, BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
+    BindlessSamplerIndex, BindlessTextureIndex, BufferDesc, BufferId, BufferUsage, MemoryLocation,
+    PushConstantBytes, RhiError, RhiResult, VertexAttributeDesc, VertexBufferLayoutDesc,
+    VertexFormat, VertexStepMode,
 };
 
 use crate::GraphicsEngine;
@@ -170,12 +171,15 @@ pub fn pack_instances(instances: &[InstanceData]) -> Vec<u8> {
 }
 
 /// Material-scoped push-constant block matching `MaterialPushConstants` in `shaders/mesh_unlit.slang`
-/// (32 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
+/// (48 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialPushConstants {
     pub base_color: [f32; 4],
     pub params: [f32; 4],
+    pub albedo_texture: BindlessTextureIndex,
+    pub albedo_sampler: BindlessSamplerIndex,
+    pub _pad: [u32; 2],
 }
 
 impl Default for MaterialPushConstants {
@@ -183,12 +187,15 @@ impl Default for MaterialPushConstants {
         Self {
             base_color: [1.0, 1.0, 1.0, 1.0],
             params: [0.0; 4],
+            albedo_texture: BindlessTextureIndex::INVALID,
+            albedo_sampler: BindlessSamplerIndex::INVALID,
+            _pad: [0; 2],
         }
     }
 }
 
 impl MaterialPushConstants {
-    pub const SIZE_BYTES: u32 = 32;
+    pub const SIZE_BYTES: u32 = 48;
 
     #[inline]
     #[must_use]
@@ -196,18 +203,38 @@ impl MaterialPushConstants {
         Self {
             base_color,
             params: [0.0; 4],
+            albedo_texture: BindlessTextureIndex::INVALID,
+            albedo_sampler: BindlessSamplerIndex::INVALID,
+            _pad: [0; 2],
         }
     }
 
+    /// Attaches a bindless albedo texture and sampler to this material's push constants.
+    #[inline]
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
+    pub const fn with_albedo_texture(
+        mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+    ) -> Self {
+        self.albedo_texture = texture;
+        self.albedo_sampler = sampler;
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 48] {
+        let mut out = [0u8; 48];
         for (i, v) in self.base_color.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         for (i, v) in self.params.iter().enumerate() {
             out[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
+        out[32..36].copy_from_slice(&self.albedo_texture.raw().to_le_bytes());
+        out[36..40].copy_from_slice(&self.albedo_sampler.raw().to_le_bytes());
+        out[40..44].copy_from_slice(&self._pad[0].to_le_bytes());
+        out[44..48].copy_from_slice(&self._pad[1].to_le_bytes());
         out
     }
 
