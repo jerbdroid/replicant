@@ -7,8 +7,9 @@ use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut};
 use replicant::gfx::{
     BackendPreference, DrawPhaseMask, FrameInstanceBufferPool, GraphicsConfig, GraphicsEngine,
     LoadOp, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable,
-    PipelineRegistry, PresentMode, RhiError, ShaderLibrary, StoreOp, TextureFormat,
-    VertexLayoutRegistry, ViewportSurface, enumerate_adapters, primitives, probe_backends,
+    PipelineRegistry, PresentMode, ProceduralTextureData, RhiError, SamplerDesc, ShaderLibrary,
+    StoreOp, TextureFormat, VertexLayoutRegistry, ViewportSurface, enumerate_adapters, primitives,
+    probe_backends,
 };
 use replicant::platform::{
     ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
@@ -422,15 +423,69 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
     let targets =
         PhaseTargetTable::for_viewport(viewport.format(), Some(TextureFormat::Depth32Float));
 
+    // Generate and upload procedural textures (with GPU mipmaps) + an anisotropic sampler.
+    let uv_grid_tex = ProceduralTextureData::uv_grid(256, 256, 8)
+        .upload(&mut engine, Some("demo_uv_grid".to_string()), true)
+        .map_err(|e| e.to_string())?;
+    let checker_tex = ProceduralTextureData::checkerboard(
+        256,
+        256,
+        32,
+        [210, 220, 235, 255],
+        [45, 58, 78, 255],
+    )
+    .upload(&mut engine, Some("demo_ground_checker".to_string()), true)
+    .map_err(|e| e.to_string())?;
+    let demo_sampler = engine
+        .create_sampler(&SamplerDesc::anisotropic_repeat(8.0).with_label("demo_aniso_repeat"))
+        .map_err(|e| e.to_string())?;
+
+    let (uv_grid_pc, ground_pc) = if let (Some(uv_idx), Some(checker_idx), Ok(smp_idx)) = (
+        engine
+            .texture_bindless_index(uv_grid_tex)
+            .map_err(|e| e.to_string())?,
+        engine
+            .texture_bindless_index(checker_tex)
+            .map_err(|e| e.to_string())?,
+        engine.sampler_bindless_index(demo_sampler),
+    ) {
+        (
+            MaterialPushConstants::default().with_albedo_texture(uv_idx, smp_idx),
+            MaterialPushConstants::default().with_albedo_texture(checker_idx, smp_idx),
+        )
+    } else {
+        (
+            MaterialPushConstants::default(),
+            MaterialPushConstants::default(),
+        )
+    };
+
     let unlit_mat = materials.create_material(
         MaterialDesc::new(program)
-            .with_label("demo_unlit")
+            .with_label("demo_uv_grid_unlit")
             .with_phases(DrawPhaseMask::OPAQUE)
-            .with_material_push_constants(MaterialPushConstants::default()),
+            .with_material_push_constants(uv_grid_pc),
+    );
+    let ground_mat = materials.create_material(
+        MaterialDesc::new(program)
+            .with_label("demo_checker_ground")
+            .with_phases(DrawPhaseMask::OPAQUE)
+            .with_material_push_constants(ground_pc),
     );
     materials
         .prepare_material_for_layout(
             unlit_mat,
+            layout_hash,
+            &mut engine,
+            &mut pipelines,
+            &mut shaders,
+            &layouts,
+            &targets,
+        )
+        .map_err(|e| e.to_string())?;
+    materials
+        .prepare_material_for_layout(
+            ground_mat,
             layout_hash,
             &mut engine,
             &mut pipelines,
@@ -540,10 +595,7 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             .add_component(ground_entity, Transform::from_xyz(0.0, -0.8, 0.0))
             .unwrap();
         world
-            .add_component(
-                ground_entity,
-                MeshRenderer::new(plane_mesh, unlit_mat).with_tint([0.16, 0.20, 0.28, 1.0]),
-            )
+            .add_component(ground_entity, MeshRenderer::new(plane_mesh, ground_mat))
             .unwrap();
     }
 
@@ -609,6 +661,9 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             if let Some(p) = instance_pool {
                 let _ = p.retire(engine);
             }
+            let _ = engine.retire_texture(uv_grid_tex);
+            let _ = engine.retire_texture(checker_tex);
+            let _ = engine.retire_sampler(demo_sampler);
             let _ = pipelines.invalidate_all(engine);
             let _ = shaders.retire_all(engine);
         }

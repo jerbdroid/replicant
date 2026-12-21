@@ -8,6 +8,7 @@ pub mod draw_list;
 pub mod graph;
 pub mod material;
 pub mod mesh;
+pub mod texture;
 
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -36,6 +37,7 @@ pub use material::{
     vertex_layout_hash,
 };
 pub use mesh::{Aabb, MeshData, MeshRegistry, SubmeshRange, pack_indices, primitives};
+pub use texture::{ProceduralTextureData, mip_level_count};
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, AddressMode, ApiVersion, Backend, BackendPreference, BackendReport,
     BindlessHeapConfig, BindlessSamplerIndex, BindlessStorageBufferIndex,
