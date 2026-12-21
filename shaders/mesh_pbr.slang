@@ -96,6 +96,7 @@ struct SceneLighting {
     uint   ibl_prefiltered_mip_count;
     float  env_rotation_y;
     float4 screen_params;
+    float4 view_z_row;
 };
 
 struct GpuPunctualLight {
@@ -185,6 +186,7 @@ SceneLighting load_scene_lighting(uint buf_idx) {
         light.ibl_prefiltered_mip_count = 1u;
         light.env_rotation_y            = 0.0;
         light.screen_params             = float4(1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0);
+        light.view_z_row                = float4(0.0, 0.0, 1.0, 0.0);
         return light;
     }
     ByteAddressBuffer buf = g_buffers[NonUniformResourceIndex(buf_idx)];
@@ -220,6 +222,7 @@ SceneLighting load_scene_lighting(uint buf_idx) {
     light.ibl_prefiltered_mip_count = ibl_params.z;
     light.env_rotation_y           = asfloat(ibl_params.w);
     light.screen_params            = asfloat(buf.Load4(240));
+    light.view_z_row               = asfloat(buf.Load4(256));
     return light;
 }
 
@@ -482,14 +485,42 @@ float4 fs_main(VertexOutput input, bool is_front_face : SV_IsFrontFace) : SV_Tar
                 * radiance * shadow;
     }
 
-    // Punctual (point + spot) lights: unclustered loop when cluster grid is unbound.
+    // Punctual (point + spot) lights: Clustered Forward+ lookup when cluster grid is bound,
+    // falling back to unclustered iteration when unbound.
     if (light.punctual_light_buffer != BINDLESS_INVALID && light.punctual_light_count > 0u) {
         ByteAddressBuffer light_buf = g_buffers[NonUniformResourceIndex(light.punctual_light_buffer)];
-        for (uint i = 0u; i < light.punctual_light_count; ++i) {
-            GpuPunctualLight pl = load_punctual_light(light_buf, i);
-            direct += evaluate_punctual_light(
-                pl, input.world_pos, N, V, n_dot_v, albedo.rgb, metallic, roughness, alpha_r, f0
-            );
+        if (light.cluster_grid_buffer != BINDLESS_INVALID
+            && light.cluster_index_buffer != BINDLESS_INVALID
+            && light.cluster_dims.x > 0u
+            && light.cluster_dims.y > 0u
+            && light.cluster_dims.z > 0u) {
+            float2 uv_px = saturate(input.clip_position.xy * light.screen_params.zw);
+            uint tx = min(uint(uv_px.x * float(light.cluster_dims.x)), light.cluster_dims.x - 1u);
+            uint ty = min(uint(uv_px.y * float(light.cluster_dims.y)), light.cluster_dims.y - 1u);
+            float z_view = max(-dot(light.view_z_row, float4(input.world_pos, 1.0)), light.cluster_z_params.x);
+            float z_slice_f = log(z_view) * light.cluster_z_params.z + light.cluster_z_params.w;
+            uint tz = min(uint(max(z_slice_f, 0.0)), light.cluster_dims.z - 1u);
+            uint cluster_idx = tx + ty * light.cluster_dims.x + tz * light.cluster_dims.x * light.cluster_dims.y;
+
+            ByteAddressBuffer grid_buf    = g_buffers[NonUniformResourceIndex(light.cluster_grid_buffer)];
+            ByteAddressBuffer indices_buf = g_buffers[NonUniformResourceIndex(light.cluster_index_buffer)];
+            uint2 cell = grid_buf.Load2(cluster_idx * 8u);
+            for (uint i = 0u; i < cell.y; ++i) {
+                uint light_idx = indices_buf.Load((cell.x + i) * 4u);
+                if (light_idx < light.punctual_light_count) {
+                    GpuPunctualLight pl = load_punctual_light(light_buf, light_idx);
+                    direct += evaluate_punctual_light(
+                        pl, input.world_pos, N, V, n_dot_v, albedo.rgb, metallic, roughness, alpha_r, f0
+                    );
+                }
+            }
+        } else {
+            for (uint i = 0u; i < light.punctual_light_count; ++i) {
+                GpuPunctualLight pl = load_punctual_light(light_buf, i);
+                direct += evaluate_punctual_light(
+                    pl, input.world_pos, N, V, n_dot_v, albedo.rgb, metallic, roughness, alpha_r, f0
+                );
+            }
         }
     }
 

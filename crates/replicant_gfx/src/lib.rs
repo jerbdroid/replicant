@@ -29,18 +29,21 @@ pub use graph::{
     GraphTexture, RenderGraph, RenderPassBuilder, ResolvedGraphBuffer, ResolvedGraphTexture,
     TransferPassBuilder, TransientAllocations, VirtualBufferTransition, VirtualTextureTransition,
 };
-pub use hdr_pipeline::{HdrForwardPipeline, HdrForwardPipelineConfig, SHADOW_VIEW_ID};
+pub use hdr_pipeline::{
+    ClusterCullInputs, DEFAULT_CLUSTER_DIMS, DEFAULT_MAX_LIGHTS_PER_CLUSTER, HdrForwardPipeline,
+    HdrForwardPipelineConfig, SHADOW_VIEW_ID,
+};
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
-    FrameInstanceBufferPool, FrameSceneLightingPool, GpuPunctualLight, InstanceBuffer,
-    InstanceData, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshVertex,
-    PBR_FLAG_ALPHA_MASK, PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants,
-    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, PunctualLightType,
-    SceneLightingUniforms, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary,
-    ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, TonemapPushConstants,
-    VertexLayoutRegistry, builtin_shaders, instance_buffer_layout, instanced_mesh_vertex_layouts,
-    mesh_vertex_buffer_layout, pack_instances, pack_punctual_lights, pack_vertices,
-    vertex_layout_hash,
+    ClusterBuildPushConstants, ClusterCullPushConstants, FrameInstanceBufferPool,
+    FrameSceneLightingPool, GpuPunctualLight, InstanceBuffer, InstanceData, MaterialDesc,
+    MaterialPushConstants, MaterialRegistry, MeshVertex, PBR_FLAG_ALPHA_MASK,
+    PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, PhasePipelineTemplate, PhaseTargetTable,
+    PipelineKey, PipelineRegistry, PunctualLightType, SceneLightingUniforms, ShaderAsset,
+    ShaderAssetTag, ShaderId, ShaderLibrary, ShaderProgramDesc, ShaderProgramId, ShaderProgramTag,
+    TonemapPushConstants, VertexLayoutRegistry, builtin_shaders, instance_buffer_layout,
+    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances,
+    pack_punctual_lights, pack_vertices, vertex_layout_hash,
 };
 pub use mesh::{
     Aabb, Frustum, FrustumIntersection, FrustumSoa, MeshData, MeshRegistry, SubmeshRange,

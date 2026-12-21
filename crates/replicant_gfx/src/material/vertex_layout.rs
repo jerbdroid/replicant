@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 use replicant_rhi::{
-    BindlessCubemapIndex, BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex,
-    BufferDesc, BufferId, BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult,
-    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessTextureIndex, BufferDesc, BufferId, BufferUsage,
+    MemoryLocation, PushConstantBytes, RhiError, RhiResult, VertexAttributeDesc,
+    VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 
 use crate::GraphicsEngine;
@@ -663,6 +664,9 @@ pub struct SceneLightingUniforms {
     pub env_rotation_y: f32,
     /// `[width, height, 1/width, 1/height]` of the active render target.
     pub screen_params: [f32; 4],
+    /// Row 2 of the camera view matrix (`view_pos.z = dot(view_z_row, vec4(world_pos, 1.0))`)
+    /// used for right-handed Clustered Forward+ depth slice lookup (`z_view = -view_pos.z`).
+    pub view_z_row: [f32; 4],
 }
 
 impl Default for SceneLightingUniforms {
@@ -694,12 +698,13 @@ impl Default for SceneLightingUniforms {
             ibl_prefiltered_mip_count: 1,
             env_rotation_y: 0.0,
             screen_params: [1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0],
+            view_z_row: [0.0, 0.0, 1.0, 0.0],
         }
     }
 }
 
 impl SceneLightingUniforms {
-    pub const SIZE_BYTES: u64 = 256;
+    pub const SIZE_BYTES: u64 = 272;
 
     #[must_use]
     pub fn with_camera_position(mut self, pos: Vec3) -> Self {
@@ -770,9 +775,41 @@ impl SceneLightingUniforms {
         self
     }
 
+    /// Configures Clustered Forward+ lookup metadata for a camera with `view_matrix`, `[near, far]`,
+    /// viewport `dimensions`, and cluster grid `(tiles_x, tiles_y, slices_z)`.
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 256] {
-        let mut out = [0u8; 256];
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_clustered_lighting(
+        mut self,
+        cluster_grid_buffer: BindlessStorageBufferIndex,
+        cluster_index_buffer: BindlessStorageBufferIndex,
+        dims: [u32; 3],
+        near: f32,
+        far: f32,
+        dimensions: (u32, u32),
+        view_matrix: Mat4,
+    ) -> Self {
+        let near = near.max(1e-4);
+        let far = far.max(near + 1e-3);
+        let slices_z = dims[2].max(1) as f32;
+        let ln_ratio = (far / near).ln().max(1e-5);
+        let z_scale = slices_z / ln_ratio;
+        let z_bias = -slices_z * near.ln() / ln_ratio;
+        let w = dimensions.0.max(1) as f32;
+        let h = dimensions.1.max(1) as f32;
+
+        self.cluster_grid_buffer = cluster_grid_buffer;
+        self.cluster_index_buffer = cluster_index_buffer;
+        self.cluster_dims = [dims[0].max(1), dims[1].max(1), dims[2].max(1), 0];
+        self.cluster_z_params = [near, far, z_scale, z_bias];
+        self.screen_params = [w, h, 1.0 / w, 1.0 / h];
+        self.view_z_row = view_matrix.row(2).to_array();
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 272] {
+        let mut out = [0u8; 272];
         for (i, v) in self.camera_position_exposure.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -820,6 +857,93 @@ impl SceneLightingUniforms {
         for (i, v) in self.screen_params.iter().enumerate() {
             out[240 + i * 4..240 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
+        for (i, v) in self.view_z_row.iter().enumerate() {
+            out[256 + i * 4..256 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Push-constant payload matching `ClusterBuildPushConstants` in `shaders/cluster_build_bounds.slang`
+/// (96 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusterBuildPushConstants {
+    pub inv_proj: [[f32; 4]; 4],
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub slices_z: u32,
+    pub cluster_bounds_rw_buf: BindlessRwStorageBufferIndex,
+    pub z_near: f32,
+    pub z_far: f32,
+    pub cluster_counter_rw_buf: BindlessRwStorageBufferIndex,
+    pub _pad0: u32,
+}
+
+impl ClusterBuildPushConstants {
+    pub const SIZE_BYTES: u32 = 96;
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 96] {
+        let mut out = [0u8; 96];
+        let mut offset = 0;
+        for col in self.inv_proj {
+            for v in col {
+                out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
+        }
+        out[64..68].copy_from_slice(&self.tiles_x.to_le_bytes());
+        out[68..72].copy_from_slice(&self.tiles_y.to_le_bytes());
+        out[72..76].copy_from_slice(&self.slices_z.to_le_bytes());
+        out[76..80].copy_from_slice(&self.cluster_bounds_rw_buf.raw().to_le_bytes());
+        out[80..84].copy_from_slice(&self.z_near.to_le_bytes());
+        out[84..88].copy_from_slice(&self.z_far.to_le_bytes());
+        out[88..92].copy_from_slice(&self.cluster_counter_rw_buf.raw().to_le_bytes());
+        out[92..96].copy_from_slice(&self._pad0.to_le_bytes());
+        out
+    }
+}
+
+/// Push-constant payload matching `ClusterCullPushConstants` in `shaders/cluster_light_cull.slang`
+/// (100 bytes, 4-byte aligned, `<= MAX_PUSH_CONSTANT_BYTES`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusterCullPushConstants {
+    pub view_matrix: [[f32; 4]; 4],
+    pub cluster_bounds_buf: BindlessStorageBufferIndex,
+    pub punctual_light_buf: BindlessStorageBufferIndex,
+    pub cluster_grid_rw_buf: BindlessRwStorageBufferIndex,
+    pub cluster_indices_rw_buf: BindlessRwStorageBufferIndex,
+    pub cluster_counter_rw_buf: BindlessRwStorageBufferIndex,
+    pub punctual_light_count: u32,
+    pub total_clusters: u32,
+    pub max_lights_per_cluster: u32,
+    pub max_total_indices: u32,
+}
+
+impl ClusterCullPushConstants {
+    pub const SIZE_BYTES: u32 = 100;
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 100] {
+        let mut out = [0u8; 100];
+        let mut offset = 0;
+        for col in self.view_matrix {
+            for v in col {
+                out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
+        }
+        out[64..68].copy_from_slice(&self.cluster_bounds_buf.raw().to_le_bytes());
+        out[68..72].copy_from_slice(&self.punctual_light_buf.raw().to_le_bytes());
+        out[72..76].copy_from_slice(&self.cluster_grid_rw_buf.raw().to_le_bytes());
+        out[76..80].copy_from_slice(&self.cluster_indices_rw_buf.raw().to_le_bytes());
+        out[80..84].copy_from_slice(&self.cluster_counter_rw_buf.raw().to_le_bytes());
+        out[84..88].copy_from_slice(&self.punctual_light_count.to_le_bytes());
+        out[88..92].copy_from_slice(&self.total_clusters.to_le_bytes());
+        out[92..96].copy_from_slice(&self.max_lights_per_cluster.to_le_bytes());
+        out[96..100].copy_from_slice(&self.max_total_indices.to_le_bytes());
         out
     }
 }

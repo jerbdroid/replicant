@@ -14,6 +14,8 @@ rust_library(
         "//shaders:bloom_extract_cs_main_spv",
         "//shaders:tonemap_vs_main_spv",
         "//shaders:tonemap_fs_main_spv",
+        "//shaders:cluster_build_bounds_cs_main_spv",
+        "//shaders:cluster_light_cull_cs_main_spv",
     ],
     edition = "2024",
     rustc_env = {
@@ -26,6 +28,8 @@ rust_library(
         "REPLICANT_SHADER_BLOOM_EXTRACT_CS": "$(execpath //shaders:bloom_extract_cs_main_spv)",
         "REPLICANT_SHADER_TONEMAP_VS": "$(execpath //shaders:tonemap_vs_main_spv)",
         "REPLICANT_SHADER_TONEMAP_FS": "$(execpath //shaders:tonemap_fs_main_spv)",
+        "REPLICANT_SHADER_CLUSTER_BUILD_BOUNDS_CS": "$(execpath //shaders:cluster_build_bounds_cs_main_spv)",
+        "REPLICANT_SHADER_CLUSTER_LIGHT_CULL_CS": "$(execpath //shaders:cluster_light_cull_cs_main_spv)",
     },
     visibility = ["//visibility:public"],
     deps = [

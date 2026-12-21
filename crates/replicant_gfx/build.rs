@@ -75,6 +75,20 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "tonemap.fs_main.spv",
         env_var: "REPLICANT_SHADER_TONEMAP_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/cluster_build_bounds.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "cluster_build_bounds.cs_main.spv",
+        env_var: "REPLICANT_SHADER_CLUSTER_BUILD_BOUNDS_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/cluster_light_cull.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "cluster_light_cull.cs_main.spv",
+        env_var: "REPLICANT_SHADER_CLUSTER_LIGHT_CULL_CS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

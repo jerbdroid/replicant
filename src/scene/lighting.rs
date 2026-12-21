@@ -14,8 +14,8 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use glam::{Mat4, Vec3};
 use replicant_gfx::{
     BindlessCubemapIndex, BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex,
-    FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine, RhiError, SHADOW_VIEW_ID,
-    SceneLightingUniforms, ViewId,
+    ClusterCullInputs, FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine, RhiError,
+    SHADOW_VIEW_ID, SceneLightingUniforms, ViewId,
 };
 
 use super::camera::Camera;
@@ -300,10 +300,26 @@ pub struct FrameLightingStaging {
     punctual_lights: Vec<GpuPunctualLight>,
     /// Bindless storage-buffer index of the most recently uploaded `SceneLightingUniforms` slot.
     pub active_scene_buffer: BindlessStorageBufferIndex,
+    /// Bindless storage-buffer index of the most recently uploaded `GpuPunctualLight[]` slot.
+    pub active_punctual_buffer: BindlessStorageBufferIndex,
     /// Optional directional shadow map bindless texture index (e.g. from `HdrForwardPipeline`).
     pub shadow_map_texture: BindlessTextureIndex,
     /// Optional directional shadow map bindless sampler index.
     pub shadow_map_sampler: BindlessSamplerIndex,
+    /// Optional Clustered Forward+ cell grid bindless storage-buffer index (from `HdrForwardPipeline`).
+    pub cluster_grid_buffer: BindlessStorageBufferIndex,
+    /// Optional Clustered Forward+ light index list bindless storage-buffer index.
+    pub cluster_index_buffer: BindlessStorageBufferIndex,
+    /// Clustered Forward+ grid dimensions `[tiles_x, tiles_y, slices_z]`.
+    pub cluster_dims: [u32; 3],
+    /// Active viewport dimensions `(width, height)` for Clustered Forward+ tile coordinate mapping.
+    pub viewport_dimensions: (u32, u32),
+    /// Main camera view matrix captured during [`extract_lighting_system`].
+    pub camera_view_matrix: Mat4,
+    /// Main camera inverse projection matrix captured during [`extract_lighting_system`].
+    pub camera_inv_projection: Mat4,
+    /// Main camera near/far clip planes captured during [`extract_lighting_system`].
+    pub camera_near_far: (f32, f32),
     /// Primary view whose camera frustum is used to cull punctual lights (defaults to `ViewId(0)`).
     pub main_view: ViewId,
     /// Shadow view whose camera provides `light_view_proj` when present (defaults to `SHADOW_VIEW_ID`).
@@ -316,8 +332,16 @@ impl Default for FrameLightingStaging {
             header: SceneLightingUniforms::default(),
             punctual_lights: Vec::new(),
             active_scene_buffer: BindlessStorageBufferIndex::INVALID,
+            active_punctual_buffer: BindlessStorageBufferIndex::INVALID,
             shadow_map_texture: BindlessTextureIndex::INVALID,
             shadow_map_sampler: BindlessSamplerIndex::INVALID,
+            cluster_grid_buffer: BindlessStorageBufferIndex::INVALID,
+            cluster_index_buffer: BindlessStorageBufferIndex::INVALID,
+            cluster_dims: [0; 3],
+            viewport_dimensions: (1280, 720),
+            camera_view_matrix: Mat4::IDENTITY,
+            camera_inv_projection: Mat4::IDENTITY,
+            camera_near_far: (0.1, 1000.0),
             main_view: ViewId(0),
             shadow_view: SHADOW_VIEW_ID,
         }
@@ -338,6 +362,41 @@ impl FrameLightingStaging {
     ) {
         self.shadow_map_texture = texture;
         self.shadow_map_sampler = sampler;
+    }
+
+    /// Configures the Clustered Forward+ grid/index buffers (e.g., from `HdrForwardPipeline`)
+    /// stamped into `header` each frame.
+    pub fn set_cluster_grid(
+        &mut self,
+        grid_buffer: BindlessStorageBufferIndex,
+        index_buffer: BindlessStorageBufferIndex,
+        dims: [u32; 3],
+    ) {
+        self.cluster_grid_buffer = grid_buffer;
+        self.cluster_index_buffer = index_buffer;
+        self.cluster_dims = dims;
+    }
+
+    /// Builds [`ClusterCullInputs`] for [`replicant_gfx::HdrForwardPipeline::record_graph_with_clusters`]
+    /// when a cluster grid is configured.
+    #[must_use]
+    pub fn cluster_cull_inputs(&self) -> Option<ClusterCullInputs> {
+        if !self.cluster_grid_buffer.is_valid()
+            || !self.cluster_index_buffer.is_valid()
+            || self.cluster_dims[0] == 0
+            || self.cluster_dims[1] == 0
+            || self.cluster_dims[2] == 0
+        {
+            return None;
+        }
+        Some(ClusterCullInputs {
+            view_matrix: self.camera_view_matrix,
+            inv_projection: self.camera_inv_projection,
+            z_near: self.camera_near_far.0,
+            z_far: self.camera_near_far.1,
+            punctual_light_buffer: self.active_punctual_buffer,
+            punctual_light_count: self.punctual_lights.len() as u32,
+        })
     }
 
     #[inline]
@@ -374,6 +433,10 @@ pub fn extract_lighting_system(
     let shadow_view = staging.shadow_view;
 
     let mut cam_pos = Vec3::new(0.0, 1.5, 4.0);
+    let mut cam_view = Mat4::IDENTITY;
+    let mut cam_inv_proj = Mat4::IDENTITY;
+    let mut cam_near_far = (0.1_f32, 1000.0_f32);
+    let mut found_main_cam = false;
     let mut main_frustum: Option<Frustum> = None;
     let mut shadow_vp: Option<Mat4> = None;
 
@@ -382,8 +445,12 @@ pub fn extract_lighting_system(
             if !cam.active {
                 continue;
             }
-            if cam.view_id == main_view && main_frustum.is_none() {
+            if cam.view_id == main_view && !found_main_cam {
+                found_main_cam = true;
                 cam_pos = tf.translation();
+                cam_view = Camera::view_matrix(tf);
+                cam_inv_proj = cam.projection_matrix().inverse();
+                cam_near_far = cam.projection.near_far();
                 if cam.frustum_culling {
                     main_frustum = Some(cam.frustum(tf));
                 }
@@ -392,6 +459,10 @@ pub fn extract_lighting_system(
             }
         }
     });
+
+    staging.camera_view_matrix = cam_view;
+    staging.camera_inv_projection = cam_inv_proj;
+    staging.camera_near_far = cam_near_far;
 
     // Build scene header from SceneEnvironment + primary camera.
     let mut header = SceneLightingUniforms::default()
@@ -402,6 +473,22 @@ pub fn extract_lighting_system(
             env.ambient_ground_color,
             env.ambient_intensity,
         );
+    if staging.cluster_grid_buffer.is_valid()
+        && staging.cluster_index_buffer.is_valid()
+        && staging.cluster_dims[0] > 0
+        && staging.cluster_dims[1] > 0
+        && staging.cluster_dims[2] > 0
+    {
+        header = header.with_clustered_lighting(
+            staging.cluster_grid_buffer,
+            staging.cluster_index_buffer,
+            staging.cluster_dims,
+            cam_near_far.0,
+            cam_near_far.1,
+            staging.viewport_dimensions,
+            cam_view,
+        );
+    }
     header.sun_direction_intensity[3] = 0.0; // Disabled unless an enabled DirectionalLight exists.
     header.ibl_irradiance_cubemap = env.ibl_irradiance_cubemap;
     header.ibl_prefiltered_cubemap = env.ibl_prefiltered_cubemap;
@@ -515,5 +602,10 @@ pub fn upload_frame_lighting_system(
     let bindless =
         pool.upload_next_with_lights(&mut engine, &staging.header, staging.punctual_lights())?;
     staging.active_scene_buffer = bindless;
+    staging.active_punctual_buffer = if staging.punctual_lights().is_empty() {
+        BindlessStorageBufferIndex::INVALID
+    } else {
+        pool.current_lights_bindless_index()
+    };
     Ok(())
 }

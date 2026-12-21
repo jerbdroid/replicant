@@ -22,8 +22,9 @@ pub use shader_library::{
     ShaderLibrary, builtin_shaders,
 };
 pub use vertex_layout::{
-    BloomExtractPushConstants, FrameInstanceBufferPool, FrameSceneLightingPool, GpuPunctualLight,
-    InstanceBuffer, InstanceData, MaterialPushConstants, MeshVertex, PBR_FLAG_ALPHA_MASK,
+    BloomExtractPushConstants, ClusterBuildPushConstants, ClusterCullPushConstants,
+    FrameInstanceBufferPool, FrameSceneLightingPool, GpuPunctualLight, InstanceBuffer,
+    InstanceData, MaterialPushConstants, MeshVertex, PBR_FLAG_ALPHA_MASK,
     PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, PunctualLightType,
     SceneLightingUniforms, TonemapPushConstants, VertexLayoutRegistry, instance_buffer_layout,
     instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances,

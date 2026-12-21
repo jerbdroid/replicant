@@ -10,20 +10,44 @@
 
 use std::sync::Arc;
 
+use glam::Mat4;
 use replicant_rhi::{
-    BindlessSamplerIndex, BindlessTextureIndex, ColorTargetState, ComputePipelineDesc, CullMode,
-    FrontFace, GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode, PrimitiveTopology,
-    ResourceState, RhiError, RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId,
-    StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage, Viewport,
+    BindlessRwStorageBufferIndex, BindlessSamplerIndex, BindlessStorageBufferIndex,
+    BindlessTextureIndex, BufferDesc, BufferId, BufferUsage, ColorTargetState, ComputePipelineDesc,
+    CullMode, FrontFace, GraphicsPipelineDesc, LoadOp, MemoryLocation, PipelineId, PolygonMode,
+    PrimitiveTopology, ResourceState, RhiError, RhiResult, SamplerDesc, SamplerId, ScissorRect,
+    ShaderModuleId, StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage,
+    Viewport,
 };
 
 use crate::draw_list::{CompiledDrawList, CompiledFrameDrawLists, DrawPhase, ViewId};
 use crate::graph::{GraphTexture, RenderGraph};
-use crate::material::{BloomExtractPushConstants, TonemapPushConstants, builtin_shaders};
+use crate::material::{
+    BloomExtractPushConstants, ClusterBuildPushConstants, ClusterCullPushConstants,
+    TonemapPushConstants, builtin_shaders,
+};
 use crate::GraphicsEngine;
 
 /// Default [`ViewId`] reserved for the directional shadow map camera.
 pub const SHADOW_VIEW_ID: ViewId = ViewId(1);
+
+/// Default Clustered Forward+ frustum grid dimensions `(tiles_x, tiles_y, slices_z)`.
+pub const DEFAULT_CLUSTER_DIMS: [u32; 3] = [16, 9, 24];
+
+/// Default maximum punctual lights assigned to any single frustum cluster.
+pub const DEFAULT_MAX_LIGHTS_PER_CLUSTER: u32 = 128;
+
+/// Per-frame camera and light buffer inputs driving Clustered Forward+ compute culling
+/// inside [`HdrForwardPipeline::record_graph_with_clusters`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusterCullInputs {
+    pub view_matrix: Mat4,
+    pub inv_projection: Mat4,
+    pub z_near: f32,
+    pub z_far: f32,
+    pub punctual_light_buffer: BindlessStorageBufferIndex,
+    pub punctual_light_count: u32,
+}
 
 /// Configuration for [`HdrForwardPipeline`].
 #[derive(Debug, Clone)]
@@ -39,6 +63,10 @@ pub struct HdrForwardPipelineConfig {
     pub bloom_strength: f32,
     pub hdr_format: TextureFormat,
     pub depth_format: TextureFormat,
+    /// Clustered Forward+ grid dimensions `[tiles_x, tiles_y, slices_z]`.
+    pub cluster_dims: [u32; 3],
+    /// Maximum lights stored per cluster (`<= 128`).
+    pub max_lights_per_cluster: u32,
 }
 
 impl Default for HdrForwardPipelineConfig {
@@ -55,12 +83,137 @@ impl Default for HdrForwardPipelineConfig {
             bloom_strength: 0.25,
             hdr_format: TextureFormat::Rgba16Float,
             depth_format: TextureFormat::Depth32Float,
+            cluster_dims: DEFAULT_CLUSTER_DIMS,
+            max_lights_per_cluster: DEFAULT_MAX_LIGHTS_PER_CLUSTER,
         }
     }
 }
 
+struct ClusteredLightBuffers {
+    bounds_buf: BufferId,
+    bounds_ro: BindlessStorageBufferIndex,
+    bounds_rw: BindlessRwStorageBufferIndex,
+    grid_buf: BufferId,
+    grid_ro: BindlessStorageBufferIndex,
+    grid_rw: BindlessRwStorageBufferIndex,
+    indices_buf: BufferId,
+    indices_ro: BindlessStorageBufferIndex,
+    indices_rw: BindlessRwStorageBufferIndex,
+    counter_buf: BufferId,
+    counter_rw: BindlessRwStorageBufferIndex,
+    dims: [u32; 3],
+    total_clusters: u32,
+    max_lights_per_cluster: u32,
+    max_total_indices: u32,
+}
+
+impl ClusteredLightBuffers {
+    fn new(
+        engine: &mut GraphicsEngine,
+        dims: [u32; 3],
+        max_lights_per_cluster: u32,
+    ) -> RhiResult<Self> {
+        let dims = [dims[0].max(1), dims[1].max(1), dims[2].max(1)];
+        let total_clusters = dims[0]
+            .saturating_mul(dims[1])
+            .saturating_mul(dims[2])
+            .max(1);
+        let max_lights_per_cluster = max_lights_per_cluster.clamp(1, 128);
+        let max_total_indices = total_clusters.saturating_mul(max_lights_per_cluster);
+
+        let create_rw_buf = |engine: &mut GraphicsEngine,
+                             label: &str,
+                             size_bytes: u64|
+         -> RhiResult<(
+            BufferId,
+            BindlessStorageBufferIndex,
+            BindlessRwStorageBufferIndex,
+        )> {
+            let id = engine.create_buffer(BufferDesc {
+                label: Some(label.to_string()),
+                size_bytes: size_bytes.max(16),
+                usage: BufferUsage::STORAGE,
+                memory: MemoryLocation::GpuOnly,
+            })?;
+            let ro = engine
+                .buffer_storage_index(id)?
+                .unwrap_or(BindlessStorageBufferIndex::INVALID);
+            let rw = engine
+                .buffer_rw_storage_index(id)?
+                .unwrap_or(BindlessRwStorageBufferIndex::INVALID);
+            Ok((id, ro, rw))
+        };
+
+        let (bounds_buf, bounds_ro, bounds_rw) = create_rw_buf(
+            engine,
+            "clustered_light_bounds",
+            u64::from(total_clusters) * 32,
+        )?;
+        let (grid_buf, grid_ro, grid_rw) = match create_rw_buf(
+            engine,
+            "clustered_light_grid",
+            u64::from(total_clusters) * 8,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = engine.retire_buffer(bounds_buf);
+                return Err(err);
+            }
+        };
+        let (indices_buf, indices_ro, indices_rw) = match create_rw_buf(
+            engine,
+            "clustered_light_indices",
+            u64::from(max_total_indices) * 4,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = engine.retire_buffer(bounds_buf);
+                let _ = engine.retire_buffer(grid_buf);
+                return Err(err);
+            }
+        };
+        let (counter_buf, _counter_ro, counter_rw) =
+            match create_rw_buf(engine, "clustered_light_counter", 16) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = engine.retire_buffer(bounds_buf);
+                    let _ = engine.retire_buffer(grid_buf);
+                    let _ = engine.retire_buffer(indices_buf);
+                    return Err(err);
+                }
+            };
+
+        Ok(Self {
+            bounds_buf,
+            bounds_ro,
+            bounds_rw,
+            grid_buf,
+            grid_ro,
+            grid_rw,
+            indices_buf,
+            indices_ro,
+            indices_rw,
+            counter_buf,
+            counter_rw,
+            dims,
+            total_clusters,
+            max_lights_per_cluster,
+            max_total_indices,
+        })
+    }
+
+    fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        engine.retire_buffer(self.bounds_buf)?;
+        engine.retire_buffer(self.grid_buf)?;
+        engine.retire_buffer(self.indices_buf)?;
+        engine.retire_buffer(self.counter_buf)?;
+        Ok(())
+    }
+}
+
 /// Reusable multi-pass HDR rendering pipeline owning the persistent directional shadow map,
-/// samplers, compute bloom-extract PSO, and fullscreen-triangle ACES tonemap PSO.
+/// Clustered Forward+ compute buffers/PSOs, samplers, compute bloom-extract PSO, and
+/// fullscreen-triangle ACES tonemap PSO.
 ///
 /// Viewport-sized HDR color, scene depth, and half-resolution bloom buffers are declared as
 /// transient [`GraphTexture`]s per frame and automatically pooled/reused by
@@ -73,6 +226,9 @@ pub struct HdrForwardPipeline {
     shadow_sampler_bindless: BindlessSamplerIndex,
     linear_sampler: SamplerId,
     linear_sampler_bindless: BindlessSamplerIndex,
+    clusters: ClusteredLightBuffers,
+    cluster_build_pipeline: PipelineId,
+    cluster_cull_pipeline: PipelineId,
     bloom_compute_pipeline: PipelineId,
     tonemap_pipeline: PipelineId,
     shader_modules: Vec<ShaderModuleId>,
@@ -112,9 +268,31 @@ impl HdrForwardPipeline {
             engine.create_sampler(&SamplerDesc::linear_clamp().with_label("hdr_linear_clamp"))?;
         let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
 
+        let cluster_build_cs_mod =
+            engine.create_shader_asset(&builtin_shaders::cluster_build_bounds_cs())?;
+        let cluster_cull_cs_mod =
+            engine.create_shader_asset(&builtin_shaders::cluster_light_cull_cs())?;
         let bloom_cs_mod = engine.create_shader_asset(&builtin_shaders::bloom_extract_cs())?;
         let tonemap_vs_mod = engine.create_shader_asset(&builtin_shaders::tonemap_vs())?;
         let tonemap_fs_mod = engine.create_shader_asset(&builtin_shaders::tonemap_fs())?;
+
+        let clusters = ClusteredLightBuffers::new(
+            engine,
+            config.cluster_dims,
+            config.max_lights_per_cluster,
+        )?;
+
+        let cluster_build_pipeline = engine.create_compute_pipeline(
+            &ComputePipelineDesc::new(cluster_build_cs_mod)
+                .with_label("hdr_cluster_build_bounds_cs")
+                .with_push_constants(builtin_shaders::CLUSTER_BUILD_PUSH_CONSTANT_BYTES),
+        )?;
+
+        let cluster_cull_pipeline = engine.create_compute_pipeline(
+            &ComputePipelineDesc::new(cluster_cull_cs_mod)
+                .with_label("hdr_cluster_light_cull_cs")
+                .with_push_constants(builtin_shaders::CLUSTER_CULL_PUSH_CONSTANT_BYTES),
+        )?;
 
         let bloom_compute_pipeline = engine.create_compute_pipeline(
             &ComputePipelineDesc::new(bloom_cs_mod)
@@ -142,9 +320,18 @@ impl HdrForwardPipeline {
             shadow_sampler_bindless,
             linear_sampler,
             linear_sampler_bindless,
+            clusters,
+            cluster_build_pipeline,
+            cluster_cull_pipeline,
             bloom_compute_pipeline,
             tonemap_pipeline,
-            shader_modules: vec![bloom_cs_mod, tonemap_vs_mod, tonemap_fs_mod],
+            shader_modules: vec![
+                cluster_build_cs_mod,
+                cluster_cull_cs_mod,
+                bloom_cs_mod,
+                tonemap_vs_mod,
+                tonemap_fs_mod,
+            ],
         })
     }
 
@@ -174,7 +361,28 @@ impl HdrForwardPipeline {
         self.shadow_sampler_bindless
     }
 
-    /// Appends all four passes (Shadow Map → HDR Forward → Compute Bloom Extract → Fullscreen Tonemap)
+    /// Global bindless read-only storage-buffer index of the Clustered Forward+ cell grid.
+    #[inline]
+    #[must_use]
+    pub fn cluster_grid_bindless(&self) -> BindlessStorageBufferIndex {
+        self.clusters.grid_ro
+    }
+
+    /// Global bindless read-only storage-buffer index of the Clustered Forward+ light index list.
+    #[inline]
+    #[must_use]
+    pub fn cluster_indices_bindless(&self) -> BindlessStorageBufferIndex {
+        self.clusters.indices_ro
+    }
+
+    /// Configured Clustered Forward+ grid dimensions `[tiles_x, tiles_y, slices_z]`.
+    #[inline]
+    #[must_use]
+    pub fn cluster_dims(&self) -> [u32; 3] {
+        self.clusters.dims
+    }
+
+    /// Appends the standard 4 passes (Shadow Map → HDR Forward → Compute Bloom Extract → Fullscreen Tonemap)
     /// into `graph`, targeting `output_target` at `dimensions`.
     pub fn record_graph(
         &self,
@@ -182,6 +390,20 @@ impl HdrForwardPipeline {
         output_target: GraphTexture,
         dimensions: (u32, u32),
         draw_lists: &CompiledFrameDrawLists,
+    ) {
+        self.record_graph_with_clusters(graph, output_target, dimensions, draw_lists, None);
+    }
+
+    /// Appends all HDR Forward+ passes into `graph`. When `cluster_inputs` is `Some`, also
+    /// dispatches `cluster_build_bounds` and `cluster_light_cull` compute passes (running in
+    /// parallel with `shadow_map`) and binds the resulting cluster buffers to `hdr_forward`.
+    pub fn record_graph_with_clusters(
+        &self,
+        graph: &mut RenderGraph,
+        output_target: GraphTexture,
+        dimensions: (u32, u32),
+        draw_lists: &CompiledFrameDrawLists,
+        cluster_inputs: Option<&ClusterCullInputs>,
     ) {
         let width = dimensions.0.max(1);
         let height = dimensions.1.max(1);
@@ -248,6 +470,74 @@ impl HdrForwardPipeline {
         });
 
         // ---------------------------------------------------------------------
+        // Optional Compute Passes: Clustered Forward+ Bounds & Light Culling
+        // (Zero hazard dependency on shadow_map -> runs in parallel on TaskGraph)
+        // ---------------------------------------------------------------------
+        let cluster_buffers = cluster_inputs.map(|inputs| {
+            let bounds_g = graph.import_buffer(self.clusters.bounds_buf, ResourceState::Undefined);
+            let grid_g = graph.import_buffer(self.clusters.grid_buf, ResourceState::Undefined);
+            let indices_g =
+                graph.import_buffer(self.clusters.indices_buf, ResourceState::Undefined);
+            let counter_g =
+                graph.import_buffer(self.clusters.counter_buf, ResourceState::Undefined);
+
+            let build_pipeline = self.cluster_build_pipeline;
+            let [tiles_x, tiles_y, slices_z] = self.clusters.dims;
+            let build_pc = ClusterBuildPushConstants {
+                inv_proj: inputs.inv_projection.to_cols_array_2d(),
+                tiles_x,
+                tiles_y,
+                slices_z,
+                cluster_bounds_rw_buf: self.clusters.bounds_rw,
+                z_near: inputs.z_near,
+                z_far: inputs.z_far,
+                cluster_counter_rw_buf: self.clusters.counter_rw,
+                _pad0: 0,
+            };
+
+            graph.add_compute_pass("cluster_build_bounds", |pass| {
+                pass.weight(30);
+                pass.write_storage_buffer(bounds_g);
+                pass.write_storage_buffer(counter_g);
+                move |encoder, _resources| {
+                    encoder.set_pipeline(build_pipeline);
+                    encoder.set_push_constants(&build_pc.to_le_bytes());
+                    encoder.dispatch(tiles_x.div_ceil(4), tiles_y.div_ceil(4), slices_z.div_ceil(4));
+                }
+            });
+
+            let cull_pipeline = self.cluster_cull_pipeline;
+            let total_clusters = self.clusters.total_clusters;
+            let cull_pc = ClusterCullPushConstants {
+                view_matrix: inputs.view_matrix.to_cols_array_2d(),
+                cluster_bounds_buf: self.clusters.bounds_ro,
+                punctual_light_buf: inputs.punctual_light_buffer,
+                cluster_grid_rw_buf: self.clusters.grid_rw,
+                cluster_indices_rw_buf: self.clusters.indices_rw,
+                cluster_counter_rw_buf: self.clusters.counter_rw,
+                punctual_light_count: inputs.punctual_light_count,
+                total_clusters,
+                max_lights_per_cluster: self.clusters.max_lights_per_cluster,
+                max_total_indices: self.clusters.max_total_indices,
+            };
+
+            graph.add_compute_pass("cluster_light_cull", |pass| {
+                pass.weight(50);
+                pass.read_buffer(bounds_g);
+                pass.write_storage_buffer(grid_g);
+                pass.write_storage_buffer(indices_g);
+                pass.write_storage_buffer(counter_g);
+                move |encoder, _resources| {
+                    encoder.set_pipeline(cull_pipeline);
+                    encoder.set_push_constants(&cull_pc.to_le_bytes());
+                    encoder.dispatch(total_clusters.div_ceil(64), 1, 1);
+                }
+            });
+
+            (grid_g, indices_g)
+        });
+
+        // ---------------------------------------------------------------------
         // Pass 2: HDR Lit Forward Pass (Graphics -> Rgba16Float + Depth32Float)
         // ---------------------------------------------------------------------
         let forward_phases = [
@@ -272,6 +562,10 @@ impl HdrForwardPipeline {
         graph.add_render_pass("hdr_forward", |pass| {
             pass.weight(forward_weight);
             pass.read_texture(shadow_tex);
+            if let Some((grid_g, indices_g)) = cluster_buffers {
+                pass.read_buffer(grid_g);
+                pass.read_buffer(indices_g);
+            }
             pass.write_color(hdr_color, LoadOp::Clear(clear_color), StoreOp::Store);
             pass.write_depth(scene_depth, LoadOp::Clear(1.0), StoreOp::DontCare);
             move |encoder, _resources| {
@@ -376,6 +670,9 @@ impl HdrForwardPipeline {
         engine.retire_texture(self.shadow_map)?;
         engine.retire_sampler(self.shadow_sampler)?;
         engine.retire_sampler(self.linear_sampler)?;
+        self.clusters.retire(engine)?;
+        engine.retire_compute_pipeline(self.cluster_build_pipeline)?;
+        engine.retire_compute_pipeline(self.cluster_cull_pipeline)?;
         engine.retire_compute_pipeline(self.bloom_compute_pipeline)?;
         engine.retire_graphics_pipeline(self.tonemap_pipeline)?;
         for module in self.shader_modules {
@@ -515,6 +812,178 @@ mod tests {
         let stats = engine.transient_pool_stats();
         assert_eq!(stats.texture_misses, 4, "frame 1 allocates 4 transient textures");
         assert_eq!(stats.texture_hits, 8, "frames 2 and 3 reuse all 4 transient textures");
+
+        hdr_pipeline.retire(&mut engine).unwrap();
+        meshes.retire_all(&mut engine).unwrap();
+        inst_pool.retire(&mut engine).unwrap();
+        lighting_pool.retire(&mut engine).unwrap();
+        pipelines.invalidate_all(&mut engine).unwrap();
+        shaders.retire_all(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn headless_clustered_forward_plus_256_lights_with_validation() {
+        use crate::GpuPunctualLight;
+
+        let config = GraphicsConfig {
+            application_name: "replicant_clustered_fplus_test".to_string(),
+            enable_validation: true,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+        let caps = engine.bindless_capacities();
+        if caps.max_storage_buffers == 0 || caps.max_rw_storage_buffers == 0 {
+            return;
+        }
+
+        let output_format = TextureFormat::Rgba8Unorm;
+        let hdr_cfg = HdrForwardPipelineConfig {
+            shadow_map_resolution: 256,
+            cluster_dims: [8, 8, 16],
+            max_lights_per_cluster: 64,
+            ..HdrForwardPipelineConfig::default()
+        };
+        let hdr_pipeline = HdrForwardPipeline::new(&mut engine, output_format, hdr_cfg)
+            .expect("create HdrForwardPipeline with clustered buffers");
+
+        let mut shaders = ShaderLibrary::new();
+        let mut pipelines = PipelineRegistry::new();
+        let mut layouts = VertexLayoutRegistry::new();
+        let mut materials = MaterialRegistry::new();
+        let mut meshes = MeshRegistry::new();
+
+        let pbr_program = pipelines.register_builtin_mesh_pbr_program(&mut shaders);
+        let layout_hash = layouts.register_instanced_mesh_default();
+        let targets = PhaseTargetTable::for_viewport(
+            TextureFormat::Rgba16Float,
+            Some(TextureFormat::Depth32Float),
+        );
+
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+        let mut proj = Mat4::perspective_rh(60.0_f32.to_radians(), 1.0, 0.1, 100.0);
+        proj.y_axis.y = -proj.y_axis.y;
+
+        // Spawn 256 dynamic point & spot lights (exceeds initial 64 capacity -> exercises auto-grow).
+        let mut lights = Vec::with_capacity(256);
+        for i in 0..256u32 {
+            let angle = (i as f32) * 0.25;
+            let radius = 1.5 + (i % 16) as f32 * 0.4;
+            let pos = Vec3::new(
+                angle.cos() * radius,
+                ((i % 5) as f32 - 2.0) * 0.8,
+                angle.sin() * radius - 2.0,
+            );
+            if i.is_multiple_of(2) {
+                lights.push(GpuPunctualLight::point(
+                    pos,
+                    [0.9, 0.4, 0.2],
+                    8.0,
+                    6.0,
+                    0.0,
+                ));
+            } else {
+                lights.push(GpuPunctualLight::spot(
+                    pos,
+                    (Vec3::ZERO - pos).normalize_or(Vec3::NEG_Z),
+                    [0.2, 0.6, 1.0],
+                    12.0,
+                    8.0,
+                    0.2,
+                    0.5,
+                ));
+            }
+        }
+
+        let mut lighting_pool =
+            FrameSceneLightingPool::new(&mut engine, Some("clustered_test_lighting")).unwrap();
+        let uniforms = SceneLightingUniforms::default()
+            .with_camera_position(Vec3::new(0.0, 2.0, 6.0))
+            .with_clustered_lighting(
+                hdr_pipeline.cluster_grid_bindless(),
+                hdr_pipeline.cluster_indices_bindless(),
+                hdr_pipeline.cluster_dims(),
+                0.1,
+                100.0,
+                (128, 128),
+                view,
+            );
+        let scene_buf = lighting_pool
+            .upload_next_with_lights(&mut engine, &uniforms, &lights)
+            .expect("upload 256 punctual lights");
+
+        let mat_id = materials.create_material(
+            MaterialDesc::new(pbr_program)
+                .with_label("clustered_pbr_mat")
+                .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW)
+                .with_pbr_push_constants(
+                    PbrMaterialPushConstants::from_base_color([0.8, 0.8, 0.85, 1.0])
+                        .with_metallic_roughness(0.5, 0.35)
+                        .with_scene_buffer(scene_buf)
+                        .with_linear_hdr_output(true),
+                ),
+        );
+        materials
+            .prepare_material_for_layout(
+                mat_id,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .expect("prepare clustered PBR material");
+
+        let cube_id = meshes
+            .upload_mesh(&mut engine, &primitives::unit_cube(), layout_hash)
+            .expect("upload cube");
+        let mut inst_pool =
+            FrameInstanceBufferPool::new(&mut engine, 1, 8, Some("clustered_test_inst")).unwrap();
+        let mvp = proj * view;
+        let binding = inst_pool
+            .upload_next(
+                &mut engine,
+                &[InstanceData::from_mvp_and_model(mvp, Mat4::IDENTITY)],
+            )
+            .unwrap();
+        meshes.set_instance_stream(Some(binding));
+
+        let mut frame_lists = FrameDrawLists::new();
+        frame_lists
+            .list_mut(ViewId(0), DrawPhase::Opaque)
+            .push(DrawEntry::new(cube_id, mat_id).with_instances(0, 1));
+        let compiled = DrawListCompiler::compile_frame(
+            &frame_lists,
+            &meshes,
+            &materials,
+            &NoOpPacketCache,
+            meshes.global_epoch().max(materials.global_epoch()),
+        );
+
+        let cull_inputs = ClusterCullInputs {
+            view_matrix: view,
+            inv_projection: proj.inverse(),
+            z_near: 0.1,
+            z_far: 100.0,
+            punctual_light_buffer: lighting_pool.current_lights_bindless_index(),
+            punctual_light_count: lights.len() as u32,
+        };
+
+        engine
+            .execute_frame(|graph| {
+                let out = graph.create_color_target("clustered_out", 128, 128, output_format);
+                hdr_pipeline.record_graph_with_clusters(
+                    graph,
+                    out,
+                    (128, 128),
+                    &compiled,
+                    Some(&cull_inputs),
+                );
+            })
+            .expect("execute Clustered Forward+ 6-pass HDR RenderGraph frame");
 
         hdr_pipeline.retire(&mut engine).unwrap();
         meshes.retire_all(&mut engine).unwrap();

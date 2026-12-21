@@ -80,3 +80,21 @@ slang_spirv_shader(
     stage = "fragment",
     out = "tonemap.fs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "cluster_build_bounds_cs_main_spv",
+    src = "cluster_build_bounds.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "cluster_build_bounds.cs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "cluster_light_cull_cs_main_spv",
+    src = "cluster_light_cull.slang",
+    deps = ["bindless.slang"],
+    entry = "cs_main",
+    stage = "compute",
+    out = "cluster_light_cull.cs_main.spv",
+)

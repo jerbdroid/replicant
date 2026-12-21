@@ -698,6 +698,12 @@ impl RenderPassBuilder {
             .push((buffer, ResourceState::VertexOrIndexRead));
         buffer
     }
+
+    pub fn read_buffer(&mut self, buffer: GraphBuffer) -> GraphBuffer {
+        self.buffer_usages
+            .push((buffer, ResourceState::ShaderRead));
+        buffer
+    }
 }
 
 pub struct ComputePassBuilder {

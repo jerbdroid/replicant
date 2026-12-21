@@ -88,6 +88,12 @@ pub mod builtin_shaders {
     /// Size in bytes of `TonemapPushConstants` in `shaders/tonemap.slang`.
     pub const TONEMAP_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `ClusterBuildPushConstants` in `shaders/cluster_build_bounds.slang`.
+    pub const CLUSTER_BUILD_PUSH_CONSTANT_BYTES: u32 = 96;
+
+    /// Size in bytes of `ClusterCullPushConstants` in `shaders/cluster_light_cull.slang`.
+    pub const CLUSTER_CULL_PUSH_CONSTANT_BYTES: u32 = 100;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -101,6 +107,10 @@ pub mod builtin_shaders {
     const BLOOM_EXTRACT_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_BLOOM_EXTRACT_CS"));
     const TONEMAP_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_TONEMAP_VS"));
     const TONEMAP_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_TONEMAP_FS"));
+    const CLUSTER_BUILD_BOUNDS_CS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_CLUSTER_BUILD_BOUNDS_CS"));
+    const CLUSTER_LIGHT_CULL_CS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_CLUSTER_LIGHT_CULL_CS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -232,6 +242,36 @@ pub mod builtin_shaders {
             TONEMAP_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: TONEMAP_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in Clustered Forward+ frustum AABB builder compute shader (`shaders/cluster_build_bounds.slang::cs_main`).
+    #[must_use]
+    pub fn cluster_build_bounds_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "cluster_build_bounds_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            CLUSTER_BUILD_BOUNDS_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: CLUSTER_BUILD_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in Clustered Forward+ light culling compute shader (`shaders/cluster_light_cull.slang::cs_main`).
+    #[must_use]
+    pub fn cluster_light_cull_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "cluster_light_cull_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            CLUSTER_LIGHT_CULL_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: CLUSTER_CULL_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )
