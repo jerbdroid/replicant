@@ -9,18 +9,21 @@ pub mod command;
 pub mod error;
 pub mod handles;
 pub mod pipeline;
+pub mod sampler;
 pub mod shader;
 pub mod surface;
 pub mod types;
 
 pub use command::{
-    CommandBuffer, CommandEncoder, ComputePassEncoder, IndexFormat, MAX_PUSH_CONSTANT_BYTES,
-    PushConstantBytes, RecordedCommand, RenderPassEncoder, ScissorRect, TransferEncoder, Viewport,
+    BufferTextureCopy, CommandBuffer, CommandEncoder, ComputePassEncoder, IndexFormat,
+    MAX_PUSH_CONSTANT_BYTES, PushConstantBytes, RecordedCommand, RenderPassEncoder, ScissorRect,
+    TextureBlitRegion, TransferEncoder, Viewport,
 };
 pub use error::{RhiError, RhiResult};
 pub use handles::{
-    BufferId, FenceId, Handle, HandlePool, PipelineId, ShaderModuleId, SurfaceId, SwapchainId,
-    TextureId,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferId, FenceId, Handle, HandlePool, PipelineId, SamplerId,
+    ShaderModuleId, SurfaceId, SwapchainId, TextureId,
 };
 pub use pipeline::{
     BlendFactor, BlendOp, ColorBlendState, ColorTargetState, CompareOp, CullMode,
@@ -28,6 +31,7 @@ pub use pipeline::{
     VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 pub use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+pub use sampler::{AddressMode, BorderColor, FilterMode, MipmapMode, SamplerDesc};
 pub use shader::{ShaderReflectionLayout, ShaderStage, SlangShaderPackage, SlangTarget};
 pub use surface::{
     AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
@@ -35,9 +39,10 @@ pub use surface::{
 };
 pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
-    BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc, DepthAttachmentDesc, DeviceDesc,
-    InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, RenderPassDesc, ResourceState,
-    StoreOp, TextureBarrier, TextureDesc, TextureFormat, TextureUsage,
+    BindlessHeapConfig, BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc,
+    DepthAttachmentDesc, DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
+    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureDesc, TextureFormat,
+    TextureSubresourceRange, TextureUsage,
 };
 
 use backends::{BackendDevice, BackendInstance};
@@ -172,6 +177,12 @@ impl Device {
         self.inner.adapter_info()
     }
 
+    /// Returns the effective descriptor capacities of the device's global bindless heap
+    /// (clamped to physical adapter limits).
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        self.inner.bindless_capacities()
+    }
+
     pub fn create_command_encoder(&self) -> CommandEncoder {
         CommandEncoder::new(self.backend())
     }
@@ -198,6 +209,43 @@ impl Device {
 
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
         self.inner.destroy_texture(id)
+    }
+
+    pub fn create_sampler(&mut self, desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        self.inner.create_sampler(desc)
+    }
+
+    pub fn destroy_sampler(&mut self, id: SamplerId) -> RhiResult<()> {
+        self.inner.destroy_sampler(id)
+    }
+
+    /// Returns the global bindless sampled-texture index for `id`, or `Ok(None)` if the texture
+    /// was not created with [`TextureUsage::SAMPLED`].
+    pub fn texture_bindless_index(&self, id: TextureId) -> RhiResult<Option<BindlessTextureIndex>> {
+        self.inner.texture_bindless_index(id)
+    }
+
+    /// Returns the global bindless storage-texture index for `id`, or `Ok(None)` if the texture
+    /// was not created with [`TextureUsage::STORAGE`].
+    pub fn texture_storage_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        self.inner.texture_storage_index(id)
+    }
+
+    /// Returns the global bindless sampler index for `id`.
+    pub fn sampler_bindless_index(&self, id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        self.inner.sampler_bindless_index(id)
+    }
+
+    /// Returns the global bindless storage-buffer index for `id`, or `Ok(None)` if the buffer
+    /// was not created with [`BufferUsage::STORAGE`].
+    pub fn buffer_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        self.inner.buffer_storage_index(id)
     }
 
     pub fn create_shader_module(&mut self, pkg: &SlangShaderPackage) -> RhiResult<ShaderModuleId> {
@@ -318,11 +366,11 @@ mod tests {
         }
 
         let mut barriers = BarrierBatch::default();
-        barriers.textures.push(TextureBarrier {
-            texture: tex,
-            before: ResourceState::Undefined,
-            after: ResourceState::ColorAttachmentWrite,
-        });
+        barriers.textures.push(TextureBarrier::whole(
+            tex,
+            ResourceState::Undefined,
+            ResourceState::ColorAttachmentWrite,
+        ));
         encoder.pipeline_barriers(&barriers);
 
         {

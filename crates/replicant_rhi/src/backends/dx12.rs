@@ -1,12 +1,17 @@
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, FenceId, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
+    SwapchainId, TextureId,
 };
 use crate::pipeline::GraphicsPipelineDesc;
+use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
-use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
+use crate::types::{
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+};
 
 /// DirectX 12 backend scaffold (`IDXGIFactory6` / `IDXGISwapChain4` / `ID3D12Device` + DXIL).
 pub struct Dx12Instance {
@@ -62,6 +67,10 @@ impl Dx12Device {
         &self.adapter_info
     }
 
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        BindlessHeapConfig::default()
+    }
+
     pub fn create_buffer(&mut self, _desc: BufferDesc) -> RhiResult<BufferId> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
@@ -94,6 +103,57 @@ impl Dx12Device {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
             detail: "ID3D12Resource texture destruction pending",
+        })
+    }
+
+    pub fn create_sampler(&mut self, _desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12Device::CreateSampler pending",
+        })
+    }
+
+    pub fn destroy_sampler(&mut self, _id: SamplerId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 sampler heap slot release pending",
+        })
+    }
+
+    pub fn texture_bindless_index(
+        &self,
+        _id: TextureId,
+    ) -> RhiResult<Option<BindlessTextureIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap SRV index pending",
+        })
+    }
+
+    pub fn texture_storage_index(
+        &self,
+        _id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap UAV index pending",
+        })
+    }
+
+    pub fn sampler_bindless_index(&self, _id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 SamplerDescriptorHeap index pending",
+        })
+    }
+
+    pub fn buffer_storage_index(
+        &self,
+        _id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap buffer index pending",
         })
     }
 

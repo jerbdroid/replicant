@@ -1,12 +1,17 @@
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, FenceId, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
+    SwapchainId, TextureId,
 };
 use crate::pipeline::GraphicsPipelineDesc;
+use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
-use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
+use crate::types::{
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+};
 
 /// Apple Metal 3 backend scaffold (`MTLDevice` / `CAMetalLayer` / `MTLSharedEvent` + MSL).
 pub struct MetalInstance {
@@ -62,6 +67,10 @@ impl MetalDevice {
         &self.adapter_info
     }
 
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        BindlessHeapConfig::default()
+    }
+
     pub fn create_buffer(&mut self, _desc: BufferDesc) -> RhiResult<BufferId> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
@@ -94,6 +103,57 @@ impl MetalDevice {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
             detail: "MTLTexture release pending",
+        })
+    }
+
+    pub fn create_sampler(&mut self, _desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLSamplerState creation pending",
+        })
+    }
+
+    pub fn destroy_sampler(&mut self, _id: SamplerId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLSamplerState release pending",
+        })
+    }
+
+    pub fn texture_bindless_index(
+        &self,
+        _id: TextureId,
+    ) -> RhiResult<Option<BindlessTextureIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "Metal Tier 2 argument buffer texture index pending",
+        })
+    }
+
+    pub fn texture_storage_index(
+        &self,
+        _id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "Metal Tier 2 argument buffer storage texture index pending",
+        })
+    }
+
+    pub fn sampler_bindless_index(&self, _id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "Metal Tier 2 argument buffer sampler index pending",
+        })
+    }
+
+    pub fn buffer_storage_index(
+        &self,
+        _id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "Metal Tier 2 argument buffer storage buffer index pending",
         })
     }
 

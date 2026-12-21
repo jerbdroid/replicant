@@ -8,12 +8,17 @@ pub mod vulkan;
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, FenceId, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
+    SwapchainId, TextureId,
 };
 use crate::pipeline::GraphicsPipelineDesc;
+use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
-use crate::types::{AdapterInfo, Backend, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc};
+use crate::types::{
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+};
 
 /// Enum-dispatched backend instance enabling zero-vtable runtime selection
 /// (e.g. Vulkan vs DirectX 12 on Windows, or Metal vs Vulkan on macOS).
@@ -159,6 +164,17 @@ impl BackendDevice {
         }
     }
 
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.bindless_capacities(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.bindless_capacities(),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.bindless_capacities(),
+        }
+    }
+
     pub fn create_buffer(&mut self, desc: BufferDesc) -> RhiResult<BufferId> {
         match self {
             #[cfg(feature = "vulkan")]
@@ -211,6 +227,78 @@ impl BackendDevice {
             Self::Dx12(dev) => dev.destroy_texture(id),
             #[cfg(feature = "metal")]
             Self::Metal(dev) => dev.destroy_texture(id),
+        }
+    }
+
+    pub fn create_sampler(&mut self, desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.create_sampler(desc),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.create_sampler(desc),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.create_sampler(desc),
+        }
+    }
+
+    pub fn destroy_sampler(&mut self, id: SamplerId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_sampler(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_sampler(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_sampler(id),
+        }
+    }
+
+    pub fn texture_bindless_index(&self, id: TextureId) -> RhiResult<Option<BindlessTextureIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.texture_bindless_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.texture_bindless_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.texture_bindless_index(id),
+        }
+    }
+
+    pub fn texture_storage_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.texture_storage_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.texture_storage_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.texture_storage_index(id),
+        }
+    }
+
+    pub fn sampler_bindless_index(&self, id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.sampler_bindless_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.sampler_bindless_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.sampler_bindless_index(id),
+        }
+    }
+
+    pub fn buffer_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.buffer_storage_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.buffer_storage_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.buffer_storage_index(id),
         }
     }
 

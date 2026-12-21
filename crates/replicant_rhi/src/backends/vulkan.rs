@@ -8,22 +8,25 @@ use raw_window_handle::RawWindowHandle;
 use crate::command::{CommandBuffer, IndexFormat, MAX_PUSH_CONSTANT_BYTES, RecordedCommand};
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId, PipelineTag, ShaderModuleId,
-    ShaderModuleTag, SurfaceId, SurfaceTag, SwapchainId, SwapchainTag, TextureId, TextureTag,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId,
+    PipelineTag, SamplerId, ShaderModuleId, ShaderModuleTag, SurfaceId, SurfaceTag, SwapchainId,
+    SwapchainTag, TextureId, TextureTag,
 };
 use crate::pipeline::{
     BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, GraphicsPipelineDesc, PolygonMode,
     PrimitiveTopology, VertexFormat, VertexStepMode,
 };
+use crate::sampler::SamplerDesc;
 use crate::shader::{ShaderStage, SlangShaderPackage};
 use crate::surface::{
     AcquireOutcome, AcquiredSwapchainImage, PresentMode, PresentOutcome, RawSurfaceDesc,
     SwapchainDesc,
 };
 use crate::types::{
-    AdapterInfo, AdapterType, ApiVersion, Backend, BufferDesc, BufferUsage, DeviceDesc,
-    InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp, TextureDesc,
-    TextureFormat, TextureUsage,
+    AdapterInfo, AdapterType, ApiVersion, Backend, BindlessHeapConfig, BufferDesc, BufferUsage,
+    DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp,
+    TextureDesc, TextureFormat, TextureUsage,
 };
 
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -407,6 +410,7 @@ impl VulkanInstance {
             physical_device: chosen.handle,
             memory_properties,
             adapter_info: chosen.info,
+            bindless_capacities: desc.bindless_heap,
             supports_dynamic_rendering,
             device,
             debug_utils_device,
@@ -721,6 +725,7 @@ pub struct VulkanDevice {
     physical_device: vk::PhysicalDevice,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     adapter_info: AdapterInfo,
+    bindless_capacities: BindlessHeapConfig,
     supports_dynamic_rendering: bool,
     device: ash::Device,
     debug_utils_device: Option<ash::ext::debug_utils::Device>,
@@ -742,6 +747,10 @@ pub struct VulkanDevice {
 impl VulkanDevice {
     pub fn adapter_info(&self) -> &AdapterInfo {
         &self.adapter_info
+    }
+
+    pub fn bindless_capacities(&self) -> BindlessHeapConfig {
+        self.bindless_capacities
     }
 
     fn set_object_name<H: vk::Handle>(&self, handle: H, name: &str) {
@@ -1128,6 +1137,56 @@ impl VulkanDevice {
         let tex = self.textures.remove(id).expect("validated texture slot");
         self.teardown_texture(tex);
         Ok(())
+    }
+
+    pub fn create_sampler(&mut self, _desc: &SamplerDesc) -> RhiResult<SamplerId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Vulkan,
+            detail: "Vulkan VkSampler creation pending Milestone 2",
+        })
+    }
+
+    pub fn destroy_sampler(&mut self, _id: SamplerId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Vulkan,
+            detail: "Vulkan VkSampler destruction pending Milestone 2",
+        })
+    }
+
+    pub fn texture_bindless_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessTextureIndex>> {
+        let _ = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "texture",
+        })?;
+        Ok(None)
+    }
+
+    pub fn texture_storage_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessStorageTextureIndex>> {
+        let _ = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "texture",
+        })?;
+        Ok(None)
+    }
+
+    pub fn sampler_bindless_index(&self, _id: SamplerId) -> RhiResult<BindlessSamplerIndex> {
+        Err(RhiError::InvalidHandle {
+            resource_kind: "sampler",
+        })
+    }
+
+    pub fn buffer_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
+        let _ = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "buffer",
+        })?;
+        Ok(None)
     }
 
     fn teardown_texture(&self, tex: VulkanTexture) {
@@ -2460,6 +2519,18 @@ impl VulkanDevice {
                         }
                         bound_pipeline = None;
                     }
+                    RecordedCommand::CopyBufferToTexture { .. } => {
+                        return Err(RhiError::BackendNotImplemented {
+                            backend: Backend::Vulkan,
+                            detail: "Vulkan CopyBufferToTexture replay pending Milestone 3",
+                        });
+                    }
+                    RecordedCommand::BlitTexture { .. } => {
+                        return Err(RhiError::BackendNotImplemented {
+                            backend: Backend::Vulkan,
+                            detail: "Vulkan BlitTexture replay pending Milestone 3",
+                        });
+                    }
                     RecordedCommand::BeginComputePass
                     | RecordedCommand::EndComputePass
                     | RecordedCommand::BeginTransferPass
@@ -3134,16 +3205,16 @@ mod tests {
         encoder.pipeline_barriers(&BarrierBatch {
             buffers: Vec::new(),
             textures: vec![
-                TextureBarrier {
-                    texture: color_tex,
-                    before: ResourceState::Undefined,
-                    after: ResourceState::ColorAttachmentWrite,
-                },
-                TextureBarrier {
-                    texture: depth_tex,
-                    before: ResourceState::Undefined,
-                    after: ResourceState::DepthStencilWrite,
-                },
+                TextureBarrier::whole(
+                    color_tex,
+                    ResourceState::Undefined,
+                    ResourceState::ColorAttachmentWrite,
+                ),
+                TextureBarrier::whole(
+                    depth_tex,
+                    ResourceState::Undefined,
+                    ResourceState::DepthStencilWrite,
+                ),
             ],
         });
 
@@ -3503,16 +3574,16 @@ mod tests {
                 },
             ],
             textures: vec![
-                TextureBarrier {
-                    texture: color_tex,
-                    before: ResourceState::Undefined,
-                    after: ResourceState::ColorAttachmentWrite,
-                },
-                TextureBarrier {
-                    texture: depth_tex,
-                    before: ResourceState::Undefined,
-                    after: ResourceState::DepthStencilWrite,
-                },
+                TextureBarrier::whole(
+                    color_tex,
+                    ResourceState::Undefined,
+                    ResourceState::ColorAttachmentWrite,
+                ),
+                TextureBarrier::whole(
+                    depth_tex,
+                    ResourceState::Undefined,
+                    ResourceState::DepthStencilWrite,
+                ),
             ],
         });
         {
@@ -3609,6 +3680,7 @@ mod tests {
                 adapter_index: adapter.adapter_index,
                 label: Some("validation_test_device".to_string()),
                 compatible_surface: None,
+                ..DeviceDesc::default()
             })
             .expect("device creation with validation enabled should succeed");
 
@@ -3636,11 +3708,11 @@ mod tests {
         let mut encoder = CommandEncoder::new(Backend::Vulkan);
         encoder.pipeline_barriers(&BarrierBatch {
             buffers: Vec::new(),
-            textures: vec![TextureBarrier {
-                texture: color_tex,
-                before: ResourceState::Undefined,
-                after: ResourceState::ColorAttachmentWrite,
-            }],
+            textures: vec![TextureBarrier::whole(
+                color_tex,
+                ResourceState::Undefined,
+                ResourceState::ColorAttachmentWrite,
+            )],
         });
         {
             let _rpass = encoder.begin_render_pass(RenderPassDesc {

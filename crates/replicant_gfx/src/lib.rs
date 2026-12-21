@@ -318,6 +318,7 @@ impl GraphicsEngine {
             adapter_index: best.adapter_index,
             label: Some("replicant_primary_device".to_string()),
             compatible_surface: None,
+            ..DeviceDesc::default()
         })?;
         let frame_fence = device.create_timeline_fence(0)?;
 
@@ -375,6 +376,7 @@ impl GraphicsEngine {
             adapter_index: best.adapter_index,
             label: Some("replicant_primary_device".to_string()),
             compatible_surface: Some(surface_id),
+            ..DeviceDesc::default()
         })?;
         let frame_fence = device.create_timeline_fence(0)?;
 

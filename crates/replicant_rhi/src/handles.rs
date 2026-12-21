@@ -61,6 +61,7 @@ impl<Tag> fmt::Debug for Handle<Tag> {
 
 pub enum BufferTag {}
 pub enum TextureTag {}
+pub enum SamplerTag {}
 pub enum ShaderModuleTag {}
 pub enum PipelineTag {}
 pub enum FenceTag {}
@@ -69,11 +70,71 @@ pub enum SwapchainTag {}
 
 pub type BufferId = Handle<BufferTag>;
 pub type TextureId = Handle<TextureTag>;
+pub type SamplerId = Handle<SamplerTag>;
 pub type ShaderModuleId = Handle<ShaderModuleTag>;
 pub type PipelineId = Handle<PipelineTag>;
 pub type FenceId = Handle<FenceTag>;
 pub type SurfaceId = Handle<SurfaceTag>;
 pub type SwapchainId = Handle<SwapchainTag>;
+
+macro_rules! define_bindless_index {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name(u32);
+
+        impl $name {
+            /// Sentinel value representing an unbound / absent descriptor slot (`0xFFFF_FFFF`).
+            pub const INVALID: Self = Self(u32::MAX);
+
+            #[inline]
+            #[must_use]
+            pub const fn new(index: u32) -> Self {
+                Self(index)
+            }
+
+            #[inline]
+            #[must_use]
+            pub const fn raw(self) -> u32 {
+                self.0
+            }
+
+            #[inline]
+            #[must_use]
+            pub const fn is_valid(self) -> bool {
+                self.0 != u32::MAX
+            }
+        }
+
+        impl Default for $name {
+            #[inline]
+            fn default() -> Self {
+                Self::INVALID
+            }
+        }
+    };
+}
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless sampled-texture table (`binding 0`).
+    BindlessTextureIndex
+);
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless sampler table (`binding 1`).
+    BindlessSamplerIndex
+);
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless storage-buffer table (`binding 2`).
+    BindlessStorageBufferIndex
+);
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless storage-texture table (`binding 3`).
+    BindlessStorageTextureIndex
+);
 
 struct Slot<T> {
     generation: u32,
@@ -174,5 +235,29 @@ mod tests {
         assert_ne!(reused.generation(), first.generation());
         assert_eq!(pool.get(first), None);
         assert_eq!(pool.get(reused), Some(&"index_buffer"));
+    }
+
+    #[test]
+    fn bindless_index_wrappers_enforce_invalid_sentinel() {
+        assert!(!BindlessTextureIndex::INVALID.is_valid());
+        assert_eq!(BindlessTextureIndex::default(), BindlessTextureIndex::INVALID);
+        assert_eq!(BindlessTextureIndex::INVALID.raw(), u32::MAX);
+
+        let tex = BindlessTextureIndex::new(42);
+        assert!(tex.is_valid());
+        assert_eq!(tex.raw(), 42);
+
+        let smp = BindlessSamplerIndex::new(3);
+        assert!(smp.is_valid());
+        assert_eq!(smp.raw(), 3);
+        assert!(!BindlessSamplerIndex::default().is_valid());
+
+        let buf = BindlessStorageBufferIndex::new(7);
+        assert!(buf.is_valid());
+        assert_eq!(buf.raw(), 7);
+
+        let rw_tex = BindlessStorageTextureIndex::new(11);
+        assert!(rw_tex.is_valid());
+        assert_eq!(rw_tex.raw(), 11);
     }
 }

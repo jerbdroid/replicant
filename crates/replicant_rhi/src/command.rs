@@ -1,6 +1,7 @@
 use std::fmt;
 
-use crate::handles::{BufferId, PipelineId};
+use crate::handles::{BufferId, PipelineId, TextureId};
+use crate::sampler::FilterMode;
 use crate::types::{Backend, BarrierBatch, RenderPassDesc};
 
 /// Guaranteed minimum push-constant capacity across Vulkan 1.3 (`maxPushConstantsSize`),
@@ -146,6 +147,85 @@ impl fmt::Debug for PushConstantBytes {
     }
 }
 
+/// Region description for copying texel bytes from a linear [`BufferId`] into a [`TextureId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BufferTextureCopy {
+    pub buffer_offset: u64,
+    /// Row stride in texels (`0` means tightly packed to `texture_extent[0]`).
+    pub buffer_row_length: u32,
+    /// Slice height in texels (`0` means tightly packed to `texture_extent[1]`).
+    pub buffer_image_height: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+    pub texture_offset: [u32; 3],
+    pub texture_extent: [u32; 3],
+}
+
+impl BufferTextureCopy {
+    /// Tightly packed full-extent 2D upload into mip 0, array layer 0.
+    #[inline]
+    #[must_use]
+    pub const fn full_2d(width: u32, height: u32) -> Self {
+        Self::mip_2d(0, width, height)
+    }
+
+    /// Tightly packed full-extent 2D upload into `mip_level`, array layer 0.
+    #[inline]
+    #[must_use]
+    pub const fn mip_2d(mip_level: u32, width: u32, height: u32) -> Self {
+        Self {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            mip_level,
+            base_array_layer: 0,
+            layer_count: 1,
+            texture_offset: [0, 0, 0],
+            texture_extent: [width, height, 1],
+        }
+    }
+}
+
+/// Region description for a scaled/filtered texture blit (such as GPU mipmap downsampling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureBlitRegion {
+    pub src_mip_level: u32,
+    pub src_base_array_layer: u32,
+    /// Source `[min, max]` texel bounds (`[[x0, y0, z0], [x1, y1, z1]]`).
+    pub src_offsets: [[i32; 3]; 2],
+    pub dst_mip_level: u32,
+    pub dst_base_array_layer: u32,
+    /// Destination `[min, max]` texel bounds (`[[x0, y0, z0], [x1, y1, z1]]`).
+    pub dst_offsets: [[i32; 3]; 2],
+    pub layer_count: u32,
+}
+
+impl TextureBlitRegion {
+    /// Builds a 2D mipmap downsample blit from `(src_mip_level, src_w, src_h)` to
+    /// `(src_mip_level + 1, dst_w, dst_h)` across `layer_count` array layers.
+    #[inline]
+    #[must_use]
+    pub const fn mip_downsample_2d(
+        src_mip_level: u32,
+        src_width: u32,
+        src_height: u32,
+        layer_count: u32,
+    ) -> Self {
+        let dst_width = if src_width > 1 { src_width / 2 } else { 1 };
+        let dst_height = if src_height > 1 { src_height / 2 } else { 1 };
+        Self {
+            src_mip_level,
+            src_base_array_layer: 0,
+            src_offsets: [[0, 0, 0], [src_width as i32, src_height as i32, 1]],
+            dst_mip_level: src_mip_level + 1,
+            dst_base_array_layer: 0,
+            dst_offsets: [[0, 0, 0], [dst_width as i32, dst_height as i32, 1]],
+            layer_count,
+        }
+    }
+}
+
 /// Internal recorded command stream lowered by the active backend during submission.
 ///
 /// Keeping pass scopes explicit in the RHI guarantees compatibility with Metal's
@@ -210,6 +290,17 @@ pub enum RecordedCommand {
         src_offset: u64,
         dst_offset: u64,
         size_bytes: u64,
+    },
+    CopyBufferToTexture {
+        src: BufferId,
+        dst: TextureId,
+        region: BufferTextureCopy,
+    },
+    BlitTexture {
+        src: TextureId,
+        dst: TextureId,
+        region: TextureBlitRegion,
+        filter: FilterMode,
     },
 }
 
@@ -458,6 +549,32 @@ impl TransferEncoder<'_> {
             size_bytes,
         });
     }
+
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        src: BufferId,
+        dst: TextureId,
+        region: BufferTextureCopy,
+    ) {
+        self.encoder
+            .commands
+            .push(RecordedCommand::CopyBufferToTexture { src, dst, region });
+    }
+
+    pub fn blit_texture(
+        &mut self,
+        src: TextureId,
+        dst: TextureId,
+        region: TextureBlitRegion,
+        filter: FilterMode,
+    ) {
+        self.encoder.commands.push(RecordedCommand::BlitTexture {
+            src,
+            dst,
+            region,
+            filter,
+        });
+    }
 }
 
 impl Drop for TransferEncoder<'_> {
@@ -585,6 +702,53 @@ mod tests {
                     group_count_z: 1,
                 },
                 RecordedCommand::EndComputePass,
+            ]
+        );
+    }
+
+    #[test]
+    fn transfer_encoder_records_buffer_to_texture_copy_and_blit() {
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        let staging = BufferId::new(1, 1);
+        let tex = TextureId::new(2, 1);
+        let copy_region = BufferTextureCopy::full_2d(256, 128);
+        let blit_region = TextureBlitRegion::mip_downsample_2d(0, 256, 128, 1);
+
+        assert_eq!(copy_region.mip_level, 0);
+        assert_eq!(copy_region.texture_extent, [256, 128, 1]);
+        assert_eq!(blit_region.src_mip_level, 0);
+        assert_eq!(blit_region.dst_mip_level, 1);
+        assert_eq!(blit_region.src_offsets, [[0, 0, 0], [256, 128, 1]]);
+        assert_eq!(blit_region.dst_offsets, [[0, 0, 0], [128, 64, 1]]);
+
+        // Non-square edge case clamps minimum mip dimension to 1.
+        let tiny_blit = TextureBlitRegion::mip_downsample_2d(3, 1, 4, 2);
+        assert_eq!(tiny_blit.dst_offsets, [[0, 0, 0], [1, 2, 1]]);
+        assert_eq!(tiny_blit.layer_count, 2);
+
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            xfer.copy_buffer_to_texture(staging, tex, copy_region);
+            xfer.blit_texture(tex, tex, blit_region, FilterMode::Linear);
+        }
+
+        let cb = encoder.finish();
+        assert_eq!(
+            cb.recorded_commands(),
+            &[
+                RecordedCommand::BeginTransferPass,
+                RecordedCommand::CopyBufferToTexture {
+                    src: staging,
+                    dst: tex,
+                    region: copy_region,
+                },
+                RecordedCommand::BlitTexture {
+                    src: tex,
+                    dst: tex,
+                    region: blit_region,
+                    filter: FilterMode::Linear,
+                },
+                RecordedCommand::EndTransferPass,
             ]
         );
     }

@@ -683,11 +683,7 @@ fn build_barrier_batch(
         textures: plan
             .texture_transitions
             .into_iter()
-            .map(|t| TextureBarrier {
-                texture: physical_textures[t.texture.0],
-                before: t.before,
-                after: t.after,
-            })
+            .map(|t| TextureBarrier::whole(physical_textures[t.texture.0], t.before, t.after))
             .collect(),
         buffers: plan
             .buffer_transitions
@@ -754,11 +750,7 @@ fn build_final_present_barriers(
     BarrierBatch {
         textures: final_texture_transitions
             .into_iter()
-            .map(|t| TextureBarrier {
-                texture: physical_textures[t.texture.0],
-                before: t.before,
-                after: t.after,
-            })
+            .map(|t| TextureBarrier::whole(physical_textures[t.texture.0], t.before, t.after))
             .collect(),
         buffers: Vec::new(),
     }

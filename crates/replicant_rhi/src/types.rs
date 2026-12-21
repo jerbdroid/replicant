@@ -199,6 +199,35 @@ impl Default for InstanceDesc {
     }
 }
 
+/// Capacity configuration for the device-owned global bindless descriptor heap (Set 0).
+///
+/// Backends clamp each requested capacity to `[1, hardware_limit]` at logical device creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BindlessHeapConfig {
+    pub max_sampled_textures: u32,
+    pub max_samplers: u32,
+    pub max_storage_buffers: u32,
+    pub max_storage_textures: u32,
+}
+
+impl BindlessHeapConfig {
+    pub const DEFAULT_MAX_SAMPLED_TEXTURES: u32 = 16_384;
+    pub const DEFAULT_MAX_SAMPLERS: u32 = 256;
+    pub const DEFAULT_MAX_STORAGE_BUFFERS: u32 = 4_096;
+    pub const DEFAULT_MAX_STORAGE_TEXTURES: u32 = 2_048;
+}
+
+impl Default for BindlessHeapConfig {
+    fn default() -> Self {
+        Self {
+            max_sampled_textures: Self::DEFAULT_MAX_SAMPLED_TEXTURES,
+            max_samplers: Self::DEFAULT_MAX_SAMPLERS,
+            max_storage_buffers: Self::DEFAULT_MAX_STORAGE_BUFFERS,
+            max_storage_textures: Self::DEFAULT_MAX_STORAGE_TEXTURES,
+        }
+    }
+}
+
 /// Configuration for creating a logical GPU `Device` from an enumerated adapter.
 #[derive(Debug, Clone)]
 pub struct DeviceDesc {
@@ -207,6 +236,8 @@ pub struct DeviceDesc {
     /// Optional `SurfaceId` that the logical device's presentation queue must support
     /// (enables `VK_KHR_swapchain` on Vulkan).
     pub compatible_surface: Option<crate::handles::SurfaceId>,
+    /// Requested descriptor capacities for the global bindless descriptor heap.
+    pub bindless_heap: BindlessHeapConfig,
 }
 
 impl Default for DeviceDesc {
@@ -215,6 +246,7 @@ impl Default for DeviceDesc {
             adapter_index: 0,
             label: None,
             compatible_surface: None,
+            bindless_heap: BindlessHeapConfig::default(),
         }
     }
 }
@@ -276,6 +308,23 @@ pub enum TextureFormat {
     Rgba16Float,
     R32Float,
     Depth32Float,
+}
+
+impl TextureFormat {
+    /// Returns the uncompressed texel size in bytes for this format.
+    #[inline]
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::R32Float
+            | TextureFormat::Depth32Float => 4,
+            TextureFormat::Rgba16Float => 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,11 +394,84 @@ pub struct BufferBarrier {
     pub after: ResourceState,
 }
 
+/// Explicit mip-level and array-layer range for subresource-scoped texture barriers
+/// (such as per-mip layout transitions during GPU mipmap generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextureSubresourceRange {
+    pub base_mip_level: u32,
+    pub mip_level_count: u32,
+    pub base_array_layer: u32,
+    pub array_layer_count: u32,
+}
+
+impl TextureSubresourceRange {
+    /// Selects a single mip level across `array_layer_count` layers starting at layer 0.
+    #[inline]
+    #[must_use]
+    pub const fn single_mip(mip_level: u32, array_layer_count: u32) -> Self {
+        Self {
+            base_mip_level: mip_level,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count,
+        }
+    }
+
+    /// Selects a range of mip levels across `array_layer_count` layers starting at layer 0.
+    #[inline]
+    #[must_use]
+    pub const fn mip_range(
+        base_mip_level: u32,
+        mip_level_count: u32,
+        array_layer_count: u32,
+    ) -> Self {
+        Self {
+            base_mip_level,
+            mip_level_count,
+            base_array_layer: 0,
+            array_layer_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureBarrier {
     pub texture: TextureId,
     pub before: ResourceState,
     pub after: ResourceState,
+    /// Optional subresource slice. `None` transitions all mip levels and array layers.
+    pub subresource_range: Option<TextureSubresourceRange>,
+}
+
+impl TextureBarrier {
+    /// Transitions all mip levels and array layers of `texture`.
+    #[inline]
+    #[must_use]
+    pub const fn whole(texture: TextureId, before: ResourceState, after: ResourceState) -> Self {
+        Self {
+            texture,
+            before,
+            after,
+            subresource_range: None,
+        }
+    }
+
+    /// Transitions a specific mip/layer subresource range of `texture`.
+    #[inline]
+    #[must_use]
+    pub const fn subresource(
+        texture: TextureId,
+        before: ResourceState,
+        after: ResourceState,
+        range: TextureSubresourceRange,
+    ) -> Self {
+        Self {
+            texture,
+            before,
+            after,
+            subresource_range: Some(range),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -396,4 +518,53 @@ pub struct RenderPassDesc {
     pub label: Option<String>,
     pub color_attachments: Vec<ColorAttachmentDesc>,
     pub depth_attachment: Option<DepthAttachmentDesc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindless_heap_config_has_expected_defaults() {
+        let cfg = BindlessHeapConfig::default();
+        assert_eq!(cfg.max_sampled_textures, 16_384);
+        assert_eq!(cfg.max_samplers, 256);
+        assert_eq!(cfg.max_storage_buffers, 4_096);
+        assert_eq!(cfg.max_storage_textures, 2_048);
+
+        let dev = DeviceDesc::default();
+        assert_eq!(dev.bindless_heap, cfg);
+    }
+
+    #[test]
+    fn texture_format_bytes_per_pixel_matches_formats() {
+        assert_eq!(TextureFormat::Rgba8Unorm.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::Rgba8UnormSrgb.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::Bgra8Unorm.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::Bgra8UnormSrgb.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::R32Float.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::Depth32Float.bytes_per_pixel(), 4);
+        assert_eq!(TextureFormat::Rgba16Float.bytes_per_pixel(), 8);
+    }
+
+    #[test]
+    fn texture_barrier_constructors_set_subresource_ranges() {
+        let tex = TextureId::new(2, 1);
+        let whole = TextureBarrier::whole(tex, ResourceState::Undefined, ResourceState::CopyDst);
+        assert_eq!(whole.subresource_range, None);
+
+        let mip1 = TextureSubresourceRange::single_mip(1, 2);
+        assert_eq!(mip1.base_mip_level, 1);
+        assert_eq!(mip1.mip_level_count, 1);
+        assert_eq!(mip1.base_array_layer, 0);
+        assert_eq!(mip1.array_layer_count, 2);
+
+        let sub = TextureBarrier::subresource(
+            tex,
+            ResourceState::CopyDst,
+            ResourceState::CopySrc,
+            mip1,
+        );
+        assert_eq!(sub.subresource_range, Some(mip1));
+    }
 }
