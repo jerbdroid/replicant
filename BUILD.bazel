@@ -7,6 +7,7 @@ rust_library(
         "src/runtime.rs",
         "src/scene/camera.rs",
         "src/scene/extract.rs",
+        "src/scene/hierarchy.rs",
         "src/scene/mesh_renderer.rs",
         "src/scene/mod.rs",
         "src/scene/transform.rs",
@@ -17,6 +18,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/replicant_gfx",
+        "//crates/replicant_gltf",
         "//crates/replicant_io",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",

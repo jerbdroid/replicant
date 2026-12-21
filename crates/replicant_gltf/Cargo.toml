@@ -1,0 +1,13 @@
+[package]
+name = "replicant_gltf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cerberus.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+replicant_gfx.workspace = true
+replicant_io.workspace = true
+replicant_rhi.workspace = true

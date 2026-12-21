@@ -16,6 +16,7 @@ pub use cerberus;
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use replicant_gfx as gfx;
+pub use replicant_gltf as gltf;
 pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
@@ -40,6 +41,12 @@ pub use gfx::{
     VertexFormat, VertexLayoutRegistry, VertexStepMode, ViewId, ViewportDrawConfig,
     ViewportSurface, enumerate_adapters, pack_indices, pack_instances, pack_vertices, primitives,
     probe_backends, record_viewport_draw_lists_pass,
+};
+pub use gltf::{
+    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedNode, DecodedScene, GltfAssetId,
+    GltfCameraProjection, GltfError, GltfExecutionMode, GltfLoadEvent, GltfLoadState, GltfLoader,
+    GltfUploadConfig, GltfUploadContext, LoadedGltf, LoadedGltfMesh, LoadedGltfPrimitive,
+    poll_gltf_io_system, upload_gltf_assets_system,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,

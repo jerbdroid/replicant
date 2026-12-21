@@ -19,6 +19,7 @@ use replicant_gfx::{
     GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat, ViewId, ViewportDrawConfig,
     ViewportSurface,
 };
+use replicant_gltf::{GltfLoadEvent, GltfLoader};
 use replicant_io::{FileSystem, IoCompletion, IoEvents};
 use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
@@ -127,6 +128,7 @@ impl EngineRuntime {
         events.register::<WindowEvent>(&mut world);
         events.register::<InputEvent>(&mut world);
         events.register::<IoCompletion>(&mut world);
+        events.register::<GltfLoadEvent>(&mut world);
 
         world.insert_resource(pool.clone());
         world.insert_resource(InputState::new());
@@ -134,6 +136,7 @@ impl EngineRuntime {
         world.insert_resource(PlatformEvents::new());
         world.insert_resource(FileSystem::new());
         world.insert_resource(IoEvents::new());
+        world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());
         world.insert_resource(FrameInstanceStaging::new());
         world.insert_resource(CompiledFrameDrawLists::new());

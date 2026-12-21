@@ -31,6 +31,24 @@ crate.spec(
     version = "0.29",
 )
 crate.spec(
+    package = "gltf",
+    version = "1.4",
+    default_features = False,
+    features = [
+        "names",
+        "utils",
+    ],
+)
+crate.spec(
+    package = "image",
+    version = "0.25",
+    default_features = False,
+    features = [
+        "png",
+        "jpeg",
+    ],
+)
+crate.spec(
     package = "raw-window-handle",
     version = "0.6",
 )
