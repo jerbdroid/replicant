@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use cerberus::ecs::{Entity, World};
-use replicant_gltf::{GltfCameraProjection, LoadedGltf};
+use replicant_gltf::{GltfCameraProjection, GltfLightKind, LoadedGltf};
 
 use super::camera::{Camera, Projection};
 use super::hierarchy::{set_parent, spawn_spatial};
+use super::lighting::{DirectionalLight, PointLight, SpotLight};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::transform::{Name, Transform};
 
@@ -22,6 +23,11 @@ pub struct SpawnGltfOptions {
     pub activate_cameras: bool,
     /// Fallback aspect ratio used when a glTF perspective camera omits `aspectRatio`.
     pub default_camera_aspect: f32,
+    /// When `true`, attaches [`DirectionalLight`], [`PointLight`], or [`SpotLight`] components
+    /// to nodes referencing a `KHR_lights_punctual` light.
+    pub spawn_lights: bool,
+    /// Fallback cutoff range (world units) for glTF point/spot lights that omit `range`.
+    pub default_light_range: f32,
 }
 
 impl Default for SpawnGltfOptions {
@@ -32,6 +38,8 @@ impl Default for SpawnGltfOptions {
             spawn_cameras: true,
             activate_cameras: false,
             default_camera_aspect: 16.0 / 9.0,
+            spawn_lights: true,
+            default_light_range: 25.0,
         }
     }
 }
@@ -67,6 +75,8 @@ pub struct SpawnedGltfScene {
     pub all_entities: Vec<Entity>,
     /// Entities that received a glTF [`Camera`] component.
     pub cameras: Vec<Entity>,
+    /// Entities that received a `KHR_lights_punctual` light component.
+    pub lights: Vec<Entity>,
 }
 
 /// Instantiates a [`LoadedGltf`] scene into `world` as a [`super::Parent`]/[`super::Children`]
@@ -95,6 +105,7 @@ pub fn spawn_gltf_scene(
         node_entities: HashMap::new(),
         all_entities: vec![root],
         cameras: Vec::new(),
+        lights: Vec::new(),
     };
     let mut visited = HashSet::new();
 
@@ -230,6 +241,52 @@ fn spawn_node_recursive(
             .add_component(entity, cam)
             .expect("freshly spawned camera node entity must be alive");
         spawned.cameras.push(entity);
+    }
+
+    if options.spawn_lights
+        && let Some(light_idx) = node.light
+        && let Some(gltf_light) = loaded.lights.get(light_idx)
+    {
+        match gltf_light.kind {
+            GltfLightKind::Directional => {
+                world
+                    .add_component(
+                        entity,
+                        DirectionalLight::new(gltf_light.color, gltf_light.intensity),
+                    )
+                    .expect("freshly spawned directional light entity must be alive");
+            }
+            GltfLightKind::Point => {
+                world
+                    .add_component(
+                        entity,
+                        PointLight::new(
+                            gltf_light.color,
+                            gltf_light.intensity,
+                            gltf_light.range.unwrap_or(options.default_light_range),
+                        ),
+                    )
+                    .expect("freshly spawned point light entity must be alive");
+            }
+            GltfLightKind::Spot {
+                inner_cone_angle,
+                outer_cone_angle,
+            } => {
+                world
+                    .add_component(
+                        entity,
+                        SpotLight::new(
+                            gltf_light.color,
+                            gltf_light.intensity,
+                            gltf_light.range.unwrap_or(options.default_light_range),
+                            inner_cone_angle,
+                            outer_cone_angle,
+                        ),
+                    )
+                    .expect("freshly spawned spot light entity must be alive");
+            }
+        }
+        spawned.lights.push(entity);
     }
 
     spawned.node_entities.insert(node_idx, entity);

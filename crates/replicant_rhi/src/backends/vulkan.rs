@@ -8,7 +8,8 @@ use raw_window_handle::RawWindowHandle;
 use crate::command::{CommandBuffer, IndexFormat, MAX_PUSH_CONSTANT_BYTES, RecordedCommand};
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BufferId, BufferTag, FenceId, FenceTag, HandlePool, PipelineId,
     PipelineTag, SamplerId, SamplerTag, ShaderModuleId, ShaderModuleTag, SurfaceId, SurfaceTag,
     SwapchainId, SwapchainTag, TextureId, TextureTag,
@@ -26,7 +27,7 @@ use crate::surface::{
 use crate::types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BindlessHeapConfig, BufferDesc, BufferUsage,
     DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp,
-    TextureDesc, TextureFormat, TextureUsage,
+    TextureDesc, TextureDimension, TextureFormat, TextureUsage,
 };
 
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -408,6 +409,9 @@ impl VulkanInstance {
                 max_samplers: 0,
                 max_storage_buffers: 0,
                 max_storage_textures: 0,
+                max_rw_storage_buffers: 0,
+                max_cubemaps: 0,
+                max_storage_texture_arrays: 0,
             }
         };
 
@@ -729,6 +733,21 @@ const BINDLESS_SAMPLED_IMAGE_BINDING: u32 = 0;
 const BINDLESS_SAMPLER_BINDING: u32 = 1;
 const BINDLESS_STORAGE_BUFFER_BINDING: u32 = 2;
 const BINDLESS_STORAGE_IMAGE_BINDING: u32 = 3;
+const BINDLESS_RW_STORAGE_BUFFER_BINDING: u32 = 4;
+const BINDLESS_CUBEMAP_BINDING: u32 = 5;
+const BINDLESS_STORAGE_IMAGE_ARRAY_BINDING: u32 = 6;
+
+fn split_descriptor_budget(req_a: u32, req_b: u32, limit: u32) -> (u32, u32) {
+    let limit = limit.max(2);
+    let a = req_a.max(1);
+    let b = req_b.max(1);
+    if (a as u64) + (b as u64) <= (limit as u64) {
+        return (a, b);
+    }
+    let b_clamped = b.min(limit / 2).max(1);
+    let a_clamped = a.min(limit.saturating_sub(b_clamped)).max(1);
+    (a_clamped, b_clamped)
+}
 
 fn clamp_bindless_capacities(
     requested: BindlessHeapConfig,
@@ -737,7 +756,7 @@ fn clamp_bindless_capacities(
     let max_sampled = vk12_props
         .max_descriptor_set_update_after_bind_sampled_images
         .min(vk12_props.max_per_stage_descriptor_update_after_bind_sampled_images)
-        .max(1);
+        .max(2);
     let max_samplers = vk12_props
         .max_descriptor_set_update_after_bind_samplers
         .min(vk12_props.max_per_stage_descriptor_update_after_bind_samplers)
@@ -745,17 +764,36 @@ fn clamp_bindless_capacities(
     let max_storage_buffers = vk12_props
         .max_descriptor_set_update_after_bind_storage_buffers
         .min(vk12_props.max_per_stage_descriptor_update_after_bind_storage_buffers)
-        .max(1);
+        .max(2);
     let max_storage_images = vk12_props
         .max_descriptor_set_update_after_bind_storage_images
         .min(vk12_props.max_per_stage_descriptor_update_after_bind_storage_images)
-        .max(1);
+        .max(2);
+
+    let (max_sampled_textures, max_cubemaps) = split_descriptor_budget(
+        requested.max_sampled_textures,
+        requested.max_cubemaps,
+        max_sampled,
+    );
+    let (max_storage_buffers_ro, max_rw_storage_buffers) = split_descriptor_budget(
+        requested.max_storage_buffers,
+        requested.max_rw_storage_buffers,
+        max_storage_buffers,
+    );
+    let (max_storage_textures, max_storage_texture_arrays) = split_descriptor_budget(
+        requested.max_storage_textures,
+        requested.max_storage_texture_arrays,
+        max_storage_images,
+    );
 
     BindlessHeapConfig {
-        max_sampled_textures: requested.max_sampled_textures.clamp(1, max_sampled),
+        max_sampled_textures,
         max_samplers: requested.max_samplers.clamp(1, max_samplers),
-        max_storage_buffers: requested.max_storage_buffers.clamp(1, max_storage_buffers),
-        max_storage_textures: requested.max_storage_textures.clamp(1, max_storage_images),
+        max_storage_buffers: max_storage_buffers_ro,
+        max_storage_textures,
+        max_rw_storage_buffers,
+        max_cubemaps,
+        max_storage_texture_arrays,
     }
 }
 
@@ -807,6 +845,9 @@ struct VulkanBindlessHeap {
     samplers: BindlessSlotAllocator,
     storage_buffers: BindlessSlotAllocator,
     storage_images: BindlessSlotAllocator,
+    rw_storage_buffers: BindlessSlotAllocator,
+    cubemaps: BindlessSlotAllocator,
+    storage_image_arrays: BindlessSlotAllocator,
 }
 
 impl VulkanBindlessHeap {
@@ -832,11 +873,26 @@ impl VulkanBindlessHeap {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(capacities.max_storage_textures)
                 .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_RW_STORAGE_BUFFER_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(capacities.max_rw_storage_buffers)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_CUBEMAP_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(capacities.max_cubemaps)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_STORAGE_IMAGE_ARRAY_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(capacities.max_storage_texture_arrays)
+                .stage_flags(vk::ShaderStageFlags::ALL),
         ];
 
         let binding_flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 4];
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 7];
 
         let mut flags_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
@@ -859,7 +915,9 @@ impl VulkanBindlessHeap {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: capacities.max_sampled_textures,
+                descriptor_count: capacities
+                    .max_sampled_textures
+                    .saturating_add(capacities.max_cubemaps),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -867,11 +925,15 @@ impl VulkanBindlessHeap {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: capacities.max_storage_buffers,
+                descriptor_count: capacities
+                    .max_storage_buffers
+                    .saturating_add(capacities.max_rw_storage_buffers),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: capacities.max_storage_textures,
+                descriptor_count: capacities
+                    .max_storage_textures
+                    .saturating_add(capacities.max_storage_texture_arrays),
             },
         ];
 
@@ -918,6 +980,9 @@ impl VulkanBindlessHeap {
             samplers: BindlessSlotAllocator::new(capacities.max_samplers),
             storage_buffers: BindlessSlotAllocator::new(capacities.max_storage_buffers),
             storage_images: BindlessSlotAllocator::new(capacities.max_storage_textures),
+            rw_storage_buffers: BindlessSlotAllocator::new(capacities.max_rw_storage_buffers),
+            cubemaps: BindlessSlotAllocator::new(capacities.max_cubemaps),
+            storage_image_arrays: BindlessSlotAllocator::new(capacities.max_storage_texture_arrays),
         })
     }
 
@@ -1024,6 +1089,85 @@ impl VulkanBindlessHeap {
         }
     }
 
+    fn register_rw_storage_buffer(
+        &mut self,
+        device: &ash::Device,
+        buffer: vk::Buffer,
+    ) -> RhiResult<BindlessRwStorageBufferIndex> {
+        let slot = self.rw_storage_buffers.allocate("rw_storage_buffer")?;
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_RW_STORAGE_BUFFER_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffer_info);
+        // SAFETY: `self.descriptor_set` and `buffer` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessRwStorageBufferIndex::new(slot))
+    }
+
+    fn unregister_rw_storage_buffer(&mut self, index: BindlessRwStorageBufferIndex) {
+        if index.is_valid() {
+            self.rw_storage_buffers.free(index.raw());
+        }
+    }
+
+    fn register_cubemap(
+        &mut self,
+        device: &ash::Device,
+        view: vk::ImageView,
+    ) -> RhiResult<BindlessCubemapIndex> {
+        let slot = self.cubemaps.allocate("cubemap")?;
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_CUBEMAP_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `view` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessCubemapIndex::new(slot))
+    }
+
+    fn unregister_cubemap(&mut self, index: BindlessCubemapIndex) {
+        if index.is_valid() {
+            self.cubemaps.free(index.raw());
+        }
+    }
+
+    fn register_storage_texture_array(
+        &mut self,
+        device: &ash::Device,
+        view: vk::ImageView,
+    ) -> RhiResult<BindlessStorageTextureArrayIndex> {
+        let slot = self.storage_image_arrays.allocate("storage_texture_array")?;
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_STORAGE_IMAGE_ARRAY_BINDING)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `view` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(BindlessStorageTextureArrayIndex::new(slot))
+    }
+
+    fn unregister_storage_texture_array(&mut self, index: BindlessStorageTextureArrayIndex) {
+        if index.is_valid() {
+            self.storage_image_arrays.free(index.raw());
+        }
+    }
+
     fn destroy(&self, device: &ash::Device) {
         // SAFETY: Caller has waited for GPU idle and destroyed all pipelines referencing `set_layout`.
         unsafe {
@@ -1039,6 +1183,7 @@ struct VulkanBuffer {
     memory: vk::DeviceMemory,
     mapped_ptr: Option<*mut u8>,
     storage_index: Option<BindlessStorageBufferIndex>,
+    rw_storage_index: Option<BindlessRwStorageBufferIndex>,
 }
 
 enum VulkanTexture {
@@ -1053,6 +1198,9 @@ enum VulkanTexture {
         array_layers: u32,
         sampled_index: Option<BindlessTextureIndex>,
         storage_index: Option<BindlessStorageTextureIndex>,
+        cubemap_index: Option<BindlessCubemapIndex>,
+        storage_array_mip_views: Vec<vk::ImageView>,
+        storage_array_mip_indices: Vec<BindlessStorageTextureArrayIndex>,
     },
     SwapchainImage {
         image: vk::Image,
@@ -1338,10 +1486,10 @@ impl VulkanDevice {
             }
         };
 
-        let storage_index = if desc.usage.contains(BufferUsage::STORAGE) {
+        let (storage_index, rw_storage_index) = if desc.usage.contains(BufferUsage::STORAGE) {
             if let Some(heap) = self.bindless.as_mut() {
-                match heap.register_storage_buffer(&self.device, handle) {
-                    Ok(idx) => Some(idx),
+                let ro_idx = match heap.register_storage_buffer(&self.device, handle) {
+                    Ok(idx) => idx,
                     Err(err) => {
                         unsafe {
                             if mapped_ptr.is_some() {
@@ -1352,12 +1500,27 @@ impl VulkanDevice {
                         }
                         return Err(err);
                     }
-                }
+                };
+                let rw_idx = match heap.register_rw_storage_buffer(&self.device, handle) {
+                    Ok(idx) => idx,
+                    Err(err) => {
+                        heap.unregister_storage_buffer(ro_idx);
+                        unsafe {
+                            if mapped_ptr.is_some() {
+                                self.device.unmap_memory(memory);
+                            }
+                            self.device.destroy_buffer(handle, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                };
+                (Some(ro_idx), Some(rw_idx))
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
 
         if let Some(label) = desc.label.as_deref() {
@@ -1371,6 +1534,7 @@ impl VulkanDevice {
             memory,
             mapped_ptr,
             storage_index,
+            rw_storage_index,
         }))
     }
 
@@ -1423,8 +1587,13 @@ impl VulkanDevice {
         let buffer = self.buffers.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "buffer",
         })?;
-        if let (Some(idx), Some(heap)) = (buffer.storage_index, self.bindless.as_mut()) {
-            heap.unregister_storage_buffer(idx);
+        if let Some(heap) = self.bindless.as_mut() {
+            if let Some(idx) = buffer.storage_index {
+                heap.unregister_storage_buffer(idx);
+            }
+            if let Some(idx) = buffer.rw_storage_index {
+                heap.unregister_rw_storage_buffer(idx);
+            }
         }
         self.teardown_buffer(buffer);
         Ok(())
@@ -1461,6 +1630,17 @@ impl VulkanDevice {
             });
         }
 
+        let is_cube = desc.dimension == TextureDimension::Cube;
+        if is_cube && (desc.width != desc.height || desc.depth_or_array_layers != 6) {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "TextureDimension::Cube requires width == height and depth_or_array_layers == 6 (got {}x{}, layers={})",
+                    desc.width, desc.height, desc.depth_or_array_layers
+                ),
+            });
+        }
+
         let vk_format = map_texture_format(desc.format);
         let aspect = texture_aspect(desc.format);
         let mip_levels = desc.mip_levels.max(1);
@@ -1470,7 +1650,7 @@ impl VulkanDevice {
             height: desc.height,
         };
 
-        let image_info = vk::ImageCreateInfo::default()
+        let mut image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk_format)
             .extent(vk::Extent3D {
@@ -1485,6 +1665,9 @@ impl VulkanDevice {
             .usage(vk_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if is_cube {
+            image_info = image_info.flags(vk::ImageCreateFlags::CUBE_COMPATIBLE);
+        }
 
         // SAFETY: `self.device` is valid and `image_info` lives for the call.
         let image = unsafe {
@@ -1536,7 +1719,9 @@ impl VulkanDevice {
             });
         }
 
-        let view_type = if array_layers > 1 {
+        let view_type = if is_cube {
+            vk::ImageViewType::CUBE
+        } else if array_layers > 1 {
             vk::ImageViewType::TYPE_2D_ARRAY
         } else {
             vk::ImageViewType::TYPE_2D
@@ -1568,10 +1753,14 @@ impl VulkanDevice {
             }
         };
 
-        let sampled_index = if desc.usage.contains(TextureUsage::SAMPLED) {
-            if let Some(heap) = self.bindless.as_mut() {
-                match heap.register_sampled_texture(&self.device, view) {
-                    Ok(idx) => Some(idx),
+        let mut sampled_index = None;
+        let mut cubemap_index = None;
+        if desc.usage.contains(TextureUsage::SAMPLED)
+            && let Some(heap) = self.bindless.as_mut()
+        {
+            if is_cube {
+                match heap.register_cubemap(&self.device, view) {
+                    Ok(idx) => cubemap_index = Some(idx),
                     Err(err) => {
                         unsafe {
                             self.device.destroy_image_view(view, None);
@@ -1582,16 +1771,92 @@ impl VulkanDevice {
                     }
                 }
             } else {
-                None
+                match heap.register_sampled_texture(&self.device, view) {
+                    Ok(idx) => sampled_index = Some(idx),
+                    Err(err) => {
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            self.device.destroy_image(image, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
             }
-        } else {
-            None
-        };
+        }
 
-        let storage_index = if desc.usage.contains(TextureUsage::STORAGE) {
-            if let Some(heap) = self.bindless.as_mut() {
+        let mut storage_index = None;
+        let mut storage_array_mip_views = Vec::new();
+        let mut storage_array_mip_indices = Vec::new();
+        if desc.usage.contains(TextureUsage::STORAGE)
+            && let Some(heap) = self.bindless.as_mut()
+        {
+            if is_cube {
+                for mip in 0..mip_levels {
+                    let mip_view_info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                        .format(vk_format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: mip,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 6,
+                        });
+                    let mip_view = match unsafe { self.device.create_image_view(&mip_view_info, None) } {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if let Some(idx) = cubemap_index {
+                                heap.unregister_cubemap(idx);
+                            }
+                            for idx in storage_array_mip_indices {
+                                heap.unregister_storage_texture_array(idx);
+                            }
+                            unsafe {
+                                for v in storage_array_mip_views {
+                                    self.device.destroy_image_view(v, None);
+                                }
+                                self.device.destroy_image_view(view, None);
+                                self.device.destroy_image(image, None);
+                                self.device.free_memory(memory, None);
+                            }
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "vkCreateImageView failed for cubemap storage mip {mip}: {err}"
+                                ),
+                            });
+                        }
+                    };
+                    match heap.register_storage_texture_array(&self.device, mip_view) {
+                        Ok(idx) => {
+                            storage_array_mip_views.push(mip_view);
+                            storage_array_mip_indices.push(idx);
+                        }
+                        Err(err) => {
+                            if let Some(idx) = cubemap_index {
+                                heap.unregister_cubemap(idx);
+                            }
+                            for idx in storage_array_mip_indices {
+                                heap.unregister_storage_texture_array(idx);
+                            }
+                            unsafe {
+                                self.device.destroy_image_view(mip_view, None);
+                                for v in storage_array_mip_views {
+                                    self.device.destroy_image_view(v, None);
+                                }
+                                self.device.destroy_image_view(view, None);
+                                self.device.destroy_image(image, None);
+                                self.device.free_memory(memory, None);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            } else {
                 match heap.register_storage_texture(&self.device, view) {
-                    Ok(idx) => Some(idx),
+                    Ok(idx) => storage_index = Some(idx),
                     Err(err) => {
                         if let Some(idx) = sampled_index {
                             heap.unregister_sampled_texture(idx);
@@ -1604,17 +1869,16 @@ impl VulkanDevice {
                         return Err(err);
                     }
                 }
-            } else {
-                None
             }
-        } else {
-            None
-        };
+        }
 
         if let Some(label) = desc.label.as_deref() {
             self.set_object_name(image, label);
             self.set_object_name(view, &format!("{label}/view"));
             self.set_object_name(memory, &format!("{label}/memory"));
+            for (mip, &mip_view) in storage_array_mip_views.iter().enumerate() {
+                self.set_object_name(mip_view, &format!("{label}/storage_mip{mip}"));
+            }
         }
 
         Ok(self.textures.insert(VulkanTexture::Allocated {
@@ -1628,6 +1892,9 @@ impl VulkanDevice {
             array_layers,
             sampled_index,
             storage_index,
+            cubemap_index,
+            storage_array_mip_views,
+            storage_array_mip_indices,
         }))
     }
 
@@ -1651,6 +1918,8 @@ impl VulkanDevice {
         if let VulkanTexture::Allocated {
             sampled_index,
             storage_index,
+            cubemap_index,
+            storage_array_mip_indices,
             ..
         } = &tex
             && let Some(heap) = self.bindless.as_mut()
@@ -1660,6 +1929,12 @@ impl VulkanDevice {
             }
             if let Some(idx) = *storage_index {
                 heap.unregister_storage_texture(idx);
+            }
+            if let Some(idx) = *cubemap_index {
+                heap.unregister_cubemap(idx);
+            }
+            for &idx in storage_array_mip_indices {
+                heap.unregister_storage_texture_array(idx);
             }
         }
         self.teardown_texture(tex);
@@ -1796,16 +2071,60 @@ impl VulkanDevice {
         Ok(buf.storage_index)
     }
 
+    pub fn buffer_rw_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessRwStorageBufferIndex>> {
+        let buf = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "buffer",
+        })?;
+        Ok(buf.rw_storage_index)
+    }
+
+    pub fn texture_cubemap_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessCubemapIndex>> {
+        let tex = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "texture",
+        })?;
+        Ok(match tex {
+            VulkanTexture::Allocated { cubemap_index, .. } => *cubemap_index,
+            VulkanTexture::SwapchainImage { .. } => None,
+        })
+    }
+
+    pub fn texture_storage_array_mip_index(
+        &self,
+        id: TextureId,
+        mip_level: u32,
+    ) -> RhiResult<Option<BindlessStorageTextureArrayIndex>> {
+        let tex = self.textures.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "texture",
+        })?;
+        Ok(match tex {
+            VulkanTexture::Allocated {
+                storage_array_mip_indices,
+                ..
+            } => storage_array_mip_indices.get(mip_level as usize).copied(),
+            VulkanTexture::SwapchainImage { .. } => None,
+        })
+    }
+
     fn teardown_texture(&self, tex: VulkanTexture) {
         if let VulkanTexture::Allocated {
             image,
             memory,
             view,
+            storage_array_mip_views,
             ..
         } = tex
         {
             // SAFETY: Texture is no longer referenced by caller handles; resources belong to `self.device`.
             unsafe {
+                for mip_view in storage_array_mip_views {
+                    self.device.destroy_image_view(mip_view, None);
+                }
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(image, None);
                 self.device.free_memory(memory, None);
@@ -4408,6 +4727,7 @@ mod tests {
                     mip_levels: 1,
                     format: TextureFormat::Depth32Float,
                     usage: TextureUsage::DEPTH_STENCIL,
+                    dimension: TextureDimension::D2,
                 })
                 .is_err()
         );
@@ -4421,6 +4741,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+                dimension: TextureDimension::D2,
             })
             .expect("color texture allocation should succeed");
 
@@ -4433,6 +4754,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Depth32Float,
                 usage: TextureUsage::DEPTH_STENCIL,
+                dimension: TextureDimension::D2,
             })
             .expect("depth texture allocation should succeed");
 
@@ -4734,6 +5056,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::RENDER_TARGET,
+                dimension: TextureDimension::D2,
             })
             .unwrap();
         let depth_tex = device
@@ -4745,6 +5068,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Depth32Float,
                 usage: TextureUsage::DEPTH_STENCIL,
+                dimension: TextureDimension::D2,
             })
             .unwrap();
 
@@ -4937,6 +5261,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::RENDER_TARGET,
+                dimension: TextureDimension::D2,
             })
             .expect("labeled texture creation should succeed");
 
@@ -5044,6 +5369,9 @@ mod tests {
             max_samplers: 16,
             max_storage_buffers: 32,
             max_storage_textures: 16,
+            max_rw_storage_buffers: 32,
+            max_cubemaps: 16,
+            max_storage_texture_arrays: 16,
         };
 
         let Ok(mut device) = instance.create_device(&DeviceDesc {
@@ -5076,6 +5404,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+                dimension: TextureDimension::D2,
             })
             .expect("sampled+storage texture creation should succeed");
         let sampled_a = device
@@ -5099,6 +5428,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::RENDER_TARGET,
+                dimension: TextureDimension::D2,
             })
             .unwrap();
         assert_eq!(device.texture_bindless_index(rt_only).unwrap(), None);
@@ -5164,9 +5494,52 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8UnormSrgb,
                 usage: TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
             })
             .unwrap();
         assert_eq!(device.texture_bindless_index(tex_b).unwrap(), Some(sampled_a));
+
+        // Verify RW storage buffer index (binding 4) on STORAGE buffer.
+        assert!(device.buffer_rw_storage_index(ssbo).unwrap().is_some());
+        assert_eq!(device.buffer_rw_storage_index(vb).unwrap(), None);
+
+        // Native cubemap validation and bindless registration (bindings 5 & 6).
+        assert!(
+            device
+                .create_texture(TextureDesc {
+                    label: Some("invalid_cube".to_string()),
+                    width: 16,
+                    height: 8,
+                    depth_or_array_layers: 6,
+                    mip_levels: 1,
+                    format: TextureFormat::Rgba16Float,
+                    usage: TextureUsage::SAMPLED,
+                    dimension: TextureDimension::Cube,
+                })
+                .is_err()
+        );
+        let cube = device
+            .create_texture(TextureDesc::cube(
+                Some("bindless_cube".to_string()),
+                16,
+                3,
+                TextureFormat::Rgba16Float,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+            ))
+            .expect("cubemap creation should succeed");
+        let cube_idx = device
+            .texture_cubemap_index(cube)
+            .unwrap()
+            .expect("SAMPLED cubemap must have a bindless cubemap index");
+        assert!(cube_idx.is_valid());
+        assert_eq!(device.texture_bindless_index(cube).unwrap(), None);
+        let mip0 = device.texture_storage_array_mip_index(cube, 0).unwrap().unwrap();
+        let mip1 = device.texture_storage_array_mip_index(cube, 1).unwrap().unwrap();
+        let mip2 = device.texture_storage_array_mip_index(cube, 2).unwrap().unwrap();
+        assert_ne!(mip0, mip1);
+        assert_ne!(mip1, mip2);
+        assert_eq!(device.texture_storage_array_mip_index(cube, 3).unwrap(), None);
+        device.destroy_texture(cube).unwrap();
 
         device.destroy_texture(tex_b).unwrap();
         device.destroy_texture(rt_only).unwrap();
@@ -5211,6 +5584,7 @@ mod tests {
                 mip_levels,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::COPY_SRC | TextureUsage::COPY_DST,
+                dimension: TextureDimension::D2,
             })
             .expect("mipmapped texture creation should succeed");
 

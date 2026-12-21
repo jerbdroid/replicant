@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use replicant_rhi::{
     BufferDesc, BufferId, BufferUsage, Device, MemoryLocation, RhiResult, TextureDesc,
-    TextureFormat, TextureId, TextureUsage,
+    TextureDimension, TextureFormat, TextureId, TextureUsage,
 };
 
 /// Default number of unused frames before a pooled transient resource is destroyed.
@@ -17,6 +17,7 @@ pub struct TransientTextureKey {
     pub mip_levels: u32,
     pub format: TextureFormat,
     pub usage: TextureUsage,
+    pub dimension: TextureDimension,
 }
 
 impl From<&TextureDesc> for TransientTextureKey {
@@ -29,6 +30,7 @@ impl From<&TextureDesc> for TransientTextureKey {
             mip_levels: desc.mip_levels,
             format: desc.format,
             usage: desc.usage,
+            dimension: desc.dimension,
         }
     }
 }

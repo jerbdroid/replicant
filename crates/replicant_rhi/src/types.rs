@@ -208,6 +208,9 @@ pub struct BindlessHeapConfig {
     pub max_samplers: u32,
     pub max_storage_buffers: u32,
     pub max_storage_textures: u32,
+    pub max_rw_storage_buffers: u32,
+    pub max_cubemaps: u32,
+    pub max_storage_texture_arrays: u32,
 }
 
 impl BindlessHeapConfig {
@@ -215,6 +218,9 @@ impl BindlessHeapConfig {
     pub const DEFAULT_MAX_SAMPLERS: u32 = 256;
     pub const DEFAULT_MAX_STORAGE_BUFFERS: u32 = 4_096;
     pub const DEFAULT_MAX_STORAGE_TEXTURES: u32 = 2_048;
+    pub const DEFAULT_MAX_RW_STORAGE_BUFFERS: u32 = 4_096;
+    pub const DEFAULT_MAX_CUBEMAPS: u32 = 256;
+    pub const DEFAULT_MAX_STORAGE_TEXTURE_ARRAYS: u32 = 256;
 }
 
 impl Default for BindlessHeapConfig {
@@ -224,6 +230,9 @@ impl Default for BindlessHeapConfig {
             max_samplers: Self::DEFAULT_MAX_SAMPLERS,
             max_storage_buffers: Self::DEFAULT_MAX_STORAGE_BUFFERS,
             max_storage_textures: Self::DEFAULT_MAX_STORAGE_TEXTURES,
+            max_rw_storage_buffers: Self::DEFAULT_MAX_RW_STORAGE_BUFFERS,
+            max_cubemaps: Self::DEFAULT_MAX_CUBEMAPS,
+            max_storage_texture_arrays: Self::DEFAULT_MAX_STORAGE_TEXTURE_ARRAYS,
         }
     }
 }
@@ -359,6 +368,16 @@ impl std::ops::BitOr for TextureUsage {
     }
 }
 
+/// Dimensionality and view kind for a GPU texture created via [`TextureDesc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextureDimension {
+    /// Standard 2D (or 2D array when `depth_or_array_layers > 1`) texture.
+    #[default]
+    D2,
+    /// Six-face cubemap texture (`width == height`, `depth_or_array_layers == 6`).
+    Cube,
+}
+
 #[derive(Debug, Clone)]
 pub struct TextureDesc {
     pub label: Option<String>,
@@ -368,6 +387,51 @@ pub struct TextureDesc {
     pub mip_levels: u32,
     pub format: TextureFormat,
     pub usage: TextureUsage,
+    pub dimension: TextureDimension,
+}
+
+impl TextureDesc {
+    /// Convenience builder for a standard 2D texture (`depth_or_array_layers = 1`, `mip_levels = 1`).
+    #[must_use]
+    pub fn d2(
+        label: Option<String>,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        usage: TextureUsage,
+    ) -> Self {
+        Self {
+            label,
+            width,
+            height,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format,
+            usage,
+            dimension: TextureDimension::D2,
+        }
+    }
+
+    /// Convenience builder for a 6-face cubemap texture (`size x size x 6`).
+    #[must_use]
+    pub fn cube(
+        label: Option<String>,
+        size: u32,
+        mip_levels: u32,
+        format: TextureFormat,
+        usage: TextureUsage,
+    ) -> Self {
+        Self {
+            label,
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+            mip_levels: mip_levels.max(1),
+            format,
+            usage,
+            dimension: TextureDimension::Cube,
+        }
+    }
 }
 
 /// Cross-API resource synchronization state synthesized by the engine Render Graph
@@ -531,6 +595,9 @@ mod tests {
         assert_eq!(cfg.max_samplers, 256);
         assert_eq!(cfg.max_storage_buffers, 4_096);
         assert_eq!(cfg.max_storage_textures, 2_048);
+        assert_eq!(cfg.max_rw_storage_buffers, 4_096);
+        assert_eq!(cfg.max_cubemaps, 256);
+        assert_eq!(cfg.max_storage_texture_arrays, 256);
 
         let dev = DeviceDesc::default();
         assert_eq!(dev.bindless_heap, cfg);

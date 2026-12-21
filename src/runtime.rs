@@ -25,7 +25,10 @@ use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
 };
 
-use crate::scene::{FrameInstanceStaging, SceneExtractionStats};
+use crate::scene::{
+    FrameInstanceStaging, FrameLightingStaging, LightingExtractionStats, SceneEnvironment,
+    SceneExtractionStats,
+};
 
 /// Shared frame lifecycle and presentation control state stored in [`World`].
 #[derive(Debug, Clone)]
@@ -140,6 +143,9 @@ impl EngineRuntime {
         world.insert_resource(FrameDrawLists::new());
         world.insert_resource(FrameInstanceStaging::new());
         world.insert_resource(SceneExtractionStats::default());
+        world.insert_resource(SceneEnvironment::default());
+        world.insert_resource(FrameLightingStaging::new());
+        world.insert_resource(LightingExtractionStats::default());
         world.insert_resource(CompiledFrameDrawLists::new());
         world.insert_resource(ViewportRenderSettings::default());
         world.insert_resource(FrameControl::default());

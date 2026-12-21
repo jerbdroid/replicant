@@ -22,12 +22,12 @@ pub use shader_library::{
     ShaderLibrary, builtin_shaders,
 };
 pub use vertex_layout::{
-    BloomExtractPushConstants, FrameInstanceBufferPool, FrameSceneLightingPool, InstanceBuffer,
-    InstanceData, MaterialPushConstants, MeshVertex, PBR_FLAG_ALPHA_MASK,
-    PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, SceneLightingUniforms,
-    TonemapPushConstants, VertexLayoutRegistry, instance_buffer_layout,
-    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances, pack_vertices,
-    vertex_layout_hash,
+    BloomExtractPushConstants, FrameInstanceBufferPool, FrameSceneLightingPool, GpuPunctualLight,
+    InstanceBuffer, InstanceData, MaterialPushConstants, MeshVertex, PBR_FLAG_ALPHA_MASK,
+    PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, PunctualLightType,
+    SceneLightingUniforms, TonemapPushConstants, VertexLayoutRegistry, instance_buffer_layout,
+    instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout, pack_instances,
+    pack_punctual_lights, pack_vertices, vertex_layout_hash,
 };
 
 #[cfg(test)]
@@ -643,6 +643,7 @@ mod tests {
                     mip_levels: 5,
                     format: TextureFormat::Rgba8UnormSrgb,
                     usage: TextureUsage::SAMPLED,
+                    dimension: replicant_rhi::TextureDimension::D2,
                 },
                 &pixels,
                 true,

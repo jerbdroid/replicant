@@ -17,7 +17,7 @@ use replicant_io::{
 use replicant_rhi::{Handle, HandlePool, RhiResult};
 
 use crate::decode::{
-    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedNode, DecodedScene,
+    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedLight, DecodedNode, DecodedScene,
     collect_external_dependencies, decode_gltf_scene, parse_gltf_document,
 };
 use crate::error::GltfError;
@@ -90,6 +90,7 @@ pub struct LoadedGltf {
     pub owned_textures: Vec<TextureHandle>,
     pub meshes: Vec<LoadedGltfMesh>,
     pub cameras: Vec<DecodedCamera>,
+    pub lights: Vec<DecodedLight>,
     pub nodes: Vec<DecodedNode>,
     pub scenes: Vec<DecodedScene>,
     pub default_scene: Option<usize>,
@@ -1008,6 +1009,7 @@ fn upload_decoded_scene(
         owned_textures,
         meshes: loaded_meshes,
         cameras: decoded.cameras.clone(),
+        lights: decoded.lights.clone(),
         nodes: decoded.nodes.clone(),
         scenes: decoded.scenes.clone(),
         default_scene: decoded.default_scene,

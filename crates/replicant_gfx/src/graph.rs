@@ -2,11 +2,12 @@ use std::collections::HashMap;
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
 use replicant_rhi::{
-    Backend, BarrierBatch, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
-    BindlessTextureIndex, BufferBarrier, BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer,
-    CommandEncoder, ComputePassEncoder, DepthAttachmentDesc, Device, LoadOp, RenderPassDesc,
-    RenderPassEncoder, ResourceState, RhiError, RhiResult, StoreOp, TextureBarrier, TextureDesc,
-    TextureFormat, TextureId, TextureUsage, TransferEncoder,
+    Backend, BarrierBatch, BindlessCubemapIndex, BindlessRwStorageBufferIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureIndex, BindlessTextureIndex, BufferBarrier,
+    BufferDesc, BufferId, ColorAttachmentDesc, CommandBuffer, CommandEncoder, ComputePassEncoder,
+    DepthAttachmentDesc, Device, LoadOp, RenderPassDesc, RenderPassEncoder, ResourceState,
+    RhiError, RhiResult, StoreOp, TextureBarrier, TextureDesc, TextureDimension, TextureFormat,
+    TextureId, TextureUsage, TransferEncoder,
 };
 
 use crate::transient_pool::{TransientBufferKey, TransientResourcePool, TransientTextureKey};
@@ -70,13 +71,15 @@ pub struct ResolvedGraphTexture {
     pub id: TextureId,
     pub sampled_index: Option<BindlessTextureIndex>,
     pub storage_index: Option<BindlessStorageTextureIndex>,
+    pub cubemap_index: Option<BindlessCubemapIndex>,
 }
 
-/// Resolved physical handle and optional bindless descriptor index for a [`GraphBuffer`].
+/// Resolved physical handle and optional bindless descriptor indices for a [`GraphBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedGraphBuffer {
     pub id: BufferId,
     pub storage_index: Option<BindlessStorageBufferIndex>,
+    pub rw_storage_index: Option<BindlessRwStorageBufferIndex>,
 }
 
 /// Read-only, `Send + Sync` lookup table mapping virtual [`GraphTexture`] / [`GraphBuffer`]
@@ -120,6 +123,12 @@ impl GraphResources {
 
     #[inline]
     #[must_use]
+    pub fn texture_cubemap_index(&self, handle: GraphTexture) -> Option<BindlessCubemapIndex> {
+        self.textures[handle.0].cubemap_index
+    }
+
+    #[inline]
+    #[must_use]
     pub fn buffer(&self, handle: GraphBuffer) -> ResolvedGraphBuffer {
         self.buffers[handle.0]
     }
@@ -136,6 +145,15 @@ impl GraphResources {
         self.buffers[handle.0].storage_index
     }
 
+    #[inline]
+    #[must_use]
+    pub fn buffer_rw_storage_index(
+        &self,
+        handle: GraphBuffer,
+    ) -> Option<BindlessRwStorageBufferIndex> {
+        self.buffers[handle.0].rw_storage_index
+    }
+
     #[cfg(test)]
     fn from_raw_ids(textures: &[TextureId], buffers: &[BufferId]) -> Self {
         Self {
@@ -145,6 +163,7 @@ impl GraphResources {
                     id,
                     sampled_index: None,
                     storage_index: None,
+                    cubemap_index: None,
                 })
                 .collect(),
             buffers: buffers
@@ -152,6 +171,7 @@ impl GraphResources {
                 .map(|&id| ResolvedGraphBuffer {
                     id,
                     storage_index: None,
+                    rw_storage_index: None,
                 })
                 .collect(),
         }
@@ -220,6 +240,7 @@ impl RenderGraph {
             mip_levels: 1,
             format,
             usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            dimension: TextureDimension::D2,
         })
     }
 
@@ -860,10 +881,12 @@ impl CompiledRenderGraph {
             };
             let sampled_index = device.texture_bindless_index(id).ok().flatten();
             let storage_index = device.texture_storage_index(id).ok().flatten();
+            let cubemap_index = device.texture_cubemap_index(id).ok().flatten();
             resolved_textures.push(ResolvedGraphTexture {
                 id,
                 sampled_index,
                 storage_index,
+                cubemap_index,
             });
         }
 
@@ -874,7 +897,12 @@ impl CompiledRenderGraph {
                 BufferBacking::Imported { id, .. } => id,
             };
             let storage_index = device.buffer_storage_index(id).ok().flatten();
-            resolved_buffers.push(ResolvedGraphBuffer { id, storage_index });
+            let rw_storage_index = device.buffer_rw_storage_index(id).ok().flatten();
+            resolved_buffers.push(ResolvedGraphBuffer {
+                id,
+                storage_index,
+                rw_storage_index,
+            });
         }
 
         Ok((
@@ -1751,6 +1779,7 @@ mod tests {
             mip_levels: 1,
             format: TextureFormat::Rgba8UnormSrgb,
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            dimension: TextureDimension::D2,
         });
         let backbuffer = graph.import_swapchain_target(TextureId::new(1, 1));
 

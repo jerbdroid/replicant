@@ -1,7 +1,8 @@
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
     SwapchainId, TextureId,
 };
@@ -154,6 +155,37 @@ impl Dx12Device {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
             detail: "DX12 ResourceDescriptorHeap buffer index pending",
+        })
+    }
+
+    pub fn buffer_rw_storage_index(
+        &self,
+        _id: BufferId,
+    ) -> RhiResult<Option<BindlessRwStorageBufferIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap RW buffer UAV index pending",
+        })
+    }
+
+    pub fn texture_cubemap_index(
+        &self,
+        _id: TextureId,
+    ) -> RhiResult<Option<BindlessCubemapIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap cubemap SRV index pending",
+        })
+    }
+
+    pub fn texture_storage_array_mip_index(
+        &self,
+        _id: TextureId,
+        _mip_level: u32,
+    ) -> RhiResult<Option<BindlessStorageTextureArrayIndex>> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap 2D-array UAV index pending",
         })
     }
 

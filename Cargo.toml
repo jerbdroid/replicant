@@ -17,7 +17,7 @@ edition = "2024"
 ash = "0.38"
 cerberus = { path = "../cerberus" }
 glam = "0.29"
-gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+gltf = { version = "1.4", default-features = false, features = ["names", "utils", "KHR_lights_punctual"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 raw-window-handle = "0.6"
 windows-link = "0.2"

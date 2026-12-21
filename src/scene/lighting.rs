@@ -1,0 +1,519 @@
+//! ECS light components, scene environment settings, and split-thread lighting extraction/upload.
+//!
+//! - [`DirectionalLight`], [`PointLight`], [`SpotLight`]: ECS light components paired with
+//!   [`super::Transform`] / [`GlobalTransform`] (light direction follows `GlobalTransform::forward()`,
+//!   matching glTF `KHR_lights_punctual` `-Z` local forward).
+//! - [`SceneEnvironment`] & [`SkyboxMode`]: scene-wide ambient, exposure, skybox, and IBL bindings.
+//! - [`FrameLightingStaging`] & [`LightingExtractionStats`]: per-frame CPU staging and telemetry.
+//! - [`extract_lighting_system`] (worker-eligible) & [`upload_frame_lighting_system`] (main thread):
+//!   frustum-cull punctual lights, build [`SceneLightingUniforms`], and upload into
+//!   [`FrameSceneLightingPool`].
+
+use cerberus::ecs::QueryView;
+use cerberus::scheduler::{NonSendMut, Res, ResMut};
+use glam::{Mat4, Vec3};
+use replicant_gfx::{
+    BindlessCubemapIndex, BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex,
+    FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine, RhiError, SHADOW_VIEW_ID,
+    SceneLightingUniforms, ViewId,
+};
+
+use super::camera::Camera;
+use super::transform::GlobalTransform;
+
+/// World-space directional light ECS component (e.g., sun or moon).
+///
+/// The light shines along [`GlobalTransform::forward()`] (so the vector *toward* the light
+/// evaluated by PBR shaders is `-GlobalTransform::forward()`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalLight {
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Illuminance / intensity multiplier.
+    pub illuminance: f32,
+    /// Whether this directional light drives the directional shadow map.
+    pub casts_shadows: bool,
+    /// Slope-scaled shadow depth bias.
+    pub shadow_bias: f32,
+    /// Shadow darkness strength in `[0.0, 1.0]`.
+    pub shadow_strength: f32,
+    /// Half-extent / distance hint for directional shadow frustum fitting.
+    pub shadow_distance: f32,
+    pub enabled: bool,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.98, 0.95],
+            illuminance: 3.0,
+            casts_shadows: true,
+            shadow_bias: 0.0025,
+            shadow_strength: 1.0,
+            shadow_distance: 25.0,
+            enabled: true,
+        }
+    }
+}
+
+impl DirectionalLight {
+    #[must_use]
+    pub const fn new(color: [f32; 3], illuminance: f32) -> Self {
+        Self {
+            color,
+            illuminance,
+            casts_shadows: true,
+            shadow_bias: 0.0025,
+            shadow_strength: 1.0,
+            shadow_distance: 25.0,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shadows(mut self, enabled: bool) -> Self {
+        self.casts_shadows = enabled;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_params(mut self, bias: f32, strength: f32, distance: f32) -> Self {
+        self.shadow_bias = bias;
+        self.shadow_strength = strength;
+        self.shadow_distance = distance;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Omnidirectional point light ECS component positioned by [`GlobalTransform::translation()`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLight {
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Luminous intensity / radiant power multiplier.
+    pub intensity: f32,
+    /// Smoothly windowed cutoff radius in world units (> 0).
+    pub range: f32,
+    /// Optional soft specular sphere radius in world units (`0.0` = punctual).
+    pub radius: f32,
+    pub enabled: bool,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0],
+            intensity: 10.0,
+            range: 15.0,
+            radius: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+impl PointLight {
+    #[must_use]
+    pub const fn new(color: [f32; 3], intensity: f32, range: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            range,
+            radius: 0.0,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Cone-shaped spot light ECS component positioned by [`GlobalTransform::translation()`] and
+/// aimed along [`GlobalTransform::forward()`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotLight {
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Luminous intensity multiplier.
+    pub intensity: f32,
+    /// Smoothly windowed cutoff range in world units (> 0).
+    pub range: f32,
+    /// Inner full-intensity cone half-angle in radians.
+    pub inner_cone_angle: f32,
+    /// Outer zero-intensity cone half-angle in radians (`>= inner_cone_angle`).
+    pub outer_cone_angle: f32,
+    pub enabled: bool,
+}
+
+impl Default for SpotLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0],
+            intensity: 20.0,
+            range: 20.0,
+            inner_cone_angle: 15.0_f32.to_radians(),
+            outer_cone_angle: 35.0_f32.to_radians(),
+            enabled: true,
+        }
+    }
+}
+
+impl SpotLight {
+    #[must_use]
+    pub const fn new(
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_angle: f32,
+        outer_cone_angle: f32,
+    ) -> Self {
+        Self {
+            color,
+            intensity,
+            range,
+            inner_cone_angle,
+            outer_cone_angle,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// Skybox rendering mode configured in [`SceneEnvironment`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SkyboxMode {
+    /// No skybox pass; viewport clears to `Camera::clear_color`.
+    None,
+    /// Procedural sky gradient (zenith / horizon / ground + optional sun disk).
+    ProceduralSky {
+        zenith_color: [f32; 3],
+        horizon_color: [f32; 3],
+        ground_color: [f32; 3],
+        sun_disk_size: f32,
+        sun_disk_intensity: f32,
+    },
+    /// Native bindless HDR environment cubemap (`g_cubemaps[cubemap]`).
+    EnvironmentCubemap {
+        cubemap: BindlessCubemapIndex,
+        rotation_y: f32,
+    },
+}
+
+impl Default for SkyboxMode {
+    fn default() -> Self {
+        Self::ProceduralSky {
+            zenith_color: [0.12, 0.28, 0.65],
+            horizon_color: [0.55, 0.72, 0.90],
+            ground_color: [0.14, 0.13, 0.12],
+            sun_disk_size: 0.015,
+            sun_disk_intensity: 12.0,
+        }
+    }
+}
+
+/// Scene-wide ambient, exposure, skybox, and IBL environment settings stored as a `World` resource.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneEnvironment {
+    pub skybox: SkyboxMode,
+    pub skybox_intensity: f32,
+    pub exposure: f32,
+    /// Fallback hemisphere ambient sky color (used when IBL cubemaps are unbound).
+    pub ambient_sky_color: [f32; 3],
+    /// Fallback hemisphere ambient ground color.
+    pub ambient_ground_color: [f32; 3],
+    pub ambient_intensity: f32,
+    /// Bindless IBL diffuse irradiance cubemap (`INVALID` falls back to hemisphere ambient).
+    pub ibl_irradiance_cubemap: BindlessCubemapIndex,
+    /// Bindless IBL prefiltered specular radiance cubemap.
+    pub ibl_prefiltered_cubemap: BindlessCubemapIndex,
+    /// Bindless 2D split-sum BRDF integration LUT texture.
+    pub ibl_brdf_lut_texture: BindlessTextureIndex,
+    /// Bindless sampler used for IBL cubemap & LUT sampling.
+    pub ibl_sampler: BindlessSamplerIndex,
+    pub ibl_diffuse_intensity: f32,
+    pub ibl_specular_intensity: f32,
+    pub ibl_prefiltered_mip_count: u32,
+    pub env_rotation_y: f32,
+}
+
+impl Default for SceneEnvironment {
+    fn default() -> Self {
+        Self {
+            skybox: SkyboxMode::default(),
+            skybox_intensity: 1.0,
+            exposure: 1.0,
+            ambient_sky_color: [0.22, 0.25, 0.30],
+            ambient_ground_color: [0.10, 0.11, 0.14],
+            ambient_intensity: 0.35,
+            ibl_irradiance_cubemap: BindlessCubemapIndex::INVALID,
+            ibl_prefiltered_cubemap: BindlessCubemapIndex::INVALID,
+            ibl_brdf_lut_texture: BindlessTextureIndex::INVALID,
+            ibl_sampler: BindlessSamplerIndex::INVALID,
+            ibl_diffuse_intensity: 1.0,
+            ibl_specular_intensity: 1.0,
+            ibl_prefiltered_mip_count: 1,
+            env_rotation_y: 0.0,
+        }
+    }
+}
+
+/// Per-frame light culling and submission telemetry populated by [`extract_lighting_system`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LightingExtractionStats {
+    pub directional_lights: u32,
+    pub punctual_tested: u32,
+    pub punctual_culled: u32,
+    pub punctual_submitted: u32,
+}
+
+/// Per-frame CPU staging buffer of [`SceneLightingUniforms`] and culled [`GpuPunctualLight`]s
+/// populated by [`extract_lighting_system`] and uploaded to [`FrameSceneLightingPool`] by
+/// [`upload_frame_lighting_system`].
+#[derive(Debug, Clone)]
+pub struct FrameLightingStaging {
+    pub header: SceneLightingUniforms,
+    punctual_lights: Vec<GpuPunctualLight>,
+    /// Bindless storage-buffer index of the most recently uploaded `SceneLightingUniforms` slot.
+    pub active_scene_buffer: BindlessStorageBufferIndex,
+    /// Optional directional shadow map bindless texture index (e.g. from `HdrForwardPipeline`).
+    pub shadow_map_texture: BindlessTextureIndex,
+    /// Optional directional shadow map bindless sampler index.
+    pub shadow_map_sampler: BindlessSamplerIndex,
+    /// Primary view whose camera frustum is used to cull punctual lights (defaults to `ViewId(0)`).
+    pub main_view: ViewId,
+    /// Shadow view whose camera provides `light_view_proj` when present (defaults to `SHADOW_VIEW_ID`).
+    pub shadow_view: ViewId,
+}
+
+impl Default for FrameLightingStaging {
+    fn default() -> Self {
+        Self {
+            header: SceneLightingUniforms::default(),
+            punctual_lights: Vec::new(),
+            active_scene_buffer: BindlessStorageBufferIndex::INVALID,
+            shadow_map_texture: BindlessTextureIndex::INVALID,
+            shadow_map_sampler: BindlessSamplerIndex::INVALID,
+            main_view: ViewId(0),
+            shadow_view: SHADOW_VIEW_ID,
+        }
+    }
+}
+
+impl FrameLightingStaging {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures the directional shadow map bindless handles stamped into `header` each frame.
+    pub fn set_shadow_map(
+        &mut self,
+        texture: BindlessTextureIndex,
+        sampler: BindlessSamplerIndex,
+    ) {
+        self.shadow_map_texture = texture;
+        self.shadow_map_sampler = sampler;
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn punctual_lights(&self) -> &[GpuPunctualLight] {
+        &self.punctual_lights
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.punctual_lights.clear();
+    }
+}
+
+/// Worker-eligible system that extracts active ECS [`DirectionalLight`], [`PointLight`],
+/// [`SpotLight`] entities and [`SceneEnvironment`] into [`FrameLightingStaging`], frustum-culling
+/// punctual lights against the active primary [`Camera`].
+///
+/// Must run after [`super::propagate_transforms_system`] and before [`upload_frame_lighting_system`].
+#[allow(clippy::too_many_arguments)]
+pub fn extract_lighting_system(
+    mut cameras: QueryView<(&GlobalTransform, &Camera)>,
+    mut dir_lights: QueryView<(&GlobalTransform, &DirectionalLight)>,
+    mut point_lights: QueryView<(&GlobalTransform, &PointLight)>,
+    mut spot_lights: QueryView<(&GlobalTransform, &SpotLight)>,
+    env: Res<SceneEnvironment>,
+    mut staging: ResMut<FrameLightingStaging>,
+    mut stats: ResMut<LightingExtractionStats>,
+) {
+    staging.clear();
+    *stats = LightingExtractionStats::default();
+
+    let main_view = staging.main_view;
+    let shadow_view = staging.shadow_view;
+
+    let mut cam_pos = Vec3::new(0.0, 1.5, 4.0);
+    let mut main_frustum: Option<Frustum> = None;
+    let mut shadow_vp: Option<Mat4> = None;
+
+    cameras.for_each_slices(|_, (transforms, cams)| {
+        for (tf, cam) in transforms.iter().zip(cams.iter()) {
+            if !cam.active {
+                continue;
+            }
+            if cam.view_id == main_view && main_frustum.is_none() {
+                cam_pos = tf.translation();
+                if cam.frustum_culling {
+                    main_frustum = Some(cam.frustum(tf));
+                }
+            } else if cam.view_id == shadow_view && shadow_vp.is_none() {
+                shadow_vp = Some(cam.view_projection(tf));
+            }
+        }
+    });
+
+    // Build scene header from SceneEnvironment + primary camera.
+    let mut header = SceneLightingUniforms::default()
+        .with_camera_position(cam_pos)
+        .with_exposure(env.exposure)
+        .with_hemisphere_ambient(
+            env.ambient_sky_color,
+            env.ambient_ground_color,
+            env.ambient_intensity,
+        );
+    header.sun_direction_intensity[3] = 0.0; // Disabled unless an enabled DirectionalLight exists.
+    header.ibl_irradiance_cubemap = env.ibl_irradiance_cubemap;
+    header.ibl_prefiltered_cubemap = env.ibl_prefiltered_cubemap;
+    header.ibl_brdf_lut_texture = env.ibl_brdf_lut_texture;
+    header.ibl_sampler = env.ibl_sampler;
+    header.ibl_diffuse_intensity = env.ibl_diffuse_intensity;
+    header.ibl_specular_intensity = env.ibl_specular_intensity;
+    header.ibl_prefiltered_mip_count = env.ibl_prefiltered_mip_count.max(1);
+    header.env_rotation_y = env.env_rotation_y;
+
+    // 1. Directional lights: pick primary (preferring the first enabled shadow caster).
+    let mut chosen_dir: Option<(GlobalTransform, DirectionalLight)> = None;
+    dir_lights.for_each_slices(|_, (transforms, lights)| {
+        for (tf, light) in transforms.iter().zip(lights.iter()) {
+            if !light.enabled || light.illuminance <= 0.0 {
+                continue;
+            }
+            stats.directional_lights += 1;
+            let replace = match chosen_dir {
+                None => true,
+                Some((_, prev)) => !prev.casts_shadows && light.casts_shadows,
+            };
+            if replace {
+                chosen_dir = Some((*tf, *light));
+            }
+        }
+    });
+
+    if let Some((tf, sun)) = chosen_dir {
+        // Light travels along `tf.forward()`, so vector *toward* light is `-tf.forward()`.
+        let toward_sun = (-tf.forward()).normalize_or(Vec3::Y);
+        header = header.with_sun(toward_sun, sun.color, sun.illuminance);
+        if sun.casts_shadows
+            && let Some(vp) = shadow_vp
+            && staging.shadow_map_texture.is_valid()
+            && staging.shadow_map_sampler.is_valid()
+        {
+            header = header.with_shadow(
+                vp,
+                staging.shadow_map_texture,
+                staging.shadow_map_sampler,
+                sun.shadow_bias,
+                sun.shadow_strength,
+            );
+        }
+    }
+
+    // 2. Point lights (frustum-culled against primary camera when enabled).
+    point_lights.for_each_slices(|_, (transforms, lights)| {
+        for (tf, light) in transforms.iter().zip(lights.iter()) {
+            if !light.enabled || light.intensity <= 0.0 || light.range <= 0.0 {
+                continue;
+            }
+            let pos = tf.translation();
+            if let Some(frustum) = &main_frustum {
+                stats.punctual_tested += 1;
+                if !frustum.intersects_sphere(pos, light.range) {
+                    stats.punctual_culled += 1;
+                    continue;
+                }
+            }
+            staging.punctual_lights.push(GpuPunctualLight::point(
+                pos,
+                light.color,
+                light.intensity,
+                light.range,
+                light.radius,
+            ));
+            stats.punctual_submitted += 1;
+        }
+    });
+
+    // 3. Spot lights (frustum-culled against primary camera bounding sphere when enabled).
+    spot_lights.for_each_slices(|_, (transforms, lights)| {
+        for (tf, light) in transforms.iter().zip(lights.iter()) {
+            if !light.enabled || light.intensity <= 0.0 || light.range <= 0.0 {
+                continue;
+            }
+            let pos = tf.translation();
+            if let Some(frustum) = &main_frustum {
+                stats.punctual_tested += 1;
+                if !frustum.intersects_sphere(pos, light.range) {
+                    stats.punctual_culled += 1;
+                    continue;
+                }
+            }
+            staging.punctual_lights.push(GpuPunctualLight::spot(
+                pos,
+                tf.forward(),
+                light.color,
+                light.intensity,
+                light.range,
+                light.inner_cone_angle,
+                light.outer_cone_angle,
+            ));
+            stats.punctual_submitted += 1;
+        }
+    });
+
+    staging.header = header;
+}
+
+/// Main-thread system that uploads [`FrameLightingStaging`] into the next ring slot of
+/// [`FrameSceneLightingPool`] and records the active bindless header index in
+/// [`FrameLightingStaging::active_scene_buffer`].
+pub fn upload_frame_lighting_system(
+    mut engine: NonSendMut<GraphicsEngine>,
+    mut pool: ResMut<FrameSceneLightingPool>,
+    mut staging: ResMut<FrameLightingStaging>,
+) -> Result<(), RhiError> {
+    let bindless =
+        pool.upload_next_with_lights(&mut engine, &staging.header, staging.punctual_lights())?;
+    staging.active_scene_buffer = bindless;
+    Ok(())
+}

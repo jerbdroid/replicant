@@ -8,7 +8,8 @@ pub mod vulkan;
 use crate::command::CommandBuffer;
 use crate::error::{RhiError, RhiResult};
 use crate::handles::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BufferId, FenceId, PipelineId, SamplerId, ShaderModuleId, SurfaceId,
     SwapchainId, TextureId,
 };
@@ -299,6 +300,49 @@ impl BackendDevice {
             Self::Dx12(dev) => dev.buffer_storage_index(id),
             #[cfg(feature = "metal")]
             Self::Metal(dev) => dev.buffer_storage_index(id),
+        }
+    }
+
+    pub fn buffer_rw_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessRwStorageBufferIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.buffer_rw_storage_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.buffer_rw_storage_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.buffer_rw_storage_index(id),
+        }
+    }
+
+    pub fn texture_cubemap_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessCubemapIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.texture_cubemap_index(id),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.texture_cubemap_index(id),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.texture_cubemap_index(id),
+        }
+    }
+
+    pub fn texture_storage_array_mip_index(
+        &self,
+        id: TextureId,
+        mip_level: u32,
+    ) -> RhiResult<Option<BindlessStorageTextureArrayIndex>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.texture_storage_array_mip_index(id, mip_level),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.texture_storage_array_mip_index(id, mip_level),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.texture_storage_array_mip_index(id, mip_level),
         }
     }
 

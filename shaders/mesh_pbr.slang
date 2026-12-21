@@ -64,6 +64,9 @@ struct PbrMaterialPushConstants {
 [[vk::push_constant]]
 ConstantBuffer<PbrMaterialPushConstants> pbr_pc;
 
+static const uint LIGHT_TYPE_POINT = 0u;
+static const uint LIGHT_TYPE_SPOT  = 1u;
+
 struct SceneLighting {
     float4 camera_position_exposure;
     float4 sun_direction_intensity;
@@ -77,6 +80,29 @@ struct SceneLighting {
     uint   shadow_map_sampler;
     float  shadow_bias;
     float  shadow_strength;
+    float4 ambient_ground_color;
+    uint   punctual_light_buffer;
+    uint   punctual_light_count;
+    uint   cluster_grid_buffer;
+    uint   cluster_index_buffer;
+    uint4  cluster_dims;
+    float4 cluster_z_params;
+    uint   ibl_irradiance_cubemap;
+    uint   ibl_prefiltered_cubemap;
+    uint   ibl_brdf_lut_texture;
+    uint   ibl_sampler;
+    float  ibl_diffuse_intensity;
+    float  ibl_specular_intensity;
+    uint   ibl_prefiltered_mip_count;
+    float  env_rotation_y;
+    float4 screen_params;
+};
+
+struct GpuPunctualLight {
+    float4 position_range;
+    float4 color_intensity;
+    float4 direction_type;
+    float4 spot_params;
 };
 
 struct VertexInput {
@@ -131,18 +157,34 @@ float3 transform_world_normal(VertexInput input) {
 SceneLighting load_scene_lighting(uint buf_idx) {
     SceneLighting light;
     if (buf_idx == BINDLESS_INVALID) {
-        light.camera_position_exposure = float4(0.0, 1.5, 4.0, 1.0);
-        light.sun_direction_intensity  = float4(normalize(float3(0.5, 1.0, 0.4)), 3.0);
-        light.sun_color                = float4(1.0, 0.98, 0.95, 1.0);
-        light.ambient_color_intensity  = float4(0.22, 0.25, 0.30, 0.35);
-        light.light_vp_col0            = float4(1.0, 0.0, 0.0, 0.0);
-        light.light_vp_col1            = float4(0.0, 1.0, 0.0, 0.0);
-        light.light_vp_col2            = float4(0.0, 0.0, 1.0, 0.0);
-        light.light_vp_col3            = float4(0.0, 0.0, 0.0, 1.0);
-        light.shadow_map_texture       = BINDLESS_INVALID;
-        light.shadow_map_sampler       = BINDLESS_INVALID;
-        light.shadow_bias              = 0.002;
-        light.shadow_strength          = 1.0;
+        light.camera_position_exposure  = float4(0.0, 1.5, 4.0, 1.0);
+        light.sun_direction_intensity   = float4(normalize(float3(0.5, 1.0, 0.4)), 3.0);
+        light.sun_color                 = float4(1.0, 0.98, 0.95, 1.0);
+        light.ambient_color_intensity   = float4(0.22, 0.25, 0.30, 0.35);
+        light.light_vp_col0             = float4(1.0, 0.0, 0.0, 0.0);
+        light.light_vp_col1             = float4(0.0, 1.0, 0.0, 0.0);
+        light.light_vp_col2             = float4(0.0, 0.0, 1.0, 0.0);
+        light.light_vp_col3             = float4(0.0, 0.0, 0.0, 1.0);
+        light.shadow_map_texture        = BINDLESS_INVALID;
+        light.shadow_map_sampler        = BINDLESS_INVALID;
+        light.shadow_bias               = 0.002;
+        light.shadow_strength           = 1.0;
+        light.ambient_ground_color      = float4(0.10, 0.11, 0.14, 1.0);
+        light.punctual_light_buffer     = BINDLESS_INVALID;
+        light.punctual_light_count      = 0u;
+        light.cluster_grid_buffer       = BINDLESS_INVALID;
+        light.cluster_index_buffer      = BINDLESS_INVALID;
+        light.cluster_dims              = uint4(0u, 0u, 0u, 0u);
+        light.cluster_z_params          = float4(0.1, 1000.0, 0.0, 0.0);
+        light.ibl_irradiance_cubemap    = BINDLESS_INVALID;
+        light.ibl_prefiltered_cubemap   = BINDLESS_INVALID;
+        light.ibl_brdf_lut_texture      = BINDLESS_INVALID;
+        light.ibl_sampler               = BINDLESS_INVALID;
+        light.ibl_diffuse_intensity     = 1.0;
+        light.ibl_specular_intensity    = 1.0;
+        light.ibl_prefiltered_mip_count = 1u;
+        light.env_rotation_y            = 0.0;
+        light.screen_params             = float4(1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0);
         return light;
     }
     ByteAddressBuffer buf = g_buffers[NonUniformResourceIndex(buf_idx)];
@@ -159,7 +201,107 @@ SceneLighting load_scene_lighting(uint buf_idx) {
     light.shadow_map_sampler       = shadow_meta.y;
     light.shadow_bias              = asfloat(shadow_meta.z);
     light.shadow_strength          = asfloat(shadow_meta.w);
+    light.ambient_ground_color     = asfloat(buf.Load4(144));
+    uint4 punctual_meta            = buf.Load4(160);
+    light.punctual_light_buffer    = punctual_meta.x;
+    light.punctual_light_count     = punctual_meta.y;
+    light.cluster_grid_buffer      = punctual_meta.z;
+    light.cluster_index_buffer     = punctual_meta.w;
+    light.cluster_dims             = buf.Load4(176);
+    light.cluster_z_params         = asfloat(buf.Load4(192));
+    uint4 ibl_meta                 = buf.Load4(208);
+    light.ibl_irradiance_cubemap   = ibl_meta.x;
+    light.ibl_prefiltered_cubemap  = ibl_meta.y;
+    light.ibl_brdf_lut_texture     = ibl_meta.z;
+    light.ibl_sampler              = ibl_meta.w;
+    uint4 ibl_params               = buf.Load4(224);
+    light.ibl_diffuse_intensity    = asfloat(ibl_params.x);
+    light.ibl_specular_intensity   = asfloat(ibl_params.y);
+    light.ibl_prefiltered_mip_count = ibl_params.z;
+    light.env_rotation_y           = asfloat(ibl_params.w);
+    light.screen_params            = asfloat(buf.Load4(240));
     return light;
+}
+
+GpuPunctualLight load_punctual_light(ByteAddressBuffer buf, uint light_index) {
+    uint base = light_index * 64u;
+    GpuPunctualLight pl;
+    pl.position_range  = asfloat(buf.Load4(base));
+    pl.color_intensity = asfloat(buf.Load4(base + 16u));
+    pl.direction_type  = asfloat(buf.Load4(base + 32u));
+    pl.spot_params     = asfloat(buf.Load4(base + 48u));
+    return pl;
+}
+
+float3 evaluate_brdf(
+    float3 N,
+    float3 V,
+    float3 L,
+    float n_dot_v,
+    float3 albedo_rgb,
+    float metallic,
+    float roughness,
+    float alpha_r,
+    float3 f0
+) {
+    float n_dot_l = max(dot(N, L), 0.0);
+    if (n_dot_l <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 H = normalize(V + L);
+    float n_dot_h = max(dot(N, H), 0.0);
+    float h_dot_v = max(dot(H, V), 0.0);
+
+    float  D = distribution_ggx(n_dot_h, alpha_r);
+    float  G = geometry_smith(n_dot_v, n_dot_l, roughness);
+    float3 F = fresnel_schlick(h_dot_v, f0);
+
+    float3 specular = (D * G * F) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    float3 k_d      = (1.0 - F) * (1.0 - metallic);
+    float3 diffuse  = k_d * albedo_rgb / PI;
+    return (diffuse + specular) * n_dot_l;
+}
+
+float3 evaluate_punctual_light(
+    GpuPunctualLight pl,
+    float3 world_pos,
+    float3 N,
+    float3 V,
+    float n_dot_v,
+    float3 albedo_rgb,
+    float metallic,
+    float roughness,
+    float alpha_r,
+    float3 f0
+) {
+    float3 to_light = pl.position_range.xyz - world_pos;
+    float  dist_sq  = dot(to_light, to_light);
+    float  range    = pl.position_range.w;
+    if (dist_sq >= range * range || dist_sq < 1e-8) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float  inv_dist = rsqrt(dist_sq);
+    float3 L        = to_light * inv_dist;
+
+    // Physically based inverse-square falloff with Karis/glTF smooth range window.
+    float factor = dist_sq * pl.spot_params.z; // (d / range)^2
+    float smooth_window = saturate(1.0 - factor * factor);
+    float atten = (smooth_window * smooth_window) / (dist_sq + 1e-4);
+
+    uint light_type = asuint(pl.direction_type.w);
+    if (light_type == LIGHT_TYPE_SPOT) {
+        float cos_theta = dot(-L, pl.direction_type.xyz);
+        float spot_atten = saturate((cos_theta - pl.spot_params.x) * pl.spot_params.y);
+        atten *= spot_atten * spot_atten;
+    }
+
+    if (atten <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 radiance = pl.color_intensity.rgb * pl.color_intensity.w * atten;
+    return evaluate_brdf(N, V, L, n_dot_v, albedo_rgb, metallic, roughness, alpha_r, f0) * radiance;
 }
 
 float sample_shadow_pcf(float3 world_pos, float3 N, float3 L, SceneLighting light) {
@@ -328,30 +470,34 @@ float4 fs_main(VertexOutput input, bool is_front_face : SV_IsFrontFace) : SV_Tar
     SceneLighting light = load_scene_lighting(pbr_pc.scene_buffer);
     float3 V = normalize(light.camera_position_exposure.xyz - input.world_pos);
     float3 L = normalize(light.sun_direction_intensity.xyz);
-    float3 H = normalize(V + L);
 
     float n_dot_v = max(dot(N, V), 1e-4);
-    float n_dot_l = max(dot(N, L), 0.0);
-    float n_dot_h = max(dot(N, H), 0.0);
-    float h_dot_v = max(dot(H, V), 0.0);
-
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo.rgb, metallic);
-    float  D  = distribution_ggx(n_dot_h, alpha_r);
-    float  G  = geometry_smith(n_dot_v, n_dot_l, roughness);
-    float3 F  = fresnel_schlick(h_dot_v, f0);
 
-    float3 specular = (D * G * F) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
-    float3 k_d      = (1.0 - F) * (1.0 - metallic);
-    float3 diffuse  = k_d * albedo.rgb / PI;
+    float3 direct = float3(0.0, 0.0, 0.0);
+    if (light.sun_direction_intensity.w > 0.0) {
+        float  shadow   = sample_shadow_pcf(input.world_pos, N, L, light);
+        float3 radiance = light.sun_color.rgb * light.sun_direction_intensity.w;
+        direct += evaluate_brdf(N, V, L, n_dot_v, albedo.rgb, metallic, roughness, alpha_r, f0)
+                * radiance * shadow;
+    }
 
-    float  shadow   = sample_shadow_pcf(input.world_pos, N, L, light);
-    float3 radiance = light.sun_color.rgb * light.sun_direction_intensity.w;
-    float3 direct   = (diffuse + specular) * radiance * n_dot_l * shadow;
+    // Punctual (point + spot) lights: unclustered loop when cluster grid is unbound.
+    if (light.punctual_light_buffer != BINDLESS_INVALID && light.punctual_light_count > 0u) {
+        ByteAddressBuffer light_buf = g_buffers[NonUniformResourceIndex(light.punctual_light_buffer)];
+        for (uint i = 0u; i < light.punctual_light_count; ++i) {
+            GpuPunctualLight pl = load_punctual_light(light_buf, i);
+            direct += evaluate_punctual_light(
+                pl, input.world_pos, N, V, n_dot_v, albedo.rgb, metallic, roughness, alpha_r, f0
+            );
+        }
+    }
 
-    // Simple hemisphere ambient approximation weighted by AO.
+    // Hemisphere ambient approximation weighted by AO (replaced by IBL in Phase 3 when bound).
     float hemi = 0.5 + 0.5 * N.y;
-    float3 ambient_color = light.ambient_color_intensity.rgb * light.ambient_color_intensity.w;
-    float3 ambient = lerp(ambient_color * 0.45, ambient_color, hemi) * albedo.rgb * (1.0 - 0.5 * metallic) * ao;
+    float3 ambient_sky = light.ambient_color_intensity.rgb * light.ambient_color_intensity.w;
+    float3 ambient_ground = light.ambient_ground_color.rgb * light.ambient_color_intensity.w;
+    float3 ambient = lerp(ambient_ground, ambient_sky, hemi) * albedo.rgb * (1.0 - 0.5 * metallic) * ao;
 
     float3 hdr = direct + ambient + emissive;
     if ((pbr_pc.flags & PBR_FLAG_OUTPUT_LINEAR_HDR) != 0u) {

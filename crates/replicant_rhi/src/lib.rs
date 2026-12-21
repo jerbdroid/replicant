@@ -21,7 +21,8 @@ pub use command::{
 };
 pub use error::{RhiError, RhiResult};
 pub use handles::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessCubemapIndex, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BufferId, FenceId, Handle, HandlePool, PipelineId, SamplerId,
     ShaderModuleId, SurfaceId, SwapchainId, TextureId,
 };
@@ -41,8 +42,8 @@ pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
     BindlessHeapConfig, BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc,
     DepthAttachmentDesc, DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
-    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureDesc, TextureFormat,
-    TextureSubresourceRange, TextureUsage,
+    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureDesc, TextureDimension,
+    TextureFormat, TextureSubresourceRange, TextureUsage,
 };
 
 use backends::{BackendDevice, BackendInstance};
@@ -246,6 +247,34 @@ impl Device {
         id: BufferId,
     ) -> RhiResult<Option<BindlessStorageBufferIndex>> {
         self.inner.buffer_storage_index(id)
+    }
+
+    /// Returns the global bindless read-write storage-buffer index (`binding 4`) for `id`,
+    /// or `Ok(None)` if the buffer was not created with [`BufferUsage::STORAGE`].
+    pub fn buffer_rw_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessRwStorageBufferIndex>> {
+        self.inner.buffer_rw_storage_index(id)
+    }
+
+    /// Returns the global bindless sampled cubemap index (`binding 5`) for `id`, or `Ok(None)`
+    /// if the texture is not a sampled [`TextureDimension::Cube`].
+    pub fn texture_cubemap_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessCubemapIndex>> {
+        self.inner.texture_cubemap_index(id)
+    }
+
+    /// Returns the global bindless 2D-array storage-texture index (`binding 6`) for `mip_level`
+    /// of a storage [`TextureDimension::Cube`], or `Ok(None)` if unavailable.
+    pub fn texture_storage_array_mip_index(
+        &self,
+        id: TextureId,
+        mip_level: u32,
+    ) -> RhiResult<Option<BindlessStorageTextureArrayIndex>> {
+        self.inner.texture_storage_array_mip_index(id, mip_level)
     }
 
     pub fn create_shader_module(&mut self, pkg: &SlangShaderPackage) -> RhiResult<ShaderModuleId> {

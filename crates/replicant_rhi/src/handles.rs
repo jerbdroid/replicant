@@ -136,6 +136,21 @@ define_bindless_index!(
     BindlessStorageTextureIndex
 );
 
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless read-write storage-buffer table (`binding 4`).
+    BindlessRwStorageBufferIndex
+);
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless sampled cubemap table (`binding 5`).
+    BindlessCubemapIndex
+);
+
+define_bindless_index!(
+    /// Shader-visible descriptor index into the global bindless storage 2D-array texture table (`binding 6`).
+    BindlessStorageTextureArrayIndex
+);
+
 struct Slot<T> {
     generation: u32,
     value: Option<T>,

@@ -12,9 +12,10 @@ pub mod loader;
 pub mod uri;
 
 pub use decode::{
-    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedImage, DecodedMaterial, DecodedMesh,
-    DecodedMeshGroup, DecodedNode, DecodedPrimitive, DecodedScene, DecodedTexture,
-    GltfCameraProjection, collect_external_dependencies, decode_gltf_scene, parse_gltf_document,
+    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedImage, DecodedLight, DecodedMaterial,
+    DecodedMesh, DecodedMeshGroup, DecodedNode, DecodedPrimitive, DecodedScene, DecodedTexture,
+    GltfCameraProjection, GltfLightKind, collect_external_dependencies, decode_gltf_scene,
+    parse_gltf_document,
 };
 pub use error::GltfError;
 pub use loader::{
@@ -418,5 +419,72 @@ mod tests {
             .unwrap();
         upload_ctx.retire_all(&mut engine).unwrap();
         engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn decodes_khr_lights_punctual_extension() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensions": {
+                "KHR_lights_punctual": {
+                    "lights": [
+                        {
+                            "name": "sun",
+                            "type": "directional",
+                            "color": [1.0, 0.95, 0.85],
+                            "intensity": 4.5
+                        },
+                        {
+                            "name": "lamp",
+                            "type": "point",
+                            "color": [0.2, 0.6, 1.0],
+                            "intensity": 12.0,
+                            "range": 15.0
+                        },
+                        {
+                            "name": "flash",
+                            "type": "spot",
+                            "color": [1.0, 0.3, 0.1],
+                            "intensity": 25.0,
+                            "range": 30.0,
+                            "spot": {
+                                "innerConeAngle": 0.25,
+                                "outerConeAngle": 0.6
+                            }
+                        }
+                    ]
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2] }],
+            "nodes": [
+                { "name": "sun_node", "extensions": { "KHR_lights_punctual": { "light": 0 } } },
+                { "name": "lamp_node", "translation": [1.0, 2.0, 3.0], "extensions": { "KHR_lights_punctual": { "light": 1 } } },
+                { "name": "flash_node", "translation": [-2.0, 4.0, 0.0], "extensions": { "KHR_lights_punctual": { "light": 2 } } }
+            ]
+        }"#;
+
+        let path = VfsPath::new("lights.gltf").unwrap();
+        let decoded = decode_gltf_scene(json.as_bytes(), &path, &HashMap::new()).unwrap();
+        assert_eq!(decoded.lights.len(), 3);
+        assert_eq!(decoded.lights[0].name.as_deref(), Some("sun"));
+        assert_eq!(decoded.lights[0].kind, GltfLightKind::Directional);
+        assert!((decoded.lights[0].intensity - 4.5).abs() < 1e-5);
+        assert_eq!(decoded.lights[0].range, None);
+
+        assert_eq!(decoded.lights[1].kind, GltfLightKind::Point);
+        assert_eq!(decoded.lights[1].range, Some(15.0));
+
+        assert_eq!(
+            decoded.lights[2].kind,
+            GltfLightKind::Spot {
+                inner_cone_angle: 0.25,
+                outer_cone_angle: 0.6,
+            }
+        );
+        assert_eq!(decoded.nodes[0].light, Some(0));
+        assert_eq!(decoded.nodes[1].light, Some(1));
+        assert_eq!(decoded.nodes[2].light, Some(2));
     }
 }

@@ -101,6 +101,27 @@ pub struct DecodedCamera {
     pub projection: GltfCameraProjection,
 }
 
+/// Decoded `KHR_lights_punctual` light kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GltfLightKind {
+    Directional,
+    Point,
+    Spot {
+        inner_cone_angle: f32,
+        outer_cone_angle: f32,
+    },
+}
+
+/// Decoded `KHR_lights_punctual` light definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedLight {
+    pub name: Option<String>,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: Option<f32>,
+    pub kind: GltfLightKind,
+}
+
 /// Decoded glTF scene graph node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedNode {
@@ -111,6 +132,7 @@ pub struct DecodedNode {
     pub children: Vec<usize>,
     pub mesh: Option<usize>,
     pub camera: Option<usize>,
+    pub light: Option<usize>,
 }
 
 /// Decoded glTF scene listing its root node indices.
@@ -129,6 +151,7 @@ pub struct DecodedGltfScene {
     pub materials: Vec<DecodedMaterial>,
     pub meshes: Vec<DecodedMesh>,
     pub cameras: Vec<DecodedCamera>,
+    pub lights: Vec<DecodedLight>,
     pub nodes: Vec<DecodedNode>,
     pub scenes: Vec<DecodedScene>,
     pub default_scene: Option<usize>,
@@ -282,7 +305,35 @@ pub fn decode_gltf_scene(
         })
         .collect();
 
-    // 6. Nodes
+    // 6. Lights (KHR_lights_punctual)
+    let lights: Vec<DecodedLight> = gltf_doc
+        .lights()
+        .map(|iter| {
+            iter.map(|light| {
+                let kind = match light.kind() {
+                    gltf::khr_lights_punctual::Kind::Directional => GltfLightKind::Directional,
+                    gltf::khr_lights_punctual::Kind::Point => GltfLightKind::Point,
+                    gltf::khr_lights_punctual::Kind::Spot {
+                        inner_cone_angle,
+                        outer_cone_angle,
+                    } => GltfLightKind::Spot {
+                        inner_cone_angle,
+                        outer_cone_angle,
+                    },
+                };
+                DecodedLight {
+                    name: light.name().map(ToOwned::to_owned),
+                    color: light.color(),
+                    intensity: light.intensity(),
+                    range: light.range(),
+                    kind,
+                }
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+
+    // 7. Nodes
     let nodes: Vec<DecodedNode> = gltf_doc
         .nodes()
         .map(|node| {
@@ -295,11 +346,12 @@ pub fn decode_gltf_scene(
                 children: node.children().map(|c| c.index()).collect(),
                 mesh: node.mesh().map(|m| m.index()),
                 camera: node.camera().map(|c| c.index()),
+                light: node.light().map(|l| l.index()),
             }
         })
         .collect();
 
-    // 7. Scenes
+    // 8. Scenes
     let scenes: Vec<DecodedScene> = gltf_doc
         .scenes()
         .map(|scene| DecodedScene {
@@ -320,6 +372,7 @@ pub fn decode_gltf_scene(
         materials,
         meshes,
         cameras,
+        lights,
         nodes,
         scenes,
         default_scene,

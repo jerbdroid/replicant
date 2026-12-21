@@ -14,7 +14,7 @@ use replicant_rhi::{
     BindlessSamplerIndex, BindlessTextureIndex, ColorTargetState, ComputePipelineDesc, CullMode,
     FrontFace, GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode, PrimitiveTopology,
     ResourceState, RhiError, RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId,
-    StoreOp, TextureDesc, TextureFormat, TextureId, TextureUsage, Viewport,
+    StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage, Viewport,
 };
 
 use crate::draw_list::{CompiledDrawList, CompiledFrameDrawLists, DrawPhase, ViewId};
@@ -95,6 +95,7 @@ impl HdrForwardPipeline {
             mip_levels: 1,
             format: config.depth_format,
             usage: TextureUsage::DEPTH_STENCIL | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
         })?;
         let shadow_map_bindless = engine
             .texture_bindless_index(shadow_map)?
@@ -195,6 +196,7 @@ impl HdrForwardPipeline {
             mip_levels: 1,
             format: self.config.hdr_format,
             usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            dimension: TextureDimension::D2,
         });
         let scene_depth = graph.create_transient_texture(TextureDesc {
             label: Some("hdr_scene_depth".to_string()),
@@ -204,6 +206,7 @@ impl HdrForwardPipeline {
             mip_levels: 1,
             format: self.config.depth_format,
             usage: TextureUsage::DEPTH_STENCIL,
+            dimension: TextureDimension::D2,
         });
 
         let bloom_w = (width / 2).max(1);
@@ -216,6 +219,7 @@ impl HdrForwardPipeline {
             mip_levels: 1,
             format: self.config.hdr_format,
             usage: TextureUsage::STORAGE | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
         });
 
         // ---------------------------------------------------------------------

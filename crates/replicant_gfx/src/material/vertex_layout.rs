@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 use replicant_rhi::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex, BufferDesc, BufferId,
-    BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult, VertexAttributeDesc,
-    VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
+    BindlessCubemapIndex, BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex,
+    BufferDesc, BufferId, BufferUsage, MemoryLocation, PushConstantBytes, RhiError, RhiResult,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
 };
 
 use crate::GraphicsEngine;
@@ -505,8 +505,111 @@ impl PbrMaterialPushConstants {
     }
 }
 
-/// Per-frame scene lighting, camera, and directional shadow globals read by `shaders/mesh_pbr.slang`
-/// from the global bindless storage-buffer heap (`g_buffers[scene_buffer]`, 144 bytes).
+/// Discriminant stored in [`GpuPunctualLight::light_type`] matching `shaders/mesh_pbr.slang`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PunctualLightType {
+    Point = 0,
+    Spot = 1,
+}
+
+/// GPU-ready punctual light record (Point or Spot, 64 bytes, 16-byte aligned) stored in the
+/// per-frame bindless punctual-light storage buffer (`g_buffers[punctual_light_buffer]`).
+///
+/// Layout:
+/// - `position_range`:  `xyz` = world-space position, `w` = cutoff range (> 0)
+/// - `color_intensity`: `rgb` = linear RGB color, `w` = intensity
+/// - `direction_type`:  `xyz` = normalized spot direction (light travel dir), `w` = `f32::from_bits(type)`
+/// - `spot_params`:     `x` = `cos(outer)`, `y` = `1 / max(cos(inner) - cos(outer), 1e-4)`,
+///                      `z` = `1 / (range * range)`, `w` = sphere radius
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuPunctualLight {
+    pub position_range: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub direction_type: [f32; 4],
+    pub spot_params: [f32; 4],
+}
+
+impl GpuPunctualLight {
+    pub const SIZE_BYTES: u64 = 64;
+
+    /// Constructs a GPU point light record.
+    #[must_use]
+    pub fn point(position: Vec3, color: [f32; 3], intensity: f32, range: f32, radius: f32) -> Self {
+        let range = range.max(1e-3);
+        Self {
+            position_range: [position.x, position.y, position.z, range],
+            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            direction_type: [0.0, -1.0, 0.0, f32::from_bits(PunctualLightType::Point as u32)],
+            spot_params: [0.0, 0.0, 1.0 / (range * range), radius.max(0.0)],
+        }
+    }
+
+    /// Constructs a GPU spot light record (`direction` is the world-space direction the cone points).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_angle: f32,
+        outer_cone_angle: f32,
+    ) -> Self {
+        let range = range.max(1e-3);
+        let dir = direction.normalize_or(Vec3::NEG_Z);
+        let outer = outer_cone_angle.clamp(1e-3, std::f32::consts::FRAC_PI_2);
+        let inner = inner_cone_angle.clamp(0.0, outer);
+        let cos_outer = outer.cos();
+        let cos_inner = inner.cos();
+        let inv_cos_diff = 1.0 / (cos_inner - cos_outer).max(1e-4);
+        Self {
+            position_range: [position.x, position.y, position.z, range],
+            color_intensity: [color[0], color[1], color[2], intensity.max(0.0)],
+            direction_type: [
+                dir.x,
+                dir.y,
+                dir.z,
+                f32::from_bits(PunctualLightType::Spot as u32),
+            ],
+            spot_params: [cos_outer, inv_cos_diff, 1.0 / (range * range), 0.0],
+        }
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (i, v) in self.position_range.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.color_intensity.iter().enumerate() {
+            out[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.direction_type.iter().enumerate() {
+            out[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.spot_params.iter().enumerate() {
+            out[48 + i * 4..48 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Packs a slice of [`GpuPunctualLight`] records into contiguous little-endian bytes for GPU upload.
+#[must_use]
+pub fn pack_punctual_lights(lights: &[GpuPunctualLight]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(lights.len() * GpuPunctualLight::SIZE_BYTES as usize);
+    for &light in lights {
+        bytes.extend_from_slice(&light.to_le_bytes());
+    }
+    bytes
+}
+
+/// Per-frame scene lighting, camera, directional shadow, multi-light, cluster, and IBL globals
+/// read by `shaders/mesh_pbr.slang` from the global bindless storage-buffer heap
+/// (`g_buffers[scene_buffer]`, 256 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLightingUniforms {
@@ -528,6 +631,38 @@ pub struct SceneLightingUniforms {
     pub shadow_bias: f32,
     /// Shadow darkness weight in `[0.0, 1.0]`.
     pub shadow_strength: f32,
+    /// `rgb`: linear hemisphere ground color (fallback when IBL is unbound), `a`: unused.
+    pub ambient_ground_color: [f32; 4],
+    /// Bindless storage-buffer index holding `GpuPunctualLight[]` (`INVALID` if none).
+    pub punctual_light_buffer: BindlessStorageBufferIndex,
+    /// Number of active punctual lights in `punctual_light_buffer`.
+    pub punctual_light_count: u32,
+    /// Bindless storage-buffer index of Clustered Forward+ cell headers (`INVALID` = unclustered).
+    pub cluster_grid_buffer: BindlessStorageBufferIndex,
+    /// Bindless storage-buffer index of Clustered Forward+ light index list.
+    pub cluster_index_buffer: BindlessStorageBufferIndex,
+    /// `[tiles_x, tiles_y, slices_z, tile_size_px]` for Clustered Forward+.
+    pub cluster_dims: [u32; 4],
+    /// `[near, far, z_scale, z_bias]` for logarithmic cluster depth slicing.
+    pub cluster_z_params: [f32; 4],
+    /// Bindless cubemap index for diffuse IBL irradiance (`INVALID` disables IBL).
+    pub ibl_irradiance_cubemap: BindlessCubemapIndex,
+    /// Bindless cubemap index for specular prefiltered IBL radiance.
+    pub ibl_prefiltered_cubemap: BindlessCubemapIndex,
+    /// Bindless 2D texture index for the split-sum BRDF LUT.
+    pub ibl_brdf_lut_texture: BindlessTextureIndex,
+    /// Bindless sampler index used for IBL sampling.
+    pub ibl_sampler: BindlessSamplerIndex,
+    /// Diffuse IBL intensity multiplier.
+    pub ibl_diffuse_intensity: f32,
+    /// Specular IBL intensity multiplier.
+    pub ibl_specular_intensity: f32,
+    /// Number of mip levels in `ibl_prefiltered_cubemap`.
+    pub ibl_prefiltered_mip_count: u32,
+    /// Y-axis rotation (radians) applied to environment sampling.
+    pub env_rotation_y: f32,
+    /// `[width, height, 1/width, 1/height]` of the active render target.
+    pub screen_params: [f32; 4],
 }
 
 impl Default for SceneLightingUniforms {
@@ -543,12 +678,28 @@ impl Default for SceneLightingUniforms {
             shadow_map_sampler: BindlessSamplerIndex::INVALID,
             shadow_bias: 0.0025,
             shadow_strength: 1.0,
+            ambient_ground_color: [0.10, 0.11, 0.14, 1.0],
+            punctual_light_buffer: BindlessStorageBufferIndex::INVALID,
+            punctual_light_count: 0,
+            cluster_grid_buffer: BindlessStorageBufferIndex::INVALID,
+            cluster_index_buffer: BindlessStorageBufferIndex::INVALID,
+            cluster_dims: [0; 4],
+            cluster_z_params: [0.1, 1000.0, 0.0, 0.0],
+            ibl_irradiance_cubemap: BindlessCubemapIndex::INVALID,
+            ibl_prefiltered_cubemap: BindlessCubemapIndex::INVALID,
+            ibl_brdf_lut_texture: BindlessTextureIndex::INVALID,
+            ibl_sampler: BindlessSamplerIndex::INVALID,
+            ibl_diffuse_intensity: 1.0,
+            ibl_specular_intensity: 1.0,
+            ibl_prefiltered_mip_count: 1,
+            env_rotation_y: 0.0,
+            screen_params: [1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0],
         }
     }
 }
 
 impl SceneLightingUniforms {
-    pub const SIZE_BYTES: u64 = 144;
+    pub const SIZE_BYTES: u64 = 256;
 
     #[must_use]
     pub fn with_camera_position(mut self, pos: Vec3) -> Self {
@@ -575,6 +726,19 @@ impl SceneLightingUniforms {
     #[must_use]
     pub const fn with_ambient(mut self, color: [f32; 3], intensity: f32) -> Self {
         self.ambient_color_intensity = [color[0], color[1], color[2], intensity];
+        self.ambient_ground_color = [color[0] * 0.45, color[1] * 0.45, color[2] * 0.45, 1.0];
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hemisphere_ambient(
+        mut self,
+        sky_color: [f32; 3],
+        ground_color: [f32; 3],
+        intensity: f32,
+    ) -> Self {
+        self.ambient_color_intensity = [sky_color[0], sky_color[1], sky_color[2], intensity];
+        self.ambient_ground_color = [ground_color[0], ground_color[1], ground_color[2], 1.0];
         self
     }
 
@@ -596,8 +760,19 @@ impl SceneLightingUniforms {
     }
 
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 144] {
-        let mut out = [0u8; 144];
+    pub const fn with_punctual_lights(
+        mut self,
+        buffer: BindlessStorageBufferIndex,
+        count: u32,
+    ) -> Self {
+        self.punctual_light_buffer = buffer;
+        self.punctual_light_count = count;
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 256] {
+        let mut out = [0u8; 256];
         for (i, v) in self.camera_position_exposure.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -621,6 +796,30 @@ impl SceneLightingUniforms {
         out[132..136].copy_from_slice(&self.shadow_map_sampler.raw().to_le_bytes());
         out[136..140].copy_from_slice(&self.shadow_bias.to_le_bytes());
         out[140..144].copy_from_slice(&self.shadow_strength.to_le_bytes());
+        for (i, v) in self.ambient_ground_color.iter().enumerate() {
+            out[144 + i * 4..144 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[160..164].copy_from_slice(&self.punctual_light_buffer.raw().to_le_bytes());
+        out[164..168].copy_from_slice(&self.punctual_light_count.to_le_bytes());
+        out[168..172].copy_from_slice(&self.cluster_grid_buffer.raw().to_le_bytes());
+        out[172..176].copy_from_slice(&self.cluster_index_buffer.raw().to_le_bytes());
+        for (i, v) in self.cluster_dims.iter().enumerate() {
+            out[176 + i * 4..176 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in self.cluster_z_params.iter().enumerate() {
+            out[192 + i * 4..192 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[208..212].copy_from_slice(&self.ibl_irradiance_cubemap.raw().to_le_bytes());
+        out[212..216].copy_from_slice(&self.ibl_prefiltered_cubemap.raw().to_le_bytes());
+        out[216..220].copy_from_slice(&self.ibl_brdf_lut_texture.raw().to_le_bytes());
+        out[220..224].copy_from_slice(&self.ibl_sampler.raw().to_le_bytes());
+        out[224..228].copy_from_slice(&self.ibl_diffuse_intensity.to_le_bytes());
+        out[228..232].copy_from_slice(&self.ibl_specular_intensity.to_le_bytes());
+        out[232..236].copy_from_slice(&self.ibl_prefiltered_mip_count.to_le_bytes());
+        out[236..240].copy_from_slice(&self.env_rotation_y.to_le_bytes());
+        for (i, v) in self.screen_params.iter().enumerate() {
+            out[240 + i * 4..240 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
         out
     }
 }
@@ -691,59 +890,113 @@ impl TonemapPushConstants {
     }
 }
 
+#[derive(Debug)]
+struct LightingFrameSlot {
+    header_buf: BufferId,
+    header_bindless: BindlessStorageBufferIndex,
+    lights_buf: BufferId,
+    lights_bindless: BindlessStorageBufferIndex,
+    lights_capacity: usize,
+}
+
 /// Ring-buffered pool of host-visible bindless storage buffers holding [`SceneLightingUniforms`]
-/// (one slot per `engine.frames_in_flight()`).
+/// and dynamic [`GpuPunctualLight`] arrays (one slot per `engine.frames_in_flight()`).
 #[derive(Debug)]
 pub struct FrameSceneLightingPool {
-    buffers: Vec<(BufferId, BindlessStorageBufferIndex)>,
+    slots: Vec<LightingFrameSlot>,
     cursor: usize,
+    label_prefix: Option<String>,
 }
 
 impl FrameSceneLightingPool {
-    /// Allocates one `CpuToGpu | BufferUsage::STORAGE` buffer per in-flight frame slot.
+    const INITIAL_LIGHT_CAPACITY: usize = 64;
+
+    /// Allocates one `CpuToGpu | BufferUsage::STORAGE` header + punctual-light buffer pair
+    /// per in-flight frame slot.
     pub fn new(engine: &mut GraphicsEngine, label_prefix: Option<&str>) -> RhiResult<Self> {
         let count = engine.frames_in_flight().max(1);
-        let mut buffers = Vec::with_capacity(count);
+        let mut slots = Vec::with_capacity(count);
         for i in 0..count {
-            let label = label_prefix.map(|p| format!("{p}_slot{i}"));
-            let id = match engine.create_buffer(BufferDesc {
-                label,
-                size_bytes: SceneLightingUniforms::SIZE_BYTES,
-                usage: BufferUsage::STORAGE,
-                memory: MemoryLocation::CpuToGpu,
-            }) {
-                Ok(id) => id,
+            let header_label = label_prefix.map(|p| format!("{p}_slot{i}"));
+            let lights_label = label_prefix.map(|p| format!("{p}_lights_slot{i}"));
+            match Self::allocate_slot(
+                engine,
+                header_label,
+                lights_label,
+                Self::INITIAL_LIGHT_CAPACITY,
+            ) {
+                Ok(slot) => slots.push(slot),
                 Err(err) => {
-                    for (prev, _) in buffers {
-                        let _ = engine.retire_buffer(prev);
+                    for prev in slots {
+                        let _ = engine.retire_buffer(prev.header_buf);
+                        let _ = engine.retire_buffer(prev.lights_buf);
                     }
                     return Err(err);
                 }
-            };
-            let bindless = match engine.buffer_storage_index(id) {
-                Ok(Some(idx)) => idx,
-                Ok(None) => {
-                    let _ = engine.retire_buffer(id);
-                    for (prev, _) in buffers {
-                        let _ = engine.retire_buffer(prev);
-                    }
-                    return Err(RhiError::ApiError {
-                        backend: engine.active_backend(),
-                        message: "STORAGE buffer did not receive a bindless storage-buffer index"
-                            .to_string(),
-                    });
-                }
-                Err(err) => {
-                    let _ = engine.retire_buffer(id);
-                    for (prev, _) in buffers {
-                        let _ = engine.retire_buffer(prev);
-                    }
-                    return Err(err);
-                }
-            };
-            buffers.push((id, bindless));
+            }
         }
-        Ok(Self { buffers, cursor: 0 })
+        Ok(Self {
+            slots,
+            cursor: 0,
+            label_prefix: label_prefix.map(ToOwned::to_owned),
+        })
+    }
+
+    fn allocate_storage_buffer(
+        engine: &mut GraphicsEngine,
+        label: Option<String>,
+        size_bytes: u64,
+    ) -> RhiResult<(BufferId, BindlessStorageBufferIndex)> {
+        let id = engine.create_buffer(BufferDesc {
+            label,
+            size_bytes,
+            usage: BufferUsage::STORAGE,
+            memory: MemoryLocation::CpuToGpu,
+        })?;
+        match engine.buffer_storage_index(id) {
+            Ok(Some(idx)) => Ok((id, idx)),
+            Ok(None) => {
+                let _ = engine.retire_buffer(id);
+                Err(RhiError::ApiError {
+                    backend: engine.active_backend(),
+                    message: "STORAGE buffer did not receive a bindless storage-buffer index"
+                        .to_string(),
+                })
+            }
+            Err(err) => {
+                let _ = engine.retire_buffer(id);
+                Err(err)
+            }
+        }
+    }
+
+    fn allocate_slot(
+        engine: &mut GraphicsEngine,
+        header_label: Option<String>,
+        lights_label: Option<String>,
+        lights_capacity: usize,
+    ) -> RhiResult<LightingFrameSlot> {
+        let cap = lights_capacity.max(1);
+        let (header_buf, header_bindless) =
+            Self::allocate_storage_buffer(engine, header_label, SceneLightingUniforms::SIZE_BYTES)?;
+        let (lights_buf, lights_bindless) = match Self::allocate_storage_buffer(
+            engine,
+            lights_label,
+            (cap as u64) * GpuPunctualLight::SIZE_BYTES,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = engine.retire_buffer(header_buf);
+                return Err(err);
+            }
+        };
+        Ok(LightingFrameSlot {
+            header_buf,
+            header_bindless,
+            lights_buf,
+            lights_bindless,
+            lights_capacity: cap,
+        })
     }
 
     /// Writes `uniforms` into the next ring slot and returns its [`BindlessStorageBufferIndex`].
@@ -752,29 +1005,92 @@ impl FrameSceneLightingPool {
         engine: &mut GraphicsEngine,
         uniforms: &SceneLightingUniforms,
     ) -> RhiResult<BindlessStorageBufferIndex> {
-        let idx = self.cursor % self.buffers.len();
+        let idx = self.cursor % self.slots.len();
         self.cursor = self.cursor.wrapping_add(1);
-        let (buf, bindless) = self.buffers[idx];
-        engine.write_buffer(buf, 0, &uniforms.to_le_bytes())?;
-        Ok(bindless)
+        let slot = &self.slots[idx];
+        engine.write_buffer(slot.header_buf, 0, &uniforms.to_le_bytes())?;
+        Ok(slot.header_bindless)
     }
 
-    /// Returns the bindless index of the most recently uploaded slot (or slot 0 before first upload).
+    /// Uploads `lights` into the next ring slot's punctual-light buffer (auto-growing if needed),
+    /// stamps `punctual_light_buffer` and `punctual_light_count` on a copy of `uniforms`, writes
+    /// the header, and returns the header's [`BindlessStorageBufferIndex`].
+    pub fn upload_next_with_lights(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        uniforms: &SceneLightingUniforms,
+        lights: &[GpuPunctualLight],
+    ) -> RhiResult<BindlessStorageBufferIndex> {
+        let idx = self.cursor % self.slots.len();
+        self.cursor = self.cursor.wrapping_add(1);
+
+        if lights.len() > self.slots[idx].lights_capacity {
+            let new_cap = lights
+                .len()
+                .next_power_of_two()
+                .max(Self::INITIAL_LIGHT_CAPACITY);
+            let label = self
+                .label_prefix
+                .as_deref()
+                .map(|p| format!("{p}_lights_slot{idx}_cap{new_cap}"));
+            let (new_buf, new_bindless) = Self::allocate_storage_buffer(
+                engine,
+                label,
+                (new_cap as u64) * GpuPunctualLight::SIZE_BYTES,
+            )?;
+            let old_buf = self.slots[idx].lights_buf;
+            self.slots[idx].lights_buf = new_buf;
+            self.slots[idx].lights_bindless = new_bindless;
+            self.slots[idx].lights_capacity = new_cap;
+            engine.retire_buffer(old_buf)?;
+        }
+
+        let slot = &self.slots[idx];
+        if !lights.is_empty() {
+            let packed = pack_punctual_lights(lights);
+            engine.write_buffer(slot.lights_buf, 0, &packed)?;
+        }
+
+        let mut header = *uniforms;
+        header.punctual_light_buffer = if lights.is_empty() {
+            BindlessStorageBufferIndex::INVALID
+        } else {
+            slot.lights_bindless
+        };
+        header.punctual_light_count = lights.len() as u32;
+        engine.write_buffer(slot.header_buf, 0, &header.to_le_bytes())?;
+        Ok(slot.header_bindless)
+    }
+
+    /// Returns the bindless index of the most recently uploaded header slot (or slot 0 before first upload).
     #[inline]
     #[must_use]
     pub fn current_bindless_index(&self) -> BindlessStorageBufferIndex {
         let idx = if self.cursor == 0 {
             0
         } else {
-            self.cursor.wrapping_sub(1) % self.buffers.len()
+            self.cursor.wrapping_sub(1) % self.slots.len()
         };
-        self.buffers[idx].1
+        self.slots[idx].header_bindless
+    }
+
+    /// Returns the punctual-light buffer bindless index of the most recently uploaded slot.
+    #[inline]
+    #[must_use]
+    pub fn current_lights_bindless_index(&self) -> BindlessStorageBufferIndex {
+        let idx = if self.cursor == 0 {
+            0
+        } else {
+            self.cursor.wrapping_sub(1) % self.slots.len()
+        };
+        self.slots[idx].lights_bindless
     }
 
     /// Retires all backing GPU buffers in the ring.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
-        for (buf, _) in self.buffers {
-            engine.retire_buffer(buf)?;
+        for slot in self.slots {
+            engine.retire_buffer(slot.header_buf)?;
+            engine.retire_buffer(slot.lights_buf)?;
         }
         Ok(())
     }

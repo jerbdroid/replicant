@@ -14,6 +14,7 @@ pub mod camera;
 pub mod extract;
 pub mod gltf_spawn;
 pub mod hierarchy;
+pub mod lighting;
 pub mod mesh_renderer;
 pub mod transform;
 
@@ -26,6 +27,10 @@ pub use extract::{
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
     Children, Parent, propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
+};
+pub use lighting::{
+    DirectionalLight, FrameLightingStaging, LightingExtractionStats, PointLight, SceneEnvironment,
+    SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use transform::{GlobalTransform, Name, Transform};
@@ -1035,6 +1040,404 @@ mod tests {
         let inst_pool = runtime
             .world_mut()
             .remove_resource::<FrameInstanceBufferPool>()
+            .unwrap();
+
+        loader
+            .retire_all(&mut engine, &mut meshes, &mut materials, &mut textures)
+            .unwrap();
+        upload_ctx.retire_all(&mut engine).unwrap();
+        inst_pool.retire(&mut engine).unwrap();
+        lighting_pool.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn extract_lighting_system_culls_punctual_lights_and_prioritizes_shadow_sun() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        {
+            let world = runtime.world_mut();
+            let env = world.resource_mut::<SceneEnvironment>().unwrap();
+            env.exposure = 1.5;
+            env.ambient_sky_color = [0.4, 0.5, 0.6];
+            env.ambient_ground_color = [0.1, 0.1, 0.1];
+            env.ambient_intensity = 0.5;
+        }
+
+        // Camera at z = 5 looking toward -Z (near = 1, far = 20).
+        let cam_entity = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam_entity,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0),
+            )
+            .unwrap();
+
+        // Non-shadow directional light + shadow-casting directional light (shadow caster wins).
+        let fill_sun = spawn_spatial(
+            runtime.world_mut(),
+            Transform::IDENTITY.looking_at(Vec3::new(0.0, -1.0, 0.0), Vec3::Z),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                fill_sun,
+                DirectionalLight::new([0.2, 0.3, 0.4], 1.0).with_shadows(false),
+            )
+            .unwrap();
+
+        let main_sun = spawn_spatial(
+            runtime.world_mut(),
+            Transform::IDENTITY.looking_at(Vec3::new(0.0, -1.0, -1.0), Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                main_sun,
+                DirectionalLight::new([1.0, 0.9, 0.8], 4.0).with_shadows(true),
+            )
+            .unwrap();
+
+        // Point light inside frustum.
+        let pt_in = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 1.0, -2.0));
+        runtime
+            .world_mut()
+            .add_component(pt_in, PointLight::new([1.0, 0.2, 0.1], 12.0, 8.0))
+            .unwrap();
+
+        // Point light far outside frustum -> culled.
+        let pt_out = spawn_spatial(runtime.world_mut(), Transform::from_xyz(50.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(pt_out, PointLight::new([0.1, 1.0, 0.2], 12.0, 5.0))
+            .unwrap();
+
+        // Disabled point light -> skipped.
+        let pt_off = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                pt_off,
+                PointLight::new([1.0, 1.0, 1.0], 10.0, 10.0).with_enabled(false),
+            )
+            .unwrap();
+
+        // Spot light inside frustum.
+        let spot_in = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(1.0, 2.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                spot_in,
+                SpotLight::new([0.2, 0.5, 1.0], 20.0, 12.0, 0.2, 0.5),
+            )
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("lighting_extract_test");
+        let propagate = builder.add_system(propagate_transforms_system);
+        let extract_lights = builder.add_system(extract_lighting_system);
+        builder.before(propagate, extract_lights);
+        let mut schedule = builder.build().unwrap();
+        // Lighting extraction must remain 100% worker-eligible (0 main-thread systems).
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let stats = *runtime
+            .world()
+            .resource::<LightingExtractionStats>()
+            .unwrap();
+        assert_eq!(stats.directional_lights, 2);
+        assert_eq!(stats.punctual_tested, 3);
+        assert_eq!(stats.punctual_culled, 1);
+        assert_eq!(stats.punctual_submitted, 2);
+
+        let staging = runtime.world().resource::<FrameLightingStaging>().unwrap();
+        assert_eq!(staging.punctual_lights().len(), 2);
+        assert!((staging.header.sun_direction_intensity[3] - 4.0).abs() < 1e-5);
+        assert!((staging.header.camera_position_exposure[3] - 1.5).abs() < 1e-5);
+        // Main sun shines toward (0, -1, -1), so vector *toward* sun is normalized (0, +1, +1).
+        let expected_to_sun = Vec3::new(0.0, 1.0, 1.0).normalize();
+        let actual_to_sun = Vec3::new(
+            staging.header.sun_direction_intensity[0],
+            staging.header.sun_direction_intensity[1],
+            staging.header.sun_direction_intensity[2],
+        );
+        assert!((actual_to_sun - expected_to_sun).length() < 1e-4);
+    }
+
+    #[test]
+    fn headless_ecs_multi_light_and_gltf_punctual_render_offscreen() {
+        use std::sync::Arc;
+
+        use replicant_gfx::{
+            FrameSceneLightingPool, PbrMaterialPushConstants, TextureRegistry,
+        };
+        use replicant_gltf::{
+            GltfLoader, GltfUploadContext, poll_gltf_io_system, upload_gltf_assets_system,
+        };
+        use replicant_io::{IoPriority, MemoryBackend, StorageDomain, VfsPath};
+
+        let config = GraphicsConfig {
+            application_name: "replicant_multi_light_pbr_test".to_string(),
+            enable_validation: true,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+        if engine.bindless_capacities().max_storage_buffers == 0 {
+            return;
+        }
+
+        // Minimal glTF with KHR_lights_punctual (directional + point + spot).
+        let gltf_json = br#"{
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensions": {
+                "KHR_lights_punctual": {
+                    "lights": [
+                        { "name": "key_sun", "type": "directional", "color": [1.0, 0.95, 0.9], "intensity": 2.5 },
+                        { "name": "warm_lamp", "type": "point", "color": [1.0, 0.5, 0.2], "intensity": 15.0, "range": 12.0 },
+                        { "name": "cool_spot", "type": "spot", "color": [0.2, 0.6, 1.0], "intensity": 25.0, "range": 18.0, "spot": { "innerConeAngle": 0.2, "outerConeAngle": 0.55 } }
+                    ]
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "name": "lit_scene", "nodes": [0, 1, 2] }],
+            "nodes": [
+                { "name": "sun_node", "extensions": { "KHR_lights_punctual": { "light": 0 } } },
+                { "name": "lamp_node", "translation": [2.0, 1.5, 1.0], "extensions": { "KHR_lights_punctual": { "light": 1 } } },
+                { "name": "spot_node", "translation": [-2.0, 2.0, 2.0], "extensions": { "KHR_lights_punctual": { "light": 2 } } }
+            ]
+        }"#;
+
+        let lighting_pool =
+            FrameSceneLightingPool::new(&mut engine, Some("multi_light_test")).unwrap();
+        let initial_scene_buf = lighting_pool.current_bindless_index();
+
+        let mut upload_ctx = GltfUploadContext::for_viewport(
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Depth32Float),
+        );
+        upload_ctx.config = upload_ctx
+            .config
+            .with_scene_lighting_buffer(initial_scene_buf);
+
+        let mut meshes = MeshRegistry::new();
+        let mut materials = MaterialRegistry::new();
+        let textures = TextureRegistry::new();
+
+        let layout_hash = upload_ctx.config.vertex_layout_hash;
+        let cube_id = meshes
+            .upload_mesh(&mut engine, &primitives::unit_cube(), layout_hash)
+            .expect("upload cube");
+        let pbr_mat = materials.create_material(
+            MaterialDesc::new(upload_ctx.config.pbr_program)
+                .with_label("multi_light_pbr_mat")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_pbr_push_constants(
+                    PbrMaterialPushConstants::from_base_color([0.85, 0.85, 0.9, 1.0])
+                        .with_metallic_roughness(0.3, 0.4)
+                        .with_scene_buffer(initial_scene_buf),
+                ),
+        );
+        materials
+            .prepare_material_for_layout(
+                pbr_mat,
+                layout_hash,
+                &mut engine,
+                &mut upload_ctx.pipelines,
+                &mut upload_ctx.shaders,
+                &upload_ctx.layouts,
+                &upload_ctx.config.targets,
+            )
+            .expect("prepare PBR material");
+
+        let inst_pool =
+            FrameInstanceBufferPool::new(&mut engine, 1, 16, Some("multi_light_inst")).unwrap();
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.file_system().mount(
+            StorageDomain::Assets,
+            0,
+            Arc::new(
+                MemoryBackend::new_read_only()
+                    .with_file("lights.gltf", gltf_json.to_vec())
+                    .unwrap(),
+            ),
+        );
+        let mut loader = GltfLoader::new_inline();
+        let asset_id = loader.load(
+            runtime.file_system(),
+            StorageDomain::Assets,
+            VfsPath::new("lights.gltf").unwrap(),
+            IoPriority::Critical,
+        );
+        runtime.world_mut().insert_resource(loader);
+
+        runtime.attach_headless(engine);
+        runtime.world_mut().insert_resource(meshes);
+        runtime.world_mut().insert_resource(materials);
+        runtime.world_mut().insert_resource(textures);
+        runtime.world_mut().insert_resource(upload_ctx);
+        runtime.world_mut().insert_resource(inst_pool);
+        runtime.world_mut().insert_resource(lighting_pool);
+
+        // Load and upload the KHR_lights_punctual glTF asset.
+        let mut load_builder = runtime.schedule_builder("load_lights_gltf");
+        let poll_io = load_builder.add_system(crate::runtime::poll_io_completions_system);
+        let poll_gltf = load_builder.add_system(poll_gltf_io_system);
+        let upload_gltf = load_builder.add_system(upload_gltf_assets_system);
+        load_builder
+            .before(poll_io, poll_gltf)
+            .before(poll_gltf, upload_gltf);
+        let mut load_schedule = load_builder.build().unwrap();
+        for _ in 0..4 {
+            runtime.step(&mut load_schedule).unwrap();
+            if runtime
+                .world()
+                .resource::<GltfLoader>()
+                .unwrap()
+                .get(asset_id)
+                .is_some()
+            {
+                break;
+            }
+        }
+
+        let loaded = runtime
+            .world()
+            .resource::<GltfLoader>()
+            .unwrap()
+            .get(asset_id)
+            .expect("lights.gltf should be loaded")
+            .clone();
+        let spawned = spawn_gltf_scene(runtime.world_mut(), &loaded, &SpawnGltfOptions::default())
+            .expect("spawn lights.gltf");
+        assert_eq!(spawned.lights.len(), 3);
+        assert!(runtime.world().get::<DirectionalLight>(spawned.lights[0]).is_some());
+        assert!(runtime.world().get::<PointLight>(spawned.lights[1]).is_some());
+        assert!(runtime.world().get::<SpotLight>(spawned.lights[2]).is_some());
+
+        // Add camera and lit cube.
+        let cam_entity = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 1.5, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam_entity,
+                Camera::perspective(60.0_f32.to_radians(), 1.0, 0.1, 100.0),
+            )
+            .unwrap();
+        let cube_entity = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(cube_entity, MeshRenderer::new(cube_id, pbr_mat))
+            .unwrap();
+
+        let mut frame_builder = runtime.schedule_builder("multi_light_frame");
+        let clear = frame_builder.add_system(clear_draw_lists_system);
+        let propagate = frame_builder.add_system(propagate_transforms_system);
+        let extract_geo = frame_builder.add_system(extract_scene_system);
+        let extract_lit = frame_builder.add_system(extract_lighting_system);
+        let upload_inst = frame_builder.add_system(upload_frame_instances_system);
+        let upload_lit = frame_builder.add_system(upload_frame_lighting_system);
+        let compile = frame_builder.add_system(compile_scene_draw_lists_system);
+        frame_builder
+            .before(clear, extract_geo)
+            .before(propagate, extract_geo)
+            .before(propagate, extract_lit)
+            .before(extract_geo, upload_inst)
+            .before(extract_lit, upload_lit)
+            .before(upload_inst, compile);
+        let mut frame_schedule = frame_builder.build().unwrap();
+        runtime.step(&mut frame_schedule).unwrap();
+
+        let light_stats = *runtime
+            .world()
+            .resource::<LightingExtractionStats>()
+            .unwrap();
+        assert_eq!(light_stats.directional_lights, 1);
+        assert_eq!(light_stats.punctual_submitted, 2);
+
+        let active_buf = runtime
+            .world()
+            .resource::<FrameLightingStaging>()
+            .unwrap()
+            .active_scene_buffer;
+        assert!(active_buf.is_valid());
+
+        // Bind uploaded scene_buffer on material and execute offscreen PBR draw with validation.
+        runtime
+            .world_mut()
+            .resource_mut::<MaterialRegistry>()
+            .unwrap()
+            .set_pbr_push_constants(
+                pbr_mat,
+                PbrMaterialPushConstants::from_base_color([0.85, 0.85, 0.9, 1.0])
+                    .with_metallic_roughness(0.3, 0.4)
+                    .with_scene_buffer(active_buf),
+            );
+        runtime.step(&mut frame_schedule).unwrap();
+
+        let draw_cfg = ViewportDrawConfig {
+            view: ViewId(0),
+            clear_color: [0.02, 0.02, 0.04, 1.0],
+            phases: &[DrawPhase::Opaque],
+            depth_format: Some(TextureFormat::Depth32Float),
+        };
+        let mut engine = runtime
+            .world_mut()
+            .remove_non_send_resource::<GraphicsEngine>()
+            .unwrap();
+        {
+            let compiled = runtime
+                .world()
+                .resource::<CompiledFrameDrawLists>()
+                .unwrap();
+            engine
+                .execute_frame(|graph| {
+                    let color = graph.create_color_target(
+                        "multi_light_pbr_out",
+                        128,
+                        128,
+                        TextureFormat::Rgba8Unorm,
+                    );
+                    record_viewport_draw_lists_pass(graph, color, (128, 128), compiled, &draw_cfg);
+                })
+                .expect("execute multi-light PBR offscreen render pass");
+        }
+
+        // Teardown.
+        let mut loader = runtime.world_mut().remove_resource::<GltfLoader>().unwrap();
+        let mut meshes = runtime.world_mut().remove_resource::<MeshRegistry>().unwrap();
+        let mut materials = runtime
+            .world_mut()
+            .remove_resource::<MaterialRegistry>()
+            .unwrap();
+        let mut textures = runtime
+            .world_mut()
+            .remove_resource::<TextureRegistry>()
+            .unwrap();
+        let mut upload_ctx = runtime
+            .world_mut()
+            .remove_resource::<GltfUploadContext>()
+            .unwrap();
+        let inst_pool = runtime
+            .world_mut()
+            .remove_resource::<FrameInstanceBufferPool>()
+            .unwrap();
+        let lighting_pool = runtime
+            .world_mut()
+            .remove_resource::<FrameSceneLightingPool>()
             .unwrap();
 
         loader

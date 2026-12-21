@@ -32,13 +32,15 @@ pub use graph::{
 pub use hdr_pipeline::{HdrForwardPipeline, HdrForwardPipelineConfig, SHADOW_VIEW_ID};
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
-    FrameInstanceBufferPool, FrameSceneLightingPool, InstanceBuffer, InstanceData, MaterialDesc,
-    MaterialPushConstants, MaterialRegistry, MeshVertex, PBR_FLAG_ALPHA_MASK,
-    PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants, PhasePipelineTemplate, PhaseTargetTable,
-    PipelineKey, PipelineRegistry, SceneLightingUniforms, ShaderAsset, ShaderAssetTag, ShaderId,
-    ShaderLibrary, ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, TonemapPushConstants,
+    FrameInstanceBufferPool, FrameSceneLightingPool, GpuPunctualLight, InstanceBuffer,
+    InstanceData, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshVertex,
+    PBR_FLAG_ALPHA_MASK, PBR_FLAG_OUTPUT_LINEAR_HDR, PbrMaterialPushConstants,
+    PhasePipelineTemplate, PhaseTargetTable, PipelineKey, PipelineRegistry, PunctualLightType,
+    SceneLightingUniforms, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary,
+    ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, TonemapPushConstants,
     VertexLayoutRegistry, builtin_shaders, instance_buffer_layout, instanced_mesh_vertex_layouts,
-    mesh_vertex_buffer_layout, pack_instances, pack_vertices, vertex_layout_hash,
+    mesh_vertex_buffer_layout, pack_instances, pack_punctual_lights, pack_vertices,
+    vertex_layout_hash,
 };
 pub use mesh::{
     Aabb, Frustum, FrustumIntersection, FrustumSoa, MeshData, MeshRegistry, SubmeshRange,
@@ -54,18 +56,18 @@ pub use transient_pool::{
 };
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, AddressMode, ApiVersion, Backend, BackendPreference, BackendReport,
-    BindlessHeapConfig, BindlessSamplerIndex, BindlessStorageBufferIndex,
-    BindlessStorageTextureIndex, BindlessTextureIndex, BlendFactor, BlendOp, BorderColor,
-    BufferDesc, BufferId, BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState,
-    CompareOp, ComputePipelineDesc, CullMode, DepthStencilStateDesc, FilterMode, FrontFace,
-    GraphicsPipelineDesc,
-    HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp, MAX_PUSH_CONSTANT_BYTES,
-    MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode, PrimitiveTopology,
-    PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult, SamplerDesc,
-    SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
-    TextureBlitRegion, TextureDesc, TextureFormat, TextureId, TextureSubresourceRange,
-    TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode,
-    Viewport,
+    BindlessCubemapIndex, BindlessHeapConfig, BindlessRwStorageBufferIndex, BindlessSamplerIndex,
+    BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BlendFactor, BlendOp, BorderColor, BufferDesc, BufferId,
+    BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,
+    ComputePipelineDesc, CullMode, DepthStencilStateDesc, FilterMode, FrontFace,
+    GraphicsPipelineDesc, HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp,
+    MAX_PUSH_CONSTANT_BYTES, MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode,
+    PrimitiveTopology, PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult,
+    SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
+    TextureBlitRegion, TextureDesc, TextureDimension, TextureFormat, TextureId,
+    TextureSubresourceRange, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
+    VertexFormat, VertexStepMode, Viewport,
 };
 
 use cerberus::scheduler::{ExternalGate, TaskGraph, TaskPool};
@@ -184,6 +186,7 @@ pub fn record_viewport_draw_lists_pass(
             mip_levels: 1,
             format,
             usage: TextureUsage::DEPTH_STENCIL,
+            dimension: TextureDimension::D2,
         })
     });
 
@@ -1036,6 +1039,31 @@ impl GraphicsEngine {
         self.device.buffer_storage_index(id)
     }
 
+    /// Returns the bindless read-write storage-buffer index (`binding 4`) for `id`, or `Ok(None)` if not `STORAGE`.
+    pub fn buffer_rw_storage_index(
+        &self,
+        id: BufferId,
+    ) -> RhiResult<Option<BindlessRwStorageBufferIndex>> {
+        self.device.buffer_rw_storage_index(id)
+    }
+
+    /// Returns the bindless sampled cubemap index (`binding 5`) for `id`, or `Ok(None)` if not a sampled cubemap.
+    pub fn texture_cubemap_index(
+        &self,
+        id: TextureId,
+    ) -> RhiResult<Option<BindlessCubemapIndex>> {
+        self.device.texture_cubemap_index(id)
+    }
+
+    /// Returns the bindless 2D-array storage-texture index (`binding 6`) for `mip_level` of a storage cubemap.
+    pub fn texture_storage_array_mip_index(
+        &self,
+        id: TextureId,
+        mip_level: u32,
+    ) -> RhiResult<Option<BindlessStorageTextureArrayIndex>> {
+        self.device.texture_storage_array_mip_index(id, mip_level)
+    }
+
     /// Creates a native shader module from a multi-target [`SlangShaderPackage`].
     pub fn create_shader_module(
         &mut self,
@@ -1530,6 +1558,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                dimension: TextureDimension::D2,
             })
             .expect("create_texture should succeed");
         engine
@@ -1679,6 +1708,9 @@ mod tests {
                 max_samplers: 32,
                 max_storage_buffers: 64,
                 max_storage_textures: 32,
+                max_rw_storage_buffers: 64,
+                max_cubemaps: 16,
+                max_storage_texture_arrays: 16,
             },
             ..GraphicsConfig::default()
         }) else {
@@ -1701,6 +1733,7 @@ mod tests {
                     mip_levels: 5,
                     format: TextureFormat::Rgba8Unorm,
                     usage: TextureUsage::SAMPLED,
+                    dimension: TextureDimension::D2,
                 },
                 &mip0_bytes,
                 true,
@@ -1725,6 +1758,7 @@ mod tests {
                 mip_levels: 1,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
             },
             &[0u8; 16],
             false,
@@ -1741,6 +1775,7 @@ mod tests {
                 mip_levels: 4,
                 format: TextureFormat::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::COPY_SRC | TextureUsage::COPY_DST,
+                dimension: TextureDimension::D2,
             })
             .unwrap();
         let manual_pixels = vec![0x80u8; 8 * 8 * 4];

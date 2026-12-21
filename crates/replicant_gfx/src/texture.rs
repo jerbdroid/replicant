@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use replicant_rhi::{
     AddressMode, BindlessSamplerIndex, BindlessTextureIndex, BorderColor, CompareOp, FilterMode,
     Handle, HandlePool, MipmapMode, RhiError, RhiResult, SamplerDesc, SamplerId, TextureDesc,
-    TextureFormat, TextureId, TextureUsage,
+    TextureDimension, TextureFormat, TextureId, TextureUsage,
 };
 
 use crate::GraphicsEngine;
@@ -86,6 +86,7 @@ impl TextureRegistry {
                 mip_levels,
                 format,
                 usage: TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
             },
             pixels,
             generate_mipmaps,
@@ -457,6 +458,7 @@ impl ProceduralTextureData {
                 mip_levels,
                 format: self.format,
                 usage: TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
             },
             &self.pixels,
             generate_mipmaps,

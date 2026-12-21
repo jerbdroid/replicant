@@ -79,6 +79,20 @@ impl Frustum {
         true
     }
 
+    /// Returns `true` if the world-space sphere `(center, radius)` intersects or lies inside
+    /// all 6 frustum planes.
+    #[inline]
+    #[must_use]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        let r = radius.max(0.0);
+        for plane in &self.planes {
+            if plane.truncate().dot(center) + plane.w < -r {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Classifies the world-space `aabb` against the subset of planes enabled in `plane_mask`.
     ///
     /// - [`FrustumIntersection::Outside`]: strictly outside at least one enabled plane.
