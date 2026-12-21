@@ -22,7 +22,14 @@ pub use graph::{
     RenderGraph, RenderPassBuilder, TransferPassBuilder, TransientAllocations,
     VirtualBufferTransition, VirtualTextureTransition,
 };
-pub use material::ShaderAsset;
+pub use material::{
+    BuiltinMeshUnlitShaders, CachedPipeline, InstanceBuffer, InstanceData, MaterialDesc,
+    MaterialPushConstants, MaterialRegistry, MeshVertex, PhasePipelineTemplate, PhaseTargetTable,
+    PipelineKey, PipelineRegistry, ShaderAsset, ShaderAssetTag, ShaderId, ShaderLibrary,
+    ShaderProgramDesc, ShaderProgramId, ShaderProgramTag, VertexLayoutRegistry, builtin_shaders,
+    instance_buffer_layout, instanced_mesh_vertex_layouts, mesh_vertex_buffer_layout,
+    pack_instances, pack_vertices, vertex_layout_hash,
+};
 pub use replicant_rhi::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BlendFactor,
     BlendOp, BufferDesc, BufferId, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,

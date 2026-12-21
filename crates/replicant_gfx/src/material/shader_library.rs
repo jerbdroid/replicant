@@ -1,0 +1,240 @@
+use replicant_rhi::{
+    Device, Handle, HandlePool, RhiError, RhiResult, ShaderModuleId, ShaderReflectionLayout,
+    ShaderStage, SlangShaderPackage, SlangTarget,
+};
+
+use crate::GraphicsEngine;
+
+pub enum ShaderAssetTag {}
+
+/// Generational handle to a registered [`ShaderAsset`] in [`ShaderLibrary`].
+pub type ShaderId = Handle<ShaderAssetTag>;
+
+/// Engine-level Slang shader asset decoupled from the active runtime graphics backend.
+///
+/// Holds a multi-target `SlangShaderPackage` (SPIR-V + DXIL + MSL) and instantiates
+/// the appropriate native shader module on whichever backend `Device` was selected at startup.
+#[derive(Debug, Clone)]
+pub struct ShaderAsset {
+    package: SlangShaderPackage,
+}
+
+impl ShaderAsset {
+    pub fn new(package: SlangShaderPackage) -> Self {
+        Self { package }
+    }
+
+    /// Convenience constructor for a SPIR-V shader compiled from a `.slang` entry point.
+    pub fn from_spirv(
+        name: impl Into<String>,
+        entry_point: impl Into<String>,
+        stage: ShaderStage,
+        spirv_bytes: impl Into<Vec<u8>>,
+        reflection: ShaderReflectionLayout,
+    ) -> Self {
+        let pkg = SlangShaderPackage::new(name, entry_point, stage)
+            .with_reflection(reflection)
+            .with_spirv(spirv_bytes.into());
+        Self::new(pkg)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.package.name
+    }
+
+    pub fn entry_point(&self) -> &str {
+        &self.package.entry_point
+    }
+
+    pub fn stage(&self) -> ShaderStage {
+        self.package.stage
+    }
+
+    pub fn reflection(&self) -> &ShaderReflectionLayout {
+        &self.package.reflection
+    }
+
+    pub fn package(&self) -> &SlangShaderPackage {
+        &self.package
+    }
+
+    pub fn supports_target(&self, target: SlangTarget) -> bool {
+        match target {
+            SlangTarget::Spirv => self.package.spirv.is_some(),
+            SlangTarget::Dxil => self.package.dxil.is_some(),
+            SlangTarget::Msl => self.package.msl.is_some(),
+        }
+    }
+
+    pub fn instantiate_on_device(&self, device: &mut Device) -> RhiResult<ShaderModuleId> {
+        device.create_shader_module(&self.package)
+    }
+}
+
+/// Built-in engine shaders compiled from `shaders/*.slang` at build time via `slangc`
+/// (Cargo `build.rs` and Bazel `genrule`s).
+pub mod builtin_shaders {
+    use super::*;
+
+    /// Size in bytes of `MaterialPushConstants` in `shaders/mesh_unlit.slang`.
+    pub const MESH_UNLIT_PUSH_CONSTANT_BYTES: u32 = 32;
+
+    const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
+    const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
+    const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_DEPTH_VS"));
+
+    /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
+    #[must_use]
+    pub fn mesh_unlit_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_unlit_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            MESH_UNLIT_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: MESH_UNLIT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 0,
+            },
+        )
+    }
+
+    /// Built-in unlit instanced mesh fragment shader (`shaders/mesh_unlit.slang::fs_main`).
+    #[must_use]
+    pub fn mesh_unlit_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_unlit_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            MESH_UNLIT_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: MESH_UNLIT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 0,
+            },
+        )
+    }
+
+    /// Built-in depth-only vertex shader (`shaders/mesh_unlit.slang::vs_depth`).
+    #[must_use]
+    pub fn mesh_unlit_depth_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "mesh_unlit_depth_vs",
+            "vs_depth",
+            ShaderStage::Vertex,
+            MESH_UNLIT_DEPTH_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: 0,
+                bind_group_count: 0,
+            },
+        )
+    }
+}
+
+/// Handles returned by [`ShaderLibrary::register_builtin_mesh_unlit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinMeshUnlitShaders {
+    pub vs: ShaderId,
+    pub fs: ShaderId,
+    pub depth_vs: ShaderId,
+}
+
+struct ShaderSlot {
+    asset: ShaderAsset,
+    module: Option<ShaderModuleId>,
+}
+
+/// Registry owning engine [`ShaderAsset`]s and their lazily instantiated RHI [`ShaderModuleId`]s.
+#[derive(Default)]
+pub struct ShaderLibrary {
+    shaders: HandlePool<ShaderAssetTag, ShaderSlot>,
+}
+
+impl ShaderLibrary {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a [`ShaderAsset`] without touching the GPU device yet.
+    pub fn register(&mut self, asset: ShaderAsset) -> ShaderId {
+        self.shaders.insert(ShaderSlot {
+            asset,
+            module: None,
+        })
+    }
+
+    /// Registers the built-in `mesh_unlit` vertex, fragment, and depth-only shaders.
+    pub fn register_builtin_mesh_unlit(&mut self) -> BuiltinMeshUnlitShaders {
+        BuiltinMeshUnlitShaders {
+            vs: self.register(builtin_shaders::mesh_unlit_vs()),
+            fs: self.register(builtin_shaders::mesh_unlit_fs()),
+            depth_vs: self.register(builtin_shaders::mesh_unlit_depth_vs()),
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, id: ShaderId) -> Option<&ShaderAsset> {
+        self.shaders.get(id).map(|slot| &slot.asset)
+    }
+
+    #[must_use]
+    pub fn module_id(&self, id: ShaderId) -> Option<ShaderModuleId> {
+        self.shaders.get(id).and_then(|slot| slot.module)
+    }
+
+    /// Returns the native [`ShaderModuleId`] for `id`, instantiating it on `engine` if needed.
+    pub fn ensure_module(
+        &mut self,
+        id: ShaderId,
+        engine: &mut GraphicsEngine,
+    ) -> RhiResult<ShaderModuleId> {
+        let slot = self.shaders.get_mut(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "shader_asset",
+        })?;
+        if let Some(module) = slot.module {
+            return Ok(module);
+        }
+        let module = engine.create_shader_asset(&slot.asset)?;
+        slot.module = Some(module);
+        Ok(module)
+    }
+
+    /// Replaces the [`ShaderAsset`] at `id` (e.g., on shader hot-reload), retiring any
+    /// previously instantiated GPU module via `engine.retire_shader_module`.
+    pub fn replace(
+        &mut self,
+        id: ShaderId,
+        new_asset: ShaderAsset,
+        engine: &mut GraphicsEngine,
+    ) -> RhiResult<()> {
+        let slot = self.shaders.get_mut(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "shader_asset",
+        })?;
+        if let Some(old_module) = slot.module.take() {
+            engine.retire_shader_module(old_module)?;
+        }
+        slot.asset = new_asset;
+        Ok(())
+    }
+
+    /// Removes `id` from the library and retires its GPU module if instantiated.
+    pub fn remove(&mut self, id: ShaderId, engine: &mut GraphicsEngine) -> RhiResult<bool> {
+        let Some(slot) = self.shaders.remove(id) else {
+            return Ok(false);
+        };
+        if let Some(module) = slot.module {
+            engine.retire_shader_module(module)?;
+        }
+        Ok(true)
+    }
+
+    /// Retires all instantiated GPU shader modules while clearing the library.
+    pub fn retire_all(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        for slot in self.shaders.drain_values() {
+            if let Some(module) = slot.module {
+                engine.retire_shader_module(module)?;
+            }
+        }
+        Ok(())
+    }
+}

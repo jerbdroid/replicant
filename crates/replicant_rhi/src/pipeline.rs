@@ -31,7 +31,7 @@ pub struct VertexAttributeDesc {
 }
 
 /// Layout of one vertex buffer stream bound at `slot`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VertexBufferLayoutDesc {
     pub slot: u32,
     pub stride: u32,

@@ -21,10 +21,12 @@ use std::sync::Arc;
 
 use replicant::cerberus::scheduler::{Res, ResMut, TaskPool};
 use replicant::gfx::{
-    AssetEpoch, CacheId, CompiledFrameDrawLists, DrawCommand, DrawEntry, DrawListCompiler,
-    DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, IndexBufferBinding,
-    IndexFormat, MaterialId, MaterialResolver, MeshId, MeshResolver, NoOpPacketCache, ReplayStats,
-    ResolvedMaterial, ResolvedMesh, VertexStreamBinding, ViewId,
+    AssetEpoch, CacheId, CachedPipeline, CompiledFrameDrawLists, DrawCommand, DrawEntry,
+    DrawListCompiler, DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists,
+    IndexBufferBinding, IndexFormat, MaterialDesc, MaterialId, MaterialPushConstants,
+    MaterialRegistry, MeshId, MeshResolver, NoOpPacketCache, ReplayStats, ResolvedMesh,
+    ShaderProgramId, VertexStreamBinding, ViewId, instanced_mesh_vertex_layouts,
+    vertex_layout_hash,
 };
 use replicant::rhi::{Backend, BufferId, CommandEncoder, PipelineId, RenderPassDesc};
 use replicant::{EngineRuntime, EngineTraceSink, clear_draw_lists_system};
@@ -37,7 +39,7 @@ struct DemoMeshRegistry {
 }
 
 impl DemoMeshRegistry {
-    fn new() -> (Self, MeshId, MeshId) {
+    fn new(layout_hash: u64) -> (Self, MeshId, MeshId) {
         let cube_mesh = MeshId::new(1, 1);
         let quad_mesh = MeshId::new(2, 1);
 
@@ -51,7 +53,11 @@ impl DemoMeshRegistry {
                         buffer: BufferId::new(100, 1),
                         offset: 0,
                     }),
-                    None,
+                    Some(VertexStreamBinding {
+                        slot: 1,
+                        buffer: BufferId::new(102, 1),
+                        offset: 0,
+                    }),
                     None,
                     None,
                 ],
@@ -67,7 +73,7 @@ impl DemoMeshRegistry {
                     vertex_offset: 0,
                     first_instance: 0,
                 },
-                vertex_layout_hash: 0x01,
+                vertex_layout_hash: layout_hash,
                 sort_id: 1,
                 epoch: AssetEpoch(1),
             },
@@ -81,7 +87,11 @@ impl DemoMeshRegistry {
                         buffer: BufferId::new(200, 1),
                         offset: 0,
                     }),
-                    None,
+                    Some(VertexStreamBinding {
+                        slot: 1,
+                        buffer: BufferId::new(201, 1),
+                        offset: 0,
+                    }),
                     None,
                     None,
                 ],
@@ -92,7 +102,7 @@ impl DemoMeshRegistry {
                     first_vertex: 0,
                     first_instance: 0,
                 },
-                vertex_layout_hash: 0x02,
+                vertex_layout_hash: layout_hash,
                 sort_id: 2,
                 epoch: AssetEpoch(1),
             },
@@ -108,86 +118,73 @@ impl MeshResolver for DemoMeshRegistry {
     }
 }
 
-struct DemoMaterialEntry {
-    pipeline: PipelineId,
-    pipeline_sort_id: u16,
-    material_sort_id: u16,
-    push_constants: Vec<u8>,
-    epoch: AssetEpoch,
-}
+fn build_demo_materials(
+    layout_hash: u64,
+) -> (MaterialRegistry, MaterialId, MaterialId, MaterialId) {
+    let mut materials = MaterialRegistry::new();
+    let program = ShaderProgramId::new(0, 1);
 
-struct DemoMaterialRegistry {
-    materials: HashMap<(MaterialId, DrawPhase), DemoMaterialEntry>,
-}
+    let opaque_pbr = materials.create_material(
+        MaterialDesc::new(program)
+            .with_label("opaque_pbr")
+            .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW)
+            .with_material_push_constants(MaterialPushConstants::from_color([0.8, 0.8, 0.85, 1.0])),
+    );
+    let glass_trans = materials.create_material(
+        MaterialDesc::new(program)
+            .with_label("glass_trans")
+            .with_phases(DrawPhaseMask::TRANSPARENT)
+            .with_material_push_constants(MaterialPushConstants::from_color([0.6, 0.85, 1.0, 0.4])),
+    );
+    let hud_overlay = materials.create_material(
+        MaterialDesc::new(program)
+            .with_label("hud_overlay")
+            .with_phases(DrawPhaseMask::OVERLAY)
+            .with_material_push_constants(MaterialPushConstants::from_color([1.0, 1.0, 1.0, 1.0])),
+    );
 
-impl DemoMaterialRegistry {
-    fn new() -> (Self, MaterialId, MaterialId, MaterialId) {
-        let opaque_pbr = MaterialId::new(10, 1);
-        let glass_trans = MaterialId::new(11, 1);
-        let hud_overlay = MaterialId::new(12, 1);
+    materials.bind_variant(
+        opaque_pbr,
+        DrawPhase::Opaque,
+        layout_hash,
+        CachedPipeline {
+            id: PipelineId::new(1, 1),
+            sort_id: 1,
+            push_constant_bytes: MaterialPushConstants::SIZE_BYTES,
+        },
+    );
+    materials.bind_variant(
+        opaque_pbr,
+        DrawPhase::Shadow,
+        layout_hash,
+        CachedPipeline {
+            id: PipelineId::new(2, 1),
+            sort_id: 2,
+            push_constant_bytes: 0,
+        },
+    );
+    materials.bind_variant(
+        glass_trans,
+        DrawPhase::Transparent,
+        layout_hash,
+        CachedPipeline {
+            id: PipelineId::new(3, 1),
+            sort_id: 3,
+            push_constant_bytes: MaterialPushConstants::SIZE_BYTES,
+        },
+    );
+    materials.bind_variant(
+        hud_overlay,
+        DrawPhase::Overlay,
+        layout_hash,
+        CachedPipeline {
+            id: PipelineId::new(4, 1),
+            sort_id: 4,
+            push_constant_bytes: MaterialPushConstants::SIZE_BYTES,
+        },
+    );
 
-        let mut materials = HashMap::new();
-        materials.insert(
-            (opaque_pbr, DrawPhase::Opaque),
-            DemoMaterialEntry {
-                pipeline: PipelineId::new(1, 1),
-                pipeline_sort_id: 1,
-                material_sort_id: 10,
-                push_constants: 10u32.to_le_bytes().to_vec(),
-                epoch: AssetEpoch(1),
-            },
-        );
-        materials.insert(
-            (opaque_pbr, DrawPhase::Shadow),
-            DemoMaterialEntry {
-                pipeline: PipelineId::new(2, 1),
-                pipeline_sort_id: 2,
-                material_sort_id: 10,
-                push_constants: 10u32.to_le_bytes().to_vec(),
-                epoch: AssetEpoch(1),
-            },
-        );
-        materials.insert(
-            (glass_trans, DrawPhase::Transparent),
-            DemoMaterialEntry {
-                pipeline: PipelineId::new(3, 1),
-                pipeline_sort_id: 3,
-                material_sort_id: 11,
-                push_constants: 11u32.to_le_bytes().to_vec(),
-                epoch: AssetEpoch(1),
-            },
-        );
-        materials.insert(
-            (hud_overlay, DrawPhase::Overlay),
-            DemoMaterialEntry {
-                pipeline: PipelineId::new(4, 1),
-                pipeline_sort_id: 4,
-                material_sort_id: 12,
-                push_constants: 12u32.to_le_bytes().to_vec(),
-                epoch: AssetEpoch(1),
-            },
-        );
-
-        (Self { materials }, opaque_pbr, glass_trans, hud_overlay)
-    }
-}
-
-impl MaterialResolver for DemoMaterialRegistry {
-    fn resolve_material(
-        &self,
-        material: MaterialId,
-        phase: DrawPhase,
-        _vertex_layout_hash: u64,
-    ) -> Option<ResolvedMaterial<'_>> {
-        let entry = self.materials.get(&(material, phase))?;
-        Some(ResolvedMaterial {
-            pipeline: entry.pipeline,
-            pipeline_sort_id: entry.pipeline_sort_id,
-            material_sort_id: entry.material_sort_id,
-            push_constants: entry.push_constants.as_slice(),
-            epoch: entry.epoch,
-        })
-    }
+    (materials, opaque_pbr, glass_trans, hud_overlay)
 }
 
 struct DemoSceneAssets {
@@ -253,7 +250,7 @@ fn extract_world_scene_system(assets: Res<DemoSceneAssets>, mut frame: ResMut<Fr
 fn compile_draw_lists_system(
     high_level: Res<FrameDrawLists>,
     meshes: Res<DemoMeshRegistry>,
-    materials: Res<DemoMaterialRegistry>,
+    materials: Res<MaterialRegistry>,
     pool: Res<TaskPool>,
     mut compiled: ResMut<CompiledFrameDrawLists>,
 ) {
@@ -263,7 +260,7 @@ fn compile_draw_lists_system(
         &*materials,
         &NoOpPacketCache,
         &pool,
-        AssetEpoch(1),
+        materials.global_epoch(),
     );
 }
 
@@ -304,8 +301,10 @@ fn main() {
     let trace_sink = Arc::new(EngineTraceSink::new(false));
     let mut runtime = EngineRuntime::with_trace_sink(Some(4), trace_sink.clone());
 
-    let (mesh_registry, cube_mesh, quad_mesh) = DemoMeshRegistry::new();
-    let (material_registry, opaque_pbr, glass_trans, hud_overlay) = DemoMaterialRegistry::new();
+    let layout_hash = vertex_layout_hash(&instanced_mesh_vertex_layouts());
+    let (mesh_registry, cube_mesh, quad_mesh) = DemoMeshRegistry::new(layout_hash);
+    let (material_registry, opaque_pbr, glass_trans, hud_overlay) =
+        build_demo_materials(layout_hash);
 
     runtime.world_mut().insert_resource(mesh_registry);
     runtime.world_mut().insert_resource(material_registry);

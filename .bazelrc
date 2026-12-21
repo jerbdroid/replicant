@@ -1,1 +1,3 @@
 common --repo_env=USE_CLANG_CL=0
+build --action_env=SLANGC
+build --action_env=VULKAN_SDK

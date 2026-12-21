@@ -1,0 +1,119 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct ShaderEntry<'a> {
+    source_rel: &'a str,
+    entry_point: &'a str,
+    stage: &'a str,
+    out_file: &'a str,
+    env_var: &'a str,
+}
+
+const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
+    ShaderEntry {
+        source_rel: "shaders/mesh_unlit.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "mesh_unlit.vs_main.spv",
+        env_var: "REPLICANT_SHADER_MESH_UNLIT_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/mesh_unlit.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "mesh_unlit.fs_main.spv",
+        env_var: "REPLICANT_SHADER_MESH_UNLIT_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/mesh_unlit.slang",
+        entry_point: "vs_depth",
+        stage: "vertex",
+        out_file: "mesh_unlit.vs_depth.spv",
+        env_var: "REPLICANT_SHADER_MESH_UNLIT_DEPTH_VS",
+    },
+];
+
+fn find_slangc() -> PathBuf {
+    if let Ok(explicit) = env::var("SLANGC")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+
+    if let Ok(vulkan_sdk) = env::var("VULKAN_SDK")
+        && !vulkan_sdk.is_empty()
+    {
+        let exe = if cfg!(windows) { "slangc.exe" } else { "slangc" };
+        for sub in ["Bin", "bin"] {
+            let candidate = Path::new(&vulkan_sdk).join(sub).join(exe);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from(if cfg!(windows) { "slangc.exe" } else { "slangc" })
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=SLANGC");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/replicant_gfx must be nested under workspace root");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("shaders");
+    fs::create_dir_all(&out_dir).expect("failed to create OUT_DIR/shaders");
+
+    let slangc = find_slangc();
+
+    for shader in BUILTIN_SHADERS {
+        let src_path = workspace_root.join(shader.source_rel);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+
+        let out_path = out_dir.join(shader.out_file);
+        let output = Command::new(&slangc)
+            .arg(&src_path)
+            .args([
+                "-target",
+                "spirv",
+                "-profile",
+                "spirv_1_5",
+                "-matrix-layout-column-major",
+                "-fvk-use-entrypoint-name",
+                "-stage",
+                shader.stage,
+                "-entry",
+                shader.entry_point,
+                "-o",
+            ])
+            .arg(&out_path)
+            .output()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to invoke Slang compiler '{}' for '{}': {err}. \
+                     Install Vulkan SDK / Slang or set the SLANGC environment variable.",
+                    slangc.display(),
+                    src_path.display()
+                )
+            });
+
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            panic!(
+                "slangc failed for '{}' (entry '{}', stage '{}'):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                src_path.display(),
+                shader.entry_point,
+                shader.stage
+            );
+        }
+
+        println!("cargo:rustc-env={}={}", shader.env_var, out_path.display());
+    }
+}

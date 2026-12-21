@@ -3,7 +3,17 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 rust_library(
     name = "replicant_gfx",
     srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "//shaders:mesh_unlit_vs_main_spv",
+        "//shaders:mesh_unlit_fs_main_spv",
+        "//shaders:mesh_unlit_vs_depth_spv",
+    ],
     edition = "2024",
+    rustc_env = {
+        "REPLICANT_SHADER_MESH_UNLIT_VS": "$(execpath //shaders:mesh_unlit_vs_main_spv)",
+        "REPLICANT_SHADER_MESH_UNLIT_FS": "$(execpath //shaders:mesh_unlit_fs_main_spv)",
+        "REPLICANT_SHADER_MESH_UNLIT_DEPTH_VS": "$(execpath //shaders:mesh_unlit_vs_depth_spv)",
+    },
     visibility = ["//visibility:public"],
     deps = [
         "//crates/replicant_rhi",

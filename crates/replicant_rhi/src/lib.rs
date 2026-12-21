@@ -19,7 +19,8 @@ pub use command::{
 };
 pub use error::{RhiError, RhiResult};
 pub use handles::{
-    BufferId, FenceId, Handle, PipelineId, ShaderModuleId, SurfaceId, SwapchainId, TextureId,
+    BufferId, FenceId, Handle, HandlePool, PipelineId, ShaderModuleId, SurfaceId, SwapchainId,
+    TextureId,
 };
 pub use pipeline::{
     BlendFactor, BlendOp, ColorBlendState, ColorTargetState, CompareOp, CullMode,
