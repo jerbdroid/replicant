@@ -15,7 +15,9 @@ use cerberus::scheduler::{
     TraceSink,
 };
 use replicant_gfx::{
-    CompiledFrameDrawLists, FrameDrawLists, GraphicsEngine, SurfaceFrameStatus, ViewportSurface,
+    CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDrawLists,
+    GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat, ViewId, ViewportDrawConfig,
+    ViewportSurface,
 };
 use replicant_io::{FileSystem, IoCompletion, IoEvents};
 use replicant_platform::{
@@ -59,6 +61,27 @@ impl FrameControl {
             return false;
         }
         true
+    }
+}
+
+/// Configurable viewport rendering parameters stored in [`World`] for
+/// [`render_viewport_draw_lists_system`].
+#[derive(Debug, Clone)]
+pub struct ViewportRenderSettings {
+    pub view: ViewId,
+    pub clear_color: [f32; 4],
+    pub phases: Vec<DrawPhase>,
+    pub depth_format: Option<TextureFormat>,
+}
+
+impl Default for ViewportRenderSettings {
+    fn default() -> Self {
+        Self {
+            view: ViewId(0),
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            phases: DEFAULT_VIEWPORT_DRAW_PHASES.to_vec(),
+            depth_format: None,
+        }
     }
 }
 
@@ -111,6 +134,7 @@ impl EngineRuntime {
         world.insert_resource(IoEvents::new());
         world.insert_resource(FrameDrawLists::new());
         world.insert_resource(CompiledFrameDrawLists::new());
+        world.insert_resource(ViewportRenderSettings::default());
         world.insert_resource(FrameControl::default());
 
         Self {
@@ -347,6 +371,37 @@ pub fn poll_io_completions_system(
 /// allocated `Vec` capacities for the next frame's extraction systems.
 pub fn clear_draw_lists_system(mut draw_lists: ResMut<FrameDrawLists>) {
     draw_lists.clear_all();
+}
+
+/// Main-thread system that renders the current frame's [`CompiledFrameDrawLists`] onto the
+/// primary [`ViewportSurface`] via [`GraphicsEngine::render_draw_lists_to_viewport`] and updates
+/// [`FrameControl`].
+pub fn render_viewport_draw_lists_system(
+    mut engine: NonSendMut<GraphicsEngine>,
+    mut viewport: NonSendMut<ViewportSurface>,
+    compiled: Res<CompiledFrameDrawLists>,
+    settings: Res<ViewportRenderSettings>,
+    mut frame: ResMut<FrameControl>,
+) -> Result<SystemOutcome, RhiError> {
+    let config = ViewportDrawConfig {
+        view: settings.view,
+        clear_color: settings.clear_color,
+        phases: &settings.phases,
+        depth_format: settings.depth_format,
+    };
+    let status = engine.render_draw_lists_to_viewport(&mut viewport, &compiled, &config)?;
+
+    frame.last_frame_status = Some(status);
+    match status {
+        SurfaceFrameStatus::Presented { frame_number } => {
+            frame.frame_number = frame_number;
+            frame.presented_frames += 1;
+            Ok(SystemOutcome::Continue)
+        }
+        SurfaceFrameStatus::SkippedMinimized | SurfaceFrameStatus::SkippedOutOfDate => {
+            Ok(SystemOutcome::SkipSubgraph)
+        }
+    }
 }
 
 /// Worker-eligible system that checks the `"quit"` action binding and requests

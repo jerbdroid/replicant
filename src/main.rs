@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut, SystemOutcome};
 use replicant::gfx::{
-    BackendPreference, GraphicsConfig, GraphicsEngine, LoadOp, PresentMode, RhiError, StoreOp,
-    SurfaceFrameStatus, TextureFormat, ViewportSurface, enumerate_adapters, probe_backends,
+    BackendPreference, CompiledFrameDrawLists, GraphicsConfig, GraphicsEngine, LoadOp, PresentMode,
+    RhiError, StoreOp, SurfaceFrameStatus, TextureFormat, ViewportDrawConfig, ViewportSurface,
+    enumerate_adapters, probe_backends,
 };
 use replicant::platform::{
     ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
@@ -220,16 +221,15 @@ fn update_demo_scene_system(
 fn render_demo_viewport_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut viewport: NonSendMut<ViewportSurface>,
+    compiled: Res<CompiledFrameDrawLists>,
     scene: Res<DemoSceneState>,
     mut frame: ResMut<FrameControl>,
 ) -> Result<SystemOutcome, RhiError> {
-    let clear_color = scene.clear_color;
-    let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, (_w, _h)| {
-        graph.add_render_pass("main_swapchain_pass", |pass| {
-            pass.write_color(backbuffer, LoadOp::Clear(clear_color), StoreOp::Store);
-            move |_encoder| {}
-        });
-    })?;
+    let config = ViewportDrawConfig {
+        clear_color: scene.clear_color,
+        ..ViewportDrawConfig::default()
+    };
+    let status = engine.render_draw_lists_to_viewport(&mut viewport, &compiled, &config)?;
 
     frame.last_frame_status = Some(status);
     match status {

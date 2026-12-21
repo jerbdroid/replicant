@@ -21,14 +21,16 @@ pub use gfx::{
     AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference, BackendReport,
     BlendFactor, BlendOp, BufferDesc, BufferId, BufferUsage, CacheId, ColorBlendState,
     ColorTargetState, CompareOp, CompiledDrawList, CompiledFrameDrawLists, CullMode,
-    DepthStencilStateDesc, DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase,
-    DrawPhaseMask, FrameDrawLists, FrontFace, GraphicsConfig, GraphicsEngine,
-    GraphicsPipelineDesc, HighLevelDrawList, MaterialId, MaterialResolver, MemoryLocation, MeshId,
-    MeshResolver, NoOpPacketCache, PacketCache, PipelineId, PolygonMode, PresentMode,
-    PrimitiveTopology, RenderGraph, ResolvedMaterial, ResolvedMesh, ResourceState, RhiResult,
-    ShaderAsset, ShaderModuleId, SlangShaderPackage, SlangTarget, SurfaceFrameStatus, TextureDesc,
-    TextureFormat, TextureId, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
-    VertexFormat, VertexStepMode, ViewId, ViewportSurface, enumerate_adapters, probe_backends,
+    DEFAULT_VIEWPORT_DRAW_PHASES, DepthStencilStateDesc, DrawEntry, DrawListCompiler,
+    DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, FrontFace,
+    GraphicsConfig, GraphicsEngine, GraphicsPipelineDesc, HighLevelDrawList, MaterialId,
+    MaterialResolver, MemoryLocation, MeshId, MeshResolver, NoOpPacketCache, PacketCache,
+    PipelineId, PolygonMode, PresentMode, PrimitiveTopology, RenderGraph, ResolvedMaterial,
+    ResolvedMesh, ResourceState, RhiResult, ShaderAsset, ShaderModuleId, SlangShaderPackage,
+    SlangTarget, SurfaceFrameStatus, TextureDesc, TextureFormat, TextureId, TextureUsage,
+    VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat, VertexStepMode, ViewId,
+    ViewportDrawConfig, ViewportSurface, enumerate_adapters, probe_backends,
+    record_viewport_draw_lists_pass,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
@@ -41,8 +43,9 @@ pub use platform::{
     WindowDesc, WindowEvent, WindowId,
 };
 pub use runtime::{
-    EngineRuntime, FrameControl, check_quit_action_system, clear_draw_lists_system,
-    handle_window_events_system, poll_io_completions_system, pump_platform_events_system,
+    EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
+    clear_draw_lists_system, handle_window_events_system, poll_io_completions_system,
+    pump_platform_events_system, render_viewport_draw_lists_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

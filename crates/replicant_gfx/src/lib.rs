@@ -85,6 +85,94 @@ impl ViewportSurface {
     }
 }
 
+/// Default draw phases replayed onto a swapchain viewport by [`ViewportDrawConfig::default`].
+pub const DEFAULT_VIEWPORT_DRAW_PHASES: &[DrawPhase] = &[
+    DrawPhase::Opaque,
+    DrawPhase::AlphaMask,
+    DrawPhase::Transparent,
+    DrawPhase::Overlay,
+];
+
+/// Configuration for rendering [`CompiledFrameDrawLists`] onto a color target or [`ViewportSurface`].
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportDrawConfig<'a> {
+    pub view: ViewId,
+    pub clear_color: [f32; 4],
+    pub phases: &'a [DrawPhase],
+    pub depth_format: Option<TextureFormat>,
+}
+
+impl Default for ViewportDrawConfig<'static> {
+    fn default() -> Self {
+        Self {
+            view: ViewId(0),
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            phases: DEFAULT_VIEWPORT_DRAW_PHASES,
+            depth_format: None,
+        }
+    }
+}
+
+/// Appends a render pass to `graph` that clears `color_target`, optionally allocates a transient
+/// depth attachment sized to `dimensions`, sets dynamic viewport & scissor to `(0, 0, w, h)`,
+/// and replays all non-empty `(config.view, phase)` [`CompiledDrawList`]s from `draw_lists` in
+/// `config.phases` order.
+pub fn record_viewport_draw_lists_pass(
+    graph: &mut RenderGraph,
+    color_target: GraphTexture,
+    dimensions: (u32, u32),
+    draw_lists: &CompiledFrameDrawLists,
+    config: &ViewportDrawConfig<'_>,
+) {
+    let lists: Vec<std::sync::Arc<CompiledDrawList>> = config
+        .phases
+        .iter()
+        .filter_map(|&phase| draw_lists.get(config.view, phase))
+        .filter(|list| !list.is_empty())
+        .collect();
+
+    let total_weight = if lists.is_empty() {
+        20
+    } else {
+        lists
+            .iter()
+            .fold(0u32, |acc, list| acc.saturating_add(list.estimated_cpu_weight()))
+    };
+
+    let depth_target = config.depth_format.map(|format| {
+        graph.create_transient_texture(TextureDesc {
+            label: Some("viewport_depth".to_string()),
+            width: dimensions.0.max(1),
+            height: dimensions.1.max(1),
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format,
+            usage: TextureUsage::DEPTH_STENCIL,
+        })
+    });
+
+    let clear_color = config.clear_color;
+    graph.add_render_pass("viewport_draw_lists", |pass| {
+        pass.weight(total_weight);
+        pass.write_color(color_target, LoadOp::Clear(clear_color), StoreOp::Store);
+        if let Some(depth) = depth_target {
+            pass.write_depth(depth, LoadOp::Clear(1.0), StoreOp::DontCare);
+        }
+        move |encoder| {
+            let viewport = Viewport::new(0.0, 0.0, dimensions.0 as f32, dimensions.1 as f32);
+            let scissor = ScissorRect::new(0, 0, dimensions.0, dimensions.1);
+            if lists.is_empty() {
+                encoder.set_viewport(viewport);
+                encoder.set_scissor(scissor);
+            } else {
+                for list in &lists {
+                    list.replay_with_default_viewport(encoder, viewport, scissor);
+                }
+            }
+        }
+    });
+}
+
 /// Result of attempting to render and present a single frame onto a `ViewportSurface`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceFrameStatus {
@@ -802,6 +890,20 @@ impl GraphicsEngine {
         })
     }
 
+    /// Acquires the next backbuffer of `viewport`, records a `RenderGraph` pass that clears the
+    /// backbuffer, sets dynamic viewport/scissor to the acquired swapchain dimensions, and replays
+    /// all matching `(config.view, phase)` draw lists from `draw_lists`, then presents the swapchain.
+    pub fn render_draw_lists_to_viewport(
+        &mut self,
+        viewport: &mut ViewportSurface,
+        draw_lists: &CompiledFrameDrawLists,
+        config: &ViewportDrawConfig<'_>,
+    ) -> RhiResult<SurfaceFrameStatus> {
+        self.render_to_viewport(viewport, |graph, backbuffer, dimensions| {
+            record_viewport_draw_lists_pass(graph, backbuffer, dimensions, draw_lists, config);
+        })
+    }
+
     pub fn wait_idle(&mut self) -> RhiResult<()> {
         self.device.wait_idle()?;
         self.release_all_frame_slots()
@@ -972,5 +1074,134 @@ mod tests {
 
         engine.wait_idle().expect("wait_idle should succeed");
         assert_eq!(engine.pending_retirement_count(), 0);
+    }
+
+    #[test]
+    fn record_viewport_draw_lists_pass_replays_phases_with_viewport_and_scissor() {
+        use replicant_rhi::RecordedCommand;
+
+        struct TestMesh;
+        impl MeshResolver for TestMesh {
+            fn resolve_mesh(&self, _mesh: MeshId, _submesh: u16) -> Option<ResolvedMesh> {
+                Some(ResolvedMesh {
+                    vertex_streams: [None; MAX_VERTEX_STREAMS],
+                    index_buffer: None,
+                    draw_template: DrawCommand::NonIndexed {
+                        vertex_count: 3,
+                        instance_count: 1,
+                        first_vertex: 0,
+                        first_instance: 0,
+                    },
+                    vertex_layout_hash: 1,
+                    sort_id: 1,
+                    epoch: AssetEpoch(1),
+                })
+            }
+        }
+
+        struct TestMat {
+            opaque_pipe: PipelineId,
+            overlay_pipe: PipelineId,
+        }
+        impl MaterialResolver for TestMat {
+            fn resolve_material(
+                &self,
+                _material: MaterialId,
+                phase: DrawPhase,
+                _vertex_layout_hash: u64,
+            ) -> Option<ResolvedMaterial<'_>> {
+                let pipeline = match phase {
+                    DrawPhase::Opaque => self.opaque_pipe,
+                    DrawPhase::Overlay => self.overlay_pipe,
+                    _ => return None,
+                };
+                Some(ResolvedMaterial {
+                    pipeline,
+                    pipeline_sort_id: 1,
+                    material_sort_id: 1,
+                    push_constants: &[],
+                    epoch: AssetEpoch(1),
+                })
+            }
+        }
+
+        let opaque_pipe = PipelineId::new(10, 1);
+        let overlay_pipe = PipelineId::new(20, 1);
+
+        let mut frame = FrameDrawLists::new();
+        let entry = DrawEntry::new(MeshId::new(1, 1), MaterialId::new(1, 1));
+        frame.submit_masked(ViewId(0), DrawPhaseMask::OPAQUE | DrawPhaseMask::OVERLAY, entry);
+
+        let compiled_lists = DrawListCompiler::compile_frame(
+            &frame,
+            &TestMesh,
+            &TestMat {
+                opaque_pipe,
+                overlay_pipe,
+            },
+            &NoOpPacketCache,
+            AssetEpoch(1),
+        );
+
+        let config = ViewportDrawConfig {
+            view: ViewId(0),
+            clear_color: [0.1, 0.2, 0.3, 1.0],
+            phases: DEFAULT_VIEWPORT_DRAW_PHASES,
+            depth_format: Some(TextureFormat::Depth32Float),
+        };
+
+        let mut graph = RenderGraph::new();
+        let backbuffer = graph.import_swapchain_target(TextureId::new(99, 1));
+        record_viewport_draw_lists_pass(&mut graph, backbuffer, (1280, 720), &compiled_lists, &config);
+
+        let compiled_graph = graph.compile();
+        assert_eq!(compiled_graph.pass_count(), 1);
+        assert_eq!(compiled_graph.pass_plans()[0].name, "viewport_draw_lists");
+        assert_eq!(
+            compiled_graph.final_texture_transitions(),
+            &[VirtualTextureTransition {
+                texture: backbuffer,
+                before: ResourceState::ColorAttachmentWrite,
+                after: ResourceState::Present,
+            }]
+        );
+
+        // Verify recorded commands if a headless GPU adapter is available.
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "replicant_gfx_viewport_replay_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let (cmd_buffer, transients) = compiled_graph
+            .encode(&mut engine.device)
+            .expect("encode should succeed");
+        let cmds = cmd_buffer.recorded_commands();
+        let expected_vp = Viewport::new(0.0, 0.0, 1280.0, 720.0);
+        let expected_scissor = ScissorRect::new(0, 0, 1280, 720);
+
+        let opaque_pos = cmds
+            .iter()
+            .position(|c| *c == RecordedCommand::SetPipeline(opaque_pipe))
+            .expect("opaque pipeline should be bound");
+        let overlay_pos = cmds
+            .iter()
+            .position(|c| *c == RecordedCommand::SetPipeline(overlay_pipe))
+            .expect("overlay pipeline should be bound");
+        assert!(opaque_pos < overlay_pos, "Opaque must replay before Overlay");
+        assert!(cmds.contains(&RecordedCommand::SetViewport(expected_vp)));
+        assert!(cmds.contains(&RecordedCommand::SetScissor(expected_scissor)));
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, RecordedCommand::Draw { vertex_count: 3, .. }))
+                .count(),
+            2
+        );
+
+        transients
+            .release(&mut engine.device)
+            .expect("transient release should succeed");
     }
 }

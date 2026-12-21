@@ -481,6 +481,27 @@ impl CompiledDrawList {
 
     /// Lowers all packets into the thin RHI `RenderPassEncoder`, eliding redundant state commands.
     pub fn replay(&self, encoder: &mut RenderPassEncoder<'_>) -> ReplayStats {
+        self.replay_inner(encoder, None, None)
+    }
+
+    /// Lowers all packets into the thin RHI `RenderPassEncoder`, binding `default_viewport` and
+    /// `default_scissor` for any packet that does not specify an override (and restoring them
+    /// after any overriding packet), while eliding redundant state commands.
+    pub fn replay_with_default_viewport(
+        &self,
+        encoder: &mut RenderPassEncoder<'_>,
+        default_viewport: Viewport,
+        default_scissor: ScissorRect,
+    ) -> ReplayStats {
+        self.replay_inner(encoder, Some(default_viewport), Some(default_scissor))
+    }
+
+    fn replay_inner(
+        &self,
+        encoder: &mut RenderPassEncoder<'_>,
+        default_viewport: Option<Viewport>,
+        default_scissor: Option<ScissorRect>,
+    ) -> ReplayStats {
         let mut cache = RenderPassStateCache::default();
         let mut stats = ReplayStats::default();
 
@@ -509,7 +530,7 @@ impl CompiledDrawList {
                 stats.index_buffer_binds += 1;
             }
 
-            if let Some(vp) = pkt.viewport
+            if let Some(vp) = pkt.viewport.or(default_viewport)
                 && cache.viewport != Some(vp)
             {
                 encoder.set_viewport(vp);
@@ -517,7 +538,7 @@ impl CompiledDrawList {
                 stats.viewport_updates += 1;
             }
 
-            if let Some(rect) = pkt.scissor
+            if let Some(rect) = pkt.scissor.or(default_scissor)
                 && cache.scissor != Some(rect)
             {
                 encoder.set_scissor(rect);
@@ -905,6 +926,87 @@ mod tests {
                     offset: 512,
                     draw_count: 32,
                     stride: 20,
+                },
+                RecordedCommand::EndRenderPass,
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_with_default_viewport_binds_defaults_and_restores_after_override() {
+        let p0 = PipelineId::new(1, 1);
+        let default_vp = Viewport::new(0.0, 0.0, 1280.0, 720.0);
+        let default_scissor = ScissorRect::new(0, 0, 1280, 720);
+        let custom_vp = Viewport::new(10.0, 20.0, 320.0, 240.0);
+        let custom_scissor = ScissorRect::new(10, 20, 320, 240);
+
+        let mut builder = CompiledDrawListBuilder::new();
+        let draw_cmd = |first_vertex| DrawCommand::NonIndexed {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex,
+            first_instance: 0,
+        };
+
+        // Two packets using default viewport/scissor (second should deduplicate).
+        builder.push(SortKey::overlay(0, 0), DrawPacket::new(p0, draw_cmd(0)));
+        builder.push(SortKey::overlay(0, 1), DrawPacket::new(p0, draw_cmd(3)));
+        // Third packet overrides viewport & scissor.
+        builder.push(
+            SortKey::overlay(0, 2),
+            DrawPacket::new(p0, draw_cmd(6))
+                .with_viewport(custom_vp)
+                .with_scissor(custom_scissor),
+        );
+        // Fourth packet returns to None -> must restore default viewport & scissor.
+        builder.push(SortKey::overlay(0, 3), DrawPacket::new(p0, draw_cmd(9)));
+
+        let compiled = builder.finish(false);
+        let mut encoder = CommandEncoder::new(Backend::Vulkan);
+        let stats = {
+            let mut rpass = encoder.begin_render_pass(RenderPassDesc::default());
+            compiled.replay_with_default_viewport(&mut rpass, default_vp, default_scissor)
+        };
+        let cb = encoder.finish();
+
+        assert_eq!(stats.draws, 4);
+        assert_eq!(stats.pipeline_binds, 1);
+        assert_eq!(stats.viewport_updates, 3);
+        assert_eq!(stats.scissor_updates, 3);
+        assert_eq!(
+            cb.recorded_commands(),
+            &[
+                RecordedCommand::BeginRenderPass(RenderPassDesc::default()),
+                RecordedCommand::SetPipeline(p0),
+                RecordedCommand::SetViewport(default_vp),
+                RecordedCommand::SetScissor(default_scissor),
+                RecordedCommand::Draw {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                RecordedCommand::Draw {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 3,
+                    first_instance: 0,
+                },
+                RecordedCommand::SetViewport(custom_vp),
+                RecordedCommand::SetScissor(custom_scissor),
+                RecordedCommand::Draw {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 6,
+                    first_instance: 0,
+                },
+                RecordedCommand::SetViewport(default_vp),
+                RecordedCommand::SetScissor(default_scissor),
+                RecordedCommand::Draw {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 9,
+                    first_instance: 0,
                 },
                 RecordedCommand::EndRenderPass,
             ]
