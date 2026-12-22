@@ -140,54 +140,93 @@ pub enum GamepadAxis {
     RightTrigger = 5,
 }
 
-/// Clean `Send + Sync + 'static` gamepad snapshot stub ready for XInput / GameController backends.
+/// Clean `Send + Sync + 'static` gamepad snapshot updated from XInput, Raw Input HID, or headless events.
 #[derive(Debug, Clone)]
 pub struct GamepadState {
     pub gamepad_id: u32,
     pub connected: bool,
     pub name: String,
     pub deadzone: f32,
+    pub trigger_deadzone: f32,
     axes: [f32; 6],
     buttons: HashMap<GamepadButton, ButtonState>,
 }
 
 impl GamepadState {
-    pub fn new_stub(gamepad_id: u32) -> Self {
+    pub fn new(gamepad_id: u32, name: impl Into<String>) -> Self {
         Self {
             gamepad_id,
             connected: false,
-            name: format!("Gamepad #{gamepad_id} (stub)"),
+            name: name.into(),
             deadzone: 0.12,
+            trigger_deadzone: 0.05,
             axes: [0.0; 6],
             buttons: HashMap::new(),
         }
     }
 
+    pub fn new_stub(gamepad_id: u32) -> Self {
+        Self::new(gamepad_id, format!("Gamepad #{gamepad_id}"))
+    }
+
+    /// Returns the raw normalized axis value before deadzone filtering.
+    pub fn raw_axis(&self, axis: GamepadAxis) -> f32 {
+        self.axes[axis as usize]
+    }
+
+    /// Returns the deadzone-filtered, rescaled axis value.
+    ///
+    /// Sticks are rescaled into `[-1.0, 1.0]` using `self.deadzone`;
+    /// triggers are rescaled into `[0.0, 1.0]` using `self.trigger_deadzone`.
     pub fn axis(&self, axis: GamepadAxis) -> f32 {
-        let raw = self.axes[axis as usize];
-        if raw.abs() < self.deadzone {
-            0.0
-        } else {
-            raw
+        match axis {
+            GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
+                apply_trigger_deadzone(self.axes[axis as usize], self.trigger_deadzone)
+            }
+            _ => apply_axis_deadzone(self.axes[axis as usize], self.deadzone),
         }
     }
 
+    /// Returns the left analog stick `[x, y]` with radial deadzone filtering and rescaling.
     pub fn left_stick(&self) -> [f32; 2] {
-        [
-            self.axis(GamepadAxis::LeftStickX),
-            self.axis(GamepadAxis::LeftStickY),
-        ]
+        apply_radial_deadzone(
+            self.axes[GamepadAxis::LeftStickX as usize],
+            self.axes[GamepadAxis::LeftStickY as usize],
+            self.deadzone,
+        )
     }
 
+    /// Returns the right analog stick `[x, y]` with radial deadzone filtering and rescaling.
     pub fn right_stick(&self) -> [f32; 2] {
-        [
-            self.axis(GamepadAxis::RightStickX),
-            self.axis(GamepadAxis::RightStickY),
-        ]
+        apply_radial_deadzone(
+            self.axes[GamepadAxis::RightStickX as usize],
+            self.axes[GamepadAxis::RightStickY as usize],
+            self.deadzone,
+        )
+    }
+
+    pub fn left_trigger(&self) -> f32 {
+        self.axis(GamepadAxis::LeftTrigger)
+    }
+
+    pub fn right_trigger(&self) -> f32 {
+        self.axis(GamepadAxis::RightTrigger)
     }
 
     pub fn button_state(&self, button: GamepadButton) -> ButtonState {
         self.buttons.get(&button).copied().unwrap_or_default()
+    }
+
+    pub fn is_button_down(&self, button: GamepadButton) -> bool {
+        self.button_state(button).is_down()
+    }
+
+    pub fn is_button_just_pressed(&self, button: GamepadButton) -> bool {
+        self.button_state(button).just_pressed()
+    }
+
+    pub fn is_button_just_released(&self, button: GamepadButton) -> bool {
+        self.button_state(button).just_released()
     }
 
     fn advance_frame(&mut self) {
@@ -195,6 +234,46 @@ impl GamepadState {
             *state = state.advance_frame();
         }
     }
+
+    fn release_all_held(&mut self) {
+        self.axes = [0.0; 6];
+        for state in self.buttons.values_mut() {
+            if state.is_down() {
+                *state = ButtonState::JustReleased;
+            }
+        }
+    }
+}
+
+fn apply_axis_deadzone(raw: f32, deadzone: f32) -> f32 {
+    let clamped = raw.clamp(-1.0, 1.0);
+    let dz = deadzone.clamp(0.0, 0.99);
+    if clamped.abs() <= dz {
+        0.0
+    } else {
+        clamped.signum() * ((clamped.abs() - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+    }
+}
+
+fn apply_trigger_deadzone(raw: f32, deadzone: f32) -> f32 {
+    let clamped = raw.clamp(0.0, 1.0);
+    let dz = deadzone.clamp(0.0, 0.99);
+    if clamped <= dz {
+        0.0
+    } else {
+        ((clamped - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+    }
+}
+
+pub(crate) fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> [f32; 2] {
+    let dz = deadzone.clamp(0.0, 0.99);
+    let len = (x * x + y * y).sqrt();
+    if len <= dz || len == 0.0 {
+        return [0.0, 0.0];
+    }
+    let scaled = ((len - dz) / (1.0 - dz)).min(1.0);
+    let factor = scaled / len;
+    [x * factor, y * factor]
 }
 
 /// Frame-coherent sampled input resource (`Send + Sync + 'static` for `cerberus::scheduler::Res<InputState>`).
@@ -291,12 +370,45 @@ impl InputState {
             InputEvent::GamepadDisconnected { gamepad_id } => {
                 if let Some(pad) = self.gamepads.get_mut(&gamepad_id) {
                     pad.connected = false;
+                    pad.release_all_held();
                 }
+            }
+            InputEvent::GamepadButton {
+                gamepad_id,
+                button,
+                pressed,
+            } => {
+                let pad = self
+                    .gamepads
+                    .entry(gamepad_id)
+                    .or_insert_with(|| GamepadState::new_stub(gamepad_id));
+                pad.connected = true;
+                let entry = pad.buttons.entry(button).or_default();
+                if pressed {
+                    if !entry.is_down() {
+                        *entry = ButtonState::JustPressed;
+                    }
+                } else if entry.is_down() {
+                    *entry = ButtonState::JustReleased;
+                }
+            }
+            InputEvent::GamepadAxis {
+                gamepad_id,
+                axis,
+                value,
+            } => {
+                let pad = self
+                    .gamepads
+                    .entry(gamepad_id)
+                    .or_insert_with(|| GamepadState::new_stub(gamepad_id));
+                pad.connected = true;
+                pad.axes[axis as usize] = value;
             }
         }
     }
 
-    /// Releases held keys and buttons when focus is lost (prevents stuck movement on Alt+Tab).
+    /// Releases held keys, mouse buttons, and gamepad controls when focus is lost
+    /// (prevents stuck movement on Alt+Tab).
     pub fn release_all_held(&mut self) {
         for state in self.keys.values_mut() {
             if state.is_down() {
@@ -307,6 +419,9 @@ impl InputState {
             if state.is_down() {
                 *state = ButtonState::JustReleased;
             }
+        }
+        for pad in self.gamepads.values_mut() {
+            pad.release_all_held();
         }
     }
 
@@ -348,6 +463,14 @@ impl InputState {
 
     pub fn gamepad(&self, gamepad_id: u32) -> Option<&GamepadState> {
         self.gamepads.get(&gamepad_id)
+    }
+
+    pub fn gamepad_mut(&mut self, gamepad_id: u32) -> Option<&mut GamepadState> {
+        self.gamepads.get_mut(&gamepad_id)
+    }
+
+    pub fn connected_gamepads(&self) -> impl Iterator<Item = &GamepadState> {
+        self.gamepads.values().filter(|pad| pad.connected)
     }
 }
 
@@ -529,5 +652,91 @@ mod tests {
         assert!(!actions.is_action_just_pressed("jump", &input));
         assert!(actions.is_action_down("jump", &input));
         assert_eq!(input.raw_mouse_delta(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn gamepad_events_deadzone_and_disconnect_cleanup() {
+        let mut input = InputState::new();
+        let mut actions = ActionMap::new();
+        actions
+            .bind_action(
+                "accept",
+                InputBinding::GamepadButton {
+                    gamepad_id: 0,
+                    button: GamepadButton::South,
+                },
+            )
+            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 });
+
+        input.begin_frame();
+        input.apply_event(&InputEvent::GamepadConnected { gamepad_id: 0 });
+        input.apply_event(&InputEvent::GamepadButton {
+            gamepad_id: 0,
+            button: GamepadButton::South,
+            pressed: true,
+        });
+        // Inside radial deadzone (0.12): magnitude ~0.085 -> [0.0, 0.0]
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::LeftStickX,
+            value: 0.06,
+        });
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::LeftStickY,
+            value: 0.06,
+        });
+        assert_eq!(actions.axis_2d("move", &input), [0.0, 0.0]);
+        assert!(actions.is_action_just_pressed("accept", &input));
+        assert_eq!(input.connected_gamepads().count(), 1);
+
+        // Outside radial deadzone on X, plus trigger above trigger_deadzone (0.05).
+        input.begin_frame();
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::LeftStickX,
+            value: 1.0,
+        });
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::LeftStickY,
+            value: 0.0,
+        });
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::RightTrigger,
+            value: 1.0,
+        });
+        let pad = input.gamepad(0).unwrap();
+        assert!((pad.left_stick()[0] - 1.0).abs() < 1e-5);
+        assert_eq!(pad.left_stick()[1], 0.0);
+        assert_eq!(pad.right_trigger(), 1.0);
+        assert!(!actions.is_action_just_pressed("accept", &input));
+        assert!(actions.is_action_down("accept", &input));
+
+        // Disconnecting clears held buttons and zeroes axes.
+        input.begin_frame();
+        input.apply_event(&InputEvent::GamepadDisconnected { gamepad_id: 0 });
+        let pad = input.gamepad(0).unwrap();
+        assert!(!pad.connected);
+        assert!(pad.is_button_just_released(GamepadButton::South));
+        assert_eq!(pad.left_stick(), [0.0, 0.0]);
+        assert_eq!(pad.right_trigger(), 0.0);
+        assert_eq!(input.connected_gamepads().count(), 0);
+    }
+
+    #[test]
+    fn radial_deadzone_rescales_smoothly_without_cardinal_snapping() {
+        let inside = apply_radial_deadzone(0.05, 0.05, 0.12);
+        assert_eq!(inside, [0.0, 0.0]);
+
+        let mid = apply_radial_deadzone(0.56, 0.0, 0.12);
+        assert!((mid[0] - 0.5).abs() < 1e-5);
+        assert_eq!(mid[1], 0.0);
+
+        let diag = apply_radial_deadzone(1.0, 1.0, 0.12);
+        let len = (diag[0] * diag[0] + diag[1] * diag[1]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+        assert!((diag[0] - diag[1]).abs() < 1e-5);
     }
 }

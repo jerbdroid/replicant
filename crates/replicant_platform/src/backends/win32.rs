@@ -10,6 +10,8 @@ use raw_window_handle::{
 };
 
 use crate::PlatformBackendKind;
+use crate::backends::win32_hid::HidGamepadManager;
+use crate::backends::win32_xinput::XInputManager;
 use crate::error::{PlatformError, PlatformResult};
 use crate::event::{InputEvent, PlatformEvents, PumpStatus, WindowEvent};
 use crate::input::{KeyCode, MouseButton};
@@ -189,6 +191,7 @@ const WM_KILLFOCUS: Uint = 0x0008;
 const WM_PAINT: Uint = 0x000F;
 const WM_CLOSE: Uint = 0x0010;
 const WM_QUIT: Uint = 0x0012;
+const WM_INPUT_DEVICE_CHANGE: Uint = 0x00FE;
 const WM_INPUT: Uint = 0x00FF;
 const WM_KEYDOWN: Uint = 0x0100;
 const WM_KEYUP: Uint = 0x0101;
@@ -206,14 +209,22 @@ const WM_MOUSEWHEEL: Uint = 0x020A;
 const WM_XBUTTONDOWN: Uint = 0x020B;
 const WM_XBUTTONUP: Uint = 0x020C;
 const WM_MOUSEHWHEEL: Uint = 0x020E;
+const WM_DEVICECHANGE: Uint = 0x0219;
 const WM_DPICHANGED: Uint = 0x02E0;
 
 const VK_F4: Wparam = 0x73;
+const DBT_DEVNODES_CHANGED: Wparam = 0x0007;
+const GIDC_ARRIVAL: Wparam = 1;
+const GIDC_REMOVAL: Wparam = 2;
 
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+const HID_USAGE_GENERIC_JOYSTICK: u16 = 0x04;
+const HID_USAGE_GENERIC_GAMEPAD: u16 = 0x05;
+const RIDEV_DEVNOTIFY: Dword = 0x0000_2000;
 const RID_INPUT: Uint = 0x1000_0003;
 const RIM_TYPEMOUSE: Dword = 0;
+const RIM_TYPEHID: Dword = 2;
 const MOUSE_MOVE_ABSOLUTE: u16 = 0x01;
 
 #[derive(Clone, Copy)]
@@ -223,11 +234,28 @@ struct HwndRouteEntry {
     physical_extent: PhysicalExtent,
 }
 
-#[derive(Default)]
 struct ThreadPumpQueues {
     hwnd_routes: HashMap<isize, HwndRouteEntry>,
     window_events: Vec<WindowEvent>,
     input_events: Vec<InputEvent>,
+    hid_gamepads: HidGamepadManager,
+    raw_input_scratch: Vec<u8>,
+    gamepad_rescan_requested: bool,
+    focus_changed: Option<bool>,
+}
+
+impl Default for ThreadPumpQueues {
+    fn default() -> Self {
+        Self {
+            hwnd_routes: HashMap::new(),
+            window_events: Vec::new(),
+            input_events: Vec::new(),
+            hid_gamepads: HidGamepadManager::new(),
+            raw_input_scratch: Vec::with_capacity(128),
+            gamepad_rescan_requested: false,
+            focus_changed: None,
+        }
+    }
 }
 
 thread_local! {
@@ -314,6 +342,32 @@ pub struct Win32Platform {
     windows: Vec<Win32WindowSlot>,
     free_slots: Vec<u32>,
     exit_requested: Option<i32>,
+    xinput: XInputManager,
+    hid_registered_hwnd: Option<Hwnd>,
+}
+
+fn register_raw_hid_gamepads(hwnd: Hwnd) {
+    let devices = [
+        RawInputDevice {
+            us_usage_page: HID_USAGE_PAGE_GENERIC,
+            us_usage: HID_USAGE_GENERIC_GAMEPAD,
+            dw_flags: RIDEV_DEVNOTIFY,
+            hwnd_target: hwnd,
+        },
+        RawInputDevice {
+            us_usage_page: HID_USAGE_PAGE_GENERIC,
+            us_usage: HID_USAGE_GENERIC_JOYSTICK,
+            dw_flags: RIDEV_DEVNOTIFY,
+            hwnd_target: hwnd,
+        },
+    ];
+    unsafe {
+        let _ = RegisterRawInputDevices(
+            devices.as_ptr(),
+            devices.len() as Uint,
+            std::mem::size_of::<RawInputDevice>() as Uint,
+        );
+    }
 }
 
 impl Win32Platform {
@@ -325,6 +379,8 @@ impl Win32Platform {
             windows: Vec::new(),
             free_slots: Vec::new(),
             exit_requested: None,
+            xinput: XInputManager::new(),
+            hid_registered_hwnd: None,
         })
     }
 
@@ -425,6 +481,11 @@ impl Win32Platform {
             });
         });
 
+        if self.hid_registered_hwnd.is_none() {
+            register_raw_hid_gamepads(hwnd);
+            self.hid_registered_hwnd = Some(hwnd);
+        }
+
         if desc.visible {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -483,6 +544,12 @@ impl Win32Platform {
         WIN32_PUMP_STATE.with(|state| {
             state.borrow_mut().hwnd_routes.remove(&(hwnd as isize));
         });
+        if self.hid_registered_hwnd == Some(hwnd) {
+            self.hid_registered_hwnd = self.windows.iter().find_map(|s| s.hwnd);
+            if let Some(next_hwnd) = self.hid_registered_hwnd {
+                register_raw_hid_gamepads(next_hwnd);
+            }
+        }
         Ok(())
     }
 
@@ -590,6 +657,18 @@ impl Win32Platform {
         self.exit_requested = Some(exit_code);
     }
 
+    pub fn set_gamepad_rumble(
+        &mut self,
+        gamepad_id: u32,
+        low_frequency: f32,
+        high_frequency: f32,
+    ) -> PlatformResult<()> {
+        let _ = self
+            .xinput
+            .set_rumble(gamepad_id, low_frequency, high_frequency);
+        Ok(())
+    }
+
     pub fn pump_events(&mut self, out_events: &mut PlatformEvents) -> PumpStatus {
         if let Some(exit_code) = self.exit_requested {
             return PumpStatus::ExitRequested { exit_code };
@@ -617,12 +696,26 @@ impl Win32Platform {
         }
 
         let mut count = 0;
+        let mut rescan_requested = false;
+        let mut focus_changed = None;
         WIN32_PUMP_STATE.with(|state| {
             let mut s = state.borrow_mut();
             count = s.window_events.len() + s.input_events.len();
             out_events.window_events.append(&mut s.window_events);
             out_events.input_events.append(&mut s.input_events);
+            rescan_requested = std::mem::take(&mut s.gamepad_rescan_requested);
+            focus_changed = s.focus_changed.take();
         });
+
+        if let Some(focused) = focus_changed {
+            self.xinput.on_focus_changed(focused);
+        }
+        if rescan_requested {
+            self.xinput.request_rescan();
+        }
+        let before_xinput = out_events.input_events.len();
+        self.xinput.poll(&mut out_events.input_events);
+        count += out_events.input_events.len() - before_xinput;
 
         if let Some(exit_code) = self.exit_requested {
             PumpStatus::ExitRequested { exit_code }
@@ -754,10 +847,38 @@ unsafe extern "system" fn replicant_wnd_proc(
         WM_SETFOCUS | WM_KILLFOCUS => {
             let focused = msg == WM_SETFOCUS;
             WIN32_PUMP_STATE.with(|state| {
-                state.borrow_mut().window_events.push(WindowEvent::Focused {
+                let mut s = state.borrow_mut();
+                s.focus_changed = Some(focused);
+                s.hid_gamepads.on_focus_changed(focused);
+                s.window_events.push(WindowEvent::Focused {
                     window: route.window_id,
                     focused,
                 });
+            });
+            0
+        }
+        WM_DEVICECHANGE => {
+            if wparam == DBT_DEVNODES_CHANGED {
+                WIN32_PUMP_STATE.with(|state| {
+                    state.borrow_mut().gamepad_rescan_requested = true;
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            let h_device = lparam as *mut c_void;
+            WIN32_PUMP_STATE.with(|state| {
+                let mut s = state.borrow_mut();
+                let ThreadPumpQueues {
+                    hid_gamepads,
+                    input_events,
+                    ..
+                } = &mut *s;
+                match wparam {
+                    GIDC_ARRIVAL => hid_gamepads.on_device_arrival(h_device, input_events),
+                    GIDC_REMOVAL => hid_gamepads.on_device_removal(h_device, input_events),
+                    _ => {}
+                }
             });
             0
         }
@@ -888,33 +1009,86 @@ unsafe extern "system" fn replicant_wnd_proc(
             0
         }
         WM_INPUT => {
-            let mut packet = std::mem::MaybeUninit::<RawInputMousePacket>::zeroed();
-            let mut size = std::mem::size_of::<RawInputMousePacket>() as Uint;
-            let copied = unsafe {
+            let header_size = std::mem::size_of::<RawInputHeader>();
+            let mut size: Uint = 0;
+            let query = unsafe {
                 GetRawInputData(
                     lparam as Hrawinput,
                     RID_INPUT,
-                    packet.as_mut_ptr().cast::<c_void>(),
+                    null_mut(),
                     &mut size,
-                    std::mem::size_of::<RawInputHeader>() as Uint,
+                    header_size as Uint,
                 )
             };
-            if copied != u32::MAX && (copied as usize) >= std::mem::size_of::<RawInputMousePacket>()
-            {
-                let raw = unsafe { packet.assume_init() };
-                if raw.header.dw_type == RIM_TYPEMOUSE
-                    && (raw.mouse.us_flags & MOUSE_MOVE_ABSOLUTE) == 0
-                    && (raw.mouse.l_last_x != 0 || raw.mouse.l_last_y != 0)
-                {
-                    WIN32_PUMP_STATE.with(|state| {
-                        state
-                            .borrow_mut()
-                            .input_events
-                            .push(InputEvent::RawMouseMotion {
-                                delta: [raw.mouse.l_last_x as f32, raw.mouse.l_last_y as f32],
-                            });
-                    });
-                }
+            if query != u32::MAX && (size as usize) >= header_size {
+                WIN32_PUMP_STATE.with(|state| {
+                    let mut s = state.borrow_mut();
+                    let ThreadPumpQueues {
+                        raw_input_scratch,
+                        hid_gamepads,
+                        input_events,
+                        ..
+                    } = &mut *s;
+                    if raw_input_scratch.len() < size as usize {
+                        raw_input_scratch.resize(size as usize, 0);
+                    }
+                    let copied = unsafe {
+                        GetRawInputData(
+                            lparam as Hrawinput,
+                            RID_INPUT,
+                            raw_input_scratch.as_mut_ptr().cast::<c_void>(),
+                            &mut size,
+                            header_size as Uint,
+                        )
+                    };
+                    if copied == u32::MAX || (copied as usize) < header_size {
+                        return;
+                    }
+                    let header = unsafe {
+                        std::ptr::read_unaligned(
+                            raw_input_scratch.as_ptr().cast::<RawInputHeader>(),
+                        )
+                    };
+                    match header.dw_type {
+                        RIM_TYPEMOUSE
+                            if (copied as usize) >= std::mem::size_of::<RawInputMousePacket>() =>
+                        {
+                            let raw = unsafe {
+                                std::ptr::read_unaligned(
+                                    raw_input_scratch.as_ptr().cast::<RawInputMousePacket>(),
+                                )
+                            };
+                            if (raw.mouse.us_flags & MOUSE_MOVE_ABSOLUTE) == 0
+                                && (raw.mouse.l_last_x != 0 || raw.mouse.l_last_y != 0)
+                            {
+                                input_events.push(InputEvent::RawMouseMotion {
+                                    delta: [raw.mouse.l_last_x as f32, raw.mouse.l_last_y as f32],
+                                });
+                            }
+                        }
+                        RIM_TYPEHID if (copied as usize) >= header_size + 8 => {
+                            let dw_size_hid = u32::from_ne_bytes(
+                                raw_input_scratch[header_size..header_size + 4]
+                                    .try_into()
+                                    .unwrap(),
+                            ) as usize;
+                            let dw_count = u32::from_ne_bytes(
+                                raw_input_scratch[header_size + 4..header_size + 8]
+                                    .try_into()
+                                    .unwrap(),
+                            ) as usize;
+                            let hid_data = &raw_input_scratch[header_size + 8..copied as usize];
+                            hid_gamepads.process_raw_hid_packet(
+                                header.h_device,
+                                dw_size_hid,
+                                dw_count,
+                                hid_data,
+                                input_events,
+                            );
+                        }
+                        _ => {}
+                    }
+                });
             }
             0
         }

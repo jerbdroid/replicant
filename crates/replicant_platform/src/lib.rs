@@ -130,6 +130,20 @@ impl Platform {
         self.inner.request_exit(exit_code);
     }
 
+    /// Sets gamepad vibration motors (`low_frequency` and `high_frequency` clamped to `[0.0, 1.0]`).
+    pub fn set_gamepad_rumble(
+        &mut self,
+        gamepad_id: u32,
+        low_frequency: f32,
+        high_frequency: f32,
+    ) -> PlatformResult<()> {
+        self.inner.set_gamepad_rumble(
+            gamepad_id,
+            low_frequency.clamp(0.0, 1.0),
+            high_frequency.clamp(0.0, 1.0),
+        )
+    }
+
     /// Non-blocking OS message pump for an engine-owned main loop.
     ///
     /// Advances `input_state.begin_frame()`, drains pending OS events into `out_events`
@@ -230,5 +244,50 @@ mod tests {
             platform.window_extent(win),
             Err(PlatformError::InvalidWindowId)
         );
+    }
+
+    #[test]
+    fn headless_pump_handles_gamepad_lifecycle_focus_loss_and_rumble() {
+        let mut platform = Platform::new_headless();
+        let mut input = InputState::new();
+        let mut events = PlatformEvents::new();
+
+        let win = platform.create_window(&WindowDesc::default()).unwrap();
+        platform
+            .inject_headless_input_event(InputEvent::GamepadConnected { gamepad_id: 0 })
+            .unwrap();
+        platform
+            .inject_headless_input_event(InputEvent::GamepadButton {
+                gamepad_id: 0,
+                button: GamepadButton::South,
+                pressed: true,
+            })
+            .unwrap();
+        platform
+            .inject_headless_input_event(InputEvent::GamepadAxis {
+                gamepad_id: 0,
+                axis: GamepadAxis::LeftStickY,
+                value: 0.75,
+            })
+            .unwrap();
+
+        platform.pump_events(&mut input, &mut events);
+        let pad = input.gamepad(0).expect("gamepad 0 must exist");
+        assert!(pad.connected);
+        assert!(pad.is_button_just_pressed(GamepadButton::South));
+        assert!(pad.left_stick()[1] > 0.5);
+        platform.set_gamepad_rumble(0, 0.5, 0.25).unwrap();
+
+        // Focus loss releases held gamepad buttons and zeroes sticks.
+        platform
+            .inject_headless_window_event(WindowEvent::Focused {
+                window: win,
+                focused: false,
+            })
+            .unwrap();
+        platform.pump_events(&mut input, &mut events);
+        let pad = input.gamepad(0).unwrap();
+        assert!(!pad.is_button_down(GamepadButton::South));
+        assert_eq!(pad.left_stick(), [0.0, 0.0]);
     }
 }

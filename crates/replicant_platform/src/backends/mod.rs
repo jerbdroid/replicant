@@ -3,6 +3,10 @@ pub mod linux;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod win32;
+#[cfg(target_os = "windows")]
+pub(crate) mod win32_hid;
+#[cfg(target_os = "windows")]
+pub(crate) mod win32_xinput;
 
 use crate::PlatformBackendKind;
 use crate::error::{PlatformError, PlatformResult};
@@ -143,6 +147,23 @@ impl BackendPlatform {
             Self::AppKit(p) => p.request_exit(exit_code),
             Self::Wayland(p) | Self::X11(p) => p.request_exit(exit_code),
             Self::Headless(p) => p.request_exit(exit_code),
+        }
+    }
+
+    pub fn set_gamepad_rumble(
+        &mut self,
+        gamepad_id: u32,
+        low_frequency: f32,
+        high_frequency: f32,
+    ) -> PlatformResult<()> {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Win32(p) => p.set_gamepad_rumble(gamepad_id, low_frequency, high_frequency),
+            Self::AppKit(p) => p.set_gamepad_rumble(gamepad_id, low_frequency, high_frequency),
+            Self::Wayland(p) | Self::X11(p) => {
+                p.set_gamepad_rumble(gamepad_id, low_frequency, high_frequency)
+            }
+            Self::Headless(p) => p.set_gamepad_rumble(gamepad_id, low_frequency, high_frequency),
         }
     }
 

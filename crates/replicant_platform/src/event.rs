@@ -1,4 +1,4 @@
-use crate::input::{KeyCode, MouseButton};
+use crate::input::{GamepadAxis, GamepadButton, KeyCode, MouseButton};
 use crate::window::{PhysicalExtent, WindowId};
 
 /// Window lifecycle events (`Send + Sync + 'static` for direct `cerberus::events::Events` use).
@@ -69,6 +69,17 @@ pub enum InputEvent {
     },
     GamepadDisconnected {
         gamepad_id: u32,
+    },
+    GamepadButton {
+        gamepad_id: u32,
+        button: GamepadButton,
+        pressed: bool,
+    },
+    GamepadAxis {
+        gamepad_id: u32,
+        axis: GamepadAxis,
+        /// Normalized axis value: `[-1.0, 1.0]` for sticks (+Y is up), `[0.0, 1.0]` for triggers.
+        value: f32,
     },
 }
 

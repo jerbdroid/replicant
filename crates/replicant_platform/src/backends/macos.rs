@@ -59,6 +59,18 @@ impl AppKitPlatform {
 
     pub fn request_exit(&mut self, _exit_code: i32) {}
 
+    pub fn set_gamepad_rumble(
+        &mut self,
+        _gamepad_id: u32,
+        _low_frequency: f32,
+        _high_frequency: f32,
+    ) -> PlatformResult<()> {
+        Err(PlatformError::BackendNotImplemented {
+            backend: PlatformBackendKind::AppKit,
+            detail: "gamepad rumble is not implemented on AppKit backend",
+        })
+    }
+
     pub fn pump_events(&mut self, _out_events: &mut PlatformEvents) -> PumpStatus {
         PumpStatus::ExitRequested { exit_code: 0 }
     }

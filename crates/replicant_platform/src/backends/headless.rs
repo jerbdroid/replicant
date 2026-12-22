@@ -161,6 +161,15 @@ impl HeadlessPlatform {
         self.exit_requested = Some(exit_code);
     }
 
+    pub fn set_gamepad_rumble(
+        &mut self,
+        _gamepad_id: u32,
+        _low_frequency: f32,
+        _high_frequency: f32,
+    ) -> PlatformResult<()> {
+        Ok(())
+    }
+
     pub fn pump_events(&mut self, out_events: &mut PlatformEvents) -> PumpStatus {
         if let Some(exit_code) = self.exit_requested {
             return PumpStatus::ExitRequested { exit_code };
