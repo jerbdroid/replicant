@@ -223,6 +223,14 @@ impl<Tag, T> HandlePool<Tag, T> {
         removed
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (Handle<Tag>, &T)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(idx, slot)| {
+            slot.value
+                .as_ref()
+                .map(|v| (Handle::new(idx as u32, slot.generation), v))
+        })
+    }
+
     pub fn drain_values(&mut self) -> impl Iterator<Item = T> + '_ {
         self.free_indices.clear();
         self.slots.iter_mut().filter_map(|slot| {

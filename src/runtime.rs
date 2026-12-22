@@ -21,7 +21,7 @@ use replicant_gfx::{
     ViewportSurface,
 };
 use replicant_gltf::{GltfLoadEvent, GltfLoader};
-use replicant_io::{FileSystem, IoCompletion, IoEvents};
+use replicant_io::{FileChangeEvent, FileChangeEvents, FileSystem, IoCompletion, IoEvents};
 use replicant_platform::{
     ActionMap, InputEvent, InputState, Platform, PlatformEvents, WindowEvent, WindowId,
 };
@@ -132,6 +132,7 @@ impl EngineRuntime {
         events.register::<WindowEvent>(&mut world);
         events.register::<InputEvent>(&mut world);
         events.register::<IoCompletion>(&mut world);
+        events.register::<FileChangeEvent>(&mut world);
         events.register::<GltfLoadEvent>(&mut world);
 
         world.insert_resource(pool.clone());
@@ -140,6 +141,7 @@ impl EngineRuntime {
         world.insert_resource(PlatformEvents::new());
         world.insert_resource(FileSystem::new());
         world.insert_resource(IoEvents::new());
+        world.insert_resource(FileChangeEvents::new());
         world.insert_resource(AssetServer::new());
         world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());
@@ -381,6 +383,19 @@ pub fn poll_io_completions_system(
     fs.poll_completions(&mut io_events);
     for completion in io_events.completions.drain(..) {
         io_writer.send(completion);
+    }
+}
+
+/// Worker-eligible system that drains pending [`FileChangeEvent`] notifications from
+/// [`FileSystem`] into the Cerberus `Events<FileChangeEvent>` channel for live hot-reload.
+pub fn poll_file_changes_system(
+    fs: Res<FileSystem>,
+    mut change_events: ResMut<FileChangeEvents>,
+    mut change_writer: EventWriter<FileChangeEvent>,
+) {
+    fs.poll_file_changes(&mut change_events);
+    for change in change_events.changes.drain(..) {
+        change_writer.send(change);
     }
 }
 

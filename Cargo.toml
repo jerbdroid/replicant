@@ -36,6 +36,11 @@ name = "replicant"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+hot-reload = ["replicant_io/hot-reload", "replicant_assets/hot-reload"]
+basis-transcode = ["replicant_assets/basis-transcode"]
+
 [dependencies]
 cerberus.workspace = true
 glam.workspace = true

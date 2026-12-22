@@ -28,7 +28,12 @@ pub use assets::{
     DecodedTextureSubresource, GpuUploadContext, GraphNode, Handle, LoadContext, LoadState,
     LoadedDependencies, TextureAsset, TextureAssetLoader, TextureLoaderConfig, UntypedAssetId,
     UntypedHandle, WeakHandle, asset_cpu_commit_system, asset_gpu_commit_system,
-    asset_server_update_system, decode_ktx2,
+    asset_hot_reload_system, asset_server_update_system, decode_ktx2,
+};
+#[cfg(feature = "hot-reload")]
+pub use assets::{
+    DecodedSlangShader, SlangShaderAsset, SlangShaderEntryConfig, SlangShaderLoader, find_slangc,
+    parse_slang_dependencies,
 };
 pub use gfx::{
     Aabb, AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference,
@@ -60,9 +65,10 @@ pub use gltf::{
     upload_gltf_assets_system,
 };
 pub use io::{
-    DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,
-    IoPayload, IoPriority, IoRequest, IoResult, MemoryBackend, MountBackend, MountId,
-    NativeFsBackend, StorageDomain, VfsPath, VfsUri,
+    DesktopStoragePaths, FileChangeEvent, FileChangeEvents, FileChangeKind, FileMetadata,
+    FileSystem, IoCompletion, IoError, IoEvents, IoHandle, IoPayload, IoPriority, IoRequest,
+    IoResult, MemoryBackend, MountBackend, MountId, NativeFsBackend, StorageDomain, VfsPath,
+    VfsUri,
 };
 pub use platform::{
     ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
@@ -71,8 +77,8 @@ pub use platform::{
 };
 pub use runtime::{
     EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
-    clear_draw_lists_system, handle_window_events_system, poll_io_completions_system,
-    pump_platform_events_system, render_viewport_draw_lists_system,
+    clear_draw_lists_system, handle_window_events_system, poll_file_changes_system,
+    poll_io_completions_system, pump_platform_events_system, render_viewport_draw_lists_system,
 };
 pub use scene::{
     Camera, Children, FrameInstanceStaging, GlobalTransform, MeshRenderer, Name,

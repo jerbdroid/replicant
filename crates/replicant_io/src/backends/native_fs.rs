@@ -1,16 +1,26 @@
 use std::cmp::Ordering;
+#[cfg(feature = "hot-reload")]
+use std::collections::HashMap;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "hot-reload")]
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+#[cfg(feature = "hot-reload")]
+use std::time::{Duration, SystemTime};
 use std::time::UNIX_EPOCH;
 
 use crate::IoBackendKind;
 use crate::backends::{BackendCaps, BackendRequest, MountBackend};
 use crate::error::{IoError, IoResult};
+#[cfg(feature = "hot-reload")]
+use crate::event::{FileChangeEvent, FileChangeKind};
 use crate::event::IoCompletion;
+#[cfg(feature = "hot-reload")]
+use crate::path::StorageDomain;
 use crate::path::VfsPath;
 use crate::request::{FileMetadata, IoHandle, IoPayload, IoPriority};
 
@@ -58,6 +68,10 @@ struct WorkerShared {
     queue: Mutex<QueueState>,
     condvar: Condvar,
     completions: Mutex<Vec<IoCompletion>>,
+    #[cfg(feature = "hot-reload")]
+    pending_changes: Mutex<Vec<(VfsPath, FileChangeKind)>>,
+    #[cfg(feature = "hot-reload")]
+    watch_stop: AtomicBool,
 }
 
 /// Cross-platform desktop [`MountBackend`] backed by `std::fs` and a priority worker pool.
@@ -68,6 +82,10 @@ struct WorkerShared {
 pub struct NativeFsBackend {
     shared: Arc<WorkerShared>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(feature = "hot-reload")]
+    watcher: Option<JoinHandle<()>>,
+    #[cfg(feature = "hot-reload")]
+    watching: bool,
 }
 
 impl NativeFsBackend {
@@ -115,6 +133,10 @@ impl NativeFsBackend {
             }),
             condvar: Condvar::new(),
             completions: Mutex::new(Vec::new()),
+            #[cfg(feature = "hot-reload")]
+            pending_changes: Mutex::new(Vec::new()),
+            #[cfg(feature = "hot-reload")]
+            watch_stop: AtomicBool::new(false),
         });
 
         let thread_count = worker_threads.max(1);
@@ -128,7 +150,31 @@ impl NativeFsBackend {
             workers.push(handle);
         }
 
-        Ok(Self { shared, workers })
+        Ok(Self {
+            shared,
+            workers,
+            #[cfg(feature = "hot-reload")]
+            watcher: None,
+            #[cfg(feature = "hot-reload")]
+            watching: false,
+        })
+    }
+
+    /// Enables debounced background filesystem watching on this mount (feature `hot-reload`).
+    #[cfg(feature = "hot-reload")]
+    pub fn with_watch(mut self, poll_interval: Duration) -> IoResult<Self> {
+        if self.watching {
+            return Ok(self);
+        }
+        let shared_clone = Arc::clone(&self.shared);
+        let interval = poll_interval.max(Duration::from_millis(25));
+        let handle = thread::Builder::new()
+            .name("replicant-io-watch".to_string())
+            .spawn(move || watch_loop(&shared_clone, interval))
+            .map_err(map_io_error)?;
+        self.watcher = Some(handle);
+        self.watching = true;
+        Ok(self)
     }
 
     pub fn root(&self) -> &Path {
@@ -138,6 +184,8 @@ impl NativeFsBackend {
 
 impl Drop for NativeFsBackend {
     fn drop(&mut self) {
+        #[cfg(feature = "hot-reload")]
+        self.shared.watch_stop.store(true, AtomicOrdering::Relaxed);
         {
             let mut queue = self
                 .shared
@@ -151,6 +199,10 @@ impl Drop for NativeFsBackend {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+        #[cfg(feature = "hot-reload")]
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
     }
 }
 
@@ -160,6 +212,10 @@ impl MountBackend for NativeFsBackend {
     }
 
     fn capabilities(&self) -> BackendCaps {
+        #[cfg(feature = "hot-reload")]
+        if self.watching {
+            return self.shared.caps | BackendCaps::WATCH;
+        }
         self.shared.caps
     }
 
@@ -211,6 +267,18 @@ impl MountBackend for NativeFsBackend {
         out.append(&mut completions);
     }
 
+    #[cfg(feature = "hot-reload")]
+    fn poll_file_changes(&self, domain: StorageDomain, out: &mut Vec<FileChangeEvent>) {
+        let mut pending = self
+            .shared
+            .pending_changes
+            .lock()
+            .expect("native_fs pending_changes mutex poisoned");
+        for (path, kind) in pending.drain(..) {
+            out.push(FileChangeEvent::new(domain, path, kind));
+        }
+    }
+
     fn read_blocking(&self, path: &VfsPath) -> IoResult<Vec<u8>> {
         if !self.shared.caps.contains(BackendCaps::READ) {
             return Err(IoError::UnsupportedOperation {
@@ -221,6 +289,71 @@ impl MountBackend for NativeFsBackend {
         let resolved = resolve_existing(&self.shared.root, path)?;
         fs::read(&resolved).map_err(map_io_error)
     }
+}
+
+#[cfg(feature = "hot-reload")]
+fn watch_loop(shared: &WorkerShared, interval: Duration) {
+    let mut prev = scan_directory_snapshot(&shared.root);
+    while !shared.watch_stop.load(AtomicOrdering::Relaxed) {
+        thread::sleep(interval);
+        if shared.watch_stop.load(AtomicOrdering::Relaxed) {
+            break;
+        }
+        let curr = scan_directory_snapshot(&shared.root);
+        let mut diffs = Vec::new();
+
+        for (path, &(mtime, len)) in &curr {
+            match prev.get(path) {
+                None => diffs.push((path.clone(), FileChangeKind::Created)),
+                Some(&(old_mtime, old_len)) if old_mtime != mtime || old_len != len => {
+                    diffs.push((path.clone(), FileChangeKind::Modified));
+                }
+                _ => {}
+            }
+        }
+        for path in prev.keys() {
+            if !curr.contains_key(path) {
+                diffs.push((path.clone(), FileChangeKind::Removed));
+            }
+        }
+
+        if !diffs.is_empty() {
+            let mut pending = shared
+                .pending_changes
+                .lock()
+                .expect("native_fs pending_changes mutex poisoned");
+            pending.extend(diffs);
+        }
+        prev = curr;
+    }
+}
+
+#[cfg(feature = "hot-reload")]
+fn scan_directory_snapshot(root: &Path) -> HashMap<VfsPath, (Option<SystemTime>, u64)> {
+    let mut out = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(vfs_path) = VfsPath::new(rel_str) {
+                    out.insert(vfs_path, (meta.modified().ok(), meta.len()));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn worker_loop(shared: &WorkerShared) {

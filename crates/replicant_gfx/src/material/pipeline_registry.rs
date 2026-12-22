@@ -337,6 +337,46 @@ impl PipelineRegistry {
         Ok(cached)
     }
 
+    /// Retires and evicts only the cached graphics & compute pipelines referencing `shader`,
+    /// returning all affected [`ShaderProgramId`]s so [`crate::MaterialRegistry`] can clear
+    /// and re-bake only the impacted materials.
+    pub fn invalidate_shader(
+        &mut self,
+        shader: ShaderId,
+        engine: &mut GraphicsEngine,
+    ) -> RhiResult<Vec<ShaderProgramId>> {
+        if let Some(compute_id) = self.compute_cache.remove(&shader) {
+            engine.retire_compute_pipeline(compute_id)?;
+        }
+
+        let affected_programs: Vec<ShaderProgramId> = self
+            .programs
+            .iter()
+            .filter_map(|(prog_id, desc)| {
+                let uses_shader = desc.vertex == shader
+                    || desc.fragment == Some(shader)
+                    || desc.depth_vertex == Some(shader);
+                uses_shader.then_some(prog_id)
+            })
+            .collect();
+
+        if !affected_programs.is_empty() {
+            let keys_to_remove: Vec<PipelineKey> = self
+                .cache
+                .keys()
+                .copied()
+                .filter(|k| affected_programs.contains(&k.program))
+                .collect();
+            for key in keys_to_remove {
+                if let Some(cached) = self.cache.remove(&key) {
+                    engine.retire_graphics_pipeline(cached.id)?;
+                }
+            }
+        }
+
+        Ok(affected_programs)
+    }
+
     /// Retires all cached GPU pipelines via [`GraphicsEngine::retire_graphics_pipeline`]
     /// and [`GraphicsEngine::retire_compute_pipeline`] (e.g., on swapchain format change
     /// or shader hot-reload) and clears the caches.

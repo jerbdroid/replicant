@@ -14,6 +14,8 @@ pub mod error;
 pub mod graph;
 pub mod handle;
 pub mod server;
+#[cfg(feature = "hot-reload")]
+pub mod shader_hot_reload;
 pub mod storage;
 pub mod systems;
 pub mod texture_asset;
@@ -26,8 +28,16 @@ pub use error::AssetError;
 pub use graph::{AssetGraph, GraphNode};
 pub use handle::{AssetId, AssetPath, Handle, UntypedAssetId, UntypedHandle, WeakHandle};
 pub use server::{AssetExecutionMode, AssetServer, AssetServerConfig};
+#[cfg(feature = "hot-reload")]
+pub use shader_hot_reload::{
+    DecodedSlangShader, SlangShaderAsset, SlangShaderEntryConfig, SlangShaderLoader, find_slangc,
+    parse_slang_dependencies,
+};
 pub use storage::{AssetEvent, Assets};
-pub use systems::{asset_cpu_commit_system, asset_gpu_commit_system, asset_server_update_system};
+pub use systems::{
+    asset_cpu_commit_system, asset_gpu_commit_system, asset_hot_reload_system,
+    asset_server_update_system,
+};
 pub use texture_asset::{
     DecodedTextureAsset, DecodedTextureSubresource, TextureAsset, TextureAssetLoader,
     TextureLoaderConfig, decode_ktx2,
@@ -738,6 +748,283 @@ mod tests {
             &mut samplers,
         );
         assert!(textures.is_empty());
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn memory_backend_file_change_events_drive_hot_reload_end_to_end() {
+        use replicant_io::FileChangeEvents;
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("docs/live.txt", b"initial".to_vec())
+                .unwrap(),
+        );
+        let fs = FileSystem::new();
+        fs.mount(StorageDomain::Assets, 0, mem.clone());
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(TextLoader);
+
+        let handle = server.load_str::<TextAsset>("docs/live.txt").unwrap();
+        let mut io_events = IoEvents::new();
+        let mut change_events = FileChangeEvents::new();
+
+        for _ in 0..3 {
+            fs.poll_completions(&mut io_events);
+            server.update(&fs, &io_events.completions);
+            let mut ctx = GpuUploadContext::cpu_only();
+            server.commit_gpu(&fs, &mut ctx);
+        }
+        assert_eq!(server.get(handle.id()).unwrap().content, "initial");
+        let epoch_v1 = server.epoch(handle.id()).unwrap();
+
+        // Simulate an external edit via MemoryBackend::write_and_notify.
+        mem.write_and_notify("docs/live.txt", b"hot_reloaded_v2".to_vec())
+            .unwrap();
+        assert_eq!(fs.poll_file_changes(&mut change_events), 1);
+        for ev in &change_events.changes {
+            server.notify_file_changed(&VfsUri::new(ev.domain, ev.path.clone()));
+        }
+
+        for _ in 0..3 {
+            fs.poll_completions(&mut io_events);
+            server.update(&fs, &io_events.completions);
+            let mut ctx = GpuUploadContext::cpu_only();
+            server.commit_gpu(&fs, &mut ctx);
+        }
+
+        assert_eq!(server.get(handle.id()).unwrap().content, "hot_reloaded_v2");
+        assert!(server.epoch(handle.id()).unwrap() > epoch_v1);
+    }
+
+    #[cfg(feature = "hot-reload")]
+    #[test]
+    fn slang_hot_reload_cascades_include_invalidates_pso_and_preserves_live_on_compile_error() {
+        use replicant_gfx::{
+            DrawPhase, DrawPhaseMask, GraphicsConfig, GraphicsEngine, MaterialDesc,
+            MaterialRegistry, MaterialResolver, MeshRegistry, PhaseTargetTable, PipelineRegistry,
+            SamplerCache, ShaderLibrary, ShaderProgramDesc, TextureFormat, TextureRegistry,
+            VertexLayoutRegistry, builtin_shaders,
+        };
+        use replicant_rhi::{ShaderReflectionLayout, ShaderStage};
+        use replicant_io::FileChangeEvents;
+
+        // Verify import/#include parser first.
+        let parsed = parse_slang_dependencies(
+            "import bindless;\n#include \"common/math.slang\"\n// import ignored;\n",
+        );
+        assert_eq!(parsed, vec!["bindless.slang", "common/math.slang"]);
+
+        let config = GraphicsConfig {
+            application_name: "replicant_slang_hot_reload_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+
+        // Shared Slang module imported by fragment shader.
+        let common_v1 = r#"
+module common_color;
+public float4 tint_color() { return float4(1.0, 0.0, 0.0, 1.0); }
+"#;
+        let common_v2 = r#"
+module common_color;
+public float4 tint_color() { return float4(0.0, 1.0, 0.0, 1.0); }
+"#;
+        let frag_src = r#"
+import common_color;
+[shader("fragment")]
+float4 fs_main() : SV_Target {
+    return tint_color();
+}
+"#;
+        let broken_frag_src = r#"
+import common_color;
+[shader("fragment")]
+float4 fs_main() : SV_Target {
+    return THIS_DOES_NOT_COMPILE;
+}
+"#;
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("shaders/common_color.slang", common_v1.as_bytes().to_vec())
+                .unwrap()
+                .with_file("shaders/test_tint.slang", frag_src.as_bytes().to_vec())
+                .unwrap(),
+        );
+        let fs = FileSystem::new();
+        fs.mount(StorageDomain::Assets, 0, mem.clone());
+
+        let mut textures = TextureRegistry::new();
+        let mut meshes = MeshRegistry::new();
+        let mut materials = MaterialRegistry::new();
+        let mut pipelines = PipelineRegistry::new();
+        let mut shaders = ShaderLibrary::new();
+        let mut samplers = SamplerCache::new();
+        let mut layouts = VertexLayoutRegistry::new();
+
+        let layout_hash = layouts.register_instanced_mesh_default();
+        let targets = PhaseTargetTable::for_viewport(TextureFormat::Rgba8Unorm, None);
+        let vs_id = shaders.register(builtin_shaders::mesh_unlit_vs());
+        let fs_id = shaders.register(builtin_shaders::mesh_unlit_fs());
+        let prog_id = pipelines.register_program(ShaderProgramDesc {
+            label: Some("hot_reload_test_prog".to_string()),
+            vertex: vs_id,
+            fragment: Some(fs_id),
+            depth_vertex: None,
+            push_constant_bytes: 0,
+        });
+        let mat_id = materials.create_material(
+            MaterialDesc::new(prog_id).with_phases(DrawPhaseMask::OPAQUE),
+        );
+        materials
+            .prepare_material_for_layout(
+                mat_id,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .unwrap();
+        let initial_mat_epoch = materials.material_epoch(mat_id).unwrap();
+
+        let shader_path = AssetPath::parse("shaders/test_tint.slang#fs_main").unwrap();
+        let mut loader = SlangShaderLoader::new();
+        loader.register_entry(
+            shader_path.clone(),
+            SlangShaderEntryConfig::new(
+                "test_tint_fs",
+                "fs_main",
+                ShaderStage::Fragment,
+                ShaderReflectionLayout {
+                    push_constant_bytes: 0,
+                    bind_group_count: 1,
+                },
+            )
+            .with_target_shader_id(fs_id)
+            .with_rebake_context(vec![layout_hash], targets.clone()),
+        );
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(loader);
+        let shader_handle = server.load::<SlangShaderAsset>(shader_path);
+
+        let mut io_events = IoEvents::new();
+        let mut change_events = FileChangeEvents::new();
+
+        let mut pump = |server: &mut AssetServer,
+                        engine: &mut GraphicsEngine,
+                        textures: &mut TextureRegistry,
+                        meshes: &mut MeshRegistry,
+                        materials: &mut MaterialRegistry,
+                        pipelines: &mut PipelineRegistry,
+                        shaders: &mut ShaderLibrary,
+                        samplers: &mut SamplerCache| {
+            for _ in 0..4 {
+                fs.poll_completions(&mut io_events);
+                server.update(&fs, &io_events.completions);
+                let mut ctx = GpuUploadContext::new(
+                    engine, textures, meshes, materials, pipelines, shaders, samplers, &layouts,
+                );
+                server.commit_gpu(&fs, &mut ctx);
+            }
+        };
+
+        pump(
+            &mut server,
+            &mut engine,
+            &mut textures,
+            &mut meshes,
+            &mut materials,
+            &mut pipelines,
+            &mut shaders,
+            &mut samplers,
+        );
+
+        // If slangc is not installed on this host, skip live compilation assertions cleanly.
+        if let Some(LoadState::Failed(AssetError::Decode(msg))) = server.state(shader_handle.id())
+            && msg.contains("failed to invoke slangc")
+        {
+            pipelines.invalidate_all(&mut engine).unwrap();
+            shaders.retire_all(&mut engine).unwrap();
+            engine.wait_idle().unwrap();
+            return;
+        }
+
+        assert_eq!(server.state(shader_handle.id()), Some(&LoadState::Loaded));
+        let epoch_after_v1 = materials.material_epoch(mat_id).unwrap();
+        assert!(epoch_after_v1 > initial_mat_epoch);
+        let pso_v1 = materials
+            .resolve_material(mat_id, DrawPhase::Opaque, layout_hash)
+            .unwrap()
+            .pipeline;
+
+        // 1. Edit imported `common_color.slang` -> must cascade reload to `test_tint.slang`,
+        //    invalidate & re-bake the material PSO, and bump material epoch.
+        mem.write_and_notify("shaders/common_color.slang", common_v2.as_bytes().to_vec())
+            .unwrap();
+        assert_eq!(fs.poll_file_changes(&mut change_events), 1);
+        for ev in &change_events.changes {
+            server.notify_file_changed(&VfsUri::new(ev.domain, ev.path.clone()));
+        }
+        pump(
+            &mut server,
+            &mut engine,
+            &mut textures,
+            &mut meshes,
+            &mut materials,
+            &mut pipelines,
+            &mut shaders,
+            &mut samplers,
+        );
+
+        let epoch_after_v2 = materials.material_epoch(mat_id).unwrap();
+        assert!(epoch_after_v2 > epoch_after_v1);
+        let pso_v2 = materials
+            .resolve_material(mat_id, DrawPhase::Opaque, layout_hash)
+            .unwrap()
+            .pipeline;
+        assert_ne!(pso_v1, pso_v2);
+
+        // 2. Write broken Slang syntax -> must emit AssetEvent::Failed while keeping live PSO intact!
+        let _ = server.drain_events::<SlangShaderAsset>();
+        mem.write_and_notify("shaders/test_tint.slang", broken_frag_src.as_bytes().to_vec())
+            .unwrap();
+        assert_eq!(fs.poll_file_changes(&mut change_events), 1);
+        for ev in &change_events.changes {
+            server.notify_file_changed(&VfsUri::new(ev.domain, ev.path.clone()));
+        }
+        pump(
+            &mut server,
+            &mut engine,
+            &mut textures,
+            &mut meshes,
+            &mut materials,
+            &mut pipelines,
+            &mut shaders,
+            &mut samplers,
+        );
+
+        let failed_events = server.drain_events::<SlangShaderAsset>();
+        assert!(failed_events.iter().any(|e| matches!(e, AssetEvent::Failed { .. })));
+        // Live shader asset and compiled PSO v2 must still be intact!
+        assert!(server.get(shader_handle.id()).is_some());
+        assert_eq!(
+            materials
+                .resolve_material(mat_id, DrawPhase::Opaque, layout_hash)
+                .unwrap()
+                .pipeline,
+            pso_v2
+        );
+
+        pipelines.invalidate_all(&mut engine).unwrap();
+        shaders.retire_all(&mut engine).unwrap();
         engine.wait_idle().unwrap();
     }
 }

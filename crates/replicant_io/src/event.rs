@@ -1,4 +1,5 @@
 use crate::error::IoResult;
+use crate::path::{StorageDomain, VfsPath};
 use crate::request::{IoHandle, IoPayload};
 
 /// Completed async I/O event (`Send + Sync + 'static` for direct `cerberus::events::Events` use).
@@ -60,6 +61,56 @@ impl IoEvents {
 
     pub fn len(&self) -> usize {
         self.completions.len()
+    }
+}
+
+/// Kind of filesystem change detected by a watching [`crate::MountBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileChangeKind {
+    Created,
+    Modified,
+    Removed,
+}
+
+/// VFS-level file change notification (`Send + Sync + 'static` for `cerberus::events::Events`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileChangeEvent {
+    pub domain: StorageDomain,
+    pub path: VfsPath,
+    pub kind: FileChangeKind,
+}
+
+impl FileChangeEvent {
+    #[must_use]
+    pub fn new(domain: StorageDomain, path: VfsPath, kind: FileChangeKind) -> Self {
+        Self { domain, path, kind }
+    }
+}
+
+/// Reusable batch buffer populated by [`crate::FileSystem::poll_file_changes`].
+#[derive(Debug, Default)]
+pub struct FileChangeEvents {
+    pub changes: Vec<FileChangeEvent>,
+}
+
+impl FileChangeEvents {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.changes.clear();
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.changes.len()
     }
 }
 

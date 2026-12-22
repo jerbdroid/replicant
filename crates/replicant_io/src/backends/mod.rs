@@ -5,7 +5,7 @@ use std::ops::{BitAnd, BitOr, BitOrAssign};
 
 use crate::IoBackendKind;
 use crate::error::{IoError, IoResult};
-use crate::event::IoCompletion;
+use crate::event::{FileChangeEvent, IoCompletion};
 use crate::path::{StorageDomain, VfsPath};
 use crate::request::{IoHandle, IoPriority, IoRequest};
 
@@ -19,6 +19,7 @@ impl BackendCaps {
     pub const WRITE: Self = Self(1 << 1);
     pub const RANGE_READ: Self = Self(1 << 2);
     pub const LIST_DIR: Self = Self(1 << 3);
+    pub const WATCH: Self = Self(1 << 4);
 
     pub const READ_ONLY: Self = Self(Self::READ.0 | Self::RANGE_READ.0 | Self::LIST_DIR.0);
     pub const ALL: Self =
@@ -187,6 +188,9 @@ pub trait MountBackend: Send + Sync {
 
     /// Drains completed operations into `out` without blocking.
     fn poll_completions(&self, out: &mut Vec<IoCompletion>);
+
+    /// Drains file change notifications into `out` without blocking (no-op unless watching).
+    fn poll_file_changes(&self, _domain: StorageDomain, _out: &mut Vec<FileChangeEvent>) {}
 
     /// Optional synchronous read for desktop boot/CLI tools.
     fn read_blocking(&self, path: &VfsPath) -> IoResult<Vec<u8>> {

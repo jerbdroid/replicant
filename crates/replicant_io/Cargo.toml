@@ -3,4 +3,8 @@ name = "replicant_io"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+hot-reload = []
+
 [dependencies]

@@ -253,6 +253,97 @@ impl MeshRegistry {
         self.meshes.get(id).map(|slot| slot.epoch)
     }
 
+    /// Replaces the GPU vertex/index buffers and bounds backing `id` in place (e.g. on mesh
+    /// hot-reload), preserving `id`, retiring old owned buffers via deferred frames, and
+    /// bumping both `bounds_epoch` and `global_epoch`.
+    pub fn replace_mesh(
+        &mut self,
+        id: MeshId,
+        engine: &mut GraphicsEngine,
+        data: &MeshData,
+        vertex_layout_hash: u64,
+    ) -> RhiResult<()> {
+        if self.meshes.get(id).is_none() {
+            return Err(RhiError::InvalidHandle {
+                resource_kind: "mesh",
+            });
+        }
+        if data.vertices.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: engine.active_backend(),
+                message: "cannot replace MeshData with 0 vertices".to_string(),
+            });
+        }
+        if data.submeshes.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: engine.active_backend(),
+                message: "cannot replace MeshData with 0 submeshes".to_string(),
+            });
+        }
+
+        let vb_label = data
+            .label
+            .as_ref()
+            .map(|l| format!("{l}_vb"))
+            .or_else(|| Some("mesh_vb".to_string()));
+        let vb_bytes = pack_vertices(&data.vertices);
+        let new_vb = engine.create_buffer_with_data(
+            vb_label,
+            BufferUsage::VERTEX,
+            MemoryLocation::GpuOnly,
+            &vb_bytes,
+        )?;
+
+        let new_ib = if let Some(indices) = &data.indices {
+            if indices.is_empty() {
+                None
+            } else {
+                let ib_label = data
+                    .label
+                    .as_ref()
+                    .map(|l| format!("{l}_ib"))
+                    .or_else(|| Some("mesh_ib".to_string()));
+                let ib_bytes = pack_indices(indices);
+                match engine.create_buffer_with_data(
+                    ib_label,
+                    BufferUsage::INDEX,
+                    MemoryLocation::GpuOnly,
+                    &ib_bytes,
+                ) {
+                    Ok(ib_id) => Some(ib_id),
+                    Err(err) => {
+                        let _ = engine.retire_buffer(new_vb);
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let next_epoch = self.bump_bounds_epoch();
+        let (old_vb, old_ib, old_owned) = {
+            let slot = self.meshes.get_mut(id).expect("validated mesh slot");
+            let prev = (slot.vertex_buffer, slot.index_buffer, slot.owns_gpu_buffers);
+            slot.vertex_buffer = new_vb;
+            slot.index_buffer = new_ib;
+            slot.owns_gpu_buffers = true;
+            slot.vertex_layout_hash = vertex_layout_hash;
+            slot.submeshes = data.submeshes.clone();
+            slot.bounds = data.bounds;
+            slot.epoch = next_epoch;
+            prev
+        };
+
+        if old_owned {
+            engine.retire_buffer(old_vb)?;
+            if let Some(ib) = old_ib {
+                engine.retire_buffer(ib)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Removes `id` from the registry and retires its owned GPU buffers once in-flight frames complete.
     pub fn remove_mesh(&mut self, id: MeshId, engine: &mut GraphicsEngine) -> RhiResult<bool> {
         let Some(slot) = self.meshes.remove(id) else {

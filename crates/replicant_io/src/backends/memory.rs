@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use crate::IoBackendKind;
 use crate::backends::{BackendCaps, BackendRequest, MountBackend};
 use crate::error::{IoError, IoResult};
-use crate::event::IoCompletion;
-use crate::path::VfsPath;
+use crate::event::{FileChangeEvent, FileChangeKind, IoCompletion};
+use crate::path::{StorageDomain, VfsPath};
 use crate::request::{FileMetadata, IoHandle, IoPayload, IoPriority};
 
 /// Controls when [`MemoryBackend`] executes submitted requests.
@@ -62,6 +62,7 @@ struct MemoryState {
     next_seq: u64,
     next_errors: VecDeque<IoError>,
     path_errors: HashMap<VfsPath, IoError>,
+    pending_changes: Vec<(VfsPath, FileChangeKind)>,
 }
 
 /// Deterministic in-memory [`MountBackend`] for CI, headless servers, and unit testing.
@@ -105,6 +106,7 @@ impl MemoryBackend {
                 next_seq: 0,
                 next_errors: VecDeque::new(),
                 path_errors: HashMap::new(),
+                pending_changes: Vec::new(),
             }),
         }
     }
@@ -113,6 +115,41 @@ impl MemoryBackend {
     pub fn with_file(self, path: &str, data: impl Into<Vec<u8>>) -> IoResult<Self> {
         self.insert_file(VfsPath::new(path)?, data.into());
         Ok(self)
+    }
+
+    /// Writes `data` at `path` and queues a deterministic [`FileChangeEvent`] (`Created` or `Modified`)
+    /// delivered on the next [`crate::FileSystem::poll_file_changes`].
+    pub fn write_and_notify(&self, path: &str, data: impl Into<Vec<u8>>) -> IoResult<()> {
+        let vfs_path = VfsPath::new(path)?;
+        let mut state = self.state.lock().expect("memory backend mutex poisoned");
+        let kind = if state.files.contains_key(&vfs_path) {
+            FileChangeKind::Modified
+        } else {
+            FileChangeKind::Created
+        };
+        state.files.insert(
+            vfs_path.clone(),
+            MemoryEntry {
+                bytes: data.into(),
+                modified_unix_secs: None,
+            },
+        );
+        state.pending_changes.push((vfs_path, kind));
+        Ok(())
+    }
+
+    /// Removes `path` and queues a deterministic [`FileChangeKind::Removed`] notification if it existed.
+    pub fn remove_and_notify(&self, path: &str) -> IoResult<bool> {
+        let vfs_path = VfsPath::new(path)?;
+        let mut state = self.state.lock().expect("memory backend mutex poisoned");
+        if state.files.remove(&vfs_path).is_some() {
+            state
+                .pending_changes
+                .push((vfs_path, FileChangeKind::Removed));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn insert_file(&self, path: VfsPath, data: Vec<u8>) {
@@ -385,6 +422,13 @@ impl MountBackend for MemoryBackend {
     fn poll_completions(&self, out: &mut Vec<IoCompletion>) {
         let mut state = self.state.lock().expect("memory backend mutex poisoned");
         out.append(&mut state.completions);
+    }
+
+    fn poll_file_changes(&self, domain: StorageDomain, out: &mut Vec<FileChangeEvent>) {
+        let mut state = self.state.lock().expect("memory backend mutex poisoned");
+        for (path, kind) in state.pending_changes.drain(..) {
+            out.push(FileChangeEvent::new(domain, path, kind));
+        }
     }
 
     fn read_blocking(&self, path: &VfsPath) -> IoResult<Vec<u8>> {

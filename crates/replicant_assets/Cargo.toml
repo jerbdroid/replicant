@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 default = []
-hot-reload = []
+hot-reload = ["replicant_io/hot-reload"]
 basis-transcode = []
 
 [dependencies]

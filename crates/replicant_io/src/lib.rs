@@ -24,7 +24,7 @@ pub use backends::memory::{MemoryBackend, MemoryExecutionMode};
 pub use backends::native_fs::NativeFsBackend;
 pub use backends::{BackendCaps, BackendRequest, MountBackend};
 pub use error::{IoError, IoResult};
-pub use event::{IoCompletion, IoEvents};
+pub use event::{FileChangeEvent, FileChangeEvents, FileChangeKind, IoCompletion, IoEvents};
 pub use path::{StorageDomain, VfsPath, VfsUri};
 pub use paths_os::DesktopStoragePaths;
 pub use request::{FileMetadata, IoHandle, IoPayload, IoPriority, IoRequest};
@@ -312,6 +312,30 @@ impl FileSystem {
             for completion in &out.completions {
                 in_flight.remove(&completion.handle);
             }
+        }
+
+        out.len()
+    }
+
+    /// Drains all pending file change notifications from mounted backends into `out`.
+    ///
+    /// Clears `out` at the start while preserving `Vec` capacity for zero-allocation
+    /// frame-loop integration with `cerberus::events::Events<FileChangeEvent>`.
+    pub fn poll_file_changes(&self, out: &mut FileChangeEvents) -> usize {
+        out.clear();
+
+        let mount_list: Vec<(StorageDomain, Arc<dyn MountBackend>)> = {
+            let mounts = self.mounts.read().expect("vfs mounts rwlock poisoned");
+            mounts
+                .iter()
+                .flat_map(|(&domain, list)| {
+                    list.iter().map(move |m| (domain, Arc::clone(&m.backend)))
+                })
+                .collect()
+        };
+
+        for (domain, backend) in mount_list {
+            backend.poll_file_changes(domain, &mut out.changes);
         }
 
         out.len()

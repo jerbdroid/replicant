@@ -4,7 +4,7 @@ use replicant_gfx::{
     GraphicsEngine, MaterialRegistry, MeshRegistry, PipelineRegistry, SamplerCache, ShaderLibrary,
     TextureRegistry, VertexLayoutRegistry,
 };
-use replicant_io::{FileSystem, IoCompletion};
+use replicant_io::{FileChangeEvent, FileSystem, IoCompletion, VfsUri};
 
 use crate::asset::GpuUploadContext;
 use crate::server::AssetServer;
@@ -52,4 +52,16 @@ pub fn asset_gpu_commit_system(
 pub fn asset_cpu_commit_system(fs: Res<FileSystem>, mut server: ResMut<AssetServer>) {
     let mut ctx = GpuUploadContext::cpu_only();
     server.commit_gpu(&fs, &mut ctx);
+}
+
+/// Cerberus worker system that consumes [`FileChangeEvent`] notifications from `replicant_io`
+/// and triggers cascading reverse-topological reloads via [`AssetServer::notify_file_changed`].
+pub fn asset_hot_reload_system(
+    server: Res<AssetServer>,
+    mut change_reader: EventReader<FileChangeEvent>,
+) {
+    for ev in change_reader.read() {
+        let uri = VfsUri::new(ev.domain, ev.path.clone());
+        let _ = server.notify_file_changed(&uri);
+    }
 }

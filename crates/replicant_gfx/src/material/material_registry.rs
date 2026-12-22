@@ -346,6 +346,32 @@ impl MaterialRegistry {
         self.global_epoch = next_epoch;
         true
     }
+
+    /// Clears bound pipeline variants on every material referencing any program in `programs`,
+    /// bumps their [`AssetEpoch`]s, and returns the affected [`MaterialId`]s for immediate re-baking.
+    pub fn invalidate_programs(&mut self, programs: &[ShaderProgramId]) -> Vec<MaterialId> {
+        if programs.is_empty() {
+            return Vec::new();
+        }
+        let affected: Vec<MaterialId> = self
+            .materials
+            .iter()
+            .filter_map(|(id, slot)| {
+                let uses = programs.contains(&slot.desc.program)
+                    || slot
+                        .desc
+                        .phase_programs
+                        .values()
+                        .any(|p| programs.contains(p));
+                uses.then_some(id)
+            })
+            .collect();
+
+        for &id in &affected {
+            self.clear_material_variants(id);
+        }
+        affected
+    }
 }
 
 impl MaterialResolver for MaterialRegistry {
