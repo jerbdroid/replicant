@@ -15,12 +15,19 @@ pub mod trace;
 pub use cerberus;
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+pub use replicant_assets as assets;
 pub use replicant_gfx as gfx;
 pub use replicant_gltf as gltf;
 pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
+pub use assets::{
+    Asset, AssetDependency, AssetError, AssetEvent, AssetExecutionMode, AssetGraph, AssetId,
+    AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets, GpuUploadContext, GraphNode,
+    Handle, LoadContext, LoadState, LoadedDependencies, UntypedAssetId, UntypedHandle, WeakHandle,
+    asset_cpu_commit_system, asset_gpu_commit_system, asset_server_update_system,
+};
 pub use gfx::{
     Aabb, AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference,
     BackendReport, BlendFactor, BlendOp, BufferDesc, BufferId, BufferUsage, CacheId,

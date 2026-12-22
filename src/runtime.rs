@@ -14,6 +14,7 @@ use cerberus::scheduler::{
     NonSendMut, Res, ResMut, Schedule, ScheduleBuilder, SystemError, SystemOutcome, TaskPool,
     TraceSink,
 };
+use replicant_assets::AssetServer;
 use replicant_gfx::{
     CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDrawLists,
     GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat, ViewId, ViewportDrawConfig,
@@ -139,6 +140,7 @@ impl EngineRuntime {
         world.insert_resource(PlatformEvents::new());
         world.insert_resource(FileSystem::new());
         world.insert_resource(IoEvents::new());
+        world.insert_resource(AssetServer::new());
         world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());
         world.insert_resource(FrameInstanceStaging::new());

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/replicant_assets",
     "crates/replicant_gfx",
     "crates/replicant_gltf",
     "crates/replicant_io",
@@ -21,6 +22,7 @@ gltf = { version = "1.4", default-features = false, features = ["names", "utils"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 raw-window-handle = "0.6"
 windows-link = "0.2"
+replicant_assets = { path = "crates/replicant_assets" }
 replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
 replicant_io = { path = "crates/replicant_io" }
@@ -35,6 +37,7 @@ edition.workspace = true
 [dependencies]
 cerberus.workspace = true
 glam.workspace = true
+replicant_assets.workspace = true
 replicant_gfx.workspace = true
 replicant_gltf.workspace = true
 replicant_io.workspace = true
