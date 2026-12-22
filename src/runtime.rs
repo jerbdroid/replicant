@@ -7,6 +7,7 @@
 //! surfaces before OS windows.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cerberus::ecs::World;
 use cerberus::events::{EventReader, EventRegistry, EventWriter};
@@ -31,6 +32,7 @@ use crate::scene::{
     SceneAssetLoader, SceneEnvironment, SceneExtractionStats, SceneSpatialIndex, SceneTypeRegistry,
     Transient, WorldBoundsSyncState, register_builtin_scene_types,
 };
+use crate::time::{FixedTime, Time};
 
 /// Shared frame lifecycle and presentation control state stored in [`World`].
 #[derive(Debug, Clone)]
@@ -91,6 +93,23 @@ impl Default for ViewportRenderSettings {
             depth_format: None,
         }
     }
+}
+
+/// Multi-phase schedules executed by [`EngineRuntime::step_frame`] and
+/// [`EngineRuntime::step_frame_with_delta`].
+///
+/// Per-frame execution order:
+/// 1. Advance [`Time`].
+/// 2. Run `pre_update` once (e.g. OS event pumping, window resize/close, quit checks).
+///    If `pre_update` requests exit (`!runtime.is_running()`), remaining phases are skipped.
+/// 3. Accumulate `Time::delta()` into [`FixedTime`] and run `fixed_update` `0..=max_steps_per_frame`
+///    times while [`FixedTime::consume_step`] returns `true`.
+/// 4. Run `update` once (variable update, interpolation, transform propagation, extraction, render).
+/// 5. Advance double-buffered [`EventRegistry`] channels.
+pub struct FrameSchedules<'a> {
+    pub pre_update: Option<&'a mut Schedule>,
+    pub fixed_update: Option<&'a mut Schedule>,
+    pub update: &'a mut Schedule,
 }
 
 /// Top-level Replicant runtime integrating [`cerberus::ecs::World`],
@@ -166,6 +185,8 @@ impl EngineRuntime {
         world.insert_resource(CompiledFrameDrawLists::new());
         world.insert_resource(ViewportRenderSettings::default());
         world.insert_resource(FrameControl::default());
+        world.insert_resource(Time::default());
+        world.insert_resource(FixedTime::default());
 
         Self {
             pool,
@@ -248,10 +269,120 @@ impl EngineRuntime {
         self.world.insert_non_send_resource(engine);
     }
 
-    /// Executes one frame of `schedule` via [`Schedule::try_run`] and advances
-    /// double-buffered [`EventRegistry`] channels.
+    /// Returns a shared reference to the engine [`Time`] resource.
+    #[inline]
+    #[must_use]
+    pub fn time(&self) -> &Time {
+        self.world
+            .resource::<Time>()
+            .expect("Time resource must be registered")
+    }
+
+    /// Returns an exclusive reference to the engine [`Time`] resource.
+    #[inline]
+    #[must_use]
+    pub fn time_mut(&mut self) -> &mut Time {
+        self.world
+            .resource_mut::<Time>()
+            .expect("Time resource must be registered")
+    }
+
+    /// Returns a shared reference to the engine [`FixedTime`] resource.
+    #[inline]
+    #[must_use]
+    pub fn fixed_time(&self) -> &FixedTime {
+        self.world
+            .resource::<FixedTime>()
+            .expect("FixedTime resource must be registered")
+    }
+
+    /// Returns an exclusive reference to the engine [`FixedTime`] resource.
+    #[inline]
+    #[must_use]
+    pub fn fixed_time_mut(&mut self) -> &mut FixedTime {
+        self.world
+            .resource_mut::<FixedTime>()
+            .expect("FixedTime resource must be registered")
+    }
+
+    /// Resets the [`Time`] wall-clock anchor so the next frame yields a zero delta
+    /// rather than counting startup/loading time.
+    pub fn reset_clock(&mut self) {
+        self.time_mut().reset_clock();
+    }
+
+    /// Advances [`Time`] using the wall clock, executes one frame of `schedule` via
+    /// [`Schedule::try_run`], and advances double-buffered [`EventRegistry`] channels.
     pub fn step(&mut self, schedule: &mut Schedule) -> Result<(), SystemError> {
+        self.time_mut().advance();
         let res = schedule.try_run(&mut self.world);
+        self.events.update_all(&mut self.world);
+        res
+    }
+
+    /// Advances [`Time`] by an explicit `raw_delta`, executes one frame of `schedule`,
+    /// and advances double-buffered [`EventRegistry`] channels.
+    pub fn step_with_delta(
+        &mut self,
+        schedule: &mut Schedule,
+        raw_delta: Duration,
+    ) -> Result<(), SystemError> {
+        self.time_mut().advance_with_delta(raw_delta);
+        let res = schedule.try_run(&mut self.world);
+        self.events.update_all(&mut self.world);
+        res
+    }
+
+    /// Advances [`Time`] using the wall clock and executes a multi-phase frame
+    /// (`pre_update` -> `0..N fixed_update` -> `update`) via [`FrameSchedules`].
+    pub fn step_frame(&mut self, schedules: FrameSchedules<'_>) -> Result<(), SystemError> {
+        self.time_mut().advance();
+        self.run_frame_schedules(schedules)
+    }
+
+    /// Advances [`Time`] by an explicit `raw_delta` and executes a multi-phase frame
+    /// (`pre_update` -> `0..N fixed_update` -> `update`) via [`FrameSchedules`].
+    pub fn step_frame_with_delta(
+        &mut self,
+        schedules: FrameSchedules<'_>,
+        raw_delta: Duration,
+    ) -> Result<(), SystemError> {
+        self.time_mut().advance_with_delta(raw_delta);
+        self.run_frame_schedules(schedules)
+    }
+
+    fn run_frame_schedules(&mut self, schedules: FrameSchedules<'_>) -> Result<(), SystemError> {
+        if let Some(pre) = schedules.pre_update {
+            if let Err(err) = pre.try_run(&mut self.world) {
+                self.events.update_all(&mut self.world);
+                return Err(err);
+            }
+            if !self.is_running() {
+                self.events.update_all(&mut self.world);
+                return Ok(());
+            }
+        }
+
+        if let Some(fixed) = schedules.fixed_update {
+            let scaled_delta = if self.time().is_paused() {
+                Duration::ZERO
+            } else {
+                self.time().delta()
+            };
+            {
+                let fixed_time = self.fixed_time_mut();
+                fixed_time.begin_frame();
+                fixed_time.accumulate(scaled_delta);
+            }
+            while self.fixed_time_mut().consume_step() {
+                if let Err(err) = fixed.try_run(&mut self.world) {
+                    self.events.update_all(&mut self.world);
+                    return Err(err);
+                }
+            }
+        }
+
+        let res = schedules.update.try_run(&mut self.world);
         self.events.update_all(&mut self.world);
         res
     }
@@ -464,6 +595,7 @@ pub fn check_quit_action_system(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+use std::time::Duration;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -736,5 +868,109 @@ mod tests {
         assert_eq!(compiled.len(), 2);
         assert_eq!(compiled.get(ViewId(0), DrawPhase::Opaque).unwrap().len(), 1);
         assert_eq!(compiled.get(ViewId(0), DrawPhase::Shadow).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn step_frame_with_delta_runs_pre_fixed_and_update_in_order() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .fixed_time_mut()
+            .set_timestep(Duration::from_millis(10));
+
+        let pre_hits = Arc::new(AtomicUsize::new(0));
+        let fixed_hits = Arc::new(AtomicUsize::new(0));
+        let update_hits = Arc::new(AtomicUsize::new(0));
+
+        let pre_hits_sys = Arc::clone(&pre_hits);
+        let mut pre_b = runtime.schedule_builder("pre");
+        pre_b.add_system(move || {
+            pre_hits_sys.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut pre = pre_b.build().unwrap();
+
+        let fixed_hits_sys = Arc::clone(&fixed_hits);
+        let mut fixed_b = runtime.schedule_builder("fixed");
+        fixed_b.add_system(move |fixed: Res<FixedTime>| {
+            assert_eq!(fixed.delta(), Duration::from_millis(10));
+            fixed_hits_sys.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut fixed = fixed_b.build().unwrap();
+
+        let update_hits_sys = Arc::clone(&update_hits);
+        let mut update_b = runtime.schedule_builder("update");
+        update_b.add_system(move |time: Res<Time>, fixed_time: Res<FixedTime>| {
+            assert!(time.frame_count() >= 1);
+            assert!(fixed_time.overstep_fraction() >= 0.0 && fixed_time.overstep_fraction() < 1.0);
+            update_hits_sys.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut update = update_b.build().unwrap();
+
+        // Frame 1: 5ms (< 10ms timestep) => 0 fixed steps.
+        runtime
+            .step_frame_with_delta(
+                FrameSchedules {
+                    pre_update: Some(&mut pre),
+                    fixed_update: Some(&mut fixed),
+                    update: &mut update,
+                },
+                Duration::from_millis(5),
+            )
+            .unwrap();
+        assert_eq!(pre_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fixed_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(update_hits.load(Ordering::SeqCst), 1);
+
+        // Frame 2: +20ms (total 25ms) => 2 fixed steps, 5ms overstep (0.5 alpha).
+        runtime
+            .step_frame_with_delta(
+                FrameSchedules {
+                    pre_update: Some(&mut pre),
+                    fixed_update: Some(&mut fixed),
+                    update: &mut update,
+                },
+                Duration::from_millis(20),
+            )
+            .unwrap();
+        assert_eq!(pre_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fixed_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(update_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.fixed_time().steps_this_frame(), 2);
+        assert!((runtime.fixed_time().overstep_fraction() - 0.5).abs() < 1e-5);
+
+        // Pause virtual time => 0 fixed steps even on a 50ms frame.
+        runtime.time_mut().pause();
+        runtime
+            .step_frame_with_delta(
+                FrameSchedules {
+                    pre_update: Some(&mut pre),
+                    fixed_update: Some(&mut fixed),
+                    update: &mut update,
+                },
+                Duration::from_millis(50),
+            )
+            .unwrap();
+        assert_eq!(fixed_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(update_hits.load(Ordering::SeqCst), 3);
+
+        // Early exit when pre_update stops FrameControl.
+        runtime.time_mut().unpause();
+        let mut stop_pre_b = runtime.schedule_builder("stop_pre");
+        stop_pre_b.add_system(|mut frame: ResMut<FrameControl>| {
+            frame.running = false;
+        });
+        let mut stop_pre = stop_pre_b.build().unwrap();
+        runtime
+            .step_frame_with_delta(
+                FrameSchedules {
+                    pre_update: Some(&mut stop_pre),
+                    fixed_update: Some(&mut fixed),
+                    update: &mut update,
+                },
+                Duration::from_millis(30),
+            )
+            .unwrap();
+        // Neither fixed nor update should have run on the shutdown frame.
+        assert_eq!(fixed_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(update_hits.load(Ordering::SeqCst), 3);
     }
 }

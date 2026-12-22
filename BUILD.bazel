@@ -25,6 +25,7 @@ rust_library(
         "src/scene/serialization/world_io.rs",
         "src/scene/spatial_index.rs",
         "src/scene/transform.rs",
+        "src/time.rs",
         "src/trace.rs",
     ],
     crate_name = "replicant",

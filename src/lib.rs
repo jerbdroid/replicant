@@ -10,6 +10,7 @@
 
 pub mod runtime;
 pub mod scene;
+pub mod time;
 pub mod trace;
 
 pub use cerberus;
@@ -76,9 +77,12 @@ pub use platform::{
     WindowDesc, WindowEvent, WindowId,
 };
 pub use runtime::{
-    EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
+    EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
     clear_draw_lists_system, handle_window_events_system, poll_file_changes_system,
     poll_io_completions_system, pump_platform_events_system, render_viewport_draw_lists_system,
+};
+pub use time::{
+    DEFAULT_FIXED_HZ, DEFAULT_MAX_DELTA, DEFAULT_MAX_FIXED_STEPS_PER_FRAME, FixedTime, Time,
 };
 pub use scene::{
     Camera, Children, ComponentRegistration, DeserializeContext, EntityMap, FrameInstanceStaging,

@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use cerberus::ecs::QueryView;
 use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut};
@@ -15,7 +14,7 @@ use replicant::platform::{
     ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
 };
 use replicant::runtime::{
-    EngineRuntime, FrameControl, ViewportRenderSettings, check_quit_action_system,
+    EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
     clear_draw_lists_system, handle_window_events_system, pump_platform_events_system,
     render_viewport_draw_lists_system,
 };
@@ -24,6 +23,7 @@ use replicant::scene::{
     propagate_transforms_system, spawn_spatial, sync_camera_aspect_system,
     upload_frame_instances_system,
 };
+use replicant::time::{FixedTime, Time};
 use replicant::trace::EngineTraceSink;
 use replicant::{Quat, Vec3};
 
@@ -212,31 +212,45 @@ struct OrbitTag {
 }
 
 struct DemoSceneState {
-    start_time: Instant,
-    last_frame: Instant,
     cam_pos: Vec3,
 }
 
 impl Default for DemoSceneState {
     fn default() -> Self {
-        let now = Instant::now();
         Self {
-            start_time: now,
-            last_frame: now,
             cam_pos: Vec3::new(0.0, 1.8, 4.5),
         }
+    }
+}
+
+fn handle_time_controls_system(
+    actions: Res<ActionMap>,
+    input_state: Res<InputState>,
+    mut time: ResMut<Time>,
+) {
+    if actions.is_action_just_pressed("toggle_pause", &input_state) {
+        time.toggle_pause();
+    }
+    if actions.is_action_just_pressed("time_slow", &input_state) {
+        time.set_scale(0.25);
+    }
+    if actions.is_action_just_pressed("time_normal", &input_state) {
+        time.set_scale(1.0);
+    }
+    if actions.is_action_just_pressed("time_fast", &input_state) {
+        time.set_scale(2.0);
     }
 }
 
 fn update_demo_camera_system(
     actions: Res<ActionMap>,
     input_state: Res<InputState>,
+    time: Res<Time>,
     mut scene: ResMut<DemoSceneState>,
     mut cameras: QueryView<(&mut Transform, &Camera)>,
 ) {
-    let now = Instant::now();
-    let dt = (now - scene.last_frame).as_secs_f32().min(0.1);
-    scene.last_frame = now;
+    // Use unscaled (real) delta so the camera remains responsive while simulation is paused.
+    let dt = time.raw_delta_secs().min(time.max_delta().as_secs_f32());
 
     let move_axis = actions.axis_2d("move", &input_state);
     let move_speed = 3.0;
@@ -251,10 +265,10 @@ fn update_demo_camera_system(
 }
 
 fn animate_spinners_system(
-    scene: Res<DemoSceneState>,
+    fixed_time: Res<FixedTime>,
     mut spinners: QueryView<(&mut Transform, &SpinTag)>,
 ) {
-    let t = scene.start_time.elapsed().as_secs_f32();
+    let t = fixed_time.elapsed_secs();
     spinners.for_each_slices(|_, (transforms, tags)| {
         for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
             tf.rotation = Quat::from_rotation_y(t * tag.speed)
@@ -264,10 +278,10 @@ fn animate_spinners_system(
 }
 
 fn animate_orbiters_system(
-    scene: Res<DemoSceneState>,
+    fixed_time: Res<FixedTime>,
     mut orbiters: QueryView<(&mut Transform, &OrbitTag)>,
 ) {
-    let t = scene.start_time.elapsed().as_secs_f32();
+    let t = fixed_time.elapsed_secs();
     orbiters.for_each_slices(|_, (transforms, tags)| {
         for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
             let angle = t * tag.speed;
@@ -283,6 +297,8 @@ fn update_window_title_system(
     engine: NonSend<GraphicsEngine>,
     viewport: NonSend<ViewportSurface>,
     frame: Res<FrameControl>,
+    time: Res<Time>,
+    fixed_time: Res<FixedTime>,
 ) {
     let Some(window_id) = frame.primary_window else {
         return;
@@ -290,13 +306,20 @@ fn update_window_title_system(
     let frame_number = frame.frame_number;
     if frame_number == 1 || frame_number % 60 == 0 {
         let (w, h) = viewport.dimensions();
+        let time_label = if time.is_paused() {
+            format!("PAUSED ({:.2}x)", time.scale())
+        } else {
+            format!("{:.2}x", time.effective_scale())
+        };
         let title = format!(
-            "Replicant | {} ({}) | {}x{} | Frame #{}",
+            "Replicant | {} ({}) | {}x{} | Frame #{} | Fixed #{} | {}",
             engine.active_backend(),
             engine.active_slang_target(),
             w,
             h,
-            frame_number
+            frame_number,
+            fixed_time.tick_count(),
+            time_label
         );
         let _ = platform.set_window_title(window_id, &title);
     }
@@ -410,7 +433,9 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         engine.adapter_info().name,
         engine.active_slang_target()
     );
-    println!("Controls: WASD moves camera | Resize window freely | ESC or Close exits.");
+    println!(
+        "Controls: WASD moves camera | P pauses sim | 1/2/3 sets 0.25x/1x/2x time scale | ESC or Close exits."
+    );
 
     // Build GPU shaders, pipelines, materials, procedural meshes, and ring-buffered instance pool.
     let mut shaders = ShaderLibrary::new();
@@ -518,6 +543,10 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             .expect("ActionMap resource must be registered");
         actions
             .bind_action("quit", InputBinding::Key(KeyCode::Escape))
+            .bind_action("toggle_pause", InputBinding::Key(KeyCode::KeyP))
+            .bind_action("time_slow", InputBinding::Key(KeyCode::Digit1))
+            .bind_action("time_normal", InputBinding::Key(KeyCode::Digit2))
+            .bind_action("time_fast", InputBinding::Key(KeyCode::Digit3))
             .bind_axis_2d(
                 "move",
                 Axis2DSource::WasdKeys {
@@ -590,46 +619,57 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
 
     runtime.attach_windowed(platform, engine, viewport, window_id, max_frames);
 
-    let mut builder = runtime.schedule_builder("windowed_frame");
-    let pump = builder.add_system(pump_platform_events_system);
-    let handle_window = builder.add_system(handle_window_events_system);
-    let sync_aspect = builder.add_system(sync_camera_aspect_system);
-    let check_quit = builder.add_system(check_quit_action_system);
-    let clear_lists = builder.add_system(clear_draw_lists_system);
-    let update_camera = builder.add_system(update_demo_camera_system);
-    let animate_spinners = builder.add_system(animate_spinners_system);
-    let animate_orbiters = builder.add_system(animate_orbiters_system);
-    let propagate_transforms = builder.add_system(propagate_transforms_system);
-    let extract = builder.add_system(extract_scene_system);
-    let upload_instances = builder.add_system(upload_frame_instances_system);
-    let compile = builder.add_system(compile_scene_draw_lists_system);
-    let render = builder.add_system(render_viewport_draw_lists_system);
-    let title = builder.add_system(update_window_title_system);
-
-    builder
+    let mut pre_builder = runtime.schedule_builder("pre_update");
+    let pump = pre_builder.add_system(pump_platform_events_system);
+    let handle_window = pre_builder.add_system(handle_window_events_system);
+    let sync_aspect = pre_builder.add_system(sync_camera_aspect_system);
+    let check_quit = pre_builder.add_system(check_quit_action_system);
+    let time_controls = pre_builder.add_system(handle_time_controls_system);
+    pre_builder
         .before(pump, handle_window)
         .before(pump, sync_aspect)
         .before(pump, check_quit)
-        .before(pump, update_camera)
-        .before(update_camera, animate_spinners)
-        .before(animate_spinners, animate_orbiters)
-        .before(animate_orbiters, propagate_transforms)
+        .before(pump, time_controls);
+    let mut pre_update = pre_builder.build().map_err(|e| e.to_string())?;
+
+    let mut fixed_builder = runtime.schedule_builder("fixed_update");
+    let animate_spinners = fixed_builder.add_system(animate_spinners_system);
+    let animate_orbiters = fixed_builder.add_system(animate_orbiters_system);
+    fixed_builder.before(animate_spinners, animate_orbiters);
+    let mut fixed_update = fixed_builder.build().map_err(|e| e.to_string())?;
+
+    let mut update_builder = runtime.schedule_builder("windowed_frame");
+    let clear_lists = update_builder.add_system(clear_draw_lists_system);
+    let update_camera = update_builder.add_system(update_demo_camera_system);
+    let propagate_transforms = update_builder.add_system(propagate_transforms_system);
+    let extract = update_builder.add_system(extract_scene_system);
+    let upload_instances = update_builder.add_system(upload_frame_instances_system);
+    let compile = update_builder.add_system(compile_scene_draw_lists_system);
+    let render = update_builder.add_system(render_viewport_draw_lists_system);
+    let title = update_builder.add_system(update_window_title_system);
+
+    update_builder
+        .before(update_camera, propagate_transforms)
         .before(propagate_transforms, extract)
-        .before(sync_aspect, extract)
         .before(clear_lists, extract)
         .before(extract, upload_instances)
         .before(upload_instances, compile)
-        .before(handle_window, render)
-        .before(check_quit, render)
         .before(compile, render)
         .before(render, title)
         .with_weight(render, 500);
 
-    let mut schedule = builder.build().map_err(|e| e.to_string())?;
+    let mut update_schedule = update_builder.build().map_err(|e| e.to_string())?;
+
+    // Drop startup/upload elapsed time before entering the frame loop.
+    runtime.reset_clock();
 
     let mut loop_error: Option<String> = None;
     while runtime.is_running() {
-        if let Err(err) = runtime.step(&mut schedule) {
+        if let Err(err) = runtime.step_frame(FrameSchedules {
+            pre_update: Some(&mut pre_update),
+            fixed_update: Some(&mut fixed_update),
+            update: &mut update_schedule,
+        }) {
             loop_error = Some(err.to_string());
             break;
         }
