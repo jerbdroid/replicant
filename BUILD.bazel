@@ -12,6 +12,11 @@ rust_library(
         "src/scene/lighting.rs",
         "src/scene/mesh_renderer.rs",
         "src/scene/mod.rs",
+        "src/scene/serialization/entity_map.rs",
+        "src/scene/serialization/error.rs",
+        "src/scene/serialization/mod.rs",
+        "src/scene/serialization/registry.rs",
+        "src/scene/serialization/value.rs",
         "src/scene/spatial_index.rs",
         "src/scene/transform.rs",
         "src/trace.rs",
@@ -28,6 +33,8 @@ rust_library(
         "//crates/replicant_rhi",
         "@cerberus//:cerberus",
         "@crates//:glam",
+        "@crates//:ron",
+        "@crates//:serde",
     ],
 )
 

@@ -16,6 +16,7 @@ pub mod gltf_spawn;
 pub mod hierarchy;
 pub mod lighting;
 pub mod mesh_renderer;
+pub mod serialization;
 pub mod spatial_index;
 pub mod transform;
 
@@ -35,6 +36,14 @@ pub use lighting::{
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
+pub use serialization::{
+    ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,
+    EntityMap, PersistentId, RemapComponentEntitiesFn, RemoveComponentFn, ResourceRegistration,
+    SceneEntityId, SceneError, SceneTypeRegistry, SceneValue, SerializeComponentFn,
+    SerializeContext, SerializeResourceFn, Transient, UnknownTypePolicy, entity_serde,
+    from_scene_value, option_entity_serde, to_scene_value, vec_entity_serde,
+    with_active_entity_map,
+};
 pub use spatial_index::{
     DEFAULT_DYNAMIC_REBUILD_SA_RATIO, DEFAULT_STATIC_REBUILD_SA_RATIO, SceneSpatialIndex,
     SpatialEntry, SpatialIndexStats, sync_spatial_index_system,
