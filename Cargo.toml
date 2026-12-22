@@ -20,7 +20,9 @@ cerberus = { path = "../cerberus" }
 glam = "0.29"
 gltf = { version = "1.4", default-features = false, features = ["names", "utils", "KHR_lights_punctual"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ktx2 = "0.4"
 raw-window-handle = "0.6"
+ruzstd = "0.7"
 windows-link = "0.2"
 replicant_assets = { path = "crates/replicant_assets" }
 replicant_gfx = { path = "crates/replicant_gfx" }

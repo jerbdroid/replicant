@@ -166,6 +166,17 @@ pub struct QueueCapabilities {
     pub transfer: bool,
 }
 
+/// Hardware compressed texture format families supported by an adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextureCompressionCaps {
+    /// Block Compression (BC1–BC7 / S3TC / RGTC / BPTC).
+    pub bc: bool,
+    /// Adaptive Scalable Texture Compression (ASTC LDR 4x4, 6x6, 8x8, ...).
+    pub astc_ldr: bool,
+    /// Ericsson Texture Compression (ETC2 / EAC).
+    pub etc2: bool,
+}
+
 /// Backend-agnostic summary of a physical GPU adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
@@ -177,6 +188,7 @@ pub struct AdapterInfo {
     pub backend: Backend,
     pub api_version: ApiVersion,
     pub queue_capabilities: QueueCapabilities,
+    pub texture_compression: TextureCompressionCaps,
 }
 
 /// Configuration for initializing a backend `Instance`.
@@ -317,22 +329,179 @@ pub enum TextureFormat {
     Rgba16Float,
     R32Float,
     Depth32Float,
+    // Block Compression (BCn)
+    Bc1RgbaUnorm,
+    Bc1RgbaUnormSrgb,
+    Bc3RgbaUnorm,
+    Bc3RgbaUnormSrgb,
+    Bc4RUnorm,
+    Bc5RgUnorm,
+    Bc6hRgbUfloat,
+    Bc7RgbaUnorm,
+    Bc7RgbaUnormSrgb,
+    // Adaptive Scalable Texture Compression (ASTC LDR)
+    Astc4x4Unorm,
+    Astc4x4UnormSrgb,
+    Astc6x6Unorm,
+    Astc6x6UnormSrgb,
+    Astc8x8Unorm,
+    Astc8x8UnormSrgb,
 }
 
 impl TextureFormat {
-    /// Returns the uncompressed texel size in bytes for this format.
+    /// Returns `true` if this format is block-compressed (BCn / ASTC).
+    #[inline]
+    #[must_use]
+    pub const fn is_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaUnormSrgb
+                | Self::Bc3RgbaUnorm
+                | Self::Bc3RgbaUnormSrgb
+                | Self::Bc4RUnorm
+                | Self::Bc5RgUnorm
+                | Self::Bc6hRgbUfloat
+                | Self::Bc7RgbaUnorm
+                | Self::Bc7RgbaUnormSrgb
+                | Self::Astc4x4Unorm
+                | Self::Astc4x4UnormSrgb
+                | Self::Astc6x6Unorm
+                | Self::Astc6x6UnormSrgb
+                | Self::Astc8x8Unorm
+                | Self::Astc8x8UnormSrgb
+        )
+    }
+
+    /// Returns `true` if this format requires [`TextureCompressionCaps::bc`].
+    #[inline]
+    #[must_use]
+    pub const fn is_bc(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaUnormSrgb
+                | Self::Bc3RgbaUnorm
+                | Self::Bc3RgbaUnormSrgb
+                | Self::Bc4RUnorm
+                | Self::Bc5RgUnorm
+                | Self::Bc6hRgbUfloat
+                | Self::Bc7RgbaUnorm
+                | Self::Bc7RgbaUnormSrgb
+        )
+    }
+
+    /// Returns `true` if this format requires [`TextureCompressionCaps::astc_ldr`].
+    #[inline]
+    #[must_use]
+    pub const fn is_astc(self) -> bool {
+        matches!(
+            self,
+            Self::Astc4x4Unorm
+                | Self::Astc4x4UnormSrgb
+                | Self::Astc6x6Unorm
+                | Self::Astc6x6UnormSrgb
+                | Self::Astc8x8Unorm
+                | Self::Astc8x8UnormSrgb
+        )
+    }
+
+    /// Returns whether `caps` supports this texture format (always `true` for uncompressed formats).
+    #[inline]
+    #[must_use]
+    pub const fn is_supported_by(self, caps: TextureCompressionCaps) -> bool {
+        if self.is_bc() {
+            caps.bc
+        } else if self.is_astc() {
+            caps.astc_ldr
+        } else {
+            true
+        }
+    }
+
+    /// Returns the texel block dimensions `(block_width, block_height)` (`(1, 1)` for uncompressed).
+    #[inline]
+    #[must_use]
+    pub const fn block_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Rgba8Unorm
+            | Self::Rgba8UnormSrgb
+            | Self::Bgra8Unorm
+            | Self::Bgra8UnormSrgb
+            | Self::Rgba16Float
+            | Self::R32Float
+            | Self::Depth32Float => (1, 1),
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb => (4, 4),
+            Self::Astc6x6Unorm | Self::Astc6x6UnormSrgb => (6, 6),
+            Self::Astc8x8Unorm | Self::Astc8x8UnormSrgb => (8, 8),
+        }
+    }
+
+    /// Returns the byte size of one texel (uncompressed) or one compressed block.
+    #[inline]
+    #[must_use]
+    pub const fn bytes_per_block(self) -> u32 {
+        match self {
+            Self::Rgba8Unorm
+            | Self::Rgba8UnormSrgb
+            | Self::Bgra8Unorm
+            | Self::Bgra8UnormSrgb
+            | Self::R32Float
+            | Self::Depth32Float => 4,
+            Self::Rgba16Float | Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
+            Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc5RgUnorm
+            | Self::Bc6hRgbUfloat
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb
+            | Self::Astc6x6Unorm
+            | Self::Astc6x6UnormSrgb
+            | Self::Astc8x8Unorm
+            | Self::Astc8x8UnormSrgb => 16,
+        }
+    }
+
+    /// Returns the tightly-packed byte size of a single 2D mip image of dimensions `width x height`.
+    #[inline]
+    #[must_use]
+    pub const fn mip_byte_size(self, width: u32, height: u32) -> Option<u64> {
+        let (bw, bh) = self.block_dimensions();
+        let blocks_x = (width as u64).div_ceil(bw as u64);
+        let blocks_y = (height as u64).div_ceil(bh as u64);
+        match blocks_x.checked_mul(blocks_y) {
+            Some(blocks) => blocks.checked_mul(self.bytes_per_block() as u64),
+            None => None,
+        }
+    }
+
+    /// Computes the clamped `(width, height)` of `mip_level` from base dimensions.
+    #[inline]
+    #[must_use]
+    pub const fn mip_dimensions(base_width: u32, base_height: u32, mip_level: u32) -> (u32, u32) {
+        let shift = if mip_level >= 32 { 31 } else { mip_level };
+        let w = base_width >> shift;
+        let h = base_height >> shift;
+        (if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h })
+    }
+
+    /// Returns the uncompressed texel size in bytes for this format (or `bytes_per_block()` for compressed).
     #[inline]
     #[must_use]
     pub const fn bytes_per_pixel(self) -> u32 {
-        match self {
-            TextureFormat::Rgba8Unorm
-            | TextureFormat::Rgba8UnormSrgb
-            | TextureFormat::Bgra8Unorm
-            | TextureFormat::Bgra8UnormSrgb
-            | TextureFormat::R32Float
-            | TextureFormat::Depth32Float => 4,
-            TextureFormat::Rgba16Float => 8,
-        }
+        self.bytes_per_block()
     }
 }
 

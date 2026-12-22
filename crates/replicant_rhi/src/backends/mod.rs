@@ -264,6 +264,21 @@ impl BackendDevice {
         }
     }
 
+    pub fn rebind_texture_bindless_slot(
+        &mut self,
+        old_texture: TextureId,
+        new_texture: TextureId,
+    ) -> RhiResult<BindlessTextureIndex> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.rebind_texture_bindless_slot(old_texture, new_texture),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.rebind_texture_bindless_slot(old_texture, new_texture),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.rebind_texture_bindless_slot(old_texture, new_texture),
+        }
+    }
+
     pub fn texture_storage_index(
         &self,
         id: TextureId,

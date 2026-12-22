@@ -72,8 +72,8 @@ pub use replicant_rhi::{
     MAX_PUSH_CONSTANT_BYTES, MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode,
     PrimitiveTopology, PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult,
     SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
-    TextureBlitRegion, TextureDesc, TextureDimension, TextureFormat, TextureId,
-    TextureSubresourceRange, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
+    TextureBlitRegion, TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat,
+    TextureId, TextureSubresourceRange, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
     VertexFormat, VertexStepMode, Viewport,
 };
 
@@ -82,6 +82,14 @@ use replicant_rhi::{
     AcquireOutcome, BarrierBatch, BufferBarrier, CommandEncoder, Device, DeviceDesc, FenceId,
     Instance, InstanceDesc, PresentOutcome, SurfaceId, SwapchainDesc, SwapchainId, TextureBarrier,
 };
+
+/// Tightly packed CPU byte slice for a single `(mip_level, array_layer)` texture subresource.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureSubresourceData<'a> {
+    pub mip_level: u32,
+    pub array_layer: u32,
+    pub data: &'a [u8],
+}
 
 /// Engine startup configuration for graphics initialization and runtime backend selection.
 #[derive(Debug, Clone)]
@@ -891,6 +899,189 @@ impl GraphicsEngine {
         Ok(dst)
     }
 
+    /// Returns the active GPU adapter's hardware texture compression capabilities (BCn / ASTC / ETC2).
+    #[inline]
+    #[must_use]
+    pub fn texture_compression_caps(&self) -> TextureCompressionCaps {
+        self.device.adapter_info().texture_compression
+    }
+
+    /// Transfers the global bindless sampled-texture descriptor slot from `old_texture` to
+    /// `new_texture` in place (for zero-churn texture hot-reloading).
+    pub fn rebind_texture_bindless_slot(
+        &mut self,
+        old_texture: TextureId,
+        new_texture: TextureId,
+    ) -> RhiResult<BindlessTextureIndex> {
+        self.device
+            .rebind_texture_bindless_slot(old_texture, new_texture)
+    }
+
+    /// Allocates a persistent GPU texture (uncompressed or BCn/ASTC block-compressed) and uploads
+    /// pre-generated mip levels / array layers via a single staging buffer, without GPU blitting.
+    pub fn create_texture_with_mips(
+        &mut self,
+        mut desc: TextureDesc,
+        subresources: &[TextureSubresourceData<'_>],
+    ) -> RhiResult<TextureId> {
+        if subresources.is_empty() {
+            return Err(RhiError::ApiError {
+                backend: self.device.backend(),
+                message: "create_texture_with_mips requires at least one subresource".to_string(),
+            });
+        }
+
+        let caps = self.device.adapter_info().texture_compression;
+        if !desc.format.is_supported_by(caps) {
+            return Err(RhiError::ApiError {
+                backend: self.device.backend(),
+                message: format!(
+                    "adapter '{}' does not support compressed format {:?} (bc={}, astc_ldr={})",
+                    self.device.adapter_info().name,
+                    desc.format,
+                    caps.bc,
+                    caps.astc_ldr
+                ),
+            });
+        }
+
+        let mip_levels = desc.mip_levels.max(1);
+        let array_layers = desc.depth_or_array_layers.max(1);
+        desc.mip_levels = mip_levels;
+        desc.depth_or_array_layers = array_layers;
+        desc.usage = desc.usage | TextureUsage::COPY_DST;
+
+        let final_state = default_post_upload_texture_state(desc.usage);
+        let width = desc.width;
+        let height = desc.height;
+        let format = desc.format;
+
+        // Compute 16-byte aligned staging offsets (valid for all uncompressed + 8/16-byte block formats).
+        let mut total_bytes: u64 = 0;
+        let mut planned_copies = Vec::with_capacity(subresources.len());
+        for sub in subresources {
+            if sub.mip_level >= mip_levels {
+                return Err(RhiError::ApiError {
+                    backend: self.device.backend(),
+                    message: format!(
+                        "subresource mip_level {} out of range (mip_levels={})",
+                        sub.mip_level, mip_levels
+                    ),
+                });
+            }
+            if sub.array_layer >= array_layers {
+                return Err(RhiError::ApiError {
+                    backend: self.device.backend(),
+                    message: format!(
+                        "subresource array_layer {} out of range (array_layers={})",
+                        sub.array_layer, array_layers
+                    ),
+                });
+            }
+            let (mip_w, mip_h) = TextureFormat::mip_dimensions(width, height, sub.mip_level);
+            let expected = format.mip_byte_size(mip_w, mip_h).ok_or_else(|| {
+                RhiError::ApiError {
+                    backend: self.device.backend(),
+                    message: "create_texture_with_mips subresource byte size overflow".to_string(),
+                }
+            })?;
+            if sub.data.len() as u64 != expected {
+                return Err(RhiError::ApiError {
+                    backend: self.device.backend(),
+                    message: format!(
+                        "subresource (mip={}, layer={}) expected {} bytes for {}x{} ({:?}), got {}",
+                        sub.mip_level,
+                        sub.array_layer,
+                        expected,
+                        mip_w,
+                        mip_h,
+                        format,
+                        sub.data.len()
+                    ),
+                });
+            }
+
+            let aligned_offset = (total_bytes + 15) & !15;
+            total_bytes = aligned_offset
+                .checked_add(expected)
+                .ok_or_else(|| RhiError::ApiError {
+                    backend: self.device.backend(),
+                    message: "create_texture_with_mips staging buffer size overflow".to_string(),
+                })?;
+
+            planned_copies.push((
+                aligned_offset,
+                BufferTextureCopy {
+                    buffer_offset: aligned_offset,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    mip_level: sub.mip_level,
+                    base_array_layer: sub.array_layer,
+                    layer_count: 1,
+                    texture_offset: [0, 0, 0],
+                    texture_extent: [mip_w, mip_h, 1],
+                },
+                sub.data,
+            ));
+        }
+
+        let staging_label = desc.label.as_ref().map(|l| format!("{l}_mips_staging"));
+        let dst = self.device.create_texture(desc)?;
+        let staging = match self.device.create_buffer(BufferDesc {
+            label: staging_label,
+            size_bytes: total_bytes.max(16),
+            usage: BufferUsage::COPY_SRC,
+            memory: MemoryLocation::CpuToGpu,
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.device.destroy_texture(dst);
+                return Err(err);
+            }
+        };
+
+        for (offset, _, bytes) in &planned_copies {
+            if let Err(err) = self.device.write_buffer(staging, *offset, bytes) {
+                let _ = self.device.destroy_buffer(staging);
+                let _ = self.device.destroy_texture(dst);
+                return Err(err);
+            }
+        }
+
+        let mut encoder = CommandEncoder::new(self.device.backend());
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::whole(
+                dst,
+                ResourceState::Undefined,
+                ResourceState::CopyDst,
+            )],
+        });
+        {
+            let mut xfer = encoder.begin_transfer_pass();
+            for (_, copy, _) in &planned_copies {
+                xfer.copy_buffer_to_texture(staging, dst, *copy);
+            }
+        }
+        encoder.pipeline_barriers(&BarrierBatch {
+            buffers: Vec::new(),
+            textures: vec![TextureBarrier::whole(dst, ResourceState::CopyDst, final_state)],
+        });
+
+        let upload_frame = self.frame_number + 1;
+        if let Err(err) = self
+            .device
+            .submit(&[encoder.finish()], Some((self.frame_fence, upload_frame)))
+        {
+            let _ = self.device.destroy_buffer(staging);
+            let _ = self.device.destroy_texture(dst);
+            return Err(err);
+        }
+        self.frame_number = upload_frame;
+        self.retire_buffer(staging)?;
+        Ok(dst)
+    }
+
     /// Uploads raw texel bytes into a specific mip/layer/offset region of an existing texture.
     pub fn upload_texture_region(
         &mut self,
@@ -1429,6 +1620,7 @@ mod tests {
                     compute: true,
                     transfer: true,
                 },
+                texture_compression: TextureCompressionCaps::default(),
             },
             AdapterInfo {
                 adapter_index: 1,
@@ -1443,6 +1635,7 @@ mod tests {
                     compute: true,
                     transfer: true,
                 },
+                texture_compression: TextureCompressionCaps::default(),
             },
             AdapterInfo {
                 adapter_index: 2,
@@ -1457,6 +1650,7 @@ mod tests {
                     compute: true,
                     transfer: true,
                 },
+                texture_compression: TextureCompressionCaps::default(),
             },
         ];
 

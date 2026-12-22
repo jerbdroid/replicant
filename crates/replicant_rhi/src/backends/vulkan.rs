@@ -27,7 +27,7 @@ use crate::surface::{
 use crate::types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BindlessHeapConfig, BufferDesc, BufferUsage,
     DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp,
-    TextureDesc, TextureDimension, TextureFormat, TextureUsage,
+    TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
 };
 
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -267,6 +267,13 @@ impl VulkanInstance {
                 vk::api_version_patch(props.api_version),
             );
 
+            let features = unsafe { self.instance.get_physical_device_features(device) };
+            let texture_compression = TextureCompressionCaps {
+                bc: features.texture_compression_bc == vk::TRUE,
+                astc_ldr: features.texture_compression_astc_ldr == vk::TRUE,
+                etc2: features.texture_compression_etc2 == vk::TRUE,
+            };
+
             adapters.push(PhysicalAdapterEntry {
                 handle: device,
                 info: AdapterInfo {
@@ -278,6 +285,7 @@ impl VulkanInstance {
                     backend: Backend::Vulkan,
                     api_version,
                     queue_capabilities: capabilities,
+                    texture_compression,
                 },
                 primary_queue_family: present_graphics_family
                     .or(primary_queue_family)
@@ -347,6 +355,15 @@ impl VulkanInstance {
                 supports_sampler_anisotropy = true;
                 enabled_features = enabled_features.sampler_anisotropy(true);
             }
+            if features2.features.texture_compression_bc == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_bc(true);
+            }
+            if features2.features.texture_compression_astc_ldr == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_astc_ldr(true);
+            }
+            if features2.features.texture_compression_etc2 == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_etc2(true);
+            }
 
             if queried_vk12.descriptor_indexing == vk::TRUE
                 && queried_vk12.runtime_descriptor_array == vk::TRUE
@@ -384,6 +401,15 @@ impl VulkanInstance {
             if queried.sampler_anisotropy == vk::TRUE {
                 supports_sampler_anisotropy = true;
                 enabled_features = enabled_features.sampler_anisotropy(true);
+            }
+            if queried.texture_compression_bc == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_bc(true);
+            }
+            if queried.texture_compression_astc_ldr == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_astc_ldr(true);
+            }
+            if queried.texture_compression_etc2 == vk::TRUE {
+                enabled_features = enabled_features.texture_compression_etc2(true);
             }
         }
 
@@ -1010,6 +1036,25 @@ impl VulkanBindlessHeap {
         if index.is_valid() {
             self.sampled_images.free(index.raw());
         }
+    }
+
+    fn overwrite_sampled_texture(
+        &self,
+        device: &ash::Device,
+        index: BindlessTextureIndex,
+        view: vk::ImageView,
+    ) {
+        let image_info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.descriptor_set)
+            .dst_binding(BINDLESS_SAMPLED_IMAGE_BINDING)
+            .dst_array_element(index.raw())
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&image_info);
+        // SAFETY: `self.descriptor_set` and `view` are valid on `device`; `UPDATE_AFTER_BIND` is enabled.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
     }
 
     fn register_storage_texture(
@@ -2032,6 +2077,88 @@ impl VulkanDevice {
             VulkanTexture::Allocated { sampled_index, .. } => *sampled_index,
             VulkanTexture::SwapchainImage { .. } => None,
         })
+    }
+
+    pub fn rebind_texture_bindless_slot(
+        &mut self,
+        old_texture: TextureId,
+        new_texture: TextureId,
+    ) -> RhiResult<BindlessTextureIndex> {
+        if old_texture == new_texture {
+            return self
+                .texture_bindless_index(old_texture)?
+                .ok_or_else(|| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "texture does not own a bindless sampled-texture slot".to_string(),
+                });
+        }
+
+        let Some(heap) = self.bindless.as_mut() else {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "bindless descriptor heap is not enabled on this Vulkan device"
+                    .to_string(),
+            });
+        };
+
+        let old_slot = match self.textures.get(old_texture) {
+            Some(VulkanTexture::Allocated {
+                sampled_index: Some(idx),
+                ..
+            }) => *idx,
+            Some(_) => {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "old_texture does not own a bindless sampled-texture slot".to_string(),
+                });
+            }
+            None => {
+                return Err(RhiError::InvalidHandle {
+                    resource_kind: "texture",
+                });
+            }
+        };
+
+        let (new_view, prev_new_slot) = match self.textures.get(new_texture) {
+            Some(VulkanTexture::Allocated {
+                view,
+                sampled_index,
+                ..
+            }) => (*view, *sampled_index),
+            Some(_) => {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "cannot rebind a swapchain image into a bindless slot".to_string(),
+                });
+            }
+            None => {
+                return Err(RhiError::InvalidHandle {
+                    resource_kind: "texture",
+                });
+            }
+        };
+
+        // Overwrite `old_slot` in-place with `new_view` and free any temporary slot on `new_texture`.
+        heap.overwrite_sampled_texture(&self.device, old_slot, new_view);
+        if let Some(temp_slot) = prev_new_slot
+            && temp_slot != old_slot
+        {
+            heap.unregister_sampled_texture(temp_slot);
+        }
+
+        // Transfer slot ownership from `old_texture` to `new_texture`.
+        if let Some(VulkanTexture::Allocated { sampled_index, .. }) =
+            self.textures.get_mut(old_texture)
+        {
+            *sampled_index = None;
+        }
+        if let Some(VulkanTexture::Allocated { sampled_index, .. }) =
+            self.textures.get_mut(new_texture)
+        {
+            *sampled_index = Some(old_slot);
+        }
+
+        Ok(old_slot)
     }
 
     pub fn texture_storage_index(
@@ -3791,11 +3918,10 @@ impl VulkanDevice {
                             region.buffer_image_height
                         };
 
-                        let required_bytes = u64::from(row_texels)
-                            .checked_mul(u64::from(image_rows))
+                        let required_bytes = dst_format
+                            .mip_byte_size(row_texels, image_rows)
                             .and_then(|v| v.checked_mul(u64::from(region.texture_extent[2])))
                             .and_then(|v| v.checked_mul(u64::from(region.layer_count)))
-                            .and_then(|v| v.checked_mul(u64::from(dst_format.bytes_per_pixel())))
                             .ok_or_else(|| RhiError::ApiError {
                                 backend: Backend::Vulkan,
                                 message: "copy_buffer_to_texture byte size overflow".to_string(),
@@ -4230,18 +4356,28 @@ fn map_texture_format(format: TextureFormat) -> vk::Format {
         TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         TextureFormat::R32Float => vk::Format::R32_SFLOAT,
         TextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
+        TextureFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+        TextureFormat::Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        TextureFormat::Bc3RgbaUnorm => vk::Format::BC3_UNORM_BLOCK,
+        TextureFormat::Bc3RgbaUnormSrgb => vk::Format::BC3_SRGB_BLOCK,
+        TextureFormat::Bc4RUnorm => vk::Format::BC4_UNORM_BLOCK,
+        TextureFormat::Bc5RgUnorm => vk::Format::BC5_UNORM_BLOCK,
+        TextureFormat::Bc6hRgbUfloat => vk::Format::BC6H_UFLOAT_BLOCK,
+        TextureFormat::Bc7RgbaUnorm => vk::Format::BC7_UNORM_BLOCK,
+        TextureFormat::Bc7RgbaUnormSrgb => vk::Format::BC7_SRGB_BLOCK,
+        TextureFormat::Astc4x4Unorm => vk::Format::ASTC_4X4_UNORM_BLOCK,
+        TextureFormat::Astc4x4UnormSrgb => vk::Format::ASTC_4X4_SRGB_BLOCK,
+        TextureFormat::Astc6x6Unorm => vk::Format::ASTC_6X6_UNORM_BLOCK,
+        TextureFormat::Astc6x6UnormSrgb => vk::Format::ASTC_6X6_SRGB_BLOCK,
+        TextureFormat::Astc8x8Unorm => vk::Format::ASTC_8X8_UNORM_BLOCK,
+        TextureFormat::Astc8x8UnormSrgb => vk::Format::ASTC_8X8_SRGB_BLOCK,
     }
 }
 
 fn texture_aspect(format: TextureFormat) -> vk::ImageAspectFlags {
     match format {
         TextureFormat::Depth32Float => vk::ImageAspectFlags::DEPTH,
-        TextureFormat::Rgba8Unorm
-        | TextureFormat::Rgba8UnormSrgb
-        | TextureFormat::Bgra8Unorm
-        | TextureFormat::Bgra8UnormSrgb
-        | TextureFormat::Rgba16Float
-        | TextureFormat::R32Float => vk::ImageAspectFlags::COLOR,
+        _ => vk::ImageAspectFlags::COLOR,
     }
 }
 

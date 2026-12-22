@@ -10,6 +10,9 @@ rust_library(
         "//crates/replicant_io",
         "//crates/replicant_rhi",
         "@cerberus//:cerberus",
+        "@crates//:image",
+        "@crates//:ktx2",
+        "@crates//:ruzstd",
     ],
 )
 

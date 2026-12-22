@@ -8,7 +8,7 @@ use replicant_rhi::{
     TextureDimension, TextureFormat, TextureId, TextureUsage,
 };
 
-use crate::GraphicsEngine;
+use crate::{GraphicsEngine, TextureSubresourceData};
 
 pub enum TextureAssetTag {}
 
@@ -118,6 +118,161 @@ impl TextureRegistry {
             mip_levels,
             owns_gpu_texture: true,
         }))
+    }
+
+    /// Uploads a multi-mip (uncompressed or BCn/ASTC block-compressed) sampled texture on `engine`
+    /// and registers its global bindless index.
+    pub fn upload_with_mips(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        mut desc: TextureDesc,
+        subresources: &[TextureSubresourceData<'_>],
+    ) -> RhiResult<TextureHandle> {
+        desc.usage = desc.usage | TextureUsage::SAMPLED;
+        let width = desc.width;
+        let height = desc.height;
+        let format = desc.format;
+        let mip_levels = desc.mip_levels.max(1);
+
+        let texture_id = engine.create_texture_with_mips(desc, subresources)?;
+        let bindless_index = match engine.texture_bindless_index(texture_id) {
+            Ok(Some(idx)) => idx,
+            Ok(None) => {
+                let _ = engine.retire_texture(texture_id);
+                return Err(RhiError::ApiError {
+                    backend: engine.active_backend(),
+                    message: "uploaded SAMPLED texture did not receive a bindless texture index"
+                        .to_string(),
+                });
+            }
+            Err(err) => {
+                let _ = engine.retire_texture(texture_id);
+                return Err(err);
+            }
+        };
+
+        self.count += 1;
+        Ok(self.textures.insert(TextureSlot {
+            texture_id,
+            bindless_index,
+            width,
+            height,
+            format,
+            mip_levels,
+            owns_gpu_texture: true,
+        }))
+    }
+
+    /// Replaces the GPU texture backing `handle` in place (e.g. on texture hot-reload),
+    /// preserving both `handle` and its global [`BindlessTextureIndex`] so existing materials
+    /// and draw lists require zero updates.
+    ///
+    /// Synchronizes with `engine.wait_idle()` before overwriting the descriptor slot to satisfy
+    /// Vulkan `UPDATE_AFTER_BIND` synchronization rules, then retires the old GPU texture.
+    pub fn replace_texture(
+        &mut self,
+        handle: TextureHandle,
+        engine: &mut GraphicsEngine,
+        mut desc: TextureDesc,
+        subresources: &[TextureSubresourceData<'_>],
+    ) -> RhiResult<BindlessTextureIndex> {
+        desc.usage = desc.usage | TextureUsage::SAMPLED;
+        let width = desc.width;
+        let height = desc.height;
+        let format = desc.format;
+        let mip_levels = desc.mip_levels.max(1);
+
+        let new_texture_id = engine.create_texture_with_mips(desc, subresources)?;
+        self.swap_slot_texture(handle, engine, new_texture_id, width, height, format, mip_levels)
+    }
+
+    /// Replaces the GPU texture backing `handle` in place with an RGBA8 image (optionally
+    /// generating a GPU mipmap chain), preserving `handle` and its [`BindlessTextureIndex`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_rgba8(
+        &mut self,
+        handle: TextureHandle,
+        engine: &mut GraphicsEngine,
+        label: Option<String>,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        pixels: &[u8],
+        generate_mipmaps: bool,
+    ) -> RhiResult<BindlessTextureIndex> {
+        let mip_levels = if generate_mipmaps {
+            mip_level_count(width, height)
+        } else {
+            1
+        };
+        let new_texture_id = engine.create_texture_with_data(
+            TextureDesc {
+                label,
+                width,
+                height,
+                depth_or_array_layers: 1,
+                mip_levels,
+                format,
+                usage: TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            },
+            pixels,
+            generate_mipmaps,
+        )?;
+        self.swap_slot_texture(handle, engine, new_texture_id, width, height, format, mip_levels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn swap_slot_texture(
+        &mut self,
+        handle: TextureHandle,
+        engine: &mut GraphicsEngine,
+        new_texture_id: TextureId,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        mip_levels: u32,
+    ) -> RhiResult<BindlessTextureIndex> {
+        let (old_texture_id, old_owned) = match self.textures.get(handle) {
+            Some(slot) => (slot.texture_id, slot.owns_gpu_texture),
+            None => {
+                let _ = engine.retire_texture(new_texture_id);
+                return Err(RhiError::InvalidHandle {
+                    resource_kind: "texture_handle",
+                });
+            }
+        };
+
+        // Wait for any in-flight frames sampling `old_texture_id` before overwriting its descriptor slot.
+        if let Err(err) = engine.wait_idle() {
+            let _ = engine.retire_texture(new_texture_id);
+            return Err(err);
+        }
+
+        let preserved_index = match engine.rebind_texture_bindless_slot(old_texture_id, new_texture_id)
+        {
+            Ok(idx) => idx,
+            Err(err) => {
+                let _ = engine.retire_texture(new_texture_id);
+                return Err(err);
+            }
+        };
+
+        if old_owned {
+            engine.retire_texture(old_texture_id)?;
+        }
+
+        if let Some(slot) = self.textures.get_mut(handle) {
+            slot.texture_id = new_texture_id;
+            slot.bindless_index = preserved_index;
+            slot.width = width;
+            slot.height = height;
+            slot.format = format;
+            slot.mip_levels = mip_levels;
+            slot.owns_gpu_texture = true;
+        }
+
+        Ok(preserved_index)
     }
 
     /// Uploads a [`ProceduralTextureData`] into `engine` and registers it in this registry.

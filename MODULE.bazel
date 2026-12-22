@@ -50,8 +50,16 @@ crate.spec(
     ],
 )
 crate.spec(
+    package = "ktx2",
+    version = "0.4",
+)
+crate.spec(
     package = "raw-window-handle",
     version = "0.6",
+)
+crate.spec(
+    package = "ruzstd",
+    version = "0.7",
 )
 crate.spec(
     package = "windows-link",

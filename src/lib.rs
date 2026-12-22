@@ -24,9 +24,11 @@ pub use replicant_rhi as rhi;
 
 pub use assets::{
     Asset, AssetDependency, AssetError, AssetEvent, AssetExecutionMode, AssetGraph, AssetId,
-    AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets, GpuUploadContext, GraphNode,
-    Handle, LoadContext, LoadState, LoadedDependencies, UntypedAssetId, UntypedHandle, WeakHandle,
-    asset_cpu_commit_system, asset_gpu_commit_system, asset_server_update_system,
+    AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets, DecodedTextureAsset,
+    DecodedTextureSubresource, GpuUploadContext, GraphNode, Handle, LoadContext, LoadState,
+    LoadedDependencies, TextureAsset, TextureAssetLoader, TextureLoaderConfig, UntypedAssetId,
+    UntypedHandle, WeakHandle, asset_cpu_commit_system, asset_gpu_commit_system,
+    asset_server_update_system, decode_ktx2,
 };
 pub use gfx::{
     Aabb, AdapterInfo, AdapterType, ApiVersion, AssetEpoch, Backend, BackendPreference,
@@ -44,8 +46,8 @@ pub use gfx::{
     PrimitiveTopology, ProceduralTextureData, RenderGraph, ResolvedMaterial, ResolvedMesh,
     ResourceState, RhiResult, SamplerCache, SceneLightingUniforms, ShaderAsset, ShaderId,
     ShaderLibrary, ShaderModuleId, ShaderProgramDesc, ShaderProgramId, SlangShaderPackage,
-    SlangTarget, SubmeshRange, SurfaceFrameStatus, TextureDesc, TextureFormat, TextureHandle,
-    TextureId, TextureRegistry, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
+    SlangTarget, SubmeshRange, SurfaceFrameStatus, TextureCompressionCaps, TextureDesc,
+    TextureFormat, TextureHandle, TextureId, TextureRegistry, TextureSubresourceData, TextureUsage, VertexAttributeDesc, VertexBufferLayoutDesc,
     VertexFormat, VertexLayoutRegistry, VertexStepMode, ViewId, ViewportDrawConfig,
     ViewportSurface, enumerate_adapters, pack_indices, pack_instances, pack_vertices, primitives,
     probe_backends, record_viewport_draw_lists_pass,

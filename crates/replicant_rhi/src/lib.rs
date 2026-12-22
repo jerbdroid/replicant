@@ -42,8 +42,8 @@ pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
     BindlessHeapConfig, BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc,
     DepthAttachmentDesc, DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
-    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureDesc, TextureDimension,
-    TextureFormat, TextureSubresourceRange, TextureUsage,
+    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureCompressionCaps, TextureDesc,
+    TextureDimension, TextureFormat, TextureSubresourceRange, TextureUsage,
 };
 
 use backends::{BackendDevice, BackendInstance};
@@ -224,6 +224,23 @@ impl Device {
     /// was not created with [`TextureUsage::SAMPLED`].
     pub fn texture_bindless_index(&self, id: TextureId) -> RhiResult<Option<BindlessTextureIndex>> {
         self.inner.texture_bindless_index(id)
+    }
+
+    /// Transfers the global bindless sampled-texture descriptor slot from `old_texture` to
+    /// `new_texture` in place and overwrites the descriptor with `new_texture`'s view.
+    ///
+    /// Ownership of the bindless slot moves to `new_texture`, so subsequently destroying
+    /// `old_texture` does **not** free the bindless index back to the free-list.
+    ///
+    /// Callers must ensure no in-flight GPU submission is actively sampling `old_texture`
+    /// when invoking this method (e.g., `device.wait_idle()` on dev hot-reload).
+    pub fn rebind_texture_bindless_slot(
+        &mut self,
+        old_texture: TextureId,
+        new_texture: TextureId,
+    ) -> RhiResult<BindlessTextureIndex> {
+        self.inner
+            .rebind_texture_bindless_slot(old_texture, new_texture)
     }
 
     /// Returns the global bindless storage-texture index for `id`, or `Ok(None)` if the texture

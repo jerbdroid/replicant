@@ -131,6 +131,17 @@ impl Dx12Device {
         })
     }
 
+    pub fn rebind_texture_bindless_slot(
+        &mut self,
+        _old_texture: TextureId,
+        _new_texture: TextureId,
+    ) -> RhiResult<BindlessTextureIndex> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "DX12 ResourceDescriptorHeap in-place SRV rebind pending",
+        })
+    }
+
     pub fn texture_storage_index(
         &self,
         _id: TextureId,
