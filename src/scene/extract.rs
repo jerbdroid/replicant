@@ -1,14 +1,15 @@
 use std::cell::UnsafeCell;
 
-use cerberus::ecs::{Entity, QueryView};
+use cerberus::ecs::{ComboId, Entity, QueryView};
 use cerberus::events::EventReader;
 use cerberus::scheduler::{Local, NonSendMut, Res, ResMut, TaskPool};
 use glam::Mat4;
 use replicant_gfx::{
-    Aabb, AssetEpoch, CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
-    DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum,
-    FrustumIntersection, FrustumSoa, GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry,
-    NoOpPacketCache, RhiError, ViewId,
+    Aabb, AssetEpoch, Bvh4FrontierTask, Bvh4TraversalStats, CacheId, ClusteredBvh4,
+    CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard, DrawMobility, DrawPhase,
+    DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum, FrustumIntersection,
+    FrustumSoa, GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry, NoOpPacketCache,
+    RhiError, ViewId,
 };
 use replicant_platform::WindowEvent;
 
@@ -16,6 +17,7 @@ use crate::runtime::FrameControl;
 
 use super::camera::{Camera, Projection};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
+use super::spatial_index::{SceneSpatialIndex, SpatialEntry};
 use super::transform::{GlobalTransform, TransformCache};
 
 /// Entity slice chunk size used when fanning out [`extract_scene_system`] and
@@ -42,9 +44,20 @@ pub struct SceneExtractionStats {
     /// Subset of `culled_renderers` whose world AABB straddled a frustum plane but was
     /// rejected by tighter OBB-vs-frustum refinement.
     pub obb_culled_renderers: u32,
-    /// Number of frustum tests that reused a fresh cached [`WorldBounds`] AABB.
+    /// Number of frustum tests that reused a fresh cached [`WorldBounds`] AABB (or pre-packed
+    /// BVH4 leaf [`replicant_gfx::SoaAabb4`]).
     pub cached_bounds_hits: u32,
     pub submitted_instances: u32,
+    /// Number of internal BVH4 nodes tested against a view frustum.
+    pub bvh_nodes_tested: u32,
+    /// Number of BVH4 child subtrees pruned by frustum culling.
+    pub bvh_nodes_culled: u32,
+    /// Number of leaf clusters accepted as strictly `Inside` (skipping per-entity frustum/OBB tests).
+    pub clusters_accepted_inside: u32,
+    /// Number of straddling leaf clusters refined at per-entity granularity.
+    pub clusters_tested_intersecting: u32,
+    /// `true` if hierarchical BVH4 extraction was used for at least one view this frame.
+    pub used_hierarchical_culling: bool,
 }
 
 /// Per-frame CPU staging buffer of [`InstanceData`] records populated by [`extract_scene_system`]
@@ -342,6 +355,7 @@ struct ExtractionShard {
     culled_renderers: u32,
     obb_culled_renderers: u32,
     cached_bounds_hits: u32,
+    bvh_stats: Bvh4TraversalStats,
 }
 
 impl ExtractionShard {
@@ -597,23 +611,358 @@ fn merge_shard(
     stats.culled_renderers += shard.culled_renderers;
     stats.obb_culled_renderers += shard.obb_culled_renderers;
     stats.cached_bounds_hits += shard.cached_bounds_hits;
+    stats.bvh_nodes_tested += shard.bvh_stats.nodes_tested;
+    stats.bvh_nodes_culled += shard.bvh_stats.nodes_culled;
+    stats.clusters_accepted_inside += shard.bvh_stats.clusters_accepted_inside;
+    stats.clusters_tested_intersecting += shard.bvh_stats.clusters_tested_intersecting;
+}
+
+struct ExtractArchetypeSlices<'a> {
+    transforms: &'a [GlobalTransform],
+    renderers: &'a [MeshRenderer],
+}
+
+struct SyncShardSlot(UnsafeCell<ExtractionShard>);
+// SAFETY: Each index `0..len` is written at most once by `TaskPool::parallel_for`.
+unsafe impl Sync for SyncShardSlot {}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_bvh_cluster_into_shard(
+    bvh: &ClusteredBvh4,
+    entries: &[SpatialEntry],
+    archetypes: &[ExtractArchetypeSlices<'_>],
+    cluster_idx: usize,
+    active_plane_mask: u8,
+    guaranteed_inside: bool,
+    mixed_ortho_shadow: bool,
+    meshes: &MeshRegistry,
+    view: &ActiveView,
+    out: &mut ExtractionShard,
+) {
+    let items = bvh.cluster_items(cluster_idx);
+    if guaranteed_inside {
+        if !mixed_ortho_shadow {
+            for &item_idx in items {
+                let entry = entries[item_idx as usize];
+                let arch = &archetypes[entry.archetype_slot as usize];
+                let row = entry.row_index as usize;
+                let mr = &arch.renderers[row];
+                if !mr.visible {
+                    continue;
+                }
+                let overlapping = view.cam.phases.intersection(mr.phases);
+                if overlapping.is_empty() {
+                    continue;
+                }
+                let tf = &arch.transforms[row];
+                out.emit(view, entry.entity, tf, tf.to_mat4(), mr, overlapping);
+            }
+            return;
+        }
+
+        // Rare mixed orthographic camera (e.g. OPAQUE | SHADOW): BVH traversed with WITHOUT_NEAR,
+        // so non-shadow-only entities still need a PLANE_NEAR check.
+        let soa_blocks = bvh.cluster_soa_aabbs(cluster_idx);
+        for (block_idx, soa) in soa_blocks.iter().enumerate() {
+            let base = block_idx * 4;
+            let count = (items.len() - base).min(4);
+            let near_res = view.frustum_soa.classify_soa_x4_propagated(
+                soa.cx,
+                soa.cy,
+                soa.cz,
+                soa.ex,
+                soa.ey,
+                soa.ez,
+                Frustum::PLANE_NEAR,
+            );
+            for lane in 0..count {
+                let entry = entries[items[base + lane] as usize];
+                let arch = &archetypes[entry.archetype_slot as usize];
+                let row = entry.row_index as usize;
+                let mr = &arch.renderers[row];
+                if !mr.visible {
+                    continue;
+                }
+                let overlapping = view.cam.phases.intersection(mr.phases);
+                if overlapping.is_empty() {
+                    continue;
+                }
+                let tf = &arch.transforms[row];
+                if overlapping == DrawPhaseMask::SHADOW {
+                    out.emit(view, entry.entity, tf, tf.to_mat4(), mr, overlapping);
+                    continue;
+                }
+                out.tested_renderers += 1;
+                out.cached_bounds_hits += 1;
+                if near_res.is_outside(lane) {
+                    out.culled_renderers += 1;
+                } else if near_res.is_inside(lane) {
+                    out.emit(view, entry.entity, tf, tf.to_mat4(), mr, overlapping);
+                } else {
+                    let model = tf.to_mat4();
+                    let local_bounds = meshes.submesh_bounds(mr.mesh, mr.submesh);
+                    if local_bounds.is_none_or(|lb| {
+                        view.frustum
+                            .intersects_obb_masked(&lb, model, Frustum::PLANE_NEAR)
+                    }) {
+                        out.emit(view, entry.entity, tf, model, mr, overlapping);
+                    } else {
+                        out.culled_renderers += 1;
+                        out.obb_culled_renderers += 1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Straddling leaf cluster: 4-wide SIMD test on pre-packed `SoaAabb4` blocks with narrowed
+    // `active_plane_mask` and OBB refinement only on individual straddling boxes.
+    let soa_blocks = bvh.cluster_soa_aabbs(cluster_idx);
+    let block_plane_mask = if mixed_ortho_shadow {
+        active_plane_mask | Frustum::PLANE_NEAR
+    } else {
+        active_plane_mask
+    };
+
+    for (block_idx, soa) in soa_blocks.iter().enumerate() {
+        let base = block_idx * 4;
+        let count = (items.len() - base).min(4);
+        let res = view.frustum_soa.classify_soa_x4_propagated(
+            soa.cx,
+            soa.cy,
+            soa.cz,
+            soa.ex,
+            soa.ey,
+            soa.ez,
+            active_plane_mask,
+        );
+        let near_res = if mixed_ortho_shadow {
+            Some(view.frustum_soa.classify_soa_x4_propagated(
+                soa.cx,
+                soa.cy,
+                soa.cz,
+                soa.ex,
+                soa.ey,
+                soa.ez,
+                Frustum::PLANE_NEAR,
+            ))
+        } else {
+            None
+        };
+
+        for lane in 0..count {
+            let entry = entries[items[base + lane] as usize];
+            let arch = &archetypes[entry.archetype_slot as usize];
+            let row = entry.row_index as usize;
+            let mr = &arch.renderers[row];
+            if !mr.visible {
+                continue;
+            }
+            let overlapping = view.cam.phases.intersection(mr.phases);
+            if overlapping.is_empty() {
+                continue;
+            }
+            out.tested_renderers += 1;
+            out.cached_bounds_hits += 1;
+
+            let (is_outside, child_mask) = if let Some(nr) = near_res
+                && overlapping != DrawPhaseMask::SHADOW
+            {
+                (
+                    res.is_outside(lane) || nr.is_outside(lane),
+                    (res.child_plane_masks[lane] | nr.child_plane_masks[lane]) & block_plane_mask,
+                )
+            } else {
+                (res.is_outside(lane), res.child_plane_masks[lane])
+            };
+
+            if is_outside {
+                out.culled_renderers += 1;
+                continue;
+            }
+
+            let tf = &arch.transforms[row];
+            if child_mask == 0 {
+                out.emit(view, entry.entity, tf, tf.to_mat4(), mr, overlapping);
+            } else {
+                let model = tf.to_mat4();
+                let local_bounds = meshes.submesh_bounds(mr.mesh, mr.submesh);
+                if local_bounds.is_none_or(|lb| {
+                    view.frustum
+                        .intersects_obb_masked(&lb, model, child_mask)
+                }) {
+                    out.emit(view, entry.entity, tf, model, mr, overlapping);
+                } else {
+                    out.culled_renderers += 1;
+                    out.obb_culled_renderers += 1;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_bvh_for_view(
+    bvh: &ClusteredBvh4,
+    entries: &[SpatialEntry],
+    archetypes: &[ExtractArchetypeSlices<'_>],
+    initial_plane_mask: u8,
+    mixed_ortho_shadow: bool,
+    meshes: &MeshRegistry,
+    pool: &TaskPool,
+    view: &ActiveView,
+    staging: &mut FrameInstanceStaging,
+    draw_lists: &mut FrameDrawLists,
+    stats: &mut SceneExtractionStats,
+) {
+    if bvh.is_empty() {
+        return;
+    }
+
+    let target_tasks = if pool.thread_count() > 1 {
+        pool.thread_count() * 4
+    } else {
+        1
+    };
+
+    let mut frontier: Vec<Bvh4FrontierTask> = Vec::with_capacity(target_tasks * 2);
+    let mut frontier_stats = Bvh4TraversalStats::default();
+    bvh.collect_frontier(
+        &view.frustum_soa,
+        initial_plane_mask,
+        view.cam.phases,
+        target_tasks,
+        &mut frontier,
+        &mut frontier_stats,
+    );
+
+    stats.bvh_nodes_tested += frontier_stats.nodes_tested;
+    stats.bvh_nodes_culled += frontier_stats.nodes_culled;
+    stats.clusters_accepted_inside += frontier_stats.clusters_accepted_inside;
+    stats.clusters_tested_intersecting += frontier_stats.clusters_tested_intersecting;
+
+    if frontier.is_empty() {
+        return;
+    }
+
+    if frontier.len() >= 2 && pool.thread_count() > 1 {
+        let slots: Vec<SyncShardSlot> = (0..frontier.len())
+            .map(|_| SyncShardSlot(UnsafeCell::new(ExtractionShard::default())))
+            .collect();
+
+        pool.parallel_for(frontier.len(), |task_idx| {
+            // SAFETY: `parallel_for` invokes each `task_idx` in `0..frontier.len()` once.
+            let shard = unsafe { &mut *slots[task_idx].0.get() };
+            let mut stack = Vec::with_capacity(64);
+            let mut sub_stats = Bvh4TraversalStats::default();
+            bvh.traverse_subtree(
+                frontier[task_idx],
+                &view.frustum_soa,
+                view.cam.phases,
+                &mut stack,
+                &mut sub_stats,
+                |cluster_idx, active_mask, guaranteed_inside| {
+                    extract_bvh_cluster_into_shard(
+                        bvh,
+                        entries,
+                        archetypes,
+                        cluster_idx as usize,
+                        active_mask,
+                        guaranteed_inside,
+                        mixed_ortho_shadow,
+                        meshes,
+                        view,
+                        shard,
+                    );
+                },
+            );
+            shard.bvh_stats.merge(sub_stats);
+        });
+
+        for slot in slots {
+            let mut shard = slot.0.into_inner();
+            merge_shard(&mut shard, view.cam.view_id, staging, draw_lists, stats);
+        }
+    } else {
+        let mut shard = ExtractionShard::default();
+        let mut stack = Vec::with_capacity(64);
+        let mut sub_stats = Bvh4TraversalStats::default();
+        for task in frontier {
+            bvh.traverse_subtree(
+                task,
+                &view.frustum_soa,
+                view.cam.phases,
+                &mut stack,
+                &mut sub_stats,
+                |cluster_idx, active_mask, guaranteed_inside| {
+                    extract_bvh_cluster_into_shard(
+                        bvh,
+                        entries,
+                        archetypes,
+                        cluster_idx as usize,
+                        active_mask,
+                        guaranteed_inside,
+                        mixed_ortho_shadow,
+                        meshes,
+                        view,
+                        &mut shard,
+                    );
+                },
+            );
+        }
+        shard.bvh_stats.merge(sub_stats);
+        merge_shard(&mut shard, view.cam.view_id, staging, draw_lists, stats);
+    }
+}
+
+fn extract_always_visible_for_view(
+    always_visible: &[SpatialEntry],
+    archetypes: &[ExtractArchetypeSlices<'_>],
+    view: &ActiveView,
+    staging: &mut FrameInstanceStaging,
+    draw_lists: &mut FrameDrawLists,
+    stats: &mut SceneExtractionStats,
+) {
+    if always_visible.is_empty() {
+        return;
+    }
+    let mut shard = ExtractionShard::default();
+    for &entry in always_visible {
+        let arch = &archetypes[entry.archetype_slot as usize];
+        let row = entry.row_index as usize;
+        let mr = &arch.renderers[row];
+        if !mr.visible {
+            continue;
+        }
+        let overlapping = view.cam.phases.intersection(mr.phases);
+        if overlapping.is_empty() {
+            continue;
+        }
+        let tf = &arch.transforms[row];
+        shard.emit(view, entry.entity, tf, tf.to_mat4(), mr, overlapping);
+    }
+    merge_shard(&mut shard, view.cam.view_id, staging, draw_lists, stats);
 }
 
 /// Worker-eligible system that extracts visible `(&GlobalTransform, &MeshRenderer)` entities
 /// against active `(&GlobalTransform, &Camera)` views into [`FrameInstanceStaging`] and Tier 1
-/// [`FrameDrawLists`], performing two-stage 4-wide SIMD CPU frustum culling (world-space AABB
-/// with [`WorldBounds`] cache reuse + OBB-vs-frustum refinement on straddling bounds) and
-/// automatically fanning out large entity slices across the shared Cerberus [`TaskPool`] via
-/// [`DrawListShard`]s.
+/// [`FrameDrawLists`].
+///
+/// - When [`SceneSpatialIndex`] is synchronized (via [`super::sync_spatial_index_system`]) and
+///   `cam.frustum_culling` is enabled, uses frontier-parallel BVH4 traversal with `Inside`
+///   early-accept, plane-mask propagation, phase-mask pruning, and per-entity SIMD/OBB
+///   refinement only on straddling leaf clusters ($O(\log_4(N/64) + V)$).
+/// - Otherwise falls back seamlessly to parallel chunked 4-wide SIMD extraction over ECS slices.
 ///
 /// Must run after [`super::propagate_transforms_system`] (and after
-/// [`update_world_bounds_system`] if using cached [`WorldBounds`]).
+/// [`update_world_bounds_system`] / [`super::sync_spatial_index_system`] when used).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_scene_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera)>,
     renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
     meshes: Res<MeshRegistry>,
-    sync_state: Res<WorldBoundsSyncState>,
+    (sync_state, spatial_index): (Res<WorldBoundsSyncState>, Res<SceneSpatialIndex>),
     pool: Res<TaskPool>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
@@ -651,7 +1000,82 @@ pub fn extract_scene_system(
     let global_bounds_ready =
         sync_state.last_sync_tick > 0 && sync_state.last_bounds_epoch == current_bounds_epoch;
 
+    // Validate in O(archetypes) whether `SceneSpatialIndex` matches the current ECS layout.
+    let mut spatial_ready = false;
+    let mut archetype_slices: Vec<ExtractArchetypeSlices<'_>> = Vec::new();
+    if spatial_index.is_synced() && active_views.iter().any(|v| v.cam.frustum_culling) {
+        let mut layout: Vec<(ComboId, usize, u64, u64, u64)> = Vec::new();
+        renderers.for_each_slices_with_combo(|combo, entities, _| {
+            layout.push((
+                combo.combo_id(),
+                entities.len(),
+                combo.change_tick::<GlobalTransform>().unwrap_or(0),
+                combo.change_tick::<MeshRenderer>().unwrap_or(0),
+                combo.change_tick::<WorldBounds>().unwrap_or(0),
+            ));
+        });
+        if spatial_index.matches_archetype_layout(&layout, current_bounds_epoch) {
+            spatial_ready = true;
+            archetype_slices = renderers
+                .iter_slices()
+                .map(|(_, (transforms, renderer_slice, _))| ExtractArchetypeSlices {
+                    transforms,
+                    renderers: renderer_slice,
+                })
+                .collect();
+        }
+    }
+
     for view in &active_views {
+        if spatial_ready && view.cam.frustum_culling {
+            stats.used_hierarchical_culling = true;
+            let mixed_ortho_shadow = view.is_ortho
+                && view.cam.phases.contains(DrawPhase::Shadow)
+                && view.cam.phases != DrawPhaseMask::SHADOW;
+            let initial_plane_mask = if view.is_ortho && view.cam.phases.contains(DrawPhase::Shadow)
+            {
+                Frustum::WITHOUT_NEAR
+            } else {
+                Frustum::ALL_PLANES
+            };
+
+            extract_bvh_for_view(
+                spatial_index.static_bvh(),
+                spatial_index.static_entries(),
+                &archetype_slices,
+                initial_plane_mask,
+                mixed_ortho_shadow,
+                meshes_ref,
+                &pool,
+                view,
+                &mut staging,
+                &mut draw_lists,
+                &mut stats,
+            );
+            extract_bvh_for_view(
+                spatial_index.dynamic_bvh(),
+                spatial_index.dynamic_entries(),
+                &archetype_slices,
+                initial_plane_mask,
+                mixed_ortho_shadow,
+                meshes_ref,
+                &pool,
+                view,
+                &mut staging,
+                &mut draw_lists,
+                &mut stats,
+            );
+            extract_always_visible_for_view(
+                spatial_index.always_visible(),
+                &archetype_slices,
+                view,
+                &mut staging,
+                &mut draw_lists,
+                &mut stats,
+            );
+            continue;
+        }
+
         renderers.for_each_slices_with_combo(
             |combo, entities, (transforms, renderer_slice, bounds_slice)| {
                 let bounds_synced = global_bounds_ready
@@ -668,10 +1092,6 @@ pub fn extract_scene_system(
 
                 let len = entities.len();
                 if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
-                    struct SyncShardSlot(UnsafeCell<ExtractionShard>);
-                    // SAFETY: Each index `0..chunk_count` is written at most once by `parallel_for`.
-                    unsafe impl Sync for SyncShardSlot {}
-
                     let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
                     let slots: Vec<SyncShardSlot> = (0..chunk_count)
                         .map(|_| SyncShardSlot(UnsafeCell::new(ExtractionShard::default())))

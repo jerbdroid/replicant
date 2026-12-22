@@ -2307,4 +2307,267 @@ mod tests {
         assert_eq!(s5.static_items, 81);
         assert_eq!(s5.static_rebuilds, 2);
     }
+
+    #[test]
+    fn hierarchical_extraction_matches_flat_extraction_across_views_obb_and_dynamic_motion() {
+        use std::collections::BTreeMap;
+
+        use replicant_gfx::{Aabb, BufferId, DrawMobility, FrameDrawLists, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(4));
+        let mut meshes = MeshRegistry::new();
+        let unit_cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            1,
+        );
+        let beam_mesh = meshes.register_external(
+            BufferId::new(2, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::new(0.15, 0.15, 5.5)),
+            1,
+        );
+        let empty_mesh = meshes.register_external(
+            BufferId::new(3, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::EMPTY,
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+        let mat_id = MaterialId::new(1, 1);
+
+        // Two active views: main perspective camera + orthographic shadow camera.
+        let main_cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                main_cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.5, 45.0)
+                    .with_view_id(ViewId(0))
+                    .with_phases(DrawPhaseMask::OPAQUE | DrawPhaseMask::OVERLAY),
+            )
+            .unwrap();
+
+        let shadow_cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                shadow_cam,
+                Camera::orthographic(12.0, 1.0, 1.0, 35.0)
+                    .with_view_id(ViewId(1))
+                    .with_phases(DrawPhaseMask::SHADOW),
+            )
+            .unwrap();
+
+        // Spawn 12^3 = 1,728 mixed static + rotated-beam + dynamic entities.
+        let side = 12usize;
+        let half = (side as f32 - 1.0) * 0.5;
+        let mut dynamic_entities = Vec::new();
+        let mut idx = 0usize;
+        for ix in 0..side {
+            for iy in 0..side {
+                for iz in 0..side {
+                    let pos = Vec3::new(
+                        (ix as f32 - half) * 5.0,
+                        (iy as f32 - half) * 5.0,
+                        (iz as f32 - half) * 5.0,
+                    );
+                    let is_beam = idx % 7 == 0;
+                    let is_dynamic = idx % 11 == 0;
+                    let (mesh, rot) = if is_beam {
+                        let a = idx as f32 * 0.31;
+                        (
+                            beam_mesh,
+                            Quat::from_euler(glam::EulerRot::YXZ, a, a * 0.5, 0.4),
+                        )
+                    } else {
+                        (unit_cube, Quat::IDENTITY)
+                    };
+                    let mobility = if is_dynamic {
+                        DrawMobility::Dynamic
+                    } else {
+                        DrawMobility::StaticCacheable
+                    };
+                    let phases = if idx % 2 == 0 {
+                        DrawPhaseMask::OPAQUE | DrawPhaseMask::SHADOW
+                    } else {
+                        DrawPhaseMask::OPAQUE
+                    };
+
+                    let e = spawn_spatial(
+                        runtime.world_mut(),
+                        Transform::from_translation(pos).with_rotation(rot),
+                    );
+                    // Encode unique `idx` in tint so we can verify exact entity-set equality.
+                    runtime
+                        .world_mut()
+                        .add_component(
+                            e,
+                            MeshRenderer::new(mesh, mat_id)
+                                .with_mobility(mobility)
+                                .with_phases(phases)
+                                .with_tint([idx as f32, 0.0, 0.0, 1.0]),
+                        )
+                        .unwrap();
+                    runtime
+                        .world_mut()
+                        .add_component(e, WorldBounds::new())
+                        .unwrap();
+                    if is_dynamic {
+                        dynamic_entities.push(e);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        // Always-visible edge cases: frustum_culled=false, OVERLAY, empty bounds, hidden.
+        let opt_out = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 200.0));
+        runtime
+            .world_mut()
+            .add_component(
+                opt_out,
+                MeshRenderer::new(unit_cube, mat_id)
+                    .with_frustum_culled(false)
+                    .with_tint([100_001.0, 0.0, 0.0, 1.0]),
+            )
+            .unwrap();
+
+        let overlay = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 200.0));
+        runtime
+            .world_mut()
+            .add_component(
+                overlay,
+                MeshRenderer::new(unit_cube, mat_id)
+                    .with_phases(DrawPhaseMask::OVERLAY)
+                    .with_tint([100_002.0, 0.0, 0.0, 1.0]),
+            )
+            .unwrap();
+
+        let unbounded = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 200.0));
+        runtime
+            .world_mut()
+            .add_component(
+                unbounded,
+                MeshRenderer::new(empty_mesh, mat_id).with_tint([100_003.0, 0.0, 0.0, 1.0]),
+            )
+            .unwrap();
+
+        let hidden = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                hidden,
+                MeshRenderer::new(unit_cube, mat_id)
+                    .with_visible(false)
+                    .with_tint([100_004.0, 0.0, 0.0, 1.0]),
+            )
+            .unwrap();
+
+        // Schedule A: flat extraction (no `sync_spatial_index_system`).
+        let mut flat_builder = runtime.schedule_builder("flat_extract");
+        let f_clear = flat_builder.add_system(clear_draw_lists_system);
+        let f_prop = flat_builder.add_system(propagate_transforms_system);
+        let f_bounds = flat_builder.add_system(update_world_bounds_system);
+        let f_extract = flat_builder.add_system(extract_scene_system);
+        flat_builder
+            .before(f_clear, f_extract)
+            .before(f_prop, f_bounds)
+            .before(f_bounds, f_extract);
+        let mut flat_schedule = flat_builder.build().unwrap();
+
+        // Schedule B: hierarchical extraction (with `sync_spatial_index_system`).
+        let mut hier_builder = runtime.schedule_builder("hier_extract");
+        let h_clear = hier_builder.add_system(clear_draw_lists_system);
+        let h_prop = hier_builder.add_system(propagate_transforms_system);
+        let h_bounds = hier_builder.add_system(update_world_bounds_system);
+        let h_sync = hier_builder.add_system(sync_spatial_index_system);
+        let h_extract = hier_builder.add_system(extract_scene_system);
+        hier_builder
+            .before(h_clear, h_extract)
+            .before(h_prop, h_bounds)
+            .before(h_bounds, h_sync)
+            .before(h_sync, h_extract);
+        let mut hier_schedule = hier_builder.build().unwrap();
+        assert_eq!(hier_schedule.main_thread_system_count(), 0);
+
+        let snapshot_emitted_ids = |rt: &EngineRuntime| -> BTreeMap<(ViewId, DrawPhase), Vec<u32>> {
+            let draw_lists = rt.world().resource::<FrameDrawLists>().unwrap();
+            let staging = rt.world().resource::<FrameInstanceStaging>().unwrap();
+            let instances = staging.as_slice();
+            let mut map = BTreeMap::new();
+            for view_id in [ViewId(0), ViewId(1)] {
+                for phase in [DrawPhase::Opaque, DrawPhase::Shadow, DrawPhase::Overlay] {
+                    if let Some(list) = draw_lists.list(view_id, phase) {
+                        let mut ids: Vec<u32> = list
+                            .entries()
+                            .iter()
+                            .map(|e| instances[e.first_instance as usize].tint[0] as u32)
+                            .collect();
+                        ids.sort_unstable();
+                        map.insert((view_id, phase), ids);
+                    }
+                }
+            }
+            map
+        };
+
+        // Pass 1: initial camera pose.
+        runtime.step(&mut flat_schedule).unwrap();
+        let flat_stats_1 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        let flat_ids_1 = snapshot_emitted_ids(&runtime);
+        assert!(!flat_stats_1.used_hierarchical_culling);
+
+        runtime.step(&mut hier_schedule).unwrap();
+        let hier_stats_1 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        let hier_ids_1 = snapshot_emitted_ids(&runtime);
+
+        assert!(hier_stats_1.used_hierarchical_culling);
+        assert!(hier_stats_1.bvh_nodes_culled > 0);
+        assert!(
+            hier_stats_1.tested_renderers < flat_stats_1.tested_renderers,
+            "hierarchical tested ({}) should be strictly less than flat tested ({})",
+            hier_stats_1.tested_renderers,
+            flat_stats_1.tested_renderers
+        );
+        assert_eq!(hier_stats_1.submitted_instances, flat_stats_1.submitted_instances);
+        assert_eq!(hier_ids_1, flat_ids_1);
+
+        // Pass 2: move dynamic entities + rotate camera, verify refit + hierarchical parity.
+        for (i, &e) in dynamic_entities.iter().enumerate() {
+            let tf = runtime.world_mut().get_mut::<Transform>(e).unwrap();
+            tf.translation += Vec3::new(if i % 2 == 0 { 2.5 } else { -2.5 }, 1.0, -3.0);
+        }
+        *runtime.world_mut().get_mut::<Transform>(main_cam).unwrap() =
+            Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::new(8.0, 2.0, 0.0), Vec3::Y);
+
+        runtime.step(&mut hier_schedule).unwrap();
+        let hier_stats_2 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        let hier_ids_2 = snapshot_emitted_ids(&runtime);
+        assert!(hier_stats_2.used_hierarchical_culling);
+
+        // Invalidate spatial index so flat schedule runs flat extraction on the exact same frame state.
+        runtime
+            .world_mut()
+            .resource_mut::<SceneSpatialIndex>()
+            .unwrap()
+            .invalidate();
+        runtime.step(&mut flat_schedule).unwrap();
+        let flat_stats_2 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        let flat_ids_2 = snapshot_emitted_ids(&runtime);
+        assert!(!flat_stats_2.used_hierarchical_culling);
+
+        assert_eq!(hier_stats_2.submitted_instances, flat_stats_2.submitted_instances);
+        assert_eq!(hier_ids_2, flat_ids_2);
+    }
 }
