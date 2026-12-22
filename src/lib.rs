@@ -16,6 +16,7 @@ pub mod trace;
 pub use cerberus;
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+pub use replicant_app as app;
 pub use replicant_assets as assets;
 pub use replicant_gfx as gfx;
 pub use replicant_gltf as gltf;
@@ -23,6 +24,12 @@ pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 
+pub use app::{
+    App, AppControl, AppError, BuiltApp, FixedUpdateSet, IntoSystemConfig, IntoSystemConfigs,
+    IntoSystemSetConfigs, Plugin, PluginGroup, PluginGroupBuilder, Plugins, PostUpdateSet,
+    PreUpdateSet, RenderSet, Runner, ScheduleLabel, SystemConfig, SystemConfigs, SystemSet,
+    SystemSetConfig, SystemSetConfigs, SystemSetKey, UpdateSet, default_runner, main_thread_system,
+};
 pub use assets::{
     Asset, AssetDependency, AssetError, AssetEvent, AssetExecutionMode, AssetGraph, AssetId,
     AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets, DecodedTextureAsset,

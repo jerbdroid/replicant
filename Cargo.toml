@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/replicant_app",
     "crates/replicant_assets",
     "crates/replicant_gfx",
     "crates/replicant_gltf",
@@ -26,6 +27,7 @@ ron = "0.8"
 ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
 windows-link = "0.2"
+replicant_app = { path = "crates/replicant_app" }
 replicant_assets = { path = "crates/replicant_assets" }
 replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
@@ -48,6 +50,7 @@ cerberus.workspace = true
 glam.workspace = true
 ron.workspace = true
 serde.workspace = true
+replicant_app.workspace = true
 replicant_assets.workspace = true
 replicant_gfx.workspace = true
 replicant_gltf.workspace = true

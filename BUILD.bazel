@@ -32,6 +32,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/replicant_app",
         "//crates/replicant_assets",
         "//crates/replicant_gfx",
         "//crates/replicant_gltf",

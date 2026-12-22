@@ -1,0 +1,7 @@
+[package]
+name = "replicant_app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cerberus.workspace = true

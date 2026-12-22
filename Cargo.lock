@@ -304,6 +304,7 @@ version = "0.1.0"
 dependencies = [
  "cerberus",
  "glam",
+ "replicant_app",
  "replicant_assets",
  "replicant_gfx",
  "replicant_gltf",
@@ -312,6 +313,13 @@ dependencies = [
  "replicant_rhi",
  "ron",
  "serde",
+]
+
+[[package]]
+name = "replicant_app"
+version = "0.1.0"
+dependencies = [
+ "cerberus",
 ]
 
 [[package]]
