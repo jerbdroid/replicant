@@ -1,0 +1,429 @@
+//! High-level ECS world save ([`save_world`]) and load ([`spawn_scene`]) operations.
+
+use std::collections::{BTreeMap, HashSet};
+
+use cerberus::ecs::{Entity, World};
+
+use super::entity_map::{
+    DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
+};
+use super::error::SceneError;
+use super::format::{SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
+use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
+use crate::scene::{Children, Parent, set_parent};
+
+/// Controls which entities are captured by [`save_world`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaveScope {
+    /// Save all alive entities in the world.
+    #[default]
+    WholeWorld,
+    /// Save only the specified root entity and its `Children` subtree.
+    Subtree(Entity),
+}
+
+/// Configuration for [`save_world`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveOptions {
+    pub scope: SaveScope,
+    /// When `true` (default), entities tagged with [`Transient`] (and their descendants) are skipped.
+    pub skip_transient: bool,
+    /// When `true`, registered singleton resources are serialized into [`SceneDocument::resources`].
+    pub include_resources: bool,
+}
+
+impl Default for SaveOptions {
+    fn default() -> Self {
+        Self {
+            scope: SaveScope::WholeWorld,
+            skip_transient: true,
+            include_resources: true,
+        }
+    }
+}
+
+impl SaveOptions {
+    /// Convenience preset for saving a single entity subtree (e.g., for prefab authoring)
+    /// without world-level resources.
+    #[must_use]
+    pub const fn subtree(root: Entity) -> Self {
+        Self {
+            scope: SaveScope::Subtree(root),
+            skip_transient: true,
+            include_resources: false,
+        }
+    }
+}
+
+/// Controls whether [`spawn_scene`] appends to or replaces existing world entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnMode {
+    /// Spawn scene entities alongside existing entities in the world.
+    #[default]
+    Additive,
+    /// Destroy all existing non-[`Transient`] entities in the world before spawning.
+    Replace,
+}
+
+/// Configuration for [`spawn_scene`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnOptions {
+    pub mode: SpawnMode,
+    /// When `true` (default), deserialize and insert `document.resources` into `world`.
+    pub load_resources: bool,
+    /// Optional parent entity to attach all top-level scene roots under.
+    pub attach_to_parent: Option<Entity>,
+    /// Policy for component/resource type names not found in [`SceneTypeRegistry`].
+    pub unknown_policy: UnknownTypePolicy,
+}
+
+impl Default for SpawnOptions {
+    fn default() -> Self {
+        Self {
+            mode: SpawnMode::Additive,
+            load_resources: true,
+            attach_to_parent: None,
+            unknown_policy: UnknownTypePolicy::Error,
+        }
+    }
+}
+
+impl SpawnOptions {
+    #[must_use]
+    pub const fn replace() -> Self {
+        Self {
+            mode: SpawnMode::Replace,
+            load_resources: true,
+            attach_to_parent: None,
+            unknown_policy: UnknownTypePolicy::Error,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_parent(mut self, parent: Entity) -> Self {
+        self.attach_to_parent = Some(parent);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_unknown_policy(mut self, policy: UnknownTypePolicy) -> Self {
+        self.unknown_policy = policy;
+        self
+    }
+}
+
+/// Summary of entities created by [`spawn_scene`].
+#[derive(Debug, Clone)]
+pub struct SpawnedScene {
+    /// Top-level root entities (those with `parent == None` in the [`SceneDocument`]).
+    pub roots: Vec<Entity>,
+    /// Bidirectional mapping between document [`SceneEntityId`]s and newly spawned [`Entity`] handles.
+    pub entity_map: EntityMap,
+}
+
+/// Serializes entities (and optionally resources) from `world` into a deterministic [`SceneDocument`].
+pub fn save_world(
+    world: &World,
+    registry: &SceneTypeRegistry,
+    options: &SaveOptions,
+) -> Result<SceneDocument, SceneError> {
+    let ordered_entities = collect_ordered_entities(world, options)?;
+    let included_set: HashSet<Entity> = ordered_entities.iter().copied().collect();
+
+    // Assign deterministic, collision-free SceneEntityIds (preferring PersistentId when unique).
+    let mut used_ids = HashSet::with_capacity(ordered_entities.len());
+    let mut assigned_ids: Vec<(Entity, Option<SceneEntityId>)> =
+        Vec::with_capacity(ordered_entities.len());
+    for &entity in &ordered_entities {
+        let persistent = world
+            .get::<PersistentId>(entity)
+            .filter(|pid| used_ids.insert(pid.0))
+            .map(|pid| pid.as_scene_id());
+        assigned_ids.push((entity, persistent));
+    }
+
+    let mut next_id: u64 = 1;
+    let mut entity_map = EntityMap::with_capacity(ordered_entities.len());
+    let mut final_order: Vec<(SceneEntityId, Entity)> = Vec::with_capacity(ordered_entities.len());
+    for (entity, maybe_id) in assigned_ids {
+        let scene_id = match maybe_id {
+            Some(id) => id,
+            None => {
+                while used_ids.contains(&next_id) {
+                    next_id += 1;
+                }
+                let id = SceneEntityId(next_id);
+                used_ids.insert(next_id);
+                next_id += 1;
+                id
+            }
+        };
+        entity_map.insert(scene_id, entity);
+        final_order.push((scene_id, entity));
+    }
+
+    let ser_ctx = SerializeContext::new(&entity_map);
+
+    let mut entities = Vec::with_capacity(final_order.len());
+    for &(scene_id, entity) in &final_order {
+        let parent = world
+            .get::<Parent>(entity)
+            .map(|p| p.entity())
+            .filter(|p| included_set.contains(p))
+            .and_then(|p| entity_map.get_scene_id(p));
+
+        let components = registry.serialize_entity(world, entity, &ser_ctx)?;
+        entities.push(SerializedEntity {
+            id: scene_id,
+            parent,
+            components,
+        });
+    }
+
+    let resources = if options.include_resources {
+        registry.serialize_resources(world, &ser_ctx)?
+    } else {
+        BTreeMap::new()
+    };
+
+    Ok(SceneDocument {
+        version: SCENE_FORMAT_VERSION,
+        resources,
+        entities,
+    })
+}
+
+/// Instantiates a [`SceneDocument`] into `world` using a 3-pass spawn pipeline:
+///
+/// 1. Allocate fresh [`Entity`] handles and populate [`EntityMap`].
+/// 2. Deserialize components and resources with active [`EntityMap`] lookup.
+/// 3. Reconstruct `Parent`/`Children` hierarchy via [`set_parent`] and run `remap_entities`.
+pub fn spawn_scene(
+    world: &mut World,
+    registry: &SceneTypeRegistry,
+    document: &SceneDocument,
+    options: &SpawnOptions,
+) -> Result<SpawnedScene, SceneError> {
+    document.validate_version()?;
+
+    if let Some(attach_parent) = options.attach_to_parent
+        && !world.is_alive(attach_parent)
+    {
+        return Err(SceneError::StaleEntity(attach_parent));
+    }
+
+    if options.mode == SpawnMode::Replace {
+        let to_destroy: Vec<Entity> = world
+            .entity_records()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rec)| {
+                if !rec.alive {
+                    return None;
+                }
+                let entity = Entity::new(idx as u32, rec.generation);
+                if world.has::<Transient>(entity) {
+                    None
+                } else {
+                    Some(entity)
+                }
+            })
+            .collect();
+        for entity in to_destroy {
+            world.destroy(entity);
+        }
+    }
+
+    // Pass 1: allocate fresh entities and check for duplicate SceneEntityIds.
+    let mut entity_map = EntityMap::with_capacity(document.entities.len());
+    let mut spawned_pairs: Vec<(&SerializedEntity, Entity)> =
+        Vec::with_capacity(document.entities.len());
+    for se in &document.entities {
+        if entity_map.get_entity(se.id).is_some() {
+            return Err(SceneError::DuplicateSceneEntityId(se.id));
+        }
+        let entity = world.spawn();
+        entity_map.insert(se.id, entity);
+        spawned_pairs.push((se, entity));
+    }
+
+    let de_ctx = DeserializeContext::new(&entity_map);
+
+    // Pass 2: deserialize components and resources.
+    for &(se, entity) in &spawned_pairs {
+        registry.deserialize_entity(world, entity, &se.components, &de_ctx, options.unknown_policy)?;
+    }
+    if options.load_resources {
+        registry.deserialize_resources(world, &document.resources, &de_ctx, options.unknown_policy)?;
+    }
+
+    // Pass 3: reconstruct Parent/Children hierarchy and run explicit entity remappers.
+    let mut roots = Vec::new();
+    for &(se, entity) in &spawned_pairs {
+        if let Some(parent_id) = se.parent {
+            let parent_entity = entity_map.resolve_entity(parent_id)?;
+            set_parent(world, entity, parent_entity)?;
+        } else {
+            roots.push(entity);
+            if let Some(attach_parent) = options.attach_to_parent {
+                set_parent(world, entity, attach_parent)?;
+            }
+        }
+    }
+    for &(_, entity) in &spawned_pairs {
+        registry.remap_entity_components(world, entity, &entity_map)?;
+    }
+
+    Ok(SpawnedScene { roots, entity_map })
+}
+
+/// Convenience helper: saves `world` directly into a pretty-printed RON string.
+pub fn save_world_to_ron(
+    world: &World,
+    registry: &SceneTypeRegistry,
+    options: &SaveOptions,
+) -> Result<String, SceneError> {
+    save_world(world, registry, options)?.to_ron_pretty()
+}
+
+/// Convenience helper: parses a RON scene string and spawns it into `world`.
+pub fn spawn_scene_from_ron(
+    world: &mut World,
+    registry: &SceneTypeRegistry,
+    ron_str: &str,
+    options: &SpawnOptions,
+) -> Result<SpawnedScene, SceneError> {
+    let doc = SceneDocument::from_ron(ron_str)?;
+    spawn_scene(world, registry, &doc, options)
+}
+
+fn collect_ordered_entities(
+    world: &World,
+    options: &SaveOptions,
+) -> Result<Vec<Entity>, SceneError> {
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
+
+    match options.scope {
+        SaveScope::Subtree(root) => {
+            if !world.is_alive(root) {
+                return Err(SceneError::StaleEntity(root));
+            }
+            dfs_collect(
+                world,
+                root,
+                options.skip_transient,
+                None,
+                &mut visited,
+                &mut ordered,
+            );
+        }
+        SaveScope::WholeWorld => {
+            let mut alive = Vec::new();
+            for (idx, rec) in world.entity_records().iter().enumerate() {
+                if !rec.alive {
+                    continue;
+                }
+                let entity = Entity::new(idx as u32, rec.generation);
+                if options.skip_transient && is_transient_or_descendant(world, entity) {
+                    continue;
+                }
+                alive.push(entity);
+            }
+            let allowed: HashSet<Entity> = alive.iter().copied().collect();
+
+            // Roots are entities with no Parent (or whose Parent is excluded).
+            let mut roots: Vec<Entity> = alive
+                .iter()
+                .copied()
+                .filter(|&e| {
+                    world
+                        .get::<Parent>(e)
+                        .is_none_or(|p| !allowed.contains(&p.entity()))
+                })
+                .collect();
+            sort_entities_deterministically(world, &mut roots);
+
+            for root in roots {
+                dfs_collect(
+                    world,
+                    root,
+                    options.skip_transient,
+                    Some(&allowed),
+                    &mut visited,
+                    &mut ordered,
+                );
+            }
+
+            // Guard against accidental pure parent-cycles with no root.
+            if ordered.len() < alive.len() {
+                let mut remaining: Vec<Entity> = alive
+                    .into_iter()
+                    .filter(|e| !visited.contains(e))
+                    .collect();
+                sort_entities_deterministically(world, &mut remaining);
+                for entity in remaining {
+                    dfs_collect(
+                        world,
+                        entity,
+                        options.skip_transient,
+                        Some(&allowed),
+                        &mut visited,
+                        &mut ordered,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(ordered)
+}
+
+fn is_transient_or_descendant(world: &World, mut entity: Entity) -> bool {
+    let mut seen = HashSet::new();
+    while seen.insert(entity) {
+        if world.has::<Transient>(entity) {
+            return true;
+        }
+        let Some(parent) = world.get::<Parent>(entity) else {
+            break;
+        };
+        entity = parent.entity();
+    }
+    false
+}
+
+fn sort_entities_deterministically(world: &World, entities: &mut [Entity]) {
+    entities.sort_by_key(|&e| {
+        let pid = world.get::<PersistentId>(e).map(|p| p.0);
+        // Entities with PersistentId sort first in ascending PersistentId order, then by Entity.
+        (pid.is_none(), pid.unwrap_or(u64::MAX), e)
+    });
+}
+
+fn dfs_collect(
+    world: &World,
+    entity: Entity,
+    skip_transient: bool,
+    allowed: Option<&HashSet<Entity>>,
+    visited: &mut HashSet<Entity>,
+    out: &mut Vec<Entity>,
+) {
+    if !world.is_alive(entity) || !visited.insert(entity) {
+        return;
+    }
+    if skip_transient && world.has::<Transient>(entity) {
+        return;
+    }
+    if let Some(set) = allowed
+        && !set.contains(&entity)
+    {
+        return;
+    }
+    out.push(entity);
+    if let Some(children) = world.get::<Children>(entity) {
+        for &child in children.as_slice() {
+            dfs_collect(world, child, skip_transient, allowed, visited, out);
+        }
+    }
+}

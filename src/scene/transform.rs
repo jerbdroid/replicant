@@ -1,8 +1,9 @@
 use cerberus::ecs::Entity;
 use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
 /// 3D spatial transform ECS component (right-handed, Y-up, `-Z` forward).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     pub translation: Vec3,
     pub rotation: Quat,
@@ -315,7 +316,7 @@ impl TransformCache {
 }
 
 /// Human-readable debug/scene-node name ECS component (e.g., glTF node names).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Name(pub String);
 
 impl Name {

@@ -29,6 +29,7 @@ use replicant_platform::{
 use crate::scene::{
     FrameInstanceStaging, FrameLightingStaging, LightingExtractionStats, SceneEnvironment,
     SceneExtractionStats, SceneSpatialIndex, SceneTypeRegistry, Transient, WorldBoundsSyncState,
+    register_builtin_scene_types,
 };
 
 /// Shared frame lifecycle and presentation control state stored in [`World`].
@@ -137,8 +138,12 @@ impl EngineRuntime {
 
         world.register_tag::<Transient>();
 
+        let mut scene_registry = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut scene_registry)
+            .expect("built-in scene type registration must succeed");
+
         world.insert_resource(pool.clone());
-        world.insert_resource(SceneTypeRegistry::new());
+        world.insert_resource(scene_registry);
         world.insert_resource(InputState::new());
         world.insert_resource(ActionMap::new());
         world.insert_resource(PlatformEvents::new());

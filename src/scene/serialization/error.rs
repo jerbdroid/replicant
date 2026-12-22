@@ -16,6 +16,10 @@ pub enum SceneError {
     Deserialization(String),
     /// Error raised while encoding or decoding an external wire format (e.g., RON or binary).
     Format(String),
+    /// Document `version` is newer than the highest format version supported by this engine build.
+    UnsupportedVersion { found: u32, max_supported: u32 },
+    /// Two entities in the same document share the same [`SceneEntityId`].
+    DuplicateSceneEntityId(SceneEntityId),
     /// Attempted to deserialize a component whose canonical type name is not registered.
     UnknownComponentType(String),
     /// Attempted to deserialize a resource whose canonical type name is not registered.
@@ -51,6 +55,16 @@ impl fmt::Display for SceneError {
             Self::Serialization(msg) => write!(f, "scene serialization error: {msg}"),
             Self::Deserialization(msg) => write!(f, "scene deserialization error: {msg}"),
             Self::Format(msg) => write!(f, "scene format error: {msg}"),
+            Self::UnsupportedVersion {
+                found,
+                max_supported,
+            } => write!(
+                f,
+                "unsupported scene format version {found} (max supported: {max_supported})"
+            ),
+            Self::DuplicateSceneEntityId(id) => {
+                write!(f, "duplicate scene entity id {} in document", id.0)
+            }
             Self::UnknownComponentType(name) => {
                 write!(f, "unknown serialized component type '{name}'")
             }

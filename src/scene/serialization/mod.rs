@@ -8,22 +8,35 @@
 //! - [`SceneTypeRegistry`]: explicit canonical-name registry for ECS components, `cerberus`
 //!   virtual-combo tags, and singleton resources.
 
+pub mod builtins;
 pub mod entity_map;
 pub mod error;
+pub mod format;
 pub mod registry;
 pub mod value;
+pub mod world_io;
 
+pub use builtins::{
+    TYPE_NAME_CAMERA, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_NAME, TYPE_NAME_PERSISTENT_ID,
+    TYPE_NAME_POINT_LIGHT, TYPE_NAME_SCENE_ENVIRONMENT, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_TRANSFORM,
+    register_builtin_scene_types,
+};
 pub use entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
     entity_serde, option_entity_serde, vec_entity_serde, with_active_entity_map,
 };
 pub use error::SceneError;
+pub use format::{SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
 pub use registry::{
     ComponentRegistration, DeserializeComponentFn, DeserializeResourceFn, RemapComponentEntitiesFn,
     RemoveComponentFn, ResourceRegistration, SceneTypeRegistry, SerializeComponentFn,
     SerializeResourceFn, UnknownTypePolicy,
 };
 pub use value::{SceneValue, from_scene_value, to_scene_value};
+pub use world_io::{
+    SaveOptions, SaveScope, SpawnMode, SpawnOptions, SpawnedScene, save_world, save_world_to_ron,
+    spawn_scene, spawn_scene_from_ron,
+};
 
 #[cfg(test)]
 mod tests {
@@ -366,5 +379,274 @@ mod tests {
         registry
             .deserialize_entity(&mut world, e, &comps, &ctx, UnknownTypePolicy::Ignore)
             .unwrap();
+    }
+
+    #[test]
+    fn phase2_world_ron_round_trip_matches_transforms_camera_and_lighting() {
+        use crate::runtime::EngineRuntime;
+        use crate::scene::{
+            Camera, DirectionalLight, FrameLightingStaging, GlobalTransform, Name, PointLight,
+            SceneEnvironment, SkyboxMode, SpotLight, Transform, extract_lighting_system,
+            propagate_transforms_system, set_parent, spawn_spatial,
+        };
+
+        let mut src_rt = EngineRuntime::new(Some(2));
+        {
+            let world = src_rt.world_mut();
+            *world.resource_mut::<SceneEnvironment>().unwrap() = SceneEnvironment {
+                skybox: SkyboxMode::ProceduralSky {
+                    zenith_color: [0.1, 0.2, 0.5],
+                    horizon_color: [0.6, 0.7, 0.85],
+                    ground_color: [0.15, 0.14, 0.12],
+                    sun_disk_size: 0.02,
+                    sun_disk_intensity: 15.0,
+                },
+                skybox_intensity: 1.25,
+                exposure: 1.3,
+                ambient_sky_color: [0.25, 0.3, 0.4],
+                ambient_ground_color: [0.08, 0.09, 0.1],
+                ambient_intensity: 0.45,
+                ibl_diffuse_intensity: 0.9,
+                ibl_specular_intensity: 1.1,
+                env_rotation_y: 0.5,
+                ..SceneEnvironment::default()
+            };
+
+            // Multi-level hierarchy: root -> child -> grandchild + non-spatial group.
+            let root = spawn_spatial(
+                world,
+                Transform::from_xyz(10.0, 0.0, 0.0)
+                    .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                    .with_scale(Vec3::splat(2.0)),
+            );
+            world.add_component(root, Name::new("RigRoot")).unwrap();
+            world.add_component(root, PersistentId::new(100)).unwrap();
+
+            let child = spawn_spatial(world, Transform::from_xyz(1.0, 0.0, 0.0));
+            world.add_component(child, Name::new("LampArm")).unwrap();
+            world
+                .add_component(child, PointLight::new([1.0, 0.8, 0.4], 18.0, 12.0).with_radius(0.2))
+                .unwrap();
+            set_parent(world, child, root).unwrap();
+
+            let grandchild = spawn_spatial(
+                world,
+                Transform::from_xyz(0.0, 2.0, 0.0).looking_at(Vec3::new(0.0, 0.0, -5.0), Vec3::Y),
+            );
+            world.add_component(grandchild, Name::new("SpotHead")).unwrap();
+            world
+                .add_component(
+                    grandchild,
+                    SpotLight::new([0.4, 0.8, 1.0], 22.0, 20.0, 0.2, 0.5),
+                )
+                .unwrap();
+            set_parent(world, grandchild, child).unwrap();
+
+            // Main camera looking at the hierarchy.
+            let cam = spawn_spatial(
+                world,
+                Transform::from_xyz(10.0, 4.0, 10.0).looking_at(Vec3::new(10.0, 2.0, -2.0), Vec3::Y),
+            );
+            world.add_component(cam, Name::new("MainCamera")).unwrap();
+            world.add_component(cam, PersistentId::new(200)).unwrap();
+            world
+                .add_component(
+                    cam,
+                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.2, 250.0)
+                        .with_clear_color([0.05, 0.06, 0.08, 1.0]),
+                )
+                .unwrap();
+
+            // Directional sun light.
+            let sun = spawn_spatial(
+                world,
+                Transform::IDENTITY.looking_at(Vec3::new(-1.0, -2.0, -1.0), Vec3::Y),
+            );
+            world.add_component(sun, Name::new("Sun")).unwrap();
+            world
+                .add_component(
+                    sun,
+                    DirectionalLight::new([1.0, 0.96, 0.9], 4.5).with_shadow_params(0.003, 0.85, 30.0),
+                )
+                .unwrap();
+
+            // Transient debug root + child must be skipped on save.
+            let gizmo = spawn_spatial(world, Transform::from_xyz(99.0, 99.0, 99.0));
+            world.add_component(gizmo, Name::new("GizmoRoot")).unwrap();
+            world.add_component(gizmo, Transient).unwrap();
+            let gizmo_child = spawn_spatial(world, Transform::from_xyz(1.0, 0.0, 0.0));
+            world.add_component(gizmo_child, Name::new("GizmoAxis")).unwrap();
+            set_parent(world, gizmo_child, gizmo).unwrap();
+        }
+
+        // Step source runtime to compute reference transforms & lighting uniforms.
+        let mut src_sched = {
+            let mut b = src_rt.schedule_builder("src_eval");
+            let p = b.add_system(propagate_transforms_system);
+            let l = b.add_system(extract_lighting_system);
+            b.before(p, l);
+            b.build().unwrap()
+        };
+        src_rt.step(&mut src_sched).unwrap();
+
+        let src_registry = src_rt.world().resource::<SceneTypeRegistry>().unwrap().clone();
+        let ron_a = save_world_to_ron(src_rt.world(), &src_registry, &SaveOptions::default()).unwrap();
+        let ron_b = save_world_to_ron(src_rt.world(), &src_registry, &SaveOptions::default()).unwrap();
+        // Deterministic output: saving twice yields byte-identical RON.
+        assert_eq!(ron_a, ron_b);
+        assert!(!ron_a.contains("GizmoRoot"));
+        assert!(!ron_a.contains("GizmoAxis"));
+
+        // Load RON into a brand-new EngineRuntime.
+        let mut dst_rt = EngineRuntime::new(Some(2));
+        let dst_registry = dst_rt.world().resource::<SceneTypeRegistry>().unwrap().clone();
+        let spawned = spawn_scene_from_ron(
+            dst_rt.world_mut(),
+            &dst_registry,
+            &ron_a,
+            &SpawnOptions::default(),
+        )
+        .unwrap();
+
+        // 3 top-level roots: RigRoot (id=100), MainCamera (id=200), Sun.
+        assert_eq!(spawned.roots.len(), 3);
+        assert_eq!(spawned.entity_map.len(), 5);
+
+        let mut dst_sched = {
+            let mut b = dst_rt.schedule_builder("dst_eval");
+            let p = b.add_system(propagate_transforms_system);
+            let l = b.add_system(extract_lighting_system);
+            b.before(p, l);
+            b.build().unwrap()
+        };
+        dst_rt.step(&mut dst_sched).unwrap();
+
+        // Verify propagated world transforms match exactly.
+        let dst_root = spawned.entity_map.resolve_entity(SceneEntityId(100)).unwrap();
+        let dst_cam = spawned.entity_map.resolve_entity(SceneEntityId(200)).unwrap();
+        let root_children = dst_rt.world().get::<crate::scene::Children>(dst_root).unwrap();
+        assert_eq!(root_children.len(), 1);
+        let dst_child = root_children.as_slice()[0];
+        let child_children = dst_rt.world().get::<crate::scene::Children>(dst_child).unwrap();
+        assert_eq!(child_children.len(), 1);
+        let dst_grandchild = child_children.as_slice()[0];
+
+        assert!(
+            (dst_rt.world().get::<GlobalTransform>(dst_root).unwrap().translation()
+                - Vec3::new(10.0, 0.0, 0.0))
+            .length()
+                < 1e-4
+        );
+        assert!(
+            (dst_rt.world().get::<GlobalTransform>(dst_child).unwrap().translation()
+                - Vec3::new(10.0, 0.0, -2.0))
+            .length()
+                < 1e-4
+        );
+        assert!(
+            (dst_rt.world().get::<GlobalTransform>(dst_grandchild).unwrap().translation()
+                - Vec3::new(10.0, 4.0, -2.0))
+            .length()
+                < 1e-4
+        );
+        assert_eq!(
+            dst_rt.world().get::<Name>(dst_cam).unwrap().as_str(),
+            "MainCamera"
+        );
+
+        // Verify extracted SceneLightingUniforms & punctual lights match source runtime.
+        let src_lighting = src_rt.world().resource::<FrameLightingStaging>().unwrap();
+        let dst_lighting = dst_rt.world().resource::<FrameLightingStaging>().unwrap();
+        assert_eq!(src_lighting.header, dst_lighting.header);
+        assert_eq!(
+            src_lighting.punctual_lights().len(),
+            dst_lighting.punctual_lights().len()
+        );
+        assert_eq!(src_lighting.punctual_lights().len(), 2);
+    }
+
+    #[test]
+    fn phase2_subtree_save_replace_mode_preserves_transient_and_rejects_bad_docs() {
+        use crate::scene::{Name, Transform, set_parent, spawn_spatial};
+
+        let mut registry = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut registry).unwrap();
+
+        let mut world = World::new();
+        world.register_tag::<Transient>();
+
+        let root_a = spawn_spatial(&mut world, Transform::from_xyz(1.0, 0.0, 0.0));
+        world.add_component(root_a, Name::new("RootA")).unwrap();
+        let child_a = spawn_spatial(&mut world, Transform::from_xyz(0.0, 2.0, 0.0));
+        world.add_component(child_a, Name::new("ChildA")).unwrap();
+        set_parent(&mut world, child_a, root_a).unwrap();
+
+        let root_b = spawn_spatial(&mut world, Transform::from_xyz(5.0, 0.0, 0.0));
+        world.add_component(root_b, Name::new("RootB")).unwrap();
+
+        // Save only subtree under root_a.
+        let sub_doc = save_world(&world, &registry, &SaveOptions::subtree(root_a)).unwrap();
+        assert_eq!(sub_doc.entities.len(), 2);
+        assert!(sub_doc.resources.is_empty());
+
+        // Spawn into a world containing a Transient entity and a normal entity with Replace mode.
+        let mut dst = World::new();
+        dst.register_tag::<Transient>();
+        let keep_me = dst.spawn();
+        dst.add_component(keep_me, Transient).unwrap();
+        dst.add_component(keep_me, Name::new("Overlay")).unwrap();
+        let old_entity = dst.spawn();
+        dst.add_component(old_entity, Name::new("OldLevel")).unwrap();
+
+        let spawned = spawn_scene(&mut dst, &registry, &sub_doc, &SpawnOptions::replace()).unwrap();
+        assert!(dst.is_alive(keep_me));
+        assert!(!dst.is_alive(old_entity));
+        assert_eq!(spawned.roots.len(), 1);
+        assert_eq!(spawned.entity_map.len(), 2);
+
+        // Attach a second additive copy under `keep_me`.
+        let attached = spawn_scene(
+            &mut dst,
+            &registry,
+            &sub_doc,
+            &SpawnOptions::default().with_parent(keep_me),
+        )
+        .unwrap();
+        assert_eq!(
+            dst.get::<crate::scene::Parent>(attached.roots[0]),
+            Some(&crate::scene::Parent(keep_me))
+        );
+
+        // Future version -> UnsupportedVersion error.
+        let future_ron = "(version: 999, entities: [])";
+        assert!(matches!(
+            SceneDocument::from_ron(future_ron),
+            Err(SceneError::UnsupportedVersion {
+                found: 999,
+                max_supported: SCENE_FORMAT_VERSION,
+            })
+        ));
+
+        // Duplicate SceneEntityId -> DuplicateSceneEntityId error.
+        let dup_doc = SceneDocument {
+            version: SCENE_FORMAT_VERSION,
+            resources: BTreeMap::new(),
+            entities: vec![
+                SerializedEntity {
+                    id: SceneEntityId(1),
+                    parent: None,
+                    components: BTreeMap::new(),
+                },
+                SerializedEntity {
+                    id: SceneEntityId(1),
+                    parent: None,
+                    components: BTreeMap::new(),
+                },
+            ],
+        };
+        assert!(matches!(
+            spawn_scene(&mut dst, &registry, &dup_doc, &SpawnOptions::default()),
+            Err(SceneError::DuplicateSceneEntityId(SceneEntityId(1)))
+        ));
     }
 }

@@ -17,6 +17,7 @@ use replicant_gfx::{
     ClusterCullInputs, FrameSceneLightingPool, Frustum, GpuPunctualLight, GraphicsEngine,
     IblEnvironment, RhiError, SHADOW_VIEW_ID, SceneLightingUniforms, SkyboxInputs, ViewId,
 };
+use serde::{Deserialize, Serialize};
 
 use super::camera::Camera;
 use super::transform::GlobalTransform;
@@ -25,7 +26,7 @@ use super::transform::GlobalTransform;
 ///
 /// The light shines along [`GlobalTransform::forward()`] (so the vector *toward* the light
 /// evaluated by PBR shaders is `-GlobalTransform::forward()`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DirectionalLight {
     /// Linear RGB light color.
     pub color: [f32; 3],
@@ -95,7 +96,7 @@ impl DirectionalLight {
 }
 
 /// Omnidirectional point light ECS component positioned by [`GlobalTransform::translation()`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointLight {
     /// Linear RGB light color.
     pub color: [f32; 3],
@@ -149,7 +150,7 @@ impl PointLight {
 
 /// Cone-shaped spot light ECS component positioned by [`GlobalTransform::translation()`] and
 /// aimed along [`GlobalTransform::forward()`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpotLight {
     /// Linear RGB light color.
     pub color: [f32; 3],

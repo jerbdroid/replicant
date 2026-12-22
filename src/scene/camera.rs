@@ -1,10 +1,11 @@
 use glam::{Mat4, Vec3};
 use replicant_gfx::{DrawPhaseMask, Frustum, ViewId};
+use serde::{Deserialize, Serialize};
 
 use super::transform::GlobalTransform;
 
 /// Projection model for a [`Camera`] ECS component (right-handed, `[0, 1]` NDC depth).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Projection {
     Perspective {
         fov_y_radians: f32,
