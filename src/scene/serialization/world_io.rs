@@ -9,7 +9,8 @@ use super::entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
 };
 use super::error::SceneError;
-use super::format::{SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
+use super::format::{PrefabRef, SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
+use super::prefab::{PrefabInstance, instantiate_prefab_recursive};
 use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
 use crate::scene::{Children, Parent, set_parent};
 
@@ -173,12 +174,25 @@ pub fn save_world(
             .filter(|p| included_set.contains(p))
             .and_then(|p| entity_map.get_scene_id(p));
 
-        let components = registry.serialize_entity(world, entity, &ser_ctx)?;
-        entities.push(SerializedEntity {
-            id: scene_id,
-            parent,
-            components,
-        });
+        if let Some(prefab_inst) = world.get::<PrefabInstance>(entity) {
+            entities.push(SerializedEntity {
+                id: scene_id,
+                parent,
+                prefab: Some(PrefabRef {
+                    path: prefab_inst.source_path.to_string(),
+                    overrides: prefab_inst.overrides.clone(),
+                }),
+                components: prefab_inst.root_overrides.clone(),
+            });
+        } else {
+            let components = registry.serialize_entity(world, entity, &ser_ctx)?;
+            entities.push(SerializedEntity {
+                id: scene_id,
+                parent,
+                prefab: None,
+                components,
+            });
+        }
     }
 
     let resources = if options.include_resources {
@@ -270,17 +284,43 @@ fn spawn_scene_inner(
         }
     }
 
-    // Pass 1: allocate fresh entities and check for duplicate SceneEntityIds.
+    // Pass 1: allocate fresh entities (or expand PrefabRefs) and check for duplicate SceneEntityIds.
     let mut entity_map = EntityMap::with_capacity(document.entities.len());
-    let mut spawned_pairs: Vec<(&SerializedEntity, Entity)> =
+    let mut spawned_pairs: Vec<(&SerializedEntity, Entity, bool)> =
         Vec::with_capacity(document.entities.len());
     for se in &document.entities {
         if entity_map.get_entity(se.id).is_some() {
             return Err(SceneError::DuplicateSceneEntityId(se.id));
         }
-        let entity = world.spawn();
-        entity_map.insert(se.id, entity);
-        spawned_pairs.push((se, entity));
+        if let Some(prefab_ref) = &se.prefab {
+            let server = asset_server.ok_or_else(|| {
+                SceneError::AssetResolution(format!(
+                    "cannot instantiate PrefabRef '{}' without an AssetServer (use spawn_scene_with_assets)",
+                    prefab_ref.path
+                ))
+            })?;
+            let lookup_ctx =
+                DeserializeContext::with_assets(&entity_map, server, dependencies, base_path);
+            let (prefab_asset, prefab_handle, _) = lookup_ctx.resolve_prefab(&prefab_ref.path)?;
+            let mut cycle_stack = HashSet::new();
+            let expanded = instantiate_prefab_recursive(
+                world,
+                registry,
+                server,
+                prefab_asset,
+                prefab_handle,
+                &se.components,
+                &prefab_ref.overrides,
+                options.unknown_policy,
+                &mut cycle_stack,
+            )?;
+            entity_map.insert(se.id, expanded.root);
+            spawned_pairs.push((se, expanded.root, true));
+        } else {
+            let entity = world.spawn();
+            entity_map.insert(se.id, entity);
+            spawned_pairs.push((se, entity, false));
+        }
     }
 
     let de_ctx = match asset_server {
@@ -288,9 +328,17 @@ fn spawn_scene_inner(
         None => DeserializeContext::new(&entity_map),
     };
 
-    // Pass 2: deserialize components and resources.
-    for &(se, entity) in &spawned_pairs {
-        registry.deserialize_entity(world, entity, &se.components, &de_ctx, options.unknown_policy)?;
+    // Pass 2: deserialize non-prefab components and resources.
+    for &(se, entity, is_prefab) in &spawned_pairs {
+        if !is_prefab {
+            registry.deserialize_entity(
+                world,
+                entity,
+                &se.components,
+                &de_ctx,
+                options.unknown_policy,
+            )?;
+        }
     }
     if options.load_resources {
         registry.deserialize_resources(world, &document.resources, &de_ctx, options.unknown_policy)?;
@@ -298,7 +346,7 @@ fn spawn_scene_inner(
 
     // Pass 3: reconstruct Parent/Children hierarchy and run explicit entity remappers.
     let mut roots = Vec::new();
-    for &(se, entity) in &spawned_pairs {
+    for &(se, entity, _) in &spawned_pairs {
         if let Some(parent_id) = se.parent {
             let parent_entity = entity_map.resolve_entity(parent_id)?;
             set_parent(world, entity, parent_entity)?;
@@ -309,7 +357,7 @@ fn spawn_scene_inner(
             }
         }
     }
-    for &(_, entity) in &spawned_pairs {
+    for &(_, entity, _) in &spawned_pairs {
         registry.remap_entity_components(world, entity, &entity_map)?;
     }
 
@@ -336,10 +384,29 @@ pub fn spawn_scene_from_ron(
     spawn_scene(world, registry, &doc, options)
 }
 
+fn collect_prefab_owned_descendants(world: &World) -> HashSet<Entity> {
+    let mut owned = HashSet::new();
+    for (idx, rec) in world.entity_records().iter().enumerate() {
+        if !rec.alive {
+            continue;
+        }
+        let root = Entity::new(idx as u32, rec.generation);
+        if let Some(inst) = world.get::<PrefabInstance>(root) {
+            for &member in inst.node_map.values() {
+                if member != root {
+                    owned.insert(member);
+                }
+            }
+        }
+    }
+    owned
+}
+
 fn collect_ordered_entities(
     world: &World,
     options: &SaveOptions,
 ) -> Result<Vec<Entity>, SceneError> {
+    let prefab_owned = collect_prefab_owned_descendants(world);
     let mut ordered = Vec::new();
     let mut visited = HashSet::new();
 
@@ -353,6 +420,7 @@ fn collect_ordered_entities(
                 root,
                 options.skip_transient,
                 None,
+                &prefab_owned,
                 &mut visited,
                 &mut ordered,
             );
@@ -364,6 +432,9 @@ fn collect_ordered_entities(
                     continue;
                 }
                 let entity = Entity::new(idx as u32, rec.generation);
+                if prefab_owned.contains(&entity) {
+                    continue;
+                }
                 if options.skip_transient && is_transient_or_descendant(world, entity) {
                     continue;
                 }
@@ -389,6 +460,7 @@ fn collect_ordered_entities(
                     root,
                     options.skip_transient,
                     Some(&allowed),
+                    &prefab_owned,
                     &mut visited,
                     &mut ordered,
                 );
@@ -407,6 +479,7 @@ fn collect_ordered_entities(
                         entity,
                         options.skip_transient,
                         Some(&allowed),
+                        &prefab_owned,
                         &mut visited,
                         &mut ordered,
                     );
@@ -445,10 +518,14 @@ fn dfs_collect(
     entity: Entity,
     skip_transient: bool,
     allowed: Option<&HashSet<Entity>>,
+    prefab_owned: &HashSet<Entity>,
     visited: &mut HashSet<Entity>,
     out: &mut Vec<Entity>,
 ) {
     if !world.is_alive(entity) || !visited.insert(entity) {
+        return;
+    }
+    if prefab_owned.contains(&entity) {
         return;
     }
     if skip_transient && world.has::<Transient>(entity) {
@@ -462,7 +539,15 @@ fn dfs_collect(
     out.push(entity);
     if let Some(children) = world.get::<Children>(entity) {
         for &child in children.as_slice() {
-            dfs_collect(world, child, skip_transient, allowed, visited, out);
+            dfs_collect(
+                world,
+                child,
+                skip_transient,
+                allowed,
+                prefab_owned,
+                visited,
+                out,
+            );
         }
     }
 }

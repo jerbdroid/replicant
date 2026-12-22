@@ -27,9 +27,9 @@ use replicant_platform::{
 };
 
 use crate::scene::{
-    FrameInstanceStaging, FrameLightingStaging, LightingExtractionStats, SceneAssetLoader,
-    SceneEnvironment, SceneExtractionStats, SceneSpatialIndex, SceneTypeRegistry, Transient,
-    WorldBoundsSyncState, register_builtin_scene_types,
+    FrameInstanceStaging, FrameLightingStaging, LightingExtractionStats, PrefabAssetLoader,
+    SceneAssetLoader, SceneEnvironment, SceneExtractionStats, SceneSpatialIndex, SceneTypeRegistry,
+    Transient, WorldBoundsSyncState, register_builtin_scene_types,
 };
 
 /// Shared frame lifecycle and presentation control state stored in [`World`].
@@ -152,6 +152,7 @@ impl EngineRuntime {
         world.insert_resource(FileChangeEvents::new());
         let mut asset_server = AssetServer::new();
         asset_server.register_loader(SceneAssetLoader::new());
+        asset_server.register_loader(PrefabAssetLoader::new());
         world.insert_resource(asset_server);
         world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());

@@ -49,6 +49,10 @@ pub enum SceneError {
     StaleEntity(Entity),
     /// Failed to resolve a referenced asset (e.g., glTF mesh/material or scene dependency).
     AssetResolution(String),
+    /// Circular prefab reference detected (e.g. Prefab A -> Prefab B -> Prefab A).
+    PrefabCycle(String),
+    /// Prefab document's designated `root` entity does not exist in `entities`.
+    MissingPrefabRoot(SceneEntityId),
 }
 
 impl fmt::Display for SceneError {
@@ -98,6 +102,10 @@ impl fmt::Display for SceneError {
                 write!(f, "entity {entity:?} is not alive or has a stale generation")
             }
             Self::AssetResolution(msg) => write!(f, "scene asset resolution error: {msg}"),
+            Self::PrefabCycle(path) => write!(f, "circular prefab reference detected at '{path}'"),
+            Self::MissingPrefabRoot(id) => {
+                write!(f, "prefab root entity id {} not found in prefab document", id.0)
+            }
         }
     }
 }

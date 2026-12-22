@@ -18,6 +18,7 @@ rust_library(
         "src/scene/serialization/error.rs",
         "src/scene/serialization/format.rs",
         "src/scene/serialization/mod.rs",
+        "src/scene/serialization/prefab.rs",
         "src/scene/serialization/registry.rs",
         "src/scene/serialization/scene_asset.rs",
         "src/scene/serialization/value.rs",

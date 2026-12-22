@@ -14,10 +14,12 @@ use super::asset_refs::{
 };
 use super::entity_map::{EntityMap, Transient};
 use super::error::SceneError;
-use super::format::SceneDocument;
+use super::format::{SceneDocument, SerializedEntity};
+use super::prefab::PrefabAsset;
 use super::registry::SceneTypeRegistry;
 use super::value::from_scene_value;
 use super::world_io::{SpawnMode, SpawnOptions, SpawnedScene, spawn_scene_with_assets};
+use crate::scene::Transform;
 
 /// Managed ECS scene asset loaded asynchronously via [`AssetServer`].
 ///
@@ -57,14 +59,21 @@ impl SceneAssetLoader {
     }
 }
 
-pub(crate) fn collect_document_dependencies(
-    doc: &SceneDocument,
+pub(crate) fn collect_entities_dependencies(
+    entities: &[SerializedEntity],
     ctx: &LoadContext,
 ) -> Result<Vec<AssetDependency>, AssetError> {
     let mut deps = Vec::new();
     let mut seen = HashSet::new();
 
-    for entity in &doc.entities {
+    for entity in entities {
+        if let Some(prefab_ref) = &entity.prefab {
+            let uri = ctx.resolve_relative(&prefab_ref.path)?;
+            let dep = AssetDependency::asset::<PrefabAsset>(AssetPath::from_uri(uri));
+            if seen.insert(dep.clone()) {
+                deps.push(dep);
+            }
+        }
         if let Some(val) = entity.components.get(TYPE_NAME_GLTF_SCENE_REF) {
             let gltf_ref: GltfSceneRef =
                 from_scene_value(val).map_err(|e| AssetError::Decode(e.to_string()))?;
@@ -90,6 +99,13 @@ pub(crate) fn collect_document_dependencies(
     }
 
     Ok(deps)
+}
+
+pub(crate) fn collect_document_dependencies(
+    doc: &SceneDocument,
+    ctx: &LoadContext,
+) -> Result<Vec<AssetDependency>, AssetError> {
+    collect_entities_dependencies(&doc.entities, ctx)
 }
 
 impl AssetLoader for SceneAssetLoader {
@@ -255,10 +271,12 @@ pub fn pending_scene_spawn_system(world: &mut World) {
         }
 
         let mut opts = req.options;
-        // For additive spawns, anchor roots under the requesting entity unless a custom parent
-        // was explicitly provided. For Replace mode, tag the anchor Transient temporarily if
-        // needed? No: Replace mode destroys non-Transient entities, so only attach if Additive.
-        if opts.mode == SpawnMode::Additive && opts.attach_to_parent.is_none() {
+        // For additive spawns, anchor roots under the requesting entity when it is a spatial
+        // transform node (unless a custom parent was explicitly provided).
+        if opts.mode == SpawnMode::Additive
+            && opts.attach_to_parent.is_none()
+            && world.has::<Transform>(entity)
+        {
             opts.attach_to_parent = Some(entity);
         }
 

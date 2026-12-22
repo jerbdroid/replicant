@@ -11,6 +11,7 @@ use replicant_gltf::GltfAsset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use super::error::SceneError;
+use super::prefab::PrefabAsset;
 
 /// Stable entity identifier within a single serialized scene or prefab document.
 ///
@@ -263,6 +264,34 @@ impl<'a> DeserializeContext<'a> {
             ))
         })?;
         Ok((gltf, handle))
+    }
+
+    /// Resolves a loaded [`PrefabAsset`], its strong [`Handle<PrefabAsset>`], and canonical
+    /// [`AssetPath`] from the active [`AssetServer`] and dependency map.
+    pub fn resolve_prefab(
+        &self,
+        raw_path: &str,
+    ) -> Result<(&'a PrefabAsset, Handle<PrefabAsset>, AssetPath), SceneError> {
+        let server = self.asset_server.ok_or_else(|| {
+            SceneError::AssetResolution(format!(
+                "cannot resolve PrefabAsset '{raw_path}' without an AssetServer in DeserializeContext"
+            ))
+        })?;
+        let asset_path = self.resolve_asset_path(raw_path)?;
+
+        let handle = self
+            .dependencies
+            .and_then(|deps| deps.get(&asset_path))
+            .and_then(UntypedHandle::clone_typed::<PrefabAsset>)
+            .unwrap_or_else(|| server.load::<PrefabAsset>(asset_path.clone()));
+
+        let prefab = server.get(handle.id()).ok_or_else(|| {
+            SceneError::AssetResolution(format!(
+                "PrefabAsset '{asset_path}' is not loaded in AssetServer (state: {:?})",
+                server.state(handle.id())
+            ))
+        })?;
+        Ok((prefab, handle, asset_path))
     }
 }
 

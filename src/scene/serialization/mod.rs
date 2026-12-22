@@ -13,6 +13,7 @@ pub mod builtins;
 pub mod entity_map;
 pub mod error;
 pub mod format;
+pub mod prefab;
 pub mod registry;
 pub mod scene_asset;
 pub mod value;
@@ -32,7 +33,15 @@ pub use entity_map::{
     entity_serde, option_entity_serde, vec_entity_serde, with_active_entity_map,
 };
 pub use error::SceneError;
-pub use format::{SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
+pub use format::{
+    PrefabDocument, PrefabNodeOverride, PrefabRef, SCENE_FORMAT_VERSION, SceneDocument,
+    SerializedEntity,
+};
+pub use prefab::{
+    PendingPrefabInstance, PrefabAsset, PrefabAssetLoader, PrefabInstance, SpawnedPrefab,
+    pending_prefab_spawn_system, prefab_hot_reload_system, save_prefab, save_prefab_to_ron,
+    spawn_prefab_asset,
+};
 pub use registry::{
     ComponentRegistration, DeserializeComponentFn, DeserializeResourceFn, RemapComponentEntitiesFn,
     RemoveComponentFn, ResourceRegistration, SceneTypeRegistry, SerializeComponentFn,
@@ -645,11 +654,13 @@ mod tests {
                 SerializedEntity {
                     id: SceneEntityId(1),
                     parent: None,
+                    prefab: None,
                     components: BTreeMap::new(),
                 },
                 SerializedEntity {
                     id: SceneEntityId(1),
                     parent: None,
+                    prefab: None,
                     components: BTreeMap::new(),
                 },
             ],
@@ -890,5 +901,440 @@ mod tests {
 
         let resaved = save_world(&dst, &reg, &SaveOptions::default()).unwrap();
         assert_eq!(resaved.entities.len(), 2);
+    }
+
+    #[test]
+    fn phase4_nested_prefabs_merge_overrides_remove_components_and_resave_compactly() {
+        use std::sync::Arc;
+
+        use replicant_assets::{AssetServer, asset_cpu_commit_system, asset_server_update_system};
+        use replicant_io::{MemoryBackend, StorageDomain};
+
+        use crate::runtime::{EngineRuntime, poll_io_completions_system};
+        use crate::scene::{
+            GlobalTransform, Name, PointLight, SpotLight, Transform, propagate_transforms_system,
+            spawn_spatial,
+        };
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        // Level 3 prefab: `bulb.rprefab.ron` (root id=10 with PointLight + SpotLight).
+        let mut bulb_world = World::new();
+        let bulb = spawn_spatial(&mut bulb_world, Transform::from_xyz(0.0, 1.0, 0.0));
+        bulb_world.add_component(bulb, Name::new("Bulb")).unwrap();
+        bulb_world
+            .add_component(bulb, PersistentId::new(10))
+            .unwrap();
+        bulb_world
+            .add_component(bulb, PointLight::new([1.0, 1.0, 1.0], 10.0, 12.0))
+            .unwrap();
+        bulb_world
+            .add_component(bulb, SpotLight::default())
+            .unwrap();
+        let bulb_ron = save_prefab_to_ron(&bulb_world, &reg, bulb).unwrap();
+
+        // Level 2 prefab: `lamp_post.rprefab.ron` (root id=1 Pole + child id=2 referencing bulb.rprefab.ron
+        // with a field-level override patching PointLight.color).
+        let mut color_patch = BTreeMap::new();
+        color_patch.insert(
+            "color".to_string(),
+            to_scene_value(&[1.0_f32, 0.85, 0.6]).unwrap(),
+        );
+        let lamp_doc = PrefabDocument {
+            version: SCENE_FORMAT_VERSION,
+            root: SceneEntityId(1),
+            entities: vec![
+                SerializedEntity {
+                    id: SceneEntityId(1),
+                    parent: None,
+                    prefab: None,
+                    components: BTreeMap::from([
+                        (TYPE_NAME_NAME.to_string(), to_scene_value("Pole").unwrap()),
+                        (
+                            TYPE_NAME_TRANSFORM.to_string(),
+                            to_scene_value(&Transform::IDENTITY).unwrap(),
+                        ),
+                    ]),
+                },
+                SerializedEntity {
+                    id: SceneEntityId(2),
+                    parent: Some(SceneEntityId(1)),
+                    prefab: Some(
+                        PrefabRef::new("bulb.rprefab.ron").with_override(
+                            PrefabNodeOverride::new(vec![SceneEntityId(10)])
+                                .with_set(TYPE_NAME_POINT_LIGHT, SceneValue::Map(color_patch)),
+                        ),
+                    ),
+                    components: BTreeMap::from([(
+                        TYPE_NAME_TRANSFORM.to_string(),
+                        to_scene_value(&Transform::from_xyz(0.0, 3.0, 0.0)).unwrap(),
+                    )]),
+                },
+            ],
+        };
+        let lamp_ron = lamp_doc.to_ron_pretty().unwrap();
+
+        // Level 1 scene: `street.rscene.ron` instantiating `lamp_post.rprefab.ron` at (4, 0, -2),
+        // overriding nested [2, 10] PointLight.intensity -> 35.0 and removing SpotLight.
+        let mut intensity_patch = BTreeMap::new();
+        intensity_patch.insert("intensity".to_string(), SceneValue::F64(35.0));
+        let street_doc = SceneDocument {
+            version: SCENE_FORMAT_VERSION,
+            resources: BTreeMap::new(),
+            entities: vec![SerializedEntity {
+                id: SceneEntityId(100),
+                parent: None,
+                prefab: Some(
+                    PrefabRef::new("../prefabs/lamp_post.rprefab.ron").with_override(
+                        PrefabNodeOverride::new(vec![SceneEntityId(2), SceneEntityId(10)])
+                            .with_set(TYPE_NAME_POINT_LIGHT, SceneValue::Map(intensity_patch))
+                            .with_remove(TYPE_NAME_SPOT_LIGHT),
+                    ),
+                ),
+                components: BTreeMap::from([
+                    (
+                        TYPE_NAME_NAME.to_string(),
+                        to_scene_value("StreetLamp_01").unwrap(),
+                    ),
+                    (
+                        TYPE_NAME_TRANSFORM.to_string(),
+                        to_scene_value(&Transform::from_xyz(4.0, 0.0, -2.0)).unwrap(),
+                    ),
+                ]),
+            }],
+        };
+        let street_ron = street_doc.to_ron_pretty().unwrap();
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("prefabs/bulb.rprefab.ron", bulb_ron.into_bytes())
+                .unwrap()
+                .with_file("prefabs/lamp_post.rprefab.ron", lamp_ron.into_bytes())
+                .unwrap()
+                .with_file("levels/street.rscene.ron", street_ron.into_bytes())
+                .unwrap(),
+        );
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.file_system().mount(StorageDomain::Assets, 0, mem);
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(SceneAssetLoader::new());
+        server.register_loader(PrefabAssetLoader::new());
+        let scene_handle = server
+            .load_str::<SceneAsset>("levels/street.rscene.ron")
+            .unwrap();
+        runtime.world_mut().insert_resource(server);
+
+        let anchor = runtime.world_mut().spawn();
+        runtime
+            .world_mut()
+            .add_component(anchor, PendingSceneInstance::new(scene_handle))
+            .unwrap();
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase4_nested_prefab");
+            let poll = b.add_system(poll_io_completions_system);
+            let upd = b.add_system(asset_server_update_system);
+            let commit = b.add_system(asset_cpu_commit_system);
+            let spawn = b.add_system(pending_scene_spawn_system);
+            let prop = b.add_system(propagate_transforms_system);
+            b.before(poll, upd)
+                .before(upd, commit)
+                .before(commit, spawn)
+                .before(spawn, prop);
+            b.build().unwrap()
+        };
+
+        for _ in 0..8 {
+            runtime.step(&mut sched).unwrap();
+        }
+
+        let scene_inst = runtime
+            .world()
+            .get::<SceneInstance>(anchor)
+            .expect("SceneInstance must be spawned after nested prefabs finish loading");
+        let lamp_root = scene_inst.entity_map.resolve_entity(SceneEntityId(100)).unwrap();
+        assert_eq!(
+            runtime.world().get::<Name>(lamp_root).unwrap().as_str(),
+            "StreetLamp_01"
+        );
+
+        let prefab_inst = runtime
+            .world()
+            .get::<PrefabInstance>(lamp_root)
+            .expect("lamp_root must carry PrefabInstance");
+        let bulb_ent = prefab_inst
+            .entity_at(&[SceneEntityId(2), SceneEntityId(10)])
+            .expect("nested bulb entity must be indexed in node_map");
+
+        // Verify 3-layer field-level merge on PointLight and SpotLight removal.
+        let light = runtime.world().get::<PointLight>(bulb_ent).unwrap();
+        assert_eq!(light.intensity, 35.0);
+        assert_eq!(light.color, [1.0, 0.85, 0.6]);
+        assert_eq!(light.range, 12.0);
+        assert!(!runtime.world().has::<SpotLight>(bulb_ent));
+
+        // Verify propagated world transform: Pole(4, 0, -2) + LampArm/Bulb(0, 3, 0) = (4, 3, -2).
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(bulb_ent)
+                .unwrap()
+                .translation(),
+            Vec3::new(4.0, 3.0, -2.0)
+        );
+
+        // Verify re-saving the subtree emits a single compact PrefabRef rather than flattening.
+        let world_reg = runtime
+            .world()
+            .resource::<SceneTypeRegistry>()
+            .unwrap()
+            .clone();
+        let resaved = save_world(runtime.world(), &world_reg, &SaveOptions::subtree(lamp_root))
+            .unwrap();
+        assert_eq!(resaved.entities.len(), 1);
+        assert!(resaved.entities[0].prefab.is_some());
+        assert_eq!(
+            resaved.entities[0].prefab.as_ref().unwrap().overrides.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn phase4_prefab_cycle_is_rejected_at_load_and_spawn_time() {
+        use std::sync::Arc;
+
+        use replicant_assets::{
+            AssetError, AssetPath, AssetServer, GpuUploadContext, LoadState,
+        };
+        use replicant_io::{FileSystem, IoEvents, MemoryBackend, StorageDomain};
+
+        let doc_a = PrefabDocument {
+            version: SCENE_FORMAT_VERSION,
+            root: SceneEntityId(1),
+            entities: vec![SerializedEntity {
+                id: SceneEntityId(1),
+                parent: None,
+                prefab: Some(PrefabRef::new("b.rprefab.ron")),
+                components: BTreeMap::new(),
+            }],
+        };
+        let doc_b = PrefabDocument {
+            version: SCENE_FORMAT_VERSION,
+            root: SceneEntityId(1),
+            entities: vec![SerializedEntity {
+                id: SceneEntityId(1),
+                parent: None,
+                prefab: Some(PrefabRef::new("a.rprefab.ron")),
+                components: BTreeMap::new(),
+            }],
+        };
+
+        // 1. AssetServer / AssetGraph cycle detection during async loading.
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file(
+                    "cycle/a.rprefab.ron",
+                    doc_a.to_ron_pretty().unwrap().into_bytes(),
+                )
+                .unwrap()
+                .with_file(
+                    "cycle/b.rprefab.ron",
+                    doc_b.to_ron_pretty().unwrap().into_bytes(),
+                )
+                .unwrap(),
+        );
+        let fs = FileSystem::new();
+        fs.mount(StorageDomain::Assets, 0, mem);
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(PrefabAssetLoader::new());
+        let h_a = server.load_str::<PrefabAsset>("cycle/a.rprefab.ron").unwrap();
+        let mut io_events = IoEvents::new();
+        for _ in 0..6 {
+            fs.poll_completions(&mut io_events);
+            server.update(&fs, &io_events.completions);
+            let mut ctx = GpuUploadContext::cpu_only();
+            server.commit_gpu(&fs, &mut ctx);
+        }
+        assert!(matches!(
+            server.state(h_a.id()),
+            Some(LoadState::Failed(
+                AssetError::DependencyCycle(_) | AssetError::DependencyFailed { .. }
+            ))
+        ));
+
+        // 2. Runtime cycle detection in `spawn_prefab_asset` when synthetic prefabs self-reference.
+        let mut server2 = AssetServer::new_inline();
+        let self_path = AssetPath::parse("assets://cycle/self.rprefab.ron").unwrap();
+        let self_doc = PrefabDocument {
+            version: SCENE_FORMAT_VERSION,
+            root: SceneEntityId(1),
+            entities: vec![SerializedEntity {
+                id: SceneEntityId(1),
+                parent: None,
+                prefab: Some(PrefabRef::new("assets://cycle/self.rprefab.ron")),
+                components: BTreeMap::new(),
+            }],
+        };
+        let self_handle = server2.add(PrefabAsset {
+            path: self_path.clone(),
+            document: self_doc.clone(),
+            dependencies: std::collections::HashMap::new(),
+        });
+        // Point its dependency map at itself so resolve_prefab hits the runtime cycle guard.
+        server2
+            .assets_mut::<PrefabAsset>()
+            .unwrap()
+            .get_mut(self_handle.id())
+            .unwrap()
+            .dependencies
+            .insert(self_path, self_handle.clone_untyped());
+
+        let mut world = World::new();
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        let err = spawn_prefab_asset(
+            &mut world,
+            &reg,
+            &server2,
+            &self_handle,
+            &BTreeMap::new(),
+            &[],
+            UnknownTypePolicy::Error,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SceneError::PrefabCycle(_)));
+    }
+
+    #[test]
+    fn phase4_prefab_hot_reload_updates_base_fields_while_preserving_instance_overrides() {
+        use std::sync::Arc;
+
+        use replicant_assets::{
+            AssetServer, asset_cpu_commit_system, asset_hot_reload_system,
+            asset_server_update_system,
+        };
+        use replicant_io::{MemoryBackend, StorageDomain};
+
+        use crate::runtime::{
+            EngineRuntime, poll_file_changes_system, poll_io_completions_system,
+        };
+        use crate::scene::{Name, PointLight, Transform};
+
+        let make_prefab_ron = |name: &str, intensity: f32, range: f32| {
+            let doc = PrefabDocument {
+                version: SCENE_FORMAT_VERSION,
+                root: SceneEntityId(1),
+                entities: vec![SerializedEntity {
+                    id: SceneEntityId(1),
+                    parent: None,
+                    prefab: None,
+                    components: BTreeMap::from([
+                        (TYPE_NAME_NAME.to_string(), to_scene_value(name).unwrap()),
+                        (
+                            TYPE_NAME_TRANSFORM.to_string(),
+                            to_scene_value(&Transform::IDENTITY).unwrap(),
+                        ),
+                        (
+                            TYPE_NAME_POINT_LIGHT.to_string(),
+                            to_scene_value(&PointLight::new([1.0, 1.0, 1.0], intensity, range))
+                                .unwrap(),
+                        ),
+                    ]),
+                }],
+            };
+            doc.to_ron_pretty().unwrap().into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("prefabs/beacon.rprefab.ron", make_prefab_ron("BeaconV1", 5.0, 12.0))
+                .unwrap(),
+        );
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .file_system()
+            .mount(StorageDomain::Assets, 0, mem.clone());
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(PrefabAssetLoader::new());
+        let handle = server
+            .load_str::<PrefabAsset>("prefabs/beacon.rprefab.ron")
+            .unwrap();
+        runtime.world_mut().insert_resource(server);
+
+        let mut intensity_override = BTreeMap::new();
+        intensity_override.insert("intensity".to_string(), SceneValue::F64(99.0));
+
+        let anchor = runtime.world_mut().spawn();
+        runtime
+            .world_mut()
+            .add_component(
+                anchor,
+                PendingPrefabInstance::new(handle).with_root_override(
+                    TYPE_NAME_POINT_LIGHT,
+                    SceneValue::Map(intensity_override),
+                ),
+            )
+            .unwrap();
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase4_hot_reload");
+            let poll_chg = b.add_system(poll_file_changes_system);
+            let hot = b.add_system(asset_hot_reload_system);
+            let poll_io = b.add_system(poll_io_completions_system);
+            let upd = b.add_system(asset_server_update_system);
+            let commit = b.add_system(asset_cpu_commit_system);
+            let spawn = b.add_system(pending_prefab_spawn_system);
+            let reload = b.add_system(prefab_hot_reload_system);
+            b.before(poll_chg, hot)
+                .before(hot, upd)
+                .before(poll_io, upd)
+                .before(upd, commit)
+                .before(commit, spawn)
+                .before(spawn, reload);
+            b.build().unwrap()
+        };
+
+        for _ in 0..4 {
+            runtime.step(&mut sched).unwrap();
+        }
+
+        let spawned_root = runtime
+            .world()
+            .get::<crate::scene::Children>(anchor)
+            .unwrap()
+            .as_slice()[0];
+        assert_eq!(
+            runtime.world().get::<Name>(spawned_root).unwrap().as_str(),
+            "BeaconV1"
+        );
+        let light_v1 = *runtime.world().get::<PointLight>(spawned_root).unwrap();
+        assert_eq!(light_v1.intensity, 99.0);
+        assert_eq!(light_v1.range, 12.0);
+
+        // Edit the prefab on disk: rename to BeaconV2 and bump range to 40.0 (base intensity = 1.0).
+        mem.write_and_notify(
+            "prefabs/beacon.rprefab.ron",
+            make_prefab_ron("BeaconV2", 1.0, 40.0),
+        )
+        .unwrap();
+
+        for _ in 0..4 {
+            runtime.step(&mut sched).unwrap();
+        }
+
+        // Same live Entity handle, updated base fields, AND preserved instance override!
+        assert_eq!(
+            runtime.world().get::<Name>(spawned_root).unwrap().as_str(),
+            "BeaconV2"
+        );
+        let light_v2 = *runtime.world().get::<PointLight>(spawned_root).unwrap();
+        assert_eq!(light_v2.range, 40.0);
+        assert_eq!(light_v2.intensity, 99.0);
     }
 }
