@@ -1,23 +1,29 @@
 use std::collections::{BTreeMap, HashMap};
 
 use glam::{Quat, Vec3};
+use replicant_assets::{DecodedTextureSubresource, decode_ktx2};
 use replicant_gfx::{
     Aabb, AddressMode, FilterMode, MeshData, MeshVertex, MipmapMode, PrimitiveTopology,
-    SamplerDesc, SubmeshRange, TextureFormat,
+    SamplerDesc, SubmeshRange, TextureDimension, TextureFormat,
 };
 use replicant_io::VfsPath;
 
 use crate::error::GltfError;
 use crate::uri::{ResolvedUri, resolve_gltf_uri};
 
-/// Decoded RGBA8 image ready for GPU texture upload on the main thread.
+/// Decoded image (uncompressed RGBA8 or pre-baked KTX2 BCn/ASTC multi-mip) ready for GPU upload.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub label: Option<String>,
     pub width: u32,
     pub height: u32,
     pub format: TextureFormat,
+    pub dimension: TextureDimension,
+    pub mip_levels: u32,
+    /// Uncompressed mip-0 RGBA8 pixels (empty when `subresources` carries pre-baked KTX2 mips).
     pub pixels: Vec<u8>,
+    /// Pre-baked mip subresources (populated for KTX2 containers; empty for PNG/JPEG).
+    pub subresources: Vec<DecodedTextureSubresource>,
 }
 
 /// Texture entry pairing a decoded image index with an optional sampler index.
@@ -466,6 +472,21 @@ fn decode_image_bytes(
     label: Option<String>,
     is_srgb: bool,
 ) -> Result<DecodedImage, GltfError> {
+    if bytes.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+        let decoded = decode_ktx2(bytes, label)
+            .map_err(|err| GltfError::ImageDecode(err.to_string()))?;
+        return Ok(DecodedImage {
+            label: decoded.label,
+            width: decoded.width,
+            height: decoded.height,
+            format: decoded.format,
+            dimension: decoded.dimension,
+            mip_levels: decoded.mip_levels,
+            pixels: Vec::new(),
+            subresources: decoded.subresources,
+        });
+    }
+
     let dyn_img = image::load_from_memory(bytes)
         .map_err(|err| GltfError::ImageDecode(format!("failed to decode image: {err}")))?;
     let rgba = dyn_img.to_rgba8();
@@ -480,7 +501,10 @@ fn decode_image_bytes(
         width,
         height,
         format,
+        dimension: TextureDimension::D2,
+        mip_levels: 1,
         pixels: rgba.into_raw(),
+        subresources: Vec::new(),
     })
 }
 

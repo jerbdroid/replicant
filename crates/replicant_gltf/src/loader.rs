@@ -707,7 +707,7 @@ impl GltfLoader {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_decoded_scene(
+pub(crate) fn upload_decoded_scene(
     path: VfsPath,
     decoded: &DecodedGltfScene,
     engine: &mut GraphicsEngine,
@@ -743,17 +743,45 @@ fn upload_decoded_scene(
         }
     };
 
-    // 1. Upload decoded RGBA8 images -> TextureRegistry
+    // 1. Upload decoded images (pre-baked KTX2 BCn/ASTC multi-mip OR uncompressed RGBA8) -> TextureRegistry
     for img in &decoded.images {
-        match textures.upload_rgba8(
-            engine,
-            img.label.clone(),
-            img.width,
-            img.height,
-            img.format,
-            &img.pixels,
-            config.generate_mipmaps,
-        ) {
+        let upload_res = if !img.subresources.is_empty() {
+            let subs: Vec<replicant_gfx::TextureSubresourceData<'_>> = img
+                .subresources
+                .iter()
+                .map(|s| replicant_gfx::TextureSubresourceData {
+                    mip_level: s.mip_level,
+                    array_layer: s.array_layer,
+                    data: &s.data,
+                })
+                .collect();
+            let desc = replicant_gfx::TextureDesc {
+                label: img.label.clone(),
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: if img.dimension == replicant_gfx::TextureDimension::Cube {
+                    6
+                } else {
+                    1
+                },
+                mip_levels: img.mip_levels.max(1),
+                format: img.format,
+                usage: replicant_gfx::TextureUsage::SAMPLED,
+                dimension: img.dimension,
+            };
+            textures.upload_with_mips(engine, desc, &subs)
+        } else {
+            textures.upload_rgba8(
+                engine,
+                img.label.clone(),
+                img.width,
+                img.height,
+                img.format,
+                &img.pixels,
+                config.generate_mipmaps,
+            )
+        };
+        match upload_res {
             Ok(h) => owned_textures.push(h),
             Err(err) => {
                 cleanup(

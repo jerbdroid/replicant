@@ -6,10 +6,13 @@
 //! - GPU buffer, texture, sampler, and metallic-roughness PBR pipeline uploads happen on the
 //!   main thread via [`upload_gltf_assets_system`].
 
+pub mod asset_loader;
 pub mod decode;
 pub mod error;
 pub mod loader;
 pub mod uri;
+
+pub use asset_loader::{DecodedGltfAsset, GltfAsset, GltfAssetLoader};
 
 pub use decode::{
     DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedImage, DecodedLight, DecodedMaterial,
@@ -486,5 +489,98 @@ mod tests {
         assert_eq!(decoded.nodes[0].light, Some(0));
         assert_eq!(decoded.nodes[1].light, Some(1));
         assert_eq!(decoded.nodes[2].light, Some(2));
+    }
+
+    #[test]
+    fn asset_server_loads_gltf_with_external_deps_and_ref_counted_gpu_retirement() {
+        use replicant_assets::{AssetServer, GpuUploadContext, LoadState};
+        use replicant_io::VfsUri;
+
+        let config = GraphicsConfig {
+            application_name: "replicant_gltf_asset_server_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        };
+        let Ok(mut engine) = GraphicsEngine::new(config) else {
+            return;
+        };
+
+        let mut upload_ctx = GltfUploadContext::for_viewport(
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Depth32Float),
+        );
+        let mut meshes = MeshRegistry::new();
+        let mut materials = MaterialRegistry::new();
+        let mut textures = TextureRegistry::new();
+
+        let bin = make_triangle_bin();
+        let gltf_json = make_external_gltf_json(bin.len());
+        let png = make_test_png_bytes();
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("models/tri.gltf", gltf_json)
+                .unwrap()
+                .with_file("models/tri.bin", bin)
+                .unwrap()
+                .with_file("textures/albedo.png", png)
+                .unwrap(),
+        );
+        let fs = FileSystem::new();
+        fs.mount(StorageDomain::Assets, 0, mem);
+
+        let mut server = AssetServer::new_inline();
+        server.register_loader(GltfAssetLoader::new(upload_ctx.config.clone()));
+
+        let handle = server.load_str::<GltfAsset>("models/tri.gltf").unwrap();
+
+        let mut io_events = IoEvents::new();
+        for _ in 0..4 {
+            fs.poll_completions(&mut io_events);
+            server.update(&fs, &io_events.completions);
+            let mut gpu_ctx = GpuUploadContext::new(
+                &mut engine,
+                &mut textures,
+                &mut meshes,
+                &mut materials,
+                &mut upload_ctx.pipelines,
+                &mut upload_ctx.shaders,
+                &mut upload_ctx.samplers,
+                &upload_ctx.layouts,
+            );
+            server.commit_gpu(&fs, &mut gpu_ctx);
+        }
+
+        assert_eq!(server.state(handle.id()), Some(&LoadState::Loaded));
+        let asset = server.get(handle.id()).unwrap();
+        assert_eq!(asset.owned_meshes.len(), 1);
+        assert_eq!(asset.owned_textures.len(), 1);
+        assert_eq!(textures.len(), 1);
+        assert_eq!(meshes.len(), 1);
+
+        // External texture dependency is tracked in AssetGraph for hot-reload propagation.
+        let tex_uri = VfsUri::parse("assets://textures/albedo.png").unwrap();
+        let affected = server.notify_file_changed(&tex_uri);
+        assert_eq!(affected, vec![handle.untyped_id()]);
+
+        // Dropping the last strong handle automatically retires GPU meshes, materials, and textures.
+        drop(handle);
+        let mut gpu_ctx = GpuUploadContext::new(
+            &mut engine,
+            &mut textures,
+            &mut meshes,
+            &mut materials,
+            &mut upload_ctx.pipelines,
+            &mut upload_ctx.shaders,
+            &mut upload_ctx.samplers,
+            &upload_ctx.layouts,
+        );
+        server.commit_gpu(&fs, &mut gpu_ctx);
+
+        assert!(textures.is_empty());
+        assert!(meshes.is_empty());
+
+        upload_ctx.retire_all(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
     }
 }

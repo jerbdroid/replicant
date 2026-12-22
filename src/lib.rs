@@ -53,10 +53,11 @@ pub use gfx::{
     probe_backends, record_viewport_draw_lists_pass,
 };
 pub use gltf::{
-    DecodedAlphaMode, DecodedCamera, DecodedGltfScene, DecodedNode, DecodedScene, GltfAssetId,
-    GltfCameraProjection, GltfError, GltfExecutionMode, GltfLoadEvent, GltfLoadState, GltfLoader,
-    GltfUploadConfig, GltfUploadContext, LoadedGltf, LoadedGltfMesh, LoadedGltfPrimitive,
-    poll_gltf_io_system, upload_gltf_assets_system,
+    DecodedAlphaMode, DecodedCamera, DecodedGltfAsset, DecodedGltfScene, DecodedNode,
+    DecodedScene, GltfAsset, GltfAssetId, GltfAssetLoader, GltfCameraProjection, GltfError,
+    GltfExecutionMode, GltfLoadEvent, GltfLoadState, GltfLoader, GltfUploadConfig,
+    GltfUploadContext, LoadedGltf, LoadedGltfMesh, LoadedGltfPrimitive, poll_gltf_io_system,
+    upload_gltf_assets_system,
 };
 pub use io::{
     DesktopStoragePaths, FileMetadata, FileSystem, IoCompletion, IoError, IoEvents, IoHandle,

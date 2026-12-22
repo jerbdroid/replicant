@@ -330,6 +330,7 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "replicant_assets",
  "replicant_gfx",
  "replicant_io",
  "replicant_rhi",
