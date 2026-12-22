@@ -100,3 +100,22 @@ rust_binary(
         ":replicant_lib",
     ],
 )
+
+rust_binary(
+    name = "scene_serialization_example",
+    srcs = ["examples/scene_serialization.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+        "@crates//:serde",
+    ],
+)
+
+rust_binary(
+    name = "prefabs_and_hot_reload_example",
+    srcs = ["examples/prefabs_and_hot_reload.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
