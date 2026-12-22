@@ -37,6 +37,7 @@ pub struct MeshRegistry {
     default_instance_stream: Option<VertexStreamBinding>,
     next_sort_id: u8,
     global_epoch: AssetEpoch,
+    bounds_epoch: AssetEpoch,
 }
 
 impl Default for MeshRegistry {
@@ -54,6 +55,7 @@ impl MeshRegistry {
             default_instance_stream: None,
             next_sort_id: 1,
             global_epoch: AssetEpoch(1),
+            bounds_epoch: AssetEpoch(1),
         }
     }
 
@@ -61,6 +63,15 @@ impl MeshRegistry {
     #[must_use]
     pub const fn global_epoch(&self) -> AssetEpoch {
         self.global_epoch
+    }
+
+    /// Monotonic epoch incremented only when mesh geometry/bounds change (mesh upload,
+    /// external registration, removal, or retirement)—never on per-frame instance-stream
+    /// binding rotations.
+    #[inline]
+    #[must_use]
+    pub const fn bounds_epoch(&self) -> AssetEpoch {
+        self.bounds_epoch
     }
 
     #[inline]
@@ -78,6 +89,11 @@ impl MeshRegistry {
     fn bump_global_epoch(&mut self) -> AssetEpoch {
         self.global_epoch = AssetEpoch(self.global_epoch.0.wrapping_add(1).max(1));
         self.global_epoch
+    }
+
+    fn bump_bounds_epoch(&mut self) -> AssetEpoch {
+        self.bounds_epoch = AssetEpoch(self.bounds_epoch.0.wrapping_add(1).max(1));
+        self.bump_global_epoch()
     }
 
     /// Sets the default per-instance vertex stream (typically slot 1, backed by
@@ -159,7 +175,7 @@ impl MeshRegistry {
 
         let sort_id = self.next_sort_id;
         self.next_sort_id = self.next_sort_id.wrapping_add(1).max(1);
-        let epoch = self.bump_global_epoch();
+        let epoch = self.bump_bounds_epoch();
 
         let id = self.meshes.insert(MeshSlot {
             vertex_buffer,
@@ -189,7 +205,7 @@ impl MeshRegistry {
     ) -> MeshId {
         let sort_id = self.next_sort_id;
         self.next_sort_id = self.next_sort_id.wrapping_add(1).max(1);
-        let epoch = self.bump_global_epoch();
+        let epoch = self.bump_bounds_epoch();
 
         self.count += 1;
         self.meshes.insert(MeshSlot {
@@ -243,7 +259,7 @@ impl MeshRegistry {
             return Ok(false);
         };
         self.count = self.count.saturating_sub(1);
-        self.bump_global_epoch();
+        self.bump_bounds_epoch();
         if slot.owns_gpu_buffers {
             engine.retire_buffer(slot.vertex_buffer)?;
             if let Some(ib) = slot.index_buffer {
@@ -258,7 +274,7 @@ impl MeshRegistry {
         let drained: Vec<MeshSlot> = self.meshes.drain_values().collect();
         self.count = 0;
         if !drained.is_empty() {
-            self.bump_global_epoch();
+            self.bump_bounds_epoch();
         }
         for slot in drained {
             if slot.owns_gpu_buffers {

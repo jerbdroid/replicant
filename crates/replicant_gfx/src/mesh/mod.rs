@@ -156,14 +156,26 @@ mod tests {
         assert_eq!(reg.submesh_bounds(multi_id, 2), None);
 
         let epoch_before = reg.global_epoch();
+        let bounds_epoch_before = reg.bounds_epoch();
         reg.set_instance_stream(Some(crate::draw_list::VertexStreamBinding {
             slot: 1,
             buffer: inst_buf,
             offset: 0,
         }));
         assert!(reg.global_epoch() > epoch_before);
+        assert_eq!(reg.bounds_epoch(), bounds_epoch_before);
         let resolved_with_inst = reg.resolve_mesh(mesh_id, 0).unwrap();
         assert_eq!(resolved_with_inst.vertex_streams[1].unwrap().buffer, inst_buf);
+
+        // Registering another mesh bumps both global_epoch and bounds_epoch.
+        let _extra = reg.register_external(
+            vb,
+            None,
+            vec![SubmeshRange::new(0, 6, 0)],
+            Aabb::new(Vec3::ZERO, Vec3::ONE),
+            layout_hash,
+        );
+        assert!(reg.bounds_epoch() > bounds_epoch_before);
     }
 
     #[test]
