@@ -38,15 +38,19 @@ pub use lighting::{
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,
-    EntityMap, PersistentId, RemapComponentEntitiesFn, RemoveComponentFn, ResourceRegistration,
-    SCENE_FORMAT_VERSION, SaveOptions, SaveScope, SceneDocument, SceneEntityId, SceneError,
+    EntityMap, GltfSceneRef, LoadedGltfHandles, MaterialSource, MeshSource, PendingSceneInstance,
+    PersistentId, RemapComponentEntitiesFn, RemoveComponentFn, RenderAssetBinding,
+    ResourceRegistration, SCENE_FORMAT_VERSION, SaveOptions, SaveScope, SceneAsset,
+    SceneAssetLoader, SceneDocument, SceneEntityId, SceneError, SceneInstance, SceneLoadError,
     SceneTypeRegistry, SceneValue, SerializeComponentFn, SerializeContext, SerializeResourceFn,
     SerializedEntity, SpawnMode, SpawnOptions, SpawnedScene, TYPE_NAME_CAMERA,
-    TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_NAME, TYPE_NAME_PERSISTENT_ID, TYPE_NAME_POINT_LIGHT,
-    TYPE_NAME_SCENE_ENVIRONMENT, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_TRANSFORM, Transient,
-    UnknownTypePolicy, entity_serde, from_scene_value, option_entity_serde,
-    register_builtin_scene_types, save_world, save_world_to_ron, spawn_scene, spawn_scene_from_ron,
-    to_scene_value, vec_entity_serde, with_active_entity_map,
+    TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_GLTF_SCENE_REF, TYPE_NAME_NAME, TYPE_NAME_PERSISTENT_ID,
+    TYPE_NAME_POINT_LIGHT, TYPE_NAME_RENDER_ASSET_BINDING, TYPE_NAME_SCENE_ENVIRONMENT,
+    TYPE_NAME_SPOT_LIGHT, TYPE_NAME_TRANSFORM, Transient, UnknownTypePolicy, entity_serde,
+    from_scene_value, option_entity_serde, pending_scene_spawn_system, register_asset_ref_types,
+    register_builtin_scene_types, save_world, save_world_to_ron, spawn_scene, spawn_scene_asset,
+    spawn_scene_from_ron, spawn_scene_with_assets, to_scene_value, vec_entity_serde,
+    with_active_entity_map,
 };
 pub use spatial_index::{
     DEFAULT_DYNAMIC_REBUILD_SA_RATIO, DEFAULT_STATIC_REBUILD_SA_RATIO, SceneSpatialIndex,

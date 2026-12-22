@@ -13,6 +13,7 @@ use cerberus::ecs::{Entity, World};
 use replicant_gfx::{DrawPhase, DrawPhaseMask, ViewId};
 use serde::{Deserialize, Serialize};
 
+use super::asset_refs::register_asset_ref_types;
 use super::entity_map::{DeserializeContext, PersistentId, SerializeContext};
 use super::error::SceneError;
 use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegistry};
@@ -62,6 +63,7 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
     registry.register::<DirectionalLight>(TYPE_NAME_DIRECTIONAL_LIGHT)?;
     registry.register::<PointLight>(TYPE_NAME_POINT_LIGHT)?;
     registry.register::<SpotLight>(TYPE_NAME_SPOT_LIGHT)?;
+    register_asset_ref_types(registry)?;
 
     // SceneEnvironment uses a serde proxy that excludes runtime bindless GPU indices.
     registry.register_resource_custom(ResourceRegistration {

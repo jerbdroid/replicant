@@ -47,6 +47,8 @@ pub enum SceneError {
     UnmappedEntity(Entity),
     /// Attempted to operate on a destroyed or stale [`Entity`].
     StaleEntity(Entity),
+    /// Failed to resolve a referenced asset (e.g., glTF mesh/material or scene dependency).
+    AssetResolution(String),
 }
 
 impl fmt::Display for SceneError {
@@ -95,6 +97,7 @@ impl fmt::Display for SceneError {
             Self::StaleEntity(entity) => {
                 write!(f, "entity {entity:?} is not alive or has a stale generation")
             }
+            Self::AssetResolution(msg) => write!(f, "scene asset resolution error: {msg}"),
         }
     }
 }

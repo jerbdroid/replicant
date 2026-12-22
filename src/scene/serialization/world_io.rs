@@ -1,8 +1,9 @@
 //! High-level ECS world save ([`save_world`]) and load ([`spawn_scene`]) operations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cerberus::ecs::{Entity, World};
+use replicant_assets::{AssetPath, AssetServer, UntypedHandle};
 
 use super::entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
@@ -204,6 +205,41 @@ pub fn spawn_scene(
     document: &SceneDocument,
     options: &SpawnOptions,
 ) -> Result<SpawnedScene, SceneError> {
+    spawn_scene_inner(world, registry, document, options, None, None, None)
+}
+
+/// Instantiates a [`SceneDocument`] into `world` with access to a live [`AssetServer`] and
+/// pre-resolved dependency handles so asset-backed components (`RenderAssetBinding`, `GltfSceneRef`)
+/// resolve immediately into live GPU handles (`MeshRenderer`, `WorldBounds`, glTF sub-hierarchies).
+pub fn spawn_scene_with_assets(
+    world: &mut World,
+    registry: &SceneTypeRegistry,
+    document: &SceneDocument,
+    options: &SpawnOptions,
+    asset_server: &AssetServer,
+    dependencies: Option<&HashMap<AssetPath, UntypedHandle>>,
+    base_path: Option<&AssetPath>,
+) -> Result<SpawnedScene, SceneError> {
+    spawn_scene_inner(
+        world,
+        registry,
+        document,
+        options,
+        Some(asset_server),
+        dependencies,
+        base_path,
+    )
+}
+
+fn spawn_scene_inner(
+    world: &mut World,
+    registry: &SceneTypeRegistry,
+    document: &SceneDocument,
+    options: &SpawnOptions,
+    asset_server: Option<&AssetServer>,
+    dependencies: Option<&HashMap<AssetPath, UntypedHandle>>,
+    base_path: Option<&AssetPath>,
+) -> Result<SpawnedScene, SceneError> {
     document.validate_version()?;
 
     if let Some(attach_parent) = options.attach_to_parent
@@ -247,7 +283,10 @@ pub fn spawn_scene(
         spawned_pairs.push((se, entity));
     }
 
-    let de_ctx = DeserializeContext::new(&entity_map);
+    let de_ctx = match asset_server {
+        Some(server) => DeserializeContext::with_assets(&entity_map, server, dependencies, base_path),
+        None => DeserializeContext::new(&entity_map),
+    };
 
     // Pass 2: deserialize components and resources.
     for &(se, entity) in &spawned_pairs {

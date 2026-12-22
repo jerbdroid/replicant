@@ -8,14 +8,20 @@
 //! - [`SceneTypeRegistry`]: explicit canonical-name registry for ECS components, `cerberus`
 //!   virtual-combo tags, and singleton resources.
 
+pub mod asset_refs;
 pub mod builtins;
 pub mod entity_map;
 pub mod error;
 pub mod format;
 pub mod registry;
+pub mod scene_asset;
 pub mod value;
 pub mod world_io;
 
+pub use asset_refs::{
+    GltfSceneRef, LoadedGltfHandles, MaterialSource, MeshSource, RenderAssetBinding,
+    TYPE_NAME_GLTF_SCENE_REF, TYPE_NAME_RENDER_ASSET_BINDING, register_asset_ref_types,
+};
 pub use builtins::{
     TYPE_NAME_CAMERA, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_NAME, TYPE_NAME_PERSISTENT_ID,
     TYPE_NAME_POINT_LIGHT, TYPE_NAME_SCENE_ENVIRONMENT, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_TRANSFORM,
@@ -32,10 +38,14 @@ pub use registry::{
     RemoveComponentFn, ResourceRegistration, SceneTypeRegistry, SerializeComponentFn,
     SerializeResourceFn, UnknownTypePolicy,
 };
+pub use scene_asset::{
+    PendingSceneInstance, SceneAsset, SceneAssetLoader, SceneInstance, SceneLoadError,
+    pending_scene_spawn_system, spawn_scene_asset,
+};
 pub use value::{SceneValue, from_scene_value, to_scene_value};
 pub use world_io::{
     SaveOptions, SaveScope, SpawnMode, SpawnOptions, SpawnedScene, save_world, save_world_to_ron,
-    spawn_scene, spawn_scene_from_ron,
+    spawn_scene, spawn_scene_from_ron, spawn_scene_with_assets,
 };
 
 #[cfg(test)]
@@ -648,5 +658,237 @@ mod tests {
             spawn_scene(&mut dst, &registry, &dup_doc, &SpawnOptions::default()),
             Err(SceneError::DuplicateSceneEntityId(SceneEntityId(1)))
         ));
+    }
+
+    #[test]
+    fn phase3_scene_asset_loader_async_schedule_spawns_and_reports_errors() {
+        use std::sync::Arc;
+
+        use replicant_assets::{AssetServer, asset_cpu_commit_system, asset_server_update_system};
+        use replicant_io::{MemoryBackend, StorageDomain};
+
+        use crate::runtime::{EngineRuntime, poll_io_completions_system};
+        use crate::scene::{GlobalTransform, Name, Transform, propagate_transforms_system, spawn_spatial};
+
+        // Author a small scene and serialize it to RON.
+        let mut author = World::new();
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        let e = spawn_spatial(&mut author, Transform::from_xyz(3.0, 4.0, 5.0));
+        author.add_component(e, Name::new("LoadedNode")).unwrap();
+        author.add_component(e, PersistentId::new(42)).unwrap();
+        let ron_bytes = save_world_to_ron(&author, &reg, &SaveOptions::default())
+            .unwrap()
+            .into_bytes();
+
+        // Mount into MemoryBackend and drive via EngineRuntime + inline AssetServer.
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/stage1.rscene.ron", ron_bytes)
+                .unwrap(),
+        );
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .file_system()
+            .mount(StorageDomain::Assets, 0, mem);
+
+        // Swap in an inline AssetServer with SceneAssetLoader for deterministic stepping.
+        let mut inline_server = AssetServer::new_inline();
+        inline_server.register_loader(SceneAssetLoader::new());
+        let ok_handle = inline_server
+            .load_str::<SceneAsset>("levels/stage1.rscene.ron")
+            .unwrap();
+        let missing_handle = inline_server
+            .load_str::<SceneAsset>("levels/does_not_exist.rscene.ron")
+            .unwrap();
+        runtime.world_mut().insert_resource(inline_server);
+
+        let anchor = spawn_spatial(runtime.world_mut(), Transform::from_xyz(10.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(anchor, PendingSceneInstance::new(ok_handle))
+            .unwrap();
+
+        let bad_anchor = runtime.world_mut().spawn();
+        runtime
+            .world_mut()
+            .add_component(bad_anchor, PendingSceneInstance::new(missing_handle))
+            .unwrap();
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase3_scene_load");
+            let poll = b.add_system(poll_io_completions_system);
+            let upd = b.add_system(asset_server_update_system);
+            let commit = b.add_system(asset_cpu_commit_system);
+            let spawn = b.add_system(pending_scene_spawn_system);
+            let prop = b.add_system(propagate_transforms_system);
+            b.before(poll, upd)
+                .before(upd, commit)
+                .before(commit, spawn)
+                .before(spawn, prop);
+            b.build().unwrap()
+        };
+
+        for _ in 0..3 {
+            runtime.step(&mut sched).unwrap();
+        }
+
+        // Verify valid scene spawned under `anchor` and inherited anchor's (10, 0, 0) translation.
+        assert!(!runtime.world().has::<PendingSceneInstance>(anchor));
+        let inst = runtime
+            .world()
+            .get::<SceneInstance>(anchor)
+            .expect("SceneInstance must be attached after load");
+        assert_eq!(inst.roots.len(), 1);
+        let child = inst.entity_map.resolve_entity(SceneEntityId(42)).unwrap();
+        assert_eq!(
+            runtime.world().get::<Name>(child).unwrap().as_str(),
+            "LoadedNode"
+        );
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(child)
+                .unwrap()
+                .translation(),
+            Vec3::new(13.0, 4.0, 5.0)
+        );
+
+        // Verify missing scene attached SceneLoadError.
+        assert!(!runtime.world().has::<PendingSceneInstance>(bad_anchor));
+        assert!(runtime.world().get::<SceneLoadError>(bad_anchor).is_some());
+    }
+
+    #[test]
+    fn phase3_asset_refs_discover_deps_and_resolve_mesh_renderer_and_gltf_subscene() {
+        use std::collections::HashMap;
+
+        use replicant_assets::{AssetDependency, AssetLoader, AssetPath, AssetServer, LoadContext};
+        use replicant_gfx::{DrawPhaseMask, MaterialId, MeshId};
+        use replicant_gltf::{
+            DecodedNode, DecodedScene, GltfAsset, LoadedGltf, LoadedGltfMesh, LoadedGltfPrimitive,
+        };
+        use replicant_io::VfsPath;
+
+        use crate::scene::{MeshRenderer, Name, Transform, WorldBounds, spawn_spatial};
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        // Build a synthetic scene containing both RenderAssetBinding and GltfSceneRef.
+        let mut src = World::new();
+        let mesh_ent = spawn_spatial(&mut src, Transform::from_xyz(1.0, 2.0, 3.0));
+        src.add_component(mesh_ent, Name::new("BoundMesh")).unwrap();
+        src.add_component(mesh_ent, PersistentId::new(10)).unwrap();
+        src.add_component(
+            mesh_ent,
+            RenderAssetBinding::gltf_primitive("../models/crate.glb", 0, 0)
+                .with_tint([0.8, 0.9, 1.0, 1.0])
+                .with_layer(2),
+        )
+        .unwrap();
+
+        let subscene_ent = spawn_spatial(&mut src, Transform::from_xyz(-5.0, 0.0, 0.0));
+        src.add_component(subscene_ent, Name::new("EmbeddedGltf"))
+            .unwrap();
+        src.add_component(subscene_ent, PersistentId::new(20))
+            .unwrap();
+        src.add_component(subscene_ent, GltfSceneRef::new("../models/crate.glb"))
+            .unwrap();
+
+        let ron = save_world_to_ron(&src, &reg, &SaveOptions::default()).unwrap();
+
+        // 1. Verify SceneAssetLoader::discover_dependencies resolves relative paths & deduplicates.
+        let loader = SceneAssetLoader::new();
+        let load_ctx = LoadContext::new(AssetPath::parse("assets://levels/test.rscene.ron").unwrap());
+        let deps = loader
+            .discover_dependencies(ron.as_bytes(), &load_ctx)
+            .unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(
+            deps[0],
+            AssetDependency::asset::<GltfAsset>(AssetPath::parse("assets://models/crate.glb").unwrap())
+        );
+
+        // 2. Insert a synthetic LoadedGltf into AssetServer and spawn_scene_with_assets.
+        let expected_mesh = MeshId::new(7, 1);
+        let expected_mat = MaterialId::new(11, 1);
+        let loaded_gltf = LoadedGltf {
+            path: VfsPath::new("models/crate.glb").unwrap(),
+            meshes: vec![LoadedGltfMesh {
+                name: Some("CrateMesh".to_string()),
+                primitives: vec![LoadedGltfPrimitive {
+                    mesh: expected_mesh,
+                    submesh: 0,
+                    material: expected_mat,
+                    phases: DrawPhaseMask::OPAQUE,
+                }],
+            }],
+            owned_meshes: vec![expected_mesh],
+            owned_materials: vec![expected_mat],
+            owned_textures: Vec::new(),
+            cameras: Vec::new(),
+            lights: Vec::new(),
+            nodes: vec![DecodedNode {
+                name: Some("CrateNode".to_string()),
+                translation: Vec3::new(0.0, 1.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                mesh: Some(0),
+                camera: None,
+                light: None,
+                children: Vec::new(),
+            }],
+            scenes: vec![DecodedScene {
+                name: Some("CrateScene".to_string()),
+                roots: vec![0],
+            }],
+            default_scene: Some(0),
+        };
+
+        let mut server = AssetServer::new_inline();
+        let gltf_handle = server.add(GltfAsset {
+            loaded: loaded_gltf,
+        });
+        let mut dep_map = HashMap::new();
+        dep_map.insert(
+            AssetPath::parse("assets://models/crate.glb").unwrap(),
+            gltf_handle.clone_untyped(),
+        );
+
+        let doc = SceneDocument::from_ron(&ron).unwrap();
+        let mut dst = World::new();
+        let spawned = spawn_scene_with_assets(
+            &mut dst,
+            &reg,
+            &doc,
+            &SpawnOptions::default(),
+            &server,
+            Some(&dep_map),
+            Some(&AssetPath::parse("assets://levels/test.rscene.ron").unwrap()),
+        )
+        .unwrap();
+
+        // Check RenderAssetBinding resolved to MeshRenderer + WorldBounds + LoadedGltfHandles.
+        let dst_mesh = spawned.entity_map.resolve_entity(SceneEntityId(10)).unwrap();
+        let mr = dst.get::<MeshRenderer>(dst_mesh).unwrap();
+        assert_eq!(mr.mesh, expected_mesh);
+        assert_eq!(mr.material, expected_mat);
+        assert_eq!(mr.tint, [0.8, 0.9, 1.0, 1.0]);
+        assert_eq!(mr.layer, 2);
+        assert!(dst.has::<WorldBounds>(dst_mesh));
+        assert_eq!(
+            dst.get::<LoadedGltfHandles>(dst_mesh).unwrap().0.len(),
+            1
+        );
+
+        // Check GltfSceneRef spawned glTF children tagged Transient so re-saving does NOT duplicate them.
+        let dst_sub = spawned.entity_map.resolve_entity(SceneEntityId(20)).unwrap();
+        let sub_children = dst.get::<crate::scene::Children>(dst_sub).unwrap();
+        assert_eq!(sub_children.len(), 1);
+        assert!(dst.has::<Transient>(sub_children.as_slice()[0]));
+
+        let resaved = save_world(&dst, &reg, &SaveOptions::default()).unwrap();
+        assert_eq!(resaved.entities.len(), 2);
     }
 }

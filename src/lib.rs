@@ -82,16 +82,19 @@ pub use runtime::{
 };
 pub use scene::{
     Camera, Children, ComponentRegistration, DeserializeContext, EntityMap, FrameInstanceStaging,
-    GlobalTransform, MeshRenderer, Name, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, PersistentId,
-    Projection, ResourceRegistration, SCENE_FORMAT_VERSION, SaveOptions, SaveScope, SceneDocument,
-    SceneEntityId, SceneError, SceneExtractionStats, SceneTypeRegistry, SceneValue,
-    SerializeContext, SerializedEntity, SpawnGltfOptions, SpawnMode, SpawnOptions,
-    SpawnedGltfScene, SpawnedScene, Transform, TransformCache, Transient, UnknownTypePolicy,
-    WorldBounds, WorldBoundsSyncState, compile_scene_draw_lists_system, extract_scene_system,
-    from_scene_value, propagate_transforms_system, register_builtin_scene_types, remove_parent,
-    save_world, save_world_to_ron, set_parent, spawn_gltf_scene, spawn_scene, spawn_scene_from_ron,
-    spawn_spatial, sync_camera_aspect_system, to_scene_value, update_world_bounds_system,
-    upload_frame_instances_system,
+    GlobalTransform, GltfSceneRef, LoadedGltfHandles, MaterialSource, MeshRenderer, MeshSource,
+    Name, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, PendingSceneInstance, PersistentId, Projection,
+    RenderAssetBinding, ResourceRegistration, SCENE_FORMAT_VERSION, SaveOptions, SaveScope,
+    SceneAsset, SceneAssetLoader, SceneDocument, SceneEntityId, SceneError, SceneExtractionStats,
+    SceneInstance, SceneLoadError, SceneTypeRegistry, SceneValue, SerializeContext,
+    SerializedEntity, SpawnGltfOptions, SpawnMode, SpawnOptions, SpawnedGltfScene, SpawnedScene,
+    Transform, TransformCache, Transient, UnknownTypePolicy, WorldBounds, WorldBoundsSyncState,
+    compile_scene_draw_lists_system, extract_scene_system, from_scene_value,
+    pending_scene_spawn_system, propagate_transforms_system, register_asset_ref_types,
+    register_builtin_scene_types, remove_parent, save_world, save_world_to_ron, set_parent,
+    spawn_gltf_scene, spawn_scene, spawn_scene_asset, spawn_scene_from_ron,
+    spawn_scene_with_assets, spawn_spatial, sync_camera_aspect_system, to_scene_value,
+    update_world_bounds_system, upload_frame_instances_system,
 };
 pub use trace::{EngineTraceSink, TraceSpan, TraceSummary};
 

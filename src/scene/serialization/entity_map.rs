@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use cerberus::ecs::Entity;
+use replicant_assets::{AssetPath, AssetServer, Handle, LoadContext, UntypedHandle};
+use replicant_gltf::GltfAsset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use super::error::SceneError;
@@ -167,21 +169,100 @@ impl<'a> SerializeContext<'a> {
 }
 
 /// Context passed into component and resource deserializers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct DeserializeContext<'a> {
     pub entity_map: &'a EntityMap,
+    pub asset_server: Option<&'a AssetServer>,
+    pub dependencies: Option<&'a HashMap<AssetPath, UntypedHandle>>,
+    pub base_path: Option<&'a AssetPath>,
+}
+
+impl std::fmt::Debug for DeserializeContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeserializeContext")
+            .field("entity_map_len", &self.entity_map.len())
+            .field("has_asset_server", &self.asset_server.is_some())
+            .field(
+                "dependencies_len",
+                &self.dependencies.map(HashMap::len).unwrap_or(0),
+            )
+            .field("base_path", &self.base_path)
+            .finish()
+    }
 }
 
 impl<'a> DeserializeContext<'a> {
     #[inline]
     #[must_use]
     pub const fn new(entity_map: &'a EntityMap) -> Self {
-        Self { entity_map }
+        Self {
+            entity_map,
+            asset_server: None,
+            dependencies: None,
+            base_path: None,
+        }
+    }
+
+    /// Creates a [`DeserializeContext`] wired to a live [`AssetServer`] and resolved scene
+    /// dependencies for instantiating asset-backed components (`GltfSceneRef`, `RenderAssetBinding`).
+    #[inline]
+    #[must_use]
+    pub const fn with_assets(
+        entity_map: &'a EntityMap,
+        asset_server: &'a AssetServer,
+        dependencies: Option<&'a HashMap<AssetPath, UntypedHandle>>,
+        base_path: Option<&'a AssetPath>,
+    ) -> Self {
+        Self {
+            entity_map,
+            asset_server: Some(asset_server),
+            dependencies,
+            base_path,
+        }
     }
 
     #[inline]
     pub fn scene_id_to_entity(&self, scene_id: SceneEntityId) -> Result<Entity, SceneError> {
         self.entity_map.resolve_entity(scene_id)
+    }
+
+    /// Resolves a logical or relative asset path string against [`Self::base_path`] (if set),
+    /// falling back to [`AssetPath::parse`].
+    pub fn resolve_asset_path(&self, raw: &str) -> Result<AssetPath, SceneError> {
+        if let Some(base) = self.base_path {
+            let load_ctx = LoadContext::new(base.clone());
+            let uri = load_ctx
+                .resolve_relative(raw)
+                .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
+            Ok(AssetPath::from_uri(uri))
+        } else {
+            AssetPath::parse(raw).map_err(|e| SceneError::AssetResolution(e.to_string()))
+        }
+    }
+
+    /// Resolves a loaded [`GltfAsset`] and strong [`Handle<GltfAsset>`] from the active
+    /// [`AssetServer`] and dependency map.
+    pub fn resolve_gltf(&self, raw_path: &str) -> Result<(&'a GltfAsset, Handle<GltfAsset>), SceneError> {
+        let server = self.asset_server.ok_or_else(|| {
+            SceneError::AssetResolution(format!(
+                "cannot resolve glTF asset '{raw_path}' without an AssetServer in DeserializeContext"
+            ))
+        })?;
+        let asset_path = self.resolve_asset_path(raw_path)?;
+
+        let handle = self
+            .dependencies
+            .and_then(|deps| deps.get(&asset_path))
+            .and_then(UntypedHandle::clone_typed::<GltfAsset>)
+            .unwrap_or_else(|| server.load::<GltfAsset>(asset_path.clone()));
+
+        let gltf = server.get(handle.id()).ok_or_else(|| {
+            SceneError::AssetResolution(format!(
+                "glTF asset '{asset_path}' is not loaded in AssetServer (state: {:?})",
+                server.state(handle.id())
+            ))
+        })?;
+        Ok((gltf, handle))
     }
 }
 
