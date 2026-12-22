@@ -785,6 +785,241 @@ mod tests {
     }
 
     #[test]
+    fn world_bounds_dirty_tracking_skips_static_archetypes_and_handles_all_invalidation_paths() {
+        use replicant_gfx::{Aabb, BufferId, MaterialId, SubmeshRange, VertexStreamBinding};
+
+        // Layout guarantees: WorldBounds shrunk from 112B -> 48B; TransformCache & GlobalTransform stay 64B.
+        assert_eq!(std::mem::size_of::<WorldBounds>(), 48);
+        assert_eq!(std::mem::size_of::<GlobalTransform>(), 64);
+        assert_eq!(std::mem::size_of::<TransformCache>(), 64);
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0).with_bounds(Aabb::from_center_extents(
+                Vec3::ZERO,
+                Vec3::splat(0.5),
+            ))],
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let mat_id = MaterialId::new(1, 1);
+
+        let cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0)
+                    .with_view_id(ViewId(0)),
+            )
+            .unwrap();
+
+        // Two entities sharing the same renderer archetype (both initially inside frustum).
+        let e_static = spawn_spatial(runtime.world_mut(), Transform::from_xyz(-1.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(e_static, MeshRenderer::new(cube, mat_id))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_static, WorldBounds::new())
+            .unwrap();
+
+        let e_other = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(e_other, MeshRenderer::new(cube, mat_id))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_other, WorldBounds::new())
+            .unwrap();
+
+        // Entity with invalid submesh index in a separate archetype (has `Name`).
+        let e_invalid = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(e_invalid, MeshRenderer::new(cube, mat_id).with_submesh(9))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_invalid, WorldBounds::new())
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e_invalid, Name::new("invalid_submesh"))
+            .unwrap();
+
+        let static_combo = runtime.world().entity_record(e_static).unwrap().combo_id;
+        assert_eq!(
+            static_combo,
+            runtime.world().entity_record(e_other).unwrap().combo_id
+        );
+
+        let mut builder = runtime.schedule_builder("wb_dirty_tracking_test");
+        let clear = builder.add_system(clear_draw_lists_system);
+        let propagate = builder.add_system(propagate_transforms_system);
+        let bounds = builder.add_system(update_world_bounds_system);
+        let extract = builder.add_system(extract_scene_system);
+        builder
+            .before(clear, extract)
+            .before(propagate, bounds)
+            .before(bounds, extract);
+        let mut schedule = builder.build().unwrap();
+
+        // Frame 1: initial population.
+        runtime.step(&mut schedule).unwrap();
+        let wb_tick_after_frame1 = runtime
+            .world()
+            .combo_change_tick::<WorldBounds>(static_combo)
+            .unwrap();
+        assert!(!runtime.world().get::<WorldBounds>(e_invalid).unwrap().is_valid());
+        let stats1 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        // e_static & e_other hit cached WorldBounds; e_invalid has invalid bounds -> emitted unculled.
+        assert_eq!(stats1.cached_bounds_hits, 2);
+        assert_eq!(stats1.submitted_instances, 3);
+
+        // Frame 2: rotate per-frame instance stream binding (bumps global_epoch, NOT bounds_epoch)
+        // and move the camera -> static renderer archetype must NOT be touched by update_world_bounds_system
+        // and extract_scene_system must still hit cached bounds.
+        runtime
+            .world_mut()
+            .resource_mut::<MeshRegistry>()
+            .unwrap()
+            .set_instance_stream(Some(VertexStreamBinding {
+                slot: 1,
+                buffer: BufferId::new(99, 1),
+                offset: 0,
+            }));
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(cam)
+            .unwrap()
+            .translation
+            .y = 0.25;
+        runtime.step(&mut schedule).unwrap();
+
+        assert_eq!(
+            runtime
+                .world()
+                .combo_change_tick::<WorldBounds>(static_combo)
+                .unwrap(),
+            wb_tick_after_frame1,
+            "static WorldBounds archetype must be skipped in O(1) without bumping its change tick"
+        );
+        let stats2 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(stats2.cached_bounds_hits, 2);
+        assert_eq!(stats2.submitted_instances, 3);
+
+        // Frame 3: direct GlobalTransform mutation bypassing propagate_transforms_system BEFORE
+        // update_world_bounds_system must still refresh WorldBounds (gt_tick > tc_tick fallback).
+        *runtime
+            .world_mut()
+            .get_mut::<GlobalTransform>(e_other)
+            .unwrap() = GlobalTransform::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, -80.0)));
+        runtime.step(&mut schedule).unwrap();
+        let stats3 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(stats3.cached_bounds_hits, 2);
+        assert_eq!(stats3.culled_renderers, 1);
+        assert_eq!(stats3.submitted_instances, 2);
+
+        // Frame 4: run ONLY extract_scene_system after mutating GlobalTransform directly (no
+        // update_world_bounds_system in between) -> bounds_synced must be false, falling back
+        // cleanly without trusting stale WorldBounds.
+        let mut extract_only_builder = runtime.schedule_builder("extract_only");
+        let clear2 = extract_only_builder.add_system(clear_draw_lists_system);
+        let extract2 = extract_only_builder.add_system(extract_scene_system);
+        extract_only_builder.before(clear2, extract2);
+        let mut extract_only = extract_only_builder.build().unwrap();
+
+        // First move camera only -> renderer archetype is still synced!
+        *runtime.world_mut().get_mut::<GlobalTransform>(cam).unwrap() =
+            GlobalTransform::from_transform(
+                &Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+        runtime.step(&mut extract_only).unwrap();
+        let stats_cam_only = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(
+            stats_cam_only.cached_bounds_hits, 2,
+            "camera movement must not invalidate renderer archetype bounds_synced"
+        );
+
+        // Now mutate e_static's GlobalTransform directly without running update_world_bounds_system.
+        *runtime
+            .world_mut()
+            .get_mut::<GlobalTransform>(e_static)
+            .unwrap() = GlobalTransform::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, -90.0)));
+        runtime.step(&mut extract_only).unwrap();
+        let stats4 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(stats4.cached_bounds_hits, 0);
+        assert_eq!(stats4.culled_renderers, 2);
+        assert_eq!(stats4.submitted_instances, 1); // only e_invalid (unculled)
+    }
+
+    #[test]
+    fn extract_scene_without_update_world_bounds_falls_back_without_stale_hits() {
+        use replicant_gfx::{Aabb, BufferId, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0).with_bounds(Aabb::from_center_extents(
+                Vec3::ZERO,
+                Vec3::splat(0.5),
+            ))],
+            Aabb::from_center_extents(Vec3::ZERO, Vec3::splat(0.5)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let cam = spawn_spatial(
+            runtime.world_mut(),
+            Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        runtime
+            .world_mut()
+            .add_component(
+                cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 1.0, 20.0)
+                    .with_view_id(ViewId(0)),
+            )
+            .unwrap();
+
+        let e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(e, MeshRenderer::new(cube, MaterialId::new(1, 1)))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(e, WorldBounds::new())
+            .unwrap();
+
+        // Schedule omits `update_world_bounds_system`.
+        let mut builder = runtime.schedule_builder("no_bounds_system");
+        let clear = builder.add_system(clear_draw_lists_system);
+        let propagate = builder.add_system(propagate_transforms_system);
+        let extract = builder.add_system(extract_scene_system);
+        builder.before(clear, extract).before(propagate, extract);
+        let mut schedule = builder.build().unwrap();
+
+        runtime.step(&mut schedule).unwrap();
+        let stats = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(stats.cached_bounds_hits, 0);
+        assert_eq!(stats.submitted_instances, 1);
+    }
+
+    #[test]
     fn phase3_parallel_simd_extraction_matches_serial_identically_on_10k_entities() {
         use replicant_gfx::{Aabb, BufferId, FrameDrawLists, MaterialId, SubmeshRange};
 
