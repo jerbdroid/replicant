@@ -6,7 +6,7 @@ module(
 bazel_dep(name = "cerberus", version = "0.1.0")
 git_override(
     module_name = "cerberus",
-    commit = "90b489e7b203ed0784480d64287e8fee2edc0b7a6e63c40cd8f578dd9533dd47",
+    commit = "6e130c54650ee24df502a1883e311bfb2e392efac8c42a37c8d8a15b01eb826e",
     remote = "git@github.com:jerbdroid/cerberus.git",
 )
 bazel_dep(name = "platforms", version = "1.1.0")
