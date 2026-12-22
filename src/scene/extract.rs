@@ -2,7 +2,7 @@ use std::cell::UnsafeCell;
 
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::events::EventReader;
-use cerberus::scheduler::{NonSendMut, Res, ResMut, TaskPool};
+use cerberus::scheduler::{Local, NonSendMut, Res, ResMut, TaskPool};
 use glam::Mat4;
 use replicant_gfx::{
     Aabb, AssetEpoch, CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
@@ -16,7 +16,7 @@ use crate::runtime::FrameControl;
 
 use super::camera::{Camera, Projection};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
-use super::transform::GlobalTransform;
+use super::transform::{GlobalTransform, TransformCache};
 
 /// Entity slice chunk size used when fanning out [`extract_scene_system`] and
 /// [`update_world_bounds_system`] across [`TaskPool`].
@@ -154,61 +154,154 @@ pub fn sync_camera_aspect_system(
 /// Worker-eligible system that keeps cached [`WorldBounds`] components synchronized with
 /// [`GlobalTransform`] and [`MeshRegistry::submesh_bounds`].
 ///
-/// Only recomputes `Aabb::transformed` when an entity's world matrix, `(mesh, submesh)`, or
-/// mesh [`replicant_gfx::AssetEpoch`] changes—eliminating redundant AABB transforms for static
-/// geometry across frames and across multiple camera/shadow views. Automatically fans out
-/// large slices across the shared Cerberus [`TaskPool`].
+/// Uses two-tier dirty tracking:
+/// 1. **Archetype level ($O(\text{archetypes})$):** Skips untouched archetypes via Cerberus
+///    bucket change ticks and [`MeshRegistry::bounds_epoch`] without reading slices or stamping
+///    `WorldBounds` write ticks.
+/// 2. **Per-entity level:** Inside dirty archetypes, compares [`TransformCache::generation`] and
+///    `(mesh, submesh)` integers instead of full 64-byte `Mat4`s, skipping `GlobalTransform`
+///    reads and `MeshRegistry` lookups for clean entities.
 ///
 /// Should run after [`super::propagate_transforms_system`] and before [`extract_scene_system`].
 pub fn update_world_bounds_system(
-    mut query: QueryView<(&GlobalTransform, &MeshRenderer, &mut WorldBounds)>,
+    mut query: QueryView<(
+        &GlobalTransform,
+        &MeshRenderer,
+        Option<&TransformCache>,
+        &mut WorldBounds,
+    )>,
     meshes: Res<MeshRegistry>,
     pool: Res<TaskPool>,
+    mut sync_state: ResMut<WorldBoundsSyncState>,
+    mut last_run_tick: Local<u64>,
+    mut last_bounds_epoch: Local<AssetEpoch>,
 ) {
-    query.for_each_slices(|_, (transforms, renderers, bounds_slice)| {
-        let len = bounds_slice.len();
-        if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
-            struct SyncBoundsPtr(*mut WorldBounds);
-            // SAFETY: Each `parallel_for` worker accesses a strictly disjoint subslice
-            // `start..end` of `bounds_slice`, and `WorldBounds` is `Send`.
-            unsafe impl Sync for SyncBoundsPtr {}
-            impl SyncBoundsPtr {
-                #[inline]
-                fn ptr(&self) -> *mut WorldBounds {
-                    self.0
+    let prev_tick = *last_run_tick;
+    let current_bounds_epoch = meshes.bounds_epoch();
+    let meshes_changed = current_bounds_epoch != *last_bounds_epoch;
+
+    query.for_each_slices_where(
+        |combo| {
+            prev_tick == 0
+                || meshes_changed
+                || combo
+                    .change_tick::<GlobalTransform>()
+                    .is_some_and(|t| t > prev_tick)
+                || combo
+                    .change_tick::<MeshRenderer>()
+                    .is_some_and(|t| t > prev_tick)
+                || combo
+                    .change_tick::<WorldBounds>()
+                    .is_some_and(|t| t > prev_tick)
+        },
+        |combo, _, (transforms, renderers, caches, bounds_slice)| {
+            let gt_tick = combo.change_tick::<GlobalTransform>().unwrap_or(0);
+            let tc_tick = combo.change_tick::<TransformCache>().unwrap_or(0);
+            // Only trust `TransformCache::generation` when `TransformCache` is present and
+            // `GlobalTransform` was not directly mutated bypassing `propagate_transforms_system`.
+            let trust_transform_gen = caches.is_some() && gt_tick <= tc_tick;
+
+            let len = bounds_slice.len();
+            if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+                struct SyncBoundsPtr(*mut WorldBounds);
+                // SAFETY: Each `parallel_for` worker accesses a strictly disjoint subslice
+                // `start..end` of `bounds_slice`, and `WorldBounds` is `Send`.
+                unsafe impl Sync for SyncBoundsPtr {}
+                impl SyncBoundsPtr {
+                    #[inline]
+                    fn ptr(&self) -> *mut WorldBounds {
+                        self.0
+                    }
                 }
-            }
 
-            let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
-            let base_ptr = SyncBoundsPtr(bounds_slice.as_mut_ptr());
-            let meshes_ref: &MeshRegistry = &meshes;
+                let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
+                let base_ptr = SyncBoundsPtr(bounds_slice.as_mut_ptr());
+                let meshes_ref: &MeshRegistry = &meshes;
 
-            pool.parallel_for(chunk_count, |chunk_idx| {
-                let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
-                let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
-                // SAFETY: `start..end` is within `0..len` and disjoint across all `chunk_idx`.
-                let sub_bounds = unsafe {
-                    std::slice::from_raw_parts_mut(base_ptr.ptr().add(start), end - start)
-                };
+                pool.parallel_for(chunk_count, |chunk_idx| {
+                    let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
+                    let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
+                    // SAFETY: `start..end` is within `0..len` and disjoint across all `chunk_idx`.
+                    let sub_bounds = unsafe {
+                        std::slice::from_raw_parts_mut(base_ptr.ptr().add(start), end - start)
+                    };
+                    let sub_caches = caches.map(|c| &c[start..end]);
+                    update_world_bounds_slice(
+                        &transforms[start..end],
+                        &renderers[start..end],
+                        sub_caches,
+                        sub_bounds,
+                        meshes_ref,
+                        trust_transform_gen,
+                        meshes_changed,
+                    );
+                });
+            } else {
                 update_world_bounds_slice(
-                    &transforms[start..end],
-                    &renderers[start..end],
-                    sub_bounds,
-                    meshes_ref,
+                    transforms,
+                    renderers,
+                    caches,
+                    bounds_slice,
+                    &meshes,
+                    trust_transform_gen,
+                    meshes_changed,
                 );
-            });
-        } else {
-            update_world_bounds_slice(transforms, renderers, bounds_slice, &meshes);
-        }
-    });
+            }
+        },
+    );
+
+    let end_tick = query.change_tick();
+    *last_run_tick = end_tick;
+    *last_bounds_epoch = current_bounds_epoch;
+    sync_state.last_sync_tick = end_tick;
+    sync_state.last_bounds_epoch = current_bounds_epoch;
 }
 
 fn update_world_bounds_slice(
     transforms: &[GlobalTransform],
     renderers: &[MeshRenderer],
+    caches: Option<&[TransformCache]>,
     bounds_slice: &mut [WorldBounds],
     meshes: &MeshRegistry,
+    trust_transform_gen: bool,
+    meshes_changed: bool,
 ) {
+    if trust_transform_gen && let Some(caches) = caches {
+        for (((tf, mr), cache), wb) in transforms
+            .iter()
+            .zip(renderers.iter())
+            .zip(caches.iter())
+            .zip(bounds_slice.iter_mut())
+        {
+            let transform_gen = cache.generation();
+            if !meshes_changed && wb.is_fresh_gen(transform_gen, mr.mesh, mr.submesh) {
+                continue;
+            }
+            let Some(epoch) = meshes.mesh_epoch(mr.mesh) else {
+                wb.invalidate();
+                continue;
+            };
+            if meshes_changed
+                && wb.is_fresh_gen_with_epoch(transform_gen, mr.mesh, mr.submesh, epoch)
+            {
+                continue;
+            }
+            if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
+                wb.update(
+                    local_bounds.transformed(tf.to_mat4()),
+                    transform_gen,
+                    mr.mesh,
+                    mr.submesh,
+                    epoch,
+                );
+            } else {
+                wb.invalidate();
+            }
+        }
+        return;
+    }
+
+    // Fallback path: no `TransformCache` or `GlobalTransform` was mutated directly.
     for ((tf, mr), wb) in transforms
         .iter()
         .zip(renderers.iter())
@@ -218,14 +311,10 @@ fn update_world_bounds_slice(
             wb.invalidate();
             continue;
         };
-        let model = tf.to_mat4();
-        if wb.is_fresh(model, mr.mesh, mr.submesh, epoch) {
-            continue;
-        }
         if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
             wb.update(
-                local_bounds.transformed(model),
-                model,
+                local_bounds.transformed(tf.to_mat4()),
+                0,
                 mr.mesh,
                 mr.submesh,
                 epoch,
@@ -290,19 +379,24 @@ impl ExtractionShard {
 #[derive(Clone, Copy)]
 struct CullCandidate {
     entity: Entity,
-    tf: GlobalTransform,
-    model: Mat4,
-    mr: MeshRenderer,
+    slice_idx: usize,
     overlapping: DrawPhaseMask,
-    local_bounds: Aabb,
     world_aabb: Aabb,
+    /// Populated on the uncached fallback path to avoid a duplicate `MeshRegistry` lookup on OBB
+    /// refinement; `None` on the cached `WorldBounds` fast path so `Outside`/`Inside` entities
+    /// never touch `MeshRegistry`.
+    local_bounds: Option<Aabb>,
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn flush_cull_batch(
     batch: &mut [Option<CullCandidate>; 4],
     batch_len: &mut usize,
     plane_mask: u8,
+    transforms: &[GlobalTransform],
+    renderers: &[MeshRenderer],
+    meshes: &MeshRegistry,
     view: &ActiveView,
     out: &mut ExtractionShard,
 ) {
@@ -329,29 +423,38 @@ fn flush_cull_batch(
                 out.culled_renderers += 1;
             }
             FrustumIntersection::Intersecting => {
-                if view
-                    .frustum
-                    .intersects_obb_masked(&cand.local_bounds, cand.model, plane_mask)
-                {
-                    out.emit(view, cand.entity, &cand.tf, cand.model, &cand.mr, cand.overlapping);
+                let tf = &transforms[cand.slice_idx];
+                let model = tf.to_mat4();
+                let mr = &renderers[cand.slice_idx];
+                let local_bounds = cand
+                    .local_bounds
+                    .or_else(|| meshes.submesh_bounds(mr.mesh, mr.submesh));
+                if local_bounds.is_none_or(|lb| {
+                    view.frustum.intersects_obb_masked(&lb, model, plane_mask)
+                }) {
+                    out.emit(view, cand.entity, tf, model, mr, cand.overlapping);
                 } else {
                     out.culled_renderers += 1;
                     out.obb_culled_renderers += 1;
                 }
             }
             FrustumIntersection::Inside => {
-                out.emit(view, cand.entity, &cand.tf, cand.model, &cand.mr, cand.overlapping);
+                let tf = &transforms[cand.slice_idx];
+                let mr = &renderers[cand.slice_idx];
+                out.emit(view, cand.entity, tf, tf.to_mat4(), mr, cand.overlapping);
             }
         }
     }
     *batch_len = 0;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_slice_into_shard(
     entities: &[Entity],
     transforms: &[GlobalTransform],
     renderers: &[MeshRenderer],
-    world_bounds: &QueryView<&WorldBounds>,
+    bounds_slice: Option<&[WorldBounds]>,
+    bounds_synced: bool,
     meshes: &MeshRegistry,
     view: &ActiveView,
     out: &mut ExtractionShard,
@@ -359,12 +462,9 @@ fn extract_slice_into_shard(
     let mut batch: [Option<CullCandidate>; 4] = [None; 4];
     let mut batch_len = 0usize;
     let mut batch_plane_mask = Frustum::ALL_PLANES;
+    let synced_bounds = if bounds_synced { bounds_slice } else { None };
 
-    for ((&entity, tf), mr) in entities
-        .iter()
-        .zip(transforms.iter())
-        .zip(renderers.iter())
-    {
+    for (slice_idx, (&entity, mr)) in entities.iter().zip(renderers.iter()).enumerate() {
         if !mr.visible {
             continue;
         }
@@ -379,21 +479,24 @@ fn extract_slice_into_shard(
             continue;
         }
 
-        let model = tf.to_mat4();
-
         if view.cam.frustum_culling && mr.frustum_culled && overlapping != DrawPhaseMask::OVERLAY {
             out.tested_renderers += 1;
-            if let Some(local_bounds) = meshes.submesh_bounds(mr.mesh, mr.submesh) {
-                let world_aabb = if let Some(wb) = world_bounds.get_ref(entity)
-                    && let Some(epoch) = meshes.mesh_epoch(mr.mesh)
-                    && wb.is_fresh(model, mr.mesh, mr.submesh, epoch)
-                {
-                    out.cached_bounds_hits += 1;
-                    wb.aabb
-                } else {
-                    local_bounds.transformed(model)
-                };
+            let cached_aabb = synced_bounds
+                .map(|slice| &slice[slice_idx])
+                .filter(|wb| wb.is_valid())
+                .map(|wb| wb.aabb);
 
+            let world_and_local = if let Some(world_aabb) = cached_aabb {
+                out.cached_bounds_hits += 1;
+                Some((world_aabb, None))
+            } else {
+                meshes.submesh_bounds(mr.mesh, mr.submesh).map(|lb| {
+                    let world_aabb = lb.transformed(transforms[slice_idx].to_mat4());
+                    (world_aabb, Some(lb))
+                })
+            };
+
+            if let Some((world_aabb, local_bounds)) = world_and_local {
                 // For orthographic shadow views, skip the near plane so casters behind
                 // the shadow camera's near plane still project shadows into the frustum.
                 let plane_mask = if view.is_ortho && overlapping == DrawPhaseMask::SHADOW {
@@ -403,22 +506,38 @@ fn extract_slice_into_shard(
                 };
 
                 if batch_len > 0 && plane_mask != batch_plane_mask {
-                    flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+                    flush_cull_batch(
+                        &mut batch,
+                        &mut batch_len,
+                        batch_plane_mask,
+                        transforms,
+                        renderers,
+                        meshes,
+                        view,
+                        out,
+                    );
                 }
                 batch_plane_mask = plane_mask;
                 batch[batch_len] = Some(CullCandidate {
                     entity,
-                    tf: *tf,
-                    model,
-                    mr: *mr,
+                    slice_idx,
                     overlapping,
-                    local_bounds,
                     world_aabb,
+                    local_bounds,
                 });
                 batch_len += 1;
 
                 if batch_len == 4 {
-                    flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+                    flush_cull_batch(
+                        &mut batch,
+                        &mut batch_len,
+                        batch_plane_mask,
+                        transforms,
+                        renderers,
+                        meshes,
+                        view,
+                        out,
+                    );
                 }
                 continue;
             }
@@ -427,13 +546,32 @@ fn extract_slice_into_shard(
         // Flush pending SIMD batch before emitting an unculled entry to preserve exact
         // deterministic entity ordering.
         if batch_len > 0 {
-            flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+            flush_cull_batch(
+                &mut batch,
+                &mut batch_len,
+                batch_plane_mask,
+                transforms,
+                renderers,
+                meshes,
+                view,
+                out,
+            );
         }
-        out.emit(view, entity, tf, model, mr, overlapping);
+        let tf = &transforms[slice_idx];
+        out.emit(view, entity, tf, tf.to_mat4(), mr, overlapping);
     }
 
     if batch_len > 0 {
-        flush_cull_batch(&mut batch, &mut batch_len, batch_plane_mask, view, out);
+        flush_cull_batch(
+            &mut batch,
+            &mut batch_len,
+            batch_plane_mask,
+            transforms,
+            renderers,
+            meshes,
+            view,
+            out,
+        );
     }
 }
 
@@ -470,11 +608,12 @@ fn merge_shard(
 ///
 /// Must run after [`super::propagate_transforms_system`] (and after
 /// [`update_world_bounds_system`] if using cached [`WorldBounds`]).
+#[allow(clippy::too_many_arguments)]
 pub fn extract_scene_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera)>,
-    mut renderers: QueryView<(&GlobalTransform, &MeshRenderer)>,
-    world_bounds: QueryView<&WorldBounds>,
+    renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
     meshes: Res<MeshRegistry>,
+    sync_state: Res<WorldBoundsSyncState>,
     pool: Res<TaskPool>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
@@ -508,56 +647,87 @@ pub fn extract_scene_system(
     }
 
     let meshes_ref: &MeshRegistry = &meshes;
-    let wb_ref: &QueryView<&WorldBounds> = &world_bounds;
+    let current_bounds_epoch = meshes.bounds_epoch();
+    let global_bounds_ready =
+        sync_state.last_sync_tick > 0 && sync_state.last_bounds_epoch == current_bounds_epoch;
 
     for view in &active_views {
-        renderers.for_each_slices(|entities, (transforms, renderer_slice)| {
-            let len = entities.len();
-            if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
-                struct SyncShardSlot(UnsafeCell<ExtractionShard>);
-                // SAFETY: Each index `0..chunk_count` is written at most once by `parallel_for`.
-                unsafe impl Sync for SyncShardSlot {}
+        renderers.for_each_slices_with_combo(
+            |combo, entities, (transforms, renderer_slice, bounds_slice)| {
+                let bounds_synced = global_bounds_ready
+                    && bounds_slice.is_some()
+                    && combo
+                        .change_tick::<GlobalTransform>()
+                        .is_none_or(|t| t <= sync_state.last_sync_tick)
+                    && combo
+                        .change_tick::<MeshRenderer>()
+                        .is_none_or(|t| t <= sync_state.last_sync_tick)
+                    && combo
+                        .change_tick::<WorldBounds>()
+                        .is_none_or(|t| t <= sync_state.last_sync_tick);
 
-                let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
-                let slots: Vec<SyncShardSlot> = (0..chunk_count)
-                    .map(|_| SyncShardSlot(UnsafeCell::new(ExtractionShard::default())))
-                    .collect();
+                let len = entities.len();
+                if len >= PARALLEL_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+                    struct SyncShardSlot(UnsafeCell<ExtractionShard>);
+                    // SAFETY: Each index `0..chunk_count` is written at most once by `parallel_for`.
+                    unsafe impl Sync for SyncShardSlot {}
 
-                pool.parallel_for(chunk_count, |chunk_idx| {
-                    let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
-                    let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
-                    // SAFETY: `parallel_for` invokes each `chunk_idx` in `0..chunk_count` once.
-                    let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                    let chunk_count = len.div_ceil(PARALLEL_EXTRACT_CHUNK_SIZE);
+                    let slots: Vec<SyncShardSlot> = (0..chunk_count)
+                        .map(|_| SyncShardSlot(UnsafeCell::new(ExtractionShard::default())))
+                        .collect();
+
+                    pool.parallel_for(chunk_count, |chunk_idx| {
+                        let start = chunk_idx * PARALLEL_EXTRACT_CHUNK_SIZE;
+                        let end = (start + PARALLEL_EXTRACT_CHUNK_SIZE).min(len);
+                        // SAFETY: `parallel_for` invokes each `chunk_idx` in `0..chunk_count` once.
+                        let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                        let sub_bounds = bounds_slice.map(|s| &s[start..end]);
+                        extract_slice_into_shard(
+                            &entities[start..end],
+                            &transforms[start..end],
+                            &renderer_slice[start..end],
+                            sub_bounds,
+                            bounds_synced,
+                            meshes_ref,
+                            view,
+                            shard,
+                        );
+                    });
+
+                    // Merge shards in deterministic chunk order `0..chunk_count`.
+                    for slot in slots {
+                        let mut shard = slot.0.into_inner();
+                        merge_shard(
+                            &mut shard,
+                            view.cam.view_id,
+                            &mut staging,
+                            &mut draw_lists,
+                            &mut stats,
+                        );
+                    }
+                } else {
+                    let mut shard = ExtractionShard::default();
                     extract_slice_into_shard(
-                        &entities[start..end],
-                        &transforms[start..end],
-                        &renderer_slice[start..end],
-                        wb_ref,
+                        entities,
+                        transforms,
+                        renderer_slice,
+                        bounds_slice,
+                        bounds_synced,
                         meshes_ref,
                         view,
-                        shard,
+                        &mut shard,
                     );
-                });
-
-                // Merge shards in deterministic chunk order `0..chunk_count`.
-                for slot in slots {
-                    let mut shard = slot.0.into_inner();
-                    merge_shard(&mut shard, view.cam.view_id, &mut staging, &mut draw_lists, &mut stats);
+                    merge_shard(
+                        &mut shard,
+                        view.cam.view_id,
+                        &mut staging,
+                        &mut draw_lists,
+                        &mut stats,
+                    );
                 }
-            } else {
-                let mut shard = ExtractionShard::default();
-                extract_slice_into_shard(
-                    entities,
-                    transforms,
-                    renderer_slice,
-                    wb_ref,
-                    meshes_ref,
-                    view,
-                    &mut shard,
-                );
-                merge_shard(&mut shard, view.cam.view_id, &mut staging, &mut draw_lists, &mut stats);
-            }
-        });
+            },
+        );
     }
 }
 

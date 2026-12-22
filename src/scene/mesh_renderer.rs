@@ -1,19 +1,18 @@
-use glam::Mat4;
 use replicant_gfx::{Aabb, AssetEpoch, DrawMobility, DrawPhaseMask, MaterialId, MeshId};
 
 /// Cached world-space [`Aabb`] for a [`MeshRenderer`] entity.
 ///
 /// Updated incrementally by [`super::update_world_bounds_system`] only when the entity's
-/// [`super::GlobalTransform`], `(mesh, submesh)`, or mesh [`AssetEpoch`] changes, avoiding
-/// redundant `Aabb::transformed` work for static geometry and multi-view rendering (e.g.,
-/// main camera + directional shadow cascades).
+/// [`super::TransformCache::generation`], `(mesh, submesh)`, or mesh [`AssetEpoch`] changes,
+/// avoiding redundant `Aabb::transformed` work and full `Mat4` comparisons for static geometry
+/// and multi-view rendering (e.g., main camera + directional shadow cascades).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldBounds {
     pub aabb: Aabb,
-    cached_model: Mat4,
-    cached_mesh: MeshId,
-    cached_submesh: u16,
     cached_epoch: AssetEpoch,
+    cached_mesh: MeshId,
+    cached_transform_gen: u32,
+    cached_submesh: u16,
     valid: bool,
 }
 
@@ -29,29 +28,45 @@ impl WorldBounds {
     pub const fn new() -> Self {
         Self {
             aabb: Aabb::EMPTY,
-            cached_model: Mat4::IDENTITY,
-            cached_mesh: MeshId::new(0, 0),
-            cached_submesh: 0,
             cached_epoch: AssetEpoch(0),
+            cached_mesh: MeshId::new(0, 0),
+            cached_transform_gen: 0,
+            cached_submesh: 0,
             valid: false,
         }
     }
 
-    /// Returns `true` if `self.aabb` was computed for the exact `(model, mesh, submesh, epoch)`.
+    /// Returns `true` if `self.aabb` holds a valid computed world-space bounding box.
     #[inline]
     #[must_use]
-    pub fn is_fresh(
+    pub const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Returns `true` if `self.aabb` was computed for the exact `(transform_gen, mesh, submesh)`
+    /// (used when [`replicant_gfx::MeshRegistry::bounds_epoch`] has not changed).
+    #[inline]
+    #[must_use]
+    pub fn is_fresh_gen(&self, transform_gen: u32, mesh: MeshId, submesh: u16) -> bool {
+        self.valid
+            && transform_gen != 0
+            && self.cached_transform_gen == transform_gen
+            && self.cached_mesh == mesh
+            && self.cached_submesh == submesh
+    }
+
+    /// Returns `true` if `self.aabb` was computed for the exact
+    /// `(transform_gen, mesh, submesh, epoch)`.
+    #[inline]
+    #[must_use]
+    pub fn is_fresh_gen_with_epoch(
         &self,
-        model: Mat4,
+        transform_gen: u32,
         mesh: MeshId,
         submesh: u16,
         epoch: AssetEpoch,
     ) -> bool {
-        self.valid
-            && self.cached_mesh == mesh
-            && self.cached_submesh == submesh
-            && self.cached_epoch == epoch
-            && self.cached_model == model
+        self.is_fresh_gen(transform_gen, mesh, submesh) && self.cached_epoch == epoch
     }
 
     /// Stores a newly computed world-space [`Aabb`] and its invalidation keys.
@@ -59,16 +74,16 @@ impl WorldBounds {
     pub fn update(
         &mut self,
         aabb: Aabb,
-        model: Mat4,
+        transform_gen: u32,
         mesh: MeshId,
         submesh: u16,
         epoch: AssetEpoch,
     ) {
         self.aabb = aabb;
-        self.cached_model = model;
-        self.cached_mesh = mesh;
-        self.cached_submesh = submesh;
         self.cached_epoch = epoch;
+        self.cached_mesh = mesh;
+        self.cached_transform_gen = transform_gen;
+        self.cached_submesh = submesh;
         self.valid = true;
     }
 
