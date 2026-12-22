@@ -5,7 +5,7 @@ use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut, TaskPool};
 use glam::Mat4;
 use replicant_gfx::{
-    Aabb, CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
+    Aabb, AssetEpoch, CacheId, CompiledFrameDrawLists, DrawEntry, DrawListCompiler, DrawListShard,
     DrawMobility, DrawPhase, DrawPhaseMask, FrameDrawLists, FrameInstanceBufferPool, Frustum,
     FrustumIntersection, FrustumSoa, GraphicsEngine, InstanceData, MaterialRegistry, MeshRegistry,
     NoOpPacketCache, RhiError, ViewId,
@@ -21,6 +21,17 @@ use super::transform::GlobalTransform;
 /// Entity slice chunk size used when fanning out [`extract_scene_system`] and
 /// [`update_world_bounds_system`] across [`TaskPool`].
 pub const PARALLEL_EXTRACT_CHUNK_SIZE: usize = 256;
+
+/// Watermark published by [`update_world_bounds_system`] so [`extract_scene_system`] can verify
+/// per-archetype [`WorldBounds`] freshness in $O(1)$ without per-entity `Mat4` comparisons.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorldBoundsSyncState {
+    /// World `change_tick` recorded at the end of the last [`update_world_bounds_system`] run
+    /// (`0` if `update_world_bounds_system` has never run).
+    pub last_sync_tick: u64,
+    /// [`MeshRegistry::bounds_epoch`] observed during the last [`update_world_bounds_system`] run.
+    pub last_bounds_epoch: AssetEpoch,
+}
 
 /// Per-frame culling and submission telemetry populated by [`extract_scene_system`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

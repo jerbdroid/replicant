@@ -216,7 +216,9 @@ impl From<Mat4> for GlobalTransform {
 pub struct TransformCache {
     cached_local: Transform,
     cached_parent: Option<Entity>,
-    valid: bool,
+    /// Packed validity flag (bit 31) and 31-bit monotonic generation counter (bits 0..31),
+    /// keeping `TransformCache` at exactly 64 bytes (1 cache line).
+    state: u32,
 }
 
 impl Default for TransformCache {
@@ -227,6 +229,9 @@ impl Default for TransformCache {
 }
 
 impl TransformCache {
+    const VALID_BIT: u32 = 1 << 31;
+    const GEN_MASK: u32 = !Self::VALID_BIT;
+
     /// Creates an invalidated cache that forces propagation on the next frame.
     #[inline]
     #[must_use]
@@ -234,7 +239,7 @@ impl TransformCache {
         Self {
             cached_local: Transform::IDENTITY,
             cached_parent: None,
-            valid: false,
+            state: 0,
         }
     }
 
@@ -245,51 +250,67 @@ impl TransformCache {
         Self {
             cached_local: local,
             cached_parent: None,
-            valid: true,
+            state: Self::VALID_BIT | 1,
         }
+    }
+
+    /// Returns the monotonic generation counter of the last propagated [`GlobalTransform`]
+    /// (`0` if never propagated).
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u32 {
+        self.state & Self::GEN_MASK
+    }
+
+    #[inline]
+    fn advance_generation(&mut self) {
+        let next = (self.state & Self::GEN_MASK).wrapping_add(1) & Self::GEN_MASK;
+        let next = if next == 0 { 1 } else { next };
+        self.state = Self::VALID_BIT | next;
     }
 
     /// Returns `true` if `self` already matches a root entity with local transform `local`.
     #[inline]
     #[must_use]
     pub fn is_fresh_root(&self, local: &Transform) -> bool {
-        self.valid && self.cached_parent.is_none() && self.cached_local == *local
+        self.is_valid() && self.cached_parent.is_none() && self.cached_local == *local
     }
 
     /// Returns `true` if `self` already matches a child of `parent` with local transform `local`.
     #[inline]
     #[must_use]
     pub fn is_fresh_child(&self, local: &Transform, parent: Entity) -> bool {
-        self.valid && self.cached_parent == Some(parent) && self.cached_local == *local
+        self.is_valid() && self.cached_parent == Some(parent) && self.cached_local == *local
     }
 
-    /// Records a freshly propagated root transform.
+    /// Records a freshly propagated root transform and advances [`Self::generation`].
     #[inline]
     pub fn update_root(&mut self, local: Transform) {
         self.cached_local = local;
         self.cached_parent = None;
-        self.valid = true;
+        self.advance_generation();
     }
 
-    /// Records a freshly propagated child transform under `parent`.
+    /// Records a freshly propagated child transform under `parent` and advances [`Self::generation`].
     #[inline]
     pub fn update_child(&mut self, local: Transform, parent: Entity) {
         self.cached_local = local;
         self.cached_parent = Some(parent);
-        self.valid = true;
+        self.advance_generation();
     }
 
-    /// Forces recomputation on the next [`super::propagate_transforms_system`] pass.
+    /// Forces recomputation on the next [`super::propagate_transforms_system`] pass while
+    /// preserving the generation counter so the next propagation produces a strictly new value.
     #[inline]
     pub fn invalidate(&mut self) {
-        self.valid = false;
+        self.state &= Self::GEN_MASK;
     }
 
     /// Returns `true` if this cache holds a valid propagated snapshot.
     #[inline]
     #[must_use]
     pub const fn is_valid(&self) -> bool {
-        self.valid
+        (self.state & Self::VALID_BIT) != 0
     }
 }
 

@@ -20,9 +20,9 @@ pub mod transform;
 
 pub use camera::{Camera, Projection};
 pub use extract::{
-    FrameInstanceStaging, SceneExtractionStats, compile_scene_draw_lists_system,
-    extract_scene_system, sync_camera_aspect_system, update_world_bounds_system,
-    upload_frame_instances_system,
+    FrameInstanceStaging, SceneExtractionStats, WorldBoundsSyncState,
+    compile_scene_draw_lists_system, extract_scene_system, sync_camera_aspect_system,
+    update_world_bounds_system, upload_frame_instances_system,
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
@@ -405,6 +405,61 @@ mod tests {
                 .unwrap()
                 .translation(),
             Vec3::new(1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn transform_cache_stays_64_bytes_and_generation_tracks_propagation_updates() {
+        assert_eq!(std::mem::size_of::<GlobalTransform>(), 64);
+        assert_eq!(std::mem::size_of::<TransformCache>(), 64);
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let root = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 0.0, 0.0));
+        let child = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 2.0, 0.0));
+        set_parent(runtime.world_mut(), child, root).unwrap();
+
+        let mut builder = runtime.schedule_builder("gen_test");
+        builder.add_system(propagate_transforms_system);
+        let mut schedule = builder.build().unwrap();
+
+        assert_eq!(
+            runtime.world().get::<TransformCache>(root).unwrap().generation(),
+            1
+        );
+
+        // First step: root is already fresh (from_root), child propagates under parent -> gen bumps.
+        runtime.step(&mut schedule).unwrap();
+        let root_gen_1 = runtime.world().get::<TransformCache>(root).unwrap().generation();
+        let child_gen_1 = runtime.world().get::<TransformCache>(child).unwrap().generation();
+        assert_eq!(root_gen_1, 1);
+        assert_eq!(child_gen_1, 2);
+
+        // Static step: neither root nor child generation changes.
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime.world().get::<TransformCache>(root).unwrap().generation(),
+            root_gen_1
+        );
+        assert_eq!(
+            runtime.world().get::<TransformCache>(child).unwrap().generation(),
+            child_gen_1
+        );
+
+        // Moving root bumps both root and child generations.
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(root)
+            .unwrap()
+            .translation
+            .x = 5.0;
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime.world().get::<TransformCache>(root).unwrap().generation(),
+            root_gen_1 + 1
+        );
+        assert_eq!(
+            runtime.world().get::<TransformCache>(child).unwrap().generation(),
+            child_gen_1 + 1
         );
     }
 
