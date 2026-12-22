@@ -146,24 +146,42 @@ pub fn propagate_transforms_system(
     children: QueryView<&Children>,
     mut stack: Local<Vec<(Entity, Mat4, bool)>>,
     mut visited: Local<HashSet<Entity>>,
+    mut last_run_tick: Local<u64>,
 ) {
     stack.clear();
     visited.clear();
 
+    let prev_tick = *last_run_tick;
+
     // Pass 1: update all roots (archetypes without `Parent`) in parallel chunks.
-    // Flat leaf roots (`!has_parent && !has_children`) perform zero synchronization and skip
-    // both `to_mat4()` and `GlobalTransform` writes when `TransformCache` is fresh.
-    // Hierarchy roots (`!has_parent && has_children`) buffer `(entity, world_mat, dirty)` per
-    // chunk and flush once per chunk to seed Pass 2.
+    // - Non-root archetypes (`has::<Parent>()`) are filtered out in O(1) before chunk splitting.
+    // - Flat leaf-root archetypes (`!has::<Parent>() && !has::<Children>()`) are skipped in O(1)
+    //   when neither their `Transform` nor `TransformCache` bucket was touched since `prev_tick`,
+    //   avoiding both parallel chunk dispatch and any slice reads/writes on untouched static
+    //   archetypes.
+    // - Touched flat leaf roots perform zero synchronization and skip `to_mat4()` + writes for
+    //   individual unchanged entities via `TransformCache`.
+    // - Hierarchy roots (`!has::<Parent>() && has::<Children>()`) buffer `(entity, world_mat, dirty)`
+    //   per chunk and flush once per chunk to seed Pass 2.
     {
         let root_stack = Mutex::new(&mut *stack);
-        transforms.par_for_each_slices(
+        transforms.par_for_each_slices_where(
             PARALLEL_TRANSFORM_CHUNK_SIZE,
-            |entities, (locals, globals, caches, has_parent, has_children)| {
-                if has_parent {
-                    return;
+            |combo| {
+                if combo.has::<Parent>() {
+                    return false;
                 }
-
+                if combo.has::<Children>() {
+                    return true;
+                }
+                combo
+                    .change_tick::<Transform>()
+                    .is_some_and(|t| t > prev_tick)
+                    || combo
+                        .change_tick::<TransformCache>()
+                        .is_some_and(|t| t > prev_tick)
+            },
+            |entities, (locals, globals, caches, _has_parent, has_children)| {
                 if !has_children {
                     match caches {
                         Some(caches) => {
@@ -265,4 +283,9 @@ pub fn propagate_transforms_system(
             }
         }
     }
+
+    // Safe to record after Pass 1 & Pass 2 because this system held `&Transform` and
+    // `Option<&mut TransformCache>` for its entire duration—no concurrent writer could
+    // have mutated either component in between.
+    *last_run_tick = transforms.change_tick();
 }

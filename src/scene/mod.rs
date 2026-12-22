@@ -319,6 +319,96 @@ mod tests {
     }
 
     #[test]
+    fn propagate_transforms_skips_untouched_static_archetypes_via_bucket_ticks() {
+        let mut runtime = EngineRuntime::new(Some(4));
+
+        // Static archetype: `(Transform, GlobalTransform, TransformCache, Name)`.
+        let static_entity = {
+            let world = runtime.world_mut();
+            let e = spawn_spatial(world, Transform::from_xyz(1.0, 2.0, 3.0));
+            world.add_component(e, Name::new("static_mesh")).unwrap();
+            e
+        };
+        // Dynamic archetype: `(Transform, GlobalTransform, TransformCache, Camera)`.
+        let cam_entity = {
+            let world = runtime.world_mut();
+            let e = spawn_spatial(world, Transform::from_xyz(0.0, 0.0, 5.0));
+            world
+                .add_component(
+                    e,
+                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0),
+                )
+                .unwrap();
+            e
+        };
+
+        let static_combo = runtime
+            .world()
+            .entity_record(static_entity)
+            .unwrap()
+            .combo_id;
+        let cam_combo = runtime.world().entity_record(cam_entity).unwrap().combo_id;
+        assert_ne!(static_combo, cam_combo);
+
+        let mut builder = runtime.schedule_builder("bucket_tick_skip_test");
+        builder.add_system(propagate_transforms_system);
+        let mut schedule = builder.build().unwrap();
+
+        // Frame 1: settles `last_run_tick`.
+        runtime.step(&mut schedule).unwrap();
+        let static_global_tick_after_frame1 = runtime
+            .world()
+            .combo_change_tick::<GlobalTransform>(static_combo)
+            .unwrap();
+
+        // Frame 2: only mutate the camera entity (different archetype).
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(cam_entity)
+            .unwrap()
+            .translation = Vec3::new(1.0, 2.0, 9.0);
+        runtime.step(&mut schedule).unwrap();
+
+        // Camera updated, while static archetype was skipped before chunking—its
+        // `GlobalTransform` bucket tick did NOT advance at all.
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(cam_entity)
+                .unwrap()
+                .translation(),
+            Vec3::new(1.0, 2.0, 9.0)
+        );
+        assert_eq!(
+            runtime
+                .world()
+                .combo_change_tick::<GlobalTransform>(static_combo)
+                .unwrap(),
+            static_global_tick_after_frame1
+        );
+
+        // Explicitly invalidating `TransformCache` on static_entity triggers propagation on frame 3.
+        *runtime
+            .world_mut()
+            .get_mut::<GlobalTransform>(static_entity)
+            .unwrap() = GlobalTransform::IDENTITY;
+        runtime
+            .world_mut()
+            .get_mut::<TransformCache>(static_entity)
+            .unwrap()
+            .invalidate();
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(static_entity)
+                .unwrap()
+                .translation(),
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
     fn extract_scene_system_frustum_culls_aabbs_and_respects_overrides() {
         use replicant_gfx::{Aabb, BufferId, FrameDrawLists, MaterialId, SubmeshRange};
 
