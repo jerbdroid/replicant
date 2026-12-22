@@ -26,14 +26,15 @@ pub use extract::{
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
-    Children, Parent, propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
+    Children, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, propagate_transforms_system, remove_parent,
+    set_parent, spawn_spatial,
 };
 pub use lighting::{
     DirectionalLight, FrameLightingStaging, LightingExtractionStats, PointLight, SceneEnvironment,
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
-pub use transform::{GlobalTransform, Name, Transform};
+pub use transform::{GlobalTransform, Name, Transform, TransformCache};
 
 #[cfg(test)]
 mod tests {
@@ -149,6 +150,172 @@ mod tests {
             .0
             .push(root);
         runtime.step(&mut schedule).unwrap();
+    }
+
+    #[test]
+    fn propagate_transforms_dirty_tracking_skips_clean_and_handles_reparenting() {
+        let mut runtime = EngineRuntime::new(Some(4));
+        let world = runtime.world_mut();
+
+        // 1. Clean flat root skips GlobalTransform writes until local Transform mutates.
+        let flat_root = spawn_spatial(world, Transform::from_xyz(3.0, 4.0, 5.0));
+
+        // 2. Static root with two branches: one moving child + grandchild, one clean sibling.
+        let root_a = spawn_spatial(world, Transform::from_xyz(10.0, 0.0, 0.0));
+        let root_b = spawn_spatial(world, Transform::from_xyz(-20.0, 0.0, 0.0));
+        let moving_child = spawn_spatial(world, Transform::from_xyz(1.0, 0.0, 0.0));
+        let grandchild = spawn_spatial(world, Transform::from_xyz(0.0, 2.0, 0.0));
+        let clean_sibling = spawn_spatial(world, Transform::from_xyz(0.0, 0.0, 7.0));
+        set_parent(world, moving_child, root_a).unwrap();
+        set_parent(world, grandchild, moving_child).unwrap();
+        set_parent(world, clean_sibling, root_a).unwrap();
+
+        // 3. Non-spatial intermediate group reparented between two static roots.
+        let group = world.spawn();
+        let group_child = spawn_spatial(world, Transform::from_xyz(0.0, 5.0, 0.0));
+        set_parent(world, group, root_a).unwrap();
+        set_parent(world, group_child, group).unwrap();
+
+        // 4. Manual entity without TransformCache still propagates unconditionally.
+        let manual_root = world.spawn();
+        world
+            .add_component(manual_root, Transform::from_xyz(7.0, 8.0, 9.0))
+            .unwrap();
+        world
+            .add_component(manual_root, GlobalTransform::IDENTITY)
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("dirty_tracking_test");
+        builder.add_system(propagate_transforms_system);
+        let mut schedule = builder.build().unwrap();
+
+        // Initial propagation settles all caches.
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(manual_root).unwrap().translation(),
+            Vec3::new(7.0, 8.0, 9.0)
+        );
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(grandchild).unwrap().translation(),
+            Vec3::new(11.0, 2.0, 0.0)
+        );
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(group_child).unwrap().translation(),
+            Vec3::new(10.0, 5.0, 0.0)
+        );
+
+        // Overwrite GlobalTransform with a sentinel on clean entities to prove the next step
+        // skips writing them when their Transform and Parent did not change.
+        let sentinel = GlobalTransform::from_mat4(Mat4::from_translation(Vec3::new(999.0, 0.0, 0.0)));
+        *runtime.world_mut().get_mut::<GlobalTransform>(flat_root).unwrap() = sentinel;
+        *runtime.world_mut().get_mut::<GlobalTransform>(clean_sibling).unwrap() = sentinel;
+
+        // Mutate only `moving_child` under static `root_a`.
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(moving_child)
+            .unwrap()
+            .translation = Vec3::new(5.0, 0.0, 0.0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        // Clean flat root and clean sibling were skipped (sentinel preserved).
+        assert_eq!(
+            *runtime.world().get::<GlobalTransform>(flat_root).unwrap(),
+            sentinel
+        );
+        assert_eq!(
+            *runtime.world().get::<GlobalTransform>(clean_sibling).unwrap(),
+            sentinel
+        );
+        // Moving child and its grandchild updated despite static root_a.
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(moving_child).unwrap().translation(),
+            Vec3::new(15.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(grandchild).unwrap().translation(),
+            Vec3::new(15.0, 2.0, 0.0)
+        );
+
+        // Mutate flat_root -> cache detects change and overwrites sentinel.
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(flat_root)
+            .unwrap()
+            .translation = Vec3::new(6.0, 7.0, 8.0);
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(flat_root).unwrap().translation(),
+            Vec3::new(6.0, 7.0, 8.0)
+        );
+
+        // Reparent spatial child between two static roots (neither root nor child Transform changed).
+        set_parent(runtime.world_mut(), clean_sibling, root_b).unwrap();
+        // Reparent non-spatial intermediate group between two static roots.
+        set_parent(runtime.world_mut(), group, root_b).unwrap();
+        runtime.step(&mut schedule).unwrap();
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(clean_sibling).unwrap().translation(),
+            Vec3::new(-20.0, 0.0, 7.0)
+        );
+        assert_eq!(
+            runtime.world().get::<GlobalTransform>(group_child).unwrap().translation(),
+            Vec3::new(-20.0, 5.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn propagate_transforms_parallel_root_pass_updates_many_chunks() {
+        let mut runtime = EngineRuntime::new(Some(4));
+        let count = PARALLEL_TRANSFORM_CHUNK_SIZE * 3 + 137;
+        let mut flat_entities = Vec::with_capacity(count);
+        let mut hierarchy_children = Vec::with_capacity(128);
+
+        {
+            let world = runtime.world_mut();
+            for i in 0..count {
+                let e = spawn_spatial(world, Transform::from_xyz(i as f32, 0.0, 0.0));
+                flat_entities.push(e);
+            }
+            for i in 0..128usize {
+                let root = spawn_spatial(world, Transform::from_xyz(0.0, i as f32, 0.0));
+                let child = spawn_spatial(world, Transform::from_xyz(1.0, 2.0, 3.0));
+                set_parent(world, child, root).unwrap();
+                hierarchy_children.push((root, child));
+            }
+        }
+
+        let mut builder = runtime.schedule_builder("parallel_roots_test");
+        builder.add_system(propagate_transforms_system);
+        let mut schedule = builder.build().unwrap();
+
+        // Mutate all flat roots and half of the hierarchy roots to exercise multi-chunk parallel writes.
+        {
+            let world = runtime.world_mut();
+            for (i, &e) in flat_entities.iter().enumerate() {
+                world.get_mut::<Transform>(e).unwrap().translation =
+                    Vec3::new(i as f32 * 2.0, 1.0, -3.0);
+            }
+            for (i, &(root, _)) in hierarchy_children.iter().enumerate() {
+                if i % 2 == 0 {
+                    world.get_mut::<Transform>(root).unwrap().translation =
+                        Vec3::new(10.0, i as f32, 0.0);
+                }
+            }
+        }
+
+        runtime.step(&mut schedule).unwrap();
+
+        for (i, &e) in flat_entities.iter().enumerate() {
+            let g = runtime.world().get::<GlobalTransform>(e).unwrap();
+            assert_eq!(g.translation(), Vec3::new(i as f32 * 2.0, 1.0, -3.0));
+        }
+        for (i, &(_, child)) in hierarchy_children.iter().enumerate() {
+            let expected_x = if i % 2 == 0 { 11.0 } else { 1.0 };
+            let g = runtime.world().get::<GlobalTransform>(child).unwrap();
+            assert_eq!(g.translation(), Vec3::new(expected_x, i as f32 + 2.0, 3.0));
+        }
     }
 
     #[test]

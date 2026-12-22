@@ -1,10 +1,15 @@
 use std::collections::HashSet;
+use std::sync::Mutex;
 
-use cerberus::ecs::{Entity, QueryView, StaleEntityError, World};
+use cerberus::ecs::{Entity, Has, QueryView, StaleEntityError, World};
 use cerberus::scheduler::Local;
 use glam::Mat4;
 
-use super::transform::{GlobalTransform, Transform};
+use super::transform::{GlobalTransform, Transform, TransformCache};
+
+/// Entity slice chunk size used when fanning out Pass 1 of [`propagate_transforms_system`]
+/// across the active Cerberus `TaskPool`.
+pub const PARALLEL_TRANSFORM_CHUNK_SIZE: usize = 1024;
 
 /// Points a child entity to its parent in the scene transform hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,7 +58,8 @@ impl Children {
     }
 }
 
-/// Spawns an entity with paired local [`Transform`] and initialized [`GlobalTransform`].
+/// Spawns an entity with paired local [`Transform`], initialized [`GlobalTransform`],
+/// and clean root [`TransformCache`].
 pub fn spawn_spatial(world: &mut World, transform: Transform) -> Entity {
     let entity = world.spawn();
     world
@@ -61,6 +67,9 @@ pub fn spawn_spatial(world: &mut World, transform: Transform) -> Entity {
         .expect("freshly spawned entity must be alive");
     world
         .add_component(entity, GlobalTransform::from(transform))
+        .expect("freshly spawned entity must be alive");
+    world
+        .add_component(entity, TransformCache::from_root(transform))
         .expect("freshly spawned entity must be alive");
     entity
 }
@@ -121,38 +130,110 @@ fn remove_child_entry(world: &mut World, parent: Entity, child: Entity) {
 /// Worker-eligible system that propagates local [`Transform`]s through [`Parent`]/[`Children`]
 /// hierarchies into world-space [`GlobalTransform`]s.
 ///
+/// Uses archetype-level `Has<Parent>` / `Has<Children>` checks, parallel chunked root updates
+/// (`QueryView::par_for_each_slices`), and [`TransformCache`] dirty tracking to skip redundant
+/// matrix math and [`GlobalTransform`] writes for unchanged entities.
+///
 /// Must run before [`super::extract_scene_system`] whenever transforms change.
 pub fn propagate_transforms_system(
-    mut transforms: QueryView<(&Transform, &mut GlobalTransform)>,
-    parents: QueryView<&Parent>,
+    mut transforms: QueryView<(
+        &Transform,
+        &mut GlobalTransform,
+        Option<&mut TransformCache>,
+        Has<Parent>,
+        Has<Children>,
+    )>,
     children: QueryView<&Children>,
-    mut stack: Local<Vec<(Entity, Mat4)>>,
+    mut stack: Local<Vec<(Entity, Mat4, bool)>>,
     mut visited: Local<HashSet<Entity>>,
 ) {
     stack.clear();
     visited.clear();
 
-    // Pass 1: update all roots (entities without a `Parent`) in tight slice order and seed
-    // the top-down traversal stack for any root that has `Children`.
-    transforms.for_each_slices(|entities, (locals, globals)| {
-        for ((&entity, local), global) in entities
-            .iter()
-            .zip(locals.iter())
-            .zip(globals.iter_mut())
-        {
-            if parents.get_ref(entity).is_none() {
-                let world_mat = local.to_mat4();
-                *global = GlobalTransform::from_mat4(world_mat);
-                if children.get_ref(entity).is_some() {
-                    stack.push((entity, world_mat));
+    // Pass 1: update all roots (archetypes without `Parent`) in parallel chunks.
+    // Flat leaf roots (`!has_parent && !has_children`) perform zero synchronization and skip
+    // both `to_mat4()` and `GlobalTransform` writes when `TransformCache` is fresh.
+    // Hierarchy roots (`!has_parent && has_children`) buffer `(entity, world_mat, dirty)` per
+    // chunk and flush once per chunk to seed Pass 2.
+    {
+        let root_stack = Mutex::new(&mut *stack);
+        transforms.par_for_each_slices(
+            PARALLEL_TRANSFORM_CHUNK_SIZE,
+            |entities, (locals, globals, caches, has_parent, has_children)| {
+                if has_parent {
+                    return;
                 }
-            }
-        }
-    });
 
-    // Pass 2: iterative top-down DFS through `Children`, guarding against accidental cycles
+                if !has_children {
+                    match caches {
+                        Some(caches) => {
+                            for ((local, global), cache) in locals
+                                .iter()
+                                .zip(globals.iter_mut())
+                                .zip(caches.iter_mut())
+                            {
+                                if cache.is_fresh_root(local) {
+                                    continue;
+                                }
+                                *global = GlobalTransform::from_mat4(local.to_mat4());
+                                cache.update_root(*local);
+                            }
+                        }
+                        None => {
+                            for (local, global) in locals.iter().zip(globals.iter_mut()) {
+                                *global = GlobalTransform::from_mat4(local.to_mat4());
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let mut local_roots = Vec::with_capacity(entities.len());
+                match caches {
+                    Some(caches) => {
+                        for (((&entity, local), global), cache) in entities
+                            .iter()
+                            .zip(locals.iter())
+                            .zip(globals.iter_mut())
+                            .zip(caches.iter_mut())
+                        {
+                            if cache.is_fresh_root(local) {
+                                local_roots.push((entity, global.to_mat4(), false));
+                            } else {
+                                let world_mat = local.to_mat4();
+                                *global = GlobalTransform::from_mat4(world_mat);
+                                cache.update_root(*local);
+                                local_roots.push((entity, world_mat, true));
+                            }
+                        }
+                    }
+                    None => {
+                        for ((&entity, local), global) in entities
+                            .iter()
+                            .zip(locals.iter())
+                            .zip(globals.iter_mut())
+                        {
+                            let world_mat = local.to_mat4();
+                            *global = GlobalTransform::from_mat4(world_mat);
+                            local_roots.push((entity, world_mat, true));
+                        }
+                    }
+                }
+
+                if !local_roots.is_empty() {
+                    root_stack
+                        .lock()
+                        .expect("transform root stack mutex poisoned")
+                        .extend_from_slice(&local_roots);
+                }
+            },
+        );
+    }
+
+    // Pass 2: iterative top-down DFS through `Children`, skipping matrix math and
+    // `GlobalTransform` writes for clean subtrees while guarding against accidental cycles
     // and stale entity handles.
-    while let Some((parent_entity, parent_mat)) = stack.pop() {
+    while let Some((parent_entity, parent_mat, parent_dirty)) = stack.pop() {
         if !visited.insert(parent_entity) {
             continue;
         }
@@ -160,16 +241,27 @@ pub fn propagate_transforms_system(
             continue;
         };
         for &child in child_list.as_slice() {
-            let child_mat = if let Some((local, global)) = transforms.get(child) {
-                let world_mat = parent_mat * local.to_mat4();
-                *global = GlobalTransform::from_mat4(world_mat);
-                world_mat
-            } else {
-                // Non-spatial intermediate node: pass parent transform through unchanged.
-                parent_mat
-            };
-            if children.get_ref(child).is_some() {
-                stack.push((child, child_mat));
+            if let Some((local, global, cache, _, child_has_children)) = transforms.get(child) {
+                let dirty = parent_dirty
+                    || cache
+                        .as_deref()
+                        .is_none_or(|c| !c.is_fresh_child(local, parent_entity));
+                if dirty {
+                    let world_mat = parent_mat * local.to_mat4();
+                    *global = GlobalTransform::from_mat4(world_mat);
+                    if let Some(c) = cache {
+                        c.update_child(*local, parent_entity);
+                    }
+                    if child_has_children {
+                        stack.push((child, world_mat, true));
+                    }
+                } else if child_has_children {
+                    stack.push((child, global.to_mat4(), false));
+                }
+            } else if children.get_ref(child).is_some() {
+                // Non-spatial intermediate node: pass parent transform through and mark
+                // dirty=true so reparenting a non-spatial group always updates descendants.
+                stack.push((child, parent_mat, true));
             }
         }
     }

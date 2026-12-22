@@ -1,3 +1,4 @@
+use cerberus::ecs::Entity;
 use glam::{Mat4, Quat, Vec3};
 
 /// 3D spatial transform ECS component (right-handed, Y-up, `-Z` forward).
@@ -202,6 +203,93 @@ impl From<Mat4> for GlobalTransform {
     #[inline]
     fn from(matrix: Mat4) -> Self {
         Self(matrix)
+    }
+}
+
+/// Cached propagation inputs for [`super::propagate_transforms_system`].
+///
+/// Stored in its own dense ECS bucket so [`GlobalTransform`] remains 64 bytes (1 cache line)
+/// and untouched cache lines stay clean on static frames. Automatically attached by
+/// [`super::spawn_spatial`]; entities without `TransformCache` fall back to unconditional
+/// recomputation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformCache {
+    cached_local: Transform,
+    cached_parent: Option<Entity>,
+    valid: bool,
+}
+
+impl Default for TransformCache {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransformCache {
+    /// Creates an invalidated cache that forces propagation on the next frame.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cached_local: Transform::IDENTITY,
+            cached_parent: None,
+            valid: false,
+        }
+    }
+
+    /// Creates a cache initialized as a clean root matching `local`.
+    #[inline]
+    #[must_use]
+    pub const fn from_root(local: Transform) -> Self {
+        Self {
+            cached_local: local,
+            cached_parent: None,
+            valid: true,
+        }
+    }
+
+    /// Returns `true` if `self` already matches a root entity with local transform `local`.
+    #[inline]
+    #[must_use]
+    pub fn is_fresh_root(&self, local: &Transform) -> bool {
+        self.valid && self.cached_parent.is_none() && self.cached_local == *local
+    }
+
+    /// Returns `true` if `self` already matches a child of `parent` with local transform `local`.
+    #[inline]
+    #[must_use]
+    pub fn is_fresh_child(&self, local: &Transform, parent: Entity) -> bool {
+        self.valid && self.cached_parent == Some(parent) && self.cached_local == *local
+    }
+
+    /// Records a freshly propagated root transform.
+    #[inline]
+    pub fn update_root(&mut self, local: Transform) {
+        self.cached_local = local;
+        self.cached_parent = None;
+        self.valid = true;
+    }
+
+    /// Records a freshly propagated child transform under `parent`.
+    #[inline]
+    pub fn update_child(&mut self, local: Transform, parent: Entity) {
+        self.cached_local = local;
+        self.cached_parent = Some(parent);
+        self.valid = true;
+    }
+
+    /// Forces recomputation on the next [`super::propagate_transforms_system`] pass.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Returns `true` if this cache holds a valid propagated snapshot.
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.valid
     }
 }
 
