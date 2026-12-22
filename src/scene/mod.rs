@@ -16,6 +16,7 @@ pub mod gltf_spawn;
 pub mod hierarchy;
 pub mod lighting;
 pub mod mesh_renderer;
+pub mod spatial_index;
 pub mod transform;
 
 pub use camera::{Camera, Projection};
@@ -34,6 +35,10 @@ pub use lighting::{
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
+pub use spatial_index::{
+    DEFAULT_DYNAMIC_REBUILD_SA_RATIO, DEFAULT_STATIC_REBUILD_SA_RATIO, SceneSpatialIndex,
+    SpatialEntry, SpatialIndexStats, sync_spatial_index_system,
+};
 pub use transform::{GlobalTransform, Name, Transform, TransformCache};
 
 #[cfg(test)]
@@ -1994,5 +1999,312 @@ mod tests {
         inst_pool.retire(&mut engine).unwrap();
         lighting_pool.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn spatial_index_partitions_static_dynamic_always_visible_and_skips_clean_frames() {
+        use replicant_gfx::{Aabb, BufferId, DrawMobility, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let unit_cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            1,
+        );
+        let empty_mesh = meshes.register_external(
+            BufferId::new(2, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::EMPTY,
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let mat_id = MaterialId::new(1, 1);
+
+        // Camera (separate archetype, moving it should not dirty the spatial index).
+        let cam = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 10.0));
+        runtime
+            .world_mut()
+            .add_component(
+                cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.5, 100.0),
+            )
+            .unwrap();
+
+        // 3 static entities.
+        for i in 0..3 {
+            let e = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz(i as f32 * 5.0, 0.0, 0.0),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    e,
+                    MeshRenderer::new(unit_cube, mat_id)
+                        .with_mobility(DrawMobility::StaticCacheable),
+                )
+                .unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, WorldBounds::new())
+                .unwrap();
+        }
+
+        // 2 dynamic entities.
+        for i in 0..2 {
+            let e = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz(0.0, i as f32 * 4.0, 0.0),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    e,
+                    MeshRenderer::new(unit_cube, mat_id).with_mobility(DrawMobility::Dynamic),
+                )
+                .unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, WorldBounds::new())
+                .unwrap();
+        }
+
+        // 3 always_visible entities: opt-out frustum_culled, OVERLAY-only, invalid AABB.
+        let opt_out = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                opt_out,
+                MeshRenderer::new(unit_cube, mat_id).with_frustum_culled(false),
+            )
+            .unwrap();
+
+        let overlay = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                overlay,
+                MeshRenderer::new(unit_cube, mat_id).with_phases(DrawPhaseMask::OVERLAY),
+            )
+            .unwrap();
+
+        let unbounded = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(unbounded, MeshRenderer::new(empty_mesh, mat_id))
+            .unwrap();
+
+        // 1 hidden entity (should be excluded from all partitions).
+        let hidden = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(hidden, MeshRenderer::new(unit_cube, mat_id).with_visible(false))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("spatial_index_partition_test");
+        let propagate = builder.add_system(propagate_transforms_system);
+        let bounds = builder.add_system(update_world_bounds_system);
+        let sync = builder.add_system(sync_spatial_index_system);
+        builder.before(propagate, bounds).before(bounds, sync);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        // Frame 1: initial build.
+        runtime.step(&mut schedule).unwrap();
+        let s1 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s1.static_items, 3);
+        assert_eq!(s1.dynamic_items, 2);
+        assert_eq!(s1.always_visible_items, 3);
+        assert_eq!(s1.static_rebuilds, 1);
+        assert_eq!(s1.dynamic_rebuilds, 1);
+        assert_eq!(s1.skipped_clean_frames, 0);
+
+        // Frame 2: move only the camera -> clean frame skip (zero BVH work).
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(cam)
+            .unwrap()
+            .translation = Vec3::new(3.0, 2.0, 12.0);
+        runtime.step(&mut schedule).unwrap();
+        let s2 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s2.static_rebuilds, 1);
+        assert_eq!(s2.dynamic_rebuilds, 1);
+        assert_eq!(s2.static_refits, 0);
+        assert_eq!(s2.dynamic_refits, 0);
+        assert_eq!(s2.skipped_clean_frames, 1);
+
+        // Frame 3: unhide `hidden` -> triggers rebuild and adds it to dynamic partition.
+        runtime
+            .world_mut()
+            .get_mut::<MeshRenderer>(hidden)
+            .unwrap()
+            .visible = true;
+        runtime.step(&mut schedule).unwrap();
+        let s3 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s3.dynamic_items, 3);
+        assert_eq!(s3.static_items, 3);
+    }
+
+    #[test]
+    fn spatial_index_refits_dynamic_rebuilds_on_degradation_and_preserves_static_on_dynamic_churn() {
+        use replicant_gfx::{Aabb, BufferId, DrawMobility, MaterialId, SubmeshRange};
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let unit_cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+        let mat_id = MaterialId::new(1, 1);
+
+        // Static entities in their own archetype (with `Name` tag).
+        for i in 0..80 {
+            let e = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz((i % 10) as f32 * 3.0, (i / 10) as f32 * 3.0, 0.0),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    e,
+                    MeshRenderer::new(unit_cube, mat_id)
+                        .with_mobility(DrawMobility::StaticCacheable),
+                )
+                .unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, WorldBounds::new())
+                .unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, Name::new("static_prop"))
+                .unwrap();
+        }
+
+        // Dynamic entities in a separate archetype (no `Name`).
+        let mut dyn_entities = Vec::new();
+        for i in 0..16 {
+            let e = spawn_spatial(
+                runtime.world_mut(),
+                Transform::from_xyz(i as f32 * 2.0, 0.0, -5.0),
+            );
+            runtime
+                .world_mut()
+                .add_component(
+                    e,
+                    MeshRenderer::new(unit_cube, mat_id).with_mobility(DrawMobility::Dynamic),
+                )
+                .unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, WorldBounds::new())
+                .unwrap();
+            dyn_entities.push(e);
+        }
+
+        let mut builder = runtime.schedule_builder("spatial_index_dynamic_test");
+        let propagate = builder.add_system(propagate_transforms_system);
+        let bounds = builder.add_system(update_world_bounds_system);
+        let sync = builder.add_system(sync_spatial_index_system);
+        builder.before(propagate, bounds).before(bounds, sync);
+        let mut schedule = builder.build().unwrap();
+
+        // Frame 1: initial build.
+        runtime.step(&mut schedule).unwrap();
+        let s1 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s1.static_items, 80);
+        assert_eq!(s1.dynamic_items, 16);
+        assert_eq!(s1.static_rebuilds, 1);
+        assert_eq!(s1.dynamic_rebuilds, 1);
+
+        // Frame 2: small dynamic translation -> refit only, static untouched.
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(dyn_entities[0])
+            .unwrap()
+            .translation
+            .y += 0.25;
+        runtime.step(&mut schedule).unwrap();
+        let s2 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s2.dynamic_refits, 1);
+        assert_eq!(s2.dynamic_rebuilds, 1);
+        assert_eq!(s2.static_rebuilds, 1);
+        assert_eq!(s2.static_refits, 0);
+
+        // Frame 3: extreme dynamic scatter -> exceeds SA degradation threshold -> dynamic rebuild,
+        // static still untouched!
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(dyn_entities[0])
+            .unwrap()
+            .translation = Vec3::new(500.0, 500.0, 500.0);
+        runtime.step(&mut schedule).unwrap();
+        let s3 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s3.dynamic_rebuilds, 2);
+        assert_eq!(s3.static_rebuilds, 1);
+        assert_eq!(s3.static_refits, 0);
+
+        // Frame 4: spawn + despawn dynamic entities -> static_bvh preserved without rebuilding!
+        assert!(runtime.world_mut().destroy(dyn_entities.pop().unwrap()));
+        let new_dyn = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 2.0, 3.0));
+        runtime
+            .world_mut()
+            .add_component(
+                new_dyn,
+                MeshRenderer::new(unit_cube, mat_id).with_mobility(DrawMobility::Dynamic),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(new_dyn, WorldBounds::new())
+            .unwrap();
+        let new_dyn2 = spawn_spatial(runtime.world_mut(), Transform::from_xyz(4.0, 5.0, 6.0));
+        runtime
+            .world_mut()
+            .add_component(
+                new_dyn2,
+                MeshRenderer::new(unit_cube, mat_id).with_mobility(DrawMobility::Dynamic),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(new_dyn2, WorldBounds::new())
+            .unwrap();
+
+        runtime.step(&mut schedule).unwrap();
+        let s4 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s4.static_items, 80);
+        assert_eq!(s4.dynamic_items, 17);
+        assert_eq!(s4.static_rebuilds, 1, "static BVH must be preserved on dynamic-only churn");
+        assert_eq!(s4.dynamic_rebuilds, 3);
+
+        // Frame 5: spawn a new static entity in the non-`Name` archetype -> invalidates static
+        // preservation and rebuilds `static_bvh` with all 81 static entities.
+        let new_static = spawn_spatial(runtime.world_mut(), Transform::from_xyz(-10.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                new_static,
+                MeshRenderer::new(unit_cube, mat_id).with_mobility(DrawMobility::StaticCacheable),
+            )
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(new_static, WorldBounds::new())
+            .unwrap();
+
+        runtime.step(&mut schedule).unwrap();
+        let s5 = runtime.world().resource::<SceneSpatialIndex>().unwrap().stats();
+        assert_eq!(s5.static_items, 81);
+        assert_eq!(s5.static_rebuilds, 2);
     }
 }
