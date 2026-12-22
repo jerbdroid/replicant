@@ -4,6 +4,12 @@ rust_library(
     name = "replicant_lib",
     srcs = [
         "src/lib.rs",
+        "src/plugins/core.rs",
+        "src/plugins/gltf.rs",
+        "src/plugins/graphics.rs",
+        "src/plugins/mod.rs",
+        "src/plugins/render.rs",
+        "src/plugins/window.rs",
         "src/runtime.rs",
         "src/scene/camera.rs",
         "src/scene/extract.rs",

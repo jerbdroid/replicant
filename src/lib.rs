@@ -8,6 +8,7 @@
 //!   and Slang shader assets.
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
+pub mod plugins;
 pub mod runtime;
 pub mod scene;
 pub mod time;
@@ -82,6 +83,12 @@ pub use platform::{
     ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
     MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
     WindowDesc, WindowEvent, WindowId,
+};
+pub use plugins::{
+    ActiveTraceSink, AssetPlugin, DefaultPlugins, GltfPlugin, GraphicsPlugin, HdrForwardPlugin,
+    HdrProceduralSkyConfig, IoPlugin, MinimalPlugins, OwnedIblEnvironment, RenderCorePlugin,
+    ScenePlugin, TaskPoolPlugin, TimePlugin, ViewportRenderPlugin, WindowMode, WindowPlugin,
+    render_hdr_viewport_system, sync_frame_control_to_app_control_system,
 };
 pub use runtime::{
     EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
