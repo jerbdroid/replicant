@@ -77,6 +77,36 @@ impl Aabb {
         }
     }
 
+    /// Returns the tightest [`Aabb`] enclosing both `self` and `other`.
+    ///
+    /// [`Aabb::EMPTY`] acts as the identity element.
+    #[inline]
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Expands this [`Aabb`] in place to include `point`.
+    #[inline]
+    pub fn expand_point(&mut self, point: Vec3) {
+        self.min = self.min.min(point);
+        self.max = self.max.max(point);
+    }
+
+    /// Returns the surface area of this [`Aabb`], or `0.0` if invalid/empty.
+    #[inline]
+    #[must_use]
+    pub fn surface_area(&self) -> f32 {
+        if !self.is_valid() {
+            return 0.0;
+        }
+        let d = self.max - self.min;
+        2.0 * (d.x * d.y + d.y * d.z + d.z * d.x)
+    }
+
     /// Constructs an [`Aabb`] from its center and non-negative half-extents.
     #[inline]
     #[must_use]

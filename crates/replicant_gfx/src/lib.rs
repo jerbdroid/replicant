@@ -48,8 +48,10 @@ pub use material::{
     pack_punctual_lights, pack_vertices, vertex_layout_hash,
 };
 pub use mesh::{
-    Aabb, Frustum, FrustumIntersection, FrustumSoa, MeshData, MeshRegistry, SubmeshRange,
-    pack_indices, primitives,
+    Aabb, BVH4_EMPTY_CHILD, BVH4_LEAF_FLAG, Bvh4FrontierTask, Bvh4Input, Bvh4Node,
+    Bvh4TraversalStats, ClusteredBvh4, Frustum, FrustumIntersection, FrustumSoa, FrustumSoaResult,
+    MeshData, MeshRegistry, SPATIAL_CLUSTER_SIZE, SoaAabb4, SpatialCluster, SubmeshRange,
+    morton_3d_10bit, pack_indices, primitives,
 };
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,

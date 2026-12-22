@@ -199,6 +199,55 @@ impl Frustum {
     }
 }
 
+/// Result of testing 4 SoA-packed AABBs against a [`FrustumSoa`] with per-lane plane-mask
+/// propagation for hierarchical BVH traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrustumSoaResult {
+    /// 4-bit mask where bit `lane` (`1 << lane`) is set if that lane is strictly outside at least
+    /// one enabled frustum plane.
+    pub outside_mask: u32,
+    /// Per-lane bitmask of enabled planes that lane straddles. When `is_outside(lane)` is `false`,
+    /// `child_plane_masks[lane] == 0` means the lane is strictly inside all enabled planes and
+    /// descendants need no further frustum testing.
+    pub child_plane_masks: [u8; 4],
+}
+
+impl FrustumSoaResult {
+    /// Returns `true` if `lane` (`0..4`) is strictly outside the frustum.
+    #[inline]
+    #[must_use]
+    pub const fn is_outside(&self, lane: usize) -> bool {
+        (self.outside_mask & (1u32 << lane)) != 0
+    }
+
+    /// Returns `true` if `lane` (`0..4`) is strictly inside all enabled frustum planes.
+    #[inline]
+    #[must_use]
+    pub const fn is_inside(&self, lane: usize) -> bool {
+        !self.is_outside(lane) && self.child_plane_masks[lane] == 0
+    }
+
+    /// Returns `true` if `lane` (`0..4`) straddles at least one enabled frustum plane.
+    #[inline]
+    #[must_use]
+    pub const fn is_intersecting(&self, lane: usize) -> bool {
+        !self.is_outside(lane) && self.child_plane_masks[lane] != 0
+    }
+
+    /// Converts `lane` (`0..4`) into a [`FrustumIntersection`] classification.
+    #[inline]
+    #[must_use]
+    pub const fn classification(&self, lane: usize) -> FrustumIntersection {
+        if self.is_outside(lane) {
+            FrustumIntersection::Outside
+        } else if self.child_plane_masks[lane] != 0 {
+            FrustumIntersection::Intersecting
+        } else {
+            FrustumIntersection::Inside
+        }
+    }
+}
+
 /// Structure-of-Arrays (SoA) pre-splatted representation of a [`Frustum`] for 4-wide SIMD
 /// AABB classification using `glam::Vec4` (`__m128` / NEON).
 ///
@@ -339,6 +388,60 @@ impl FrustumSoa {
             }
         }
         out
+    }
+
+    /// Classifies 4 valid AABBs packed in SoA form (`center`, `half_extents`) against `plane_mask`
+    /// and returns per-lane narrowed plane masks for hierarchical plane-mask propagation.
+    ///
+    /// For any non-outside lane, `result.child_plane_masks[lane]` contains only the subset of
+    /// `plane_mask` that the box actually straddles; descendants only need to test those planes
+    /// (and `0` indicates the entire subtree is strictly inside the frustum).
+    #[inline]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_soa_x4_propagated(
+        &self,
+        cx: Vec4,
+        cy: Vec4,
+        cz: Vec4,
+        ex: Vec4,
+        ey: Vec4,
+        ez: Vec4,
+        plane_mask: u8,
+    ) -> FrustumSoaResult {
+        let mut outside_mask = 0u32;
+        let mut child_plane_masks = [0u8; 4];
+
+        for i in 0..6 {
+            let plane_bit = 1u8 << i;
+            if (plane_mask & plane_bit) == 0 {
+                continue;
+            }
+            let dist = self.nx[i] * cx + self.ny[i] * cy + self.nz[i] * cz + self.d[i];
+            let radius = self.abs_nx[i] * ex + self.abs_ny[i] * ey + self.abs_nz[i] * ez;
+
+            outside_mask |= (dist + radius).cmplt(Vec4::ZERO).bitmask();
+            if outside_mask == 0b1111 {
+                return FrustumSoaResult {
+                    outside_mask: 0b1111,
+                    child_plane_masks: [0; 4],
+                };
+            }
+
+            let straddle = (dist - radius).cmplt(Vec4::ZERO).bitmask();
+            if straddle != 0 {
+                for (lane, mask) in child_plane_masks.iter_mut().enumerate() {
+                    if (straddle & (1u32 << lane)) != 0 {
+                        *mask |= plane_bit;
+                    }
+                }
+            }
+        }
+
+        FrustumSoaResult {
+            outside_mask,
+            child_plane_masks,
+        }
     }
 }
 
