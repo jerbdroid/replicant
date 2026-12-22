@@ -1,21 +1,26 @@
 //! Frustum culling stress test & benchmark example for Replicant.
 //!
 //! Spawns a large 3D field of meshes (default: 10,000) surrounding a sweeping camera and
-//! exercises Replicant's full 3-phase frustum culling pipeline:
+//! exercises Replicant's full 4-phase frustum culling pipeline:
 //! - Phase 1: Gribb–Hartmann `[0, 1]` NDC `Frustum` culling against `MeshData::bounds` AABBs.
 //! - Phase 2: Cached `WorldBounds` (`update_world_bounds_system`) + OBB-vs-frustum refinement
 //!   on straddling rotated objects.
 //! - Phase 3: 4-wide SIMD `FrustumSoa` batch classification + parallel chunked extraction on
 //!   Cerberus `TaskPool` via `DrawListShard`s.
+//! - Phase 4: Hierarchical clustered 4-ary BVH (`ClusteredBvh4` / `SceneSpatialIndex`) with
+//!   Morton LBVH construction, frontier-parallel traversal, `Inside` early-accept, and
+//!   plane-mask propagation so 1M–10M objects aren't tested O(N) every frame.
 //!
 //! Controls (windowed mode):
 //!   - `C`: toggle frustum culling ON/OFF live
+//!   - `H`: toggle hierarchical BVH4 vs flat SIMD culling live
 //!   - `Escape`: quit
 //!
 //! Run with Cargo:
 //!   cargo run --release --example frustum_culling_stress
-//!   cargo run --release --example frustum_culling_stress -- --uncapped --count 20000 --trace
-//!   cargo run --release --example frustum_culling_stress -- --headless --count 20000 --max-frames 20 --trace-json trace.json
+//!   cargo run --release --example frustum_culling_stress -- --uncapped --count 50000 --trace
+//!   cargo run --release --example frustum_culling_stress -- --headless --count 50000 --max-frames 20
+//!   cargo run --release --example frustum_culling_stress -- --cull-only --count 1000000 --max-frames 10
 //!
 //! Run with Bazel:
 //!   bazel run //:frustum_culling_stress_example -- --headless --count 10000 --max-frames 10
@@ -25,11 +30,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use replicant::cerberus::ecs::{Entity, QueryView};
-use replicant::cerberus::scheduler::{Res, ResMut};
+use replicant::cerberus::scheduler::{Res, ResMut, TaskPool};
 use replicant::gfx::{
-    CompiledFrameDrawLists, DrawMobility, DrawPhase, DrawPhaseMask, FrameInstanceBufferPool,
-    GraphicsConfig, GraphicsEngine, MaterialDesc, MaterialPushConstants, MaterialRegistry,
-    MeshRegistry, PhaseTargetTable, PipelineRegistry, PresentMode, ShaderLibrary, TextureFormat,
+    Aabb, BufferId, CompiledFrameDrawLists, DrawMobility, DrawPhase, DrawPhaseMask,
+    FrameInstanceBufferPool, GraphicsConfig, GraphicsEngine, MaterialDesc, MaterialId,
+    MaterialPushConstants, MaterialRegistry, MeshId, MeshRegistry, PhaseTargetTable,
+    PipelineRegistry, PresentMode, ShaderLibrary, SubmeshRange, TextureFormat,
     VertexLayoutRegistry, ViewId, ViewportDrawConfig, primitives, record_viewport_draw_lists_pass,
 };
 use replicant::platform::{
@@ -40,10 +46,10 @@ use replicant::runtime::{
     handle_window_events_system, pump_platform_events_system, render_viewport_draw_lists_system,
 };
 use replicant::scene::{
-    Camera, MeshRenderer, SceneExtractionStats, Transform, WorldBounds,
-    compile_scene_draw_lists_system, extract_scene_system, propagate_transforms_system,
-    spawn_spatial, sync_camera_aspect_system, update_world_bounds_system,
-    upload_frame_instances_system,
+    Camera, GlobalTransform, MeshRenderer, SceneExtractionStats, SceneSpatialIndex, Transform,
+    WorldBounds, WorldBoundsSyncState, compile_scene_draw_lists_system, extract_scene_system,
+    propagate_transforms_system, spawn_spatial, sync_camera_aspect_system,
+    sync_spatial_index_system, update_world_bounds_system, upload_frame_instances_system,
 };
 use replicant::trace::EngineTraceSink;
 use replicant::{Quat, Vec3};
@@ -52,9 +58,11 @@ struct CliArgs {
     count: usize,
     threads: Option<usize>,
     headless: bool,
+    cull_only: bool,
     uncapped: bool,
     max_frames: Option<u64>,
     culling: bool,
+    hierarchical: bool,
     trace: bool,
     trace_json: Option<PathBuf>,
 }
@@ -63,9 +71,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut count = 10_000usize;
     let mut threads = None;
     let mut headless = false;
+    let mut cull_only = false;
     let mut uncapped = false;
     let mut max_frames = None;
     let mut culling = true;
+    let mut hierarchical = true;
     let mut trace = false;
     let mut trace_json = None;
 
@@ -90,8 +100,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 );
             }
             "--headless" => headless = true,
+            "--cull-only" => {
+                cull_only = true;
+                headless = true;
+            }
             "--uncapped" => uncapped = true,
             "--no-culling" => culling = false,
+            "--flat" => hierarchical = false,
+            "--hierarchical" => hierarchical = true,
             "--trace" => trace = true,
             "--trace-json" => {
                 let val = args
@@ -115,7 +131,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: frustum_culling_stress [--count <N>] [--threads <T>] [--headless] [--uncapped] [--max-frames <N>] [--no-culling] [--trace] [--trace-json <PATH>]"
+                    "Usage: frustum_culling_stress [--count <N>] [--threads <T>] [--headless] [--cull-only] [--uncapped] [--max-frames <N>] [--no-culling] [--hierarchical|--flat] [--trace] [--trace-json <PATH>]"
                 );
                 std::process::exit(0);
             }
@@ -127,9 +143,11 @@ fn parse_args() -> Result<CliArgs, String> {
         count: count.max(1),
         threads,
         headless,
+        cull_only,
         uncapped,
         max_frames,
         culling,
+        hierarchical,
         trace,
         trace_json,
     })
@@ -171,6 +189,10 @@ struct CameraSweepState {
     last_tick: Instant,
 }
 
+struct HierarchicalModeState {
+    enabled: bool,
+}
+
 struct TelemetryState {
     frame_idx: u64,
     last_report_time: Instant,
@@ -202,19 +224,51 @@ fn toggle_culling_system(
     actions: Res<ActionMap>,
     input: Res<InputState>,
     mut cameras: QueryView<&mut Camera>,
+    mut hier: ResMut<HierarchicalModeState>,
+    mut spatial_index: ResMut<SceneSpatialIndex>,
 ) {
-    if !actions.is_action_just_pressed("toggle_culling", &input) {
-        return;
+    if actions.is_action_just_pressed("toggle_culling", &input) {
+        cameras.for_each_slices(|_, cams| {
+            for cam in cams.iter_mut() {
+                cam.frustum_culling = !cam.frustum_culling;
+                println!(
+                    "[input] frustum culling toggled -> {}",
+                    if cam.frustum_culling { "ON" } else { "OFF" }
+                );
+            }
+        });
     }
-    cameras.for_each_slices(|_, cams| {
-        for cam in cams.iter_mut() {
-            cam.frustum_culling = !cam.frustum_culling;
-            println!(
-                "[input] frustum culling toggled -> {}",
-                if cam.frustum_culling { "ON" } else { "OFF" }
-            );
+    if actions.is_action_just_pressed("toggle_hierarchical", &input) {
+        hier.enabled = !hier.enabled;
+        if !hier.enabled {
+            spatial_index.invalidate();
         }
-    });
+        println!(
+            "[input] culling mode toggled -> {}",
+            if hier.enabled {
+                "HIERARCHICAL BVH4"
+            } else {
+                "FLAT SIMD"
+            }
+        );
+    }
+}
+
+/// Conditional wrapper around [`sync_spatial_index_system`] so windowed mode can toggle
+/// hierarchical BVH4 vs flat SIMD live via `H`.
+fn conditional_sync_spatial_index_system(
+    hier: Res<HierarchicalModeState>,
+    renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
+    meshes: Res<MeshRegistry>,
+    bounds_sync: Res<WorldBoundsSyncState>,
+    pool: Res<TaskPool>,
+    mut index: ResMut<SceneSpatialIndex>,
+) {
+    if hier.enabled {
+        sync_spatial_index_system(renderers, meshes, bounds_sync, pool, index);
+    } else if index.is_synced() {
+        index.invalidate();
+    }
 }
 
 fn log_telemetry_system(
@@ -237,31 +291,58 @@ fn log_telemetry_system(
         let emitted_draws = compiled
             .get(ViewId(0), DrawPhase::Opaque)
             .map_or(0, |l| l.stats().emitted_draws);
-        let cull_pct = if stats.tested_renderers > 0 {
-            (stats.culled_renderers as f64 / stats.tested_renderers as f64) * 100.0
-        } else {
-            0.0
-        };
         let avg_ms = if telemetry.accum_frames > 0 {
             (elapsed * 1000.0) / telemetry.accum_frames as f64
         } else {
             0.0
         };
         let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
-        println!(
-            "[frame {:>5} | culling={:<3}] tested={} culled={} ({:.1}%, obb={}) cached_hits={} submitted={} draws={} avg={:.2}ms ({:.0} fps)",
-            telemetry.frame_idx,
-            if culling_on { "ON" } else { "OFF" },
-            stats.tested_renderers,
-            stats.culled_renderers,
-            cull_pct,
-            stats.obb_culled_renderers,
-            stats.cached_bounds_hits,
-            stats.submitted_instances,
-            emitted_draws,
-            avg_ms,
-            fps,
-        );
+        let mode = if !culling_on {
+            "OFF "
+        } else if stats.used_hierarchical_culling {
+            "BVH4"
+        } else {
+            "FLAT"
+        };
+
+        if stats.used_hierarchical_culling {
+            println!(
+                "[frame {:>5} | mode={}] bvh_tested={} bvh_culled={} clusters(in={}, x={}) leaf_tested={} leaf_culled={} (obb={}) submitted={} draws={} avg={:.2}ms ({:.0} fps)",
+                telemetry.frame_idx,
+                mode,
+                stats.bvh_nodes_tested,
+                stats.bvh_nodes_culled,
+                stats.clusters_accepted_inside,
+                stats.clusters_tested_intersecting,
+                stats.tested_renderers,
+                stats.culled_renderers,
+                stats.obb_culled_renderers,
+                stats.submitted_instances,
+                emitted_draws,
+                avg_ms,
+                fps,
+            );
+        } else {
+            let cull_pct = if stats.tested_renderers > 0 {
+                (stats.culled_renderers as f64 / stats.tested_renderers as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "[frame {:>5} | mode={}] tested={} culled={} ({:.1}%, obb={}) cached_hits={} submitted={} draws={} avg={:.2}ms ({:.0} fps)",
+                telemetry.frame_idx,
+                mode,
+                stats.tested_renderers,
+                stats.culled_renderers,
+                cull_pct,
+                stats.obb_culled_renderers,
+                stats.cached_bounds_hits,
+                stats.submitted_instances,
+                emitted_draws,
+                avg_ms,
+                fps,
+            );
+        }
         telemetry.last_report_time = Instant::now();
         telemetry.accum_frames = 0;
     }
@@ -280,14 +361,105 @@ impl StressGpuAssets {
     }
 }
 
-/// Populates `count` objects arranged in a 3D lattice surrounding the origin (with a mix of
-/// cubes, spheres, and elongated rotated beams to exercise AABB + OBB + WorldBounds caching).
+/// Spawns `count` objects on a 3D cubic lattice surrounding the origin (mix of cubes, spheres,
+/// and elongated rotated beams to exercise AABB + OBB + WorldBounds + BVH4).
+fn spawn_lattice_entities(
+    runtime: &mut EngineRuntime,
+    count: usize,
+    cube_id: MeshId,
+    sphere_id: MeshId,
+    mat_ids: &[MaterialId],
+    culling_enabled: bool,
+    aspect_ratio: f32,
+) -> Entity {
+    // Camera sits at the origin and sweeps 360 degrees with a 60-degree FOV and far = 85.
+    let cam_entity = spawn_spatial(
+        runtime.world_mut(),
+        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::NEG_Z, Vec3::Y),
+    );
+    runtime
+        .world_mut()
+        .add_component(
+            cam_entity,
+            Camera::perspective(60.0_f32.to_radians(), aspect_ratio, 0.5, 85.0)
+                .with_frustum_culling(culling_enabled),
+        )
+        .unwrap();
+
+    let side = (count as f32).cbrt().ceil() as usize;
+    let spacing = 6.5_f32;
+    let half = (side as f32 - 1.0) * 0.5;
+    let mut spawned = 0usize;
+
+    'outer: for ix in 0..side {
+        for iy in 0..side {
+            for iz in 0..side {
+                if spawned >= count {
+                    break 'outer;
+                }
+                let mut pos = Vec3::new(
+                    (ix as f32 - half) * spacing,
+                    (iy as f32 - half) * spacing,
+                    (iz as f32 - half) * spacing,
+                );
+                if pos.length() < 8.0 {
+                    pos.z -= 12.0;
+                }
+
+                let is_beam = spawned % 5 == 0;
+                let (mesh, scale, rot) = if is_beam {
+                    let angle = (spawned as f32) * 0.37;
+                    (
+                        cube_id,
+                        Vec3::new(0.35, 0.35, 5.5),
+                        Quat::from_euler(replicant::glam::EulerRot::YXZ, angle, angle * 0.5, 0.4),
+                    )
+                } else if spawned % 3 == 0 {
+                    (sphere_id, Vec3::splat(1.1), Quat::IDENTITY)
+                } else {
+                    let angle = (spawned as f32) * 0.19;
+                    (
+                        cube_id,
+                        Vec3::splat(1.0),
+                        Quat::from_rotation_y(angle) * Quat::from_rotation_x(angle * 0.5),
+                    )
+                };
+
+                let mat = mat_ids[spawned % mat_ids.len()];
+                let entity = spawn_spatial(
+                    runtime.world_mut(),
+                    Transform::from_translation(pos)
+                        .with_rotation(rot)
+                        .with_scale(scale),
+                );
+                runtime
+                    .world_mut()
+                    .add_component(
+                        entity,
+                        MeshRenderer::new(mesh, mat)
+                            .with_phases(DrawPhaseMask::OPAQUE)
+                            .with_mobility(DrawMobility::StaticCacheable),
+                    )
+                    .unwrap();
+                runtime
+                    .world_mut()
+                    .add_component(entity, WorldBounds::new())
+                    .unwrap();
+                spawned += 1;
+            }
+        }
+    }
+
+    cam_entity
+}
+
 fn populate_stress_scene(
     runtime: &mut EngineRuntime,
     engine: &mut GraphicsEngine,
     color_format: TextureFormat,
     count: usize,
     culling_enabled: bool,
+    hierarchical_enabled: bool,
     aspect_ratio: f32,
 ) -> Result<StressGpuAssets, String> {
     let mut shaders = ShaderLibrary::new();
@@ -353,97 +525,29 @@ fn populate_stress_scene(
         rad_per_sec: 0.7,
         last_tick: Instant::now(),
     });
+    runtime.world_mut().insert_resource(HierarchicalModeState {
+        enabled: hierarchical_enabled,
+    });
     runtime.world_mut().insert_resource(TelemetryState {
         frame_idx: 0,
         last_report_time: Instant::now(),
         accum_frames: 0,
     });
 
-    // Camera sits at the origin and sweeps 360 degrees with a 60-degree FOV and far = 85.
-    let cam_entity = spawn_spatial(
-        runtime.world_mut(),
-        Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::NEG_Z, Vec3::Y),
+    let camera_entity = spawn_lattice_entities(
+        runtime,
+        count,
+        cube_id,
+        sphere_id,
+        &mat_ids,
+        culling_enabled,
+        aspect_ratio,
     );
-    runtime
-        .world_mut()
-        .add_component(
-            cam_entity,
-            Camera::perspective(60.0_f32.to_radians(), aspect_ratio, 0.5, 85.0)
-                .with_frustum_culling(culling_enabled),
-        )
-        .unwrap();
-
-    // Place `count` objects on a 3D cubic lattice centered at the origin, skipping the immediate
-    // clearance bubble around the camera so objects stay clearly framed.
-    let side = (count as f32).cbrt().ceil() as usize;
-    let spacing = 6.5_f32;
-    let half = (side as f32 - 1.0) * 0.5;
-    let mut spawned = 0usize;
-
-    'outer: for ix in 0..side {
-        for iy in 0..side {
-            for iz in 0..side {
-                if spawned >= count {
-                    break 'outer;
-                }
-                let mut pos = Vec3::new(
-                    (ix as f32 - half) * spacing,
-                    (iy as f32 - half) * spacing,
-                    (iz as f32 - half) * spacing,
-                );
-                if pos.length() < 8.0 {
-                    pos.z -= 12.0;
-                }
-
-                let is_beam = spawned % 5 == 0;
-                let (mesh, scale, rot) = if is_beam {
-                    // Elongated rotated beams exercise Phase 2 OBB-vs-frustum refinement.
-                    let angle = (spawned as f32) * 0.37;
-                    (
-                        cube_id,
-                        Vec3::new(0.35, 0.35, 5.5),
-                        Quat::from_euler(replicant::glam::EulerRot::YXZ, angle, angle * 0.5, 0.4),
-                    )
-                } else if spawned % 3 == 0 {
-                    (sphere_id, Vec3::splat(1.1), Quat::IDENTITY)
-                } else {
-                    let angle = (spawned as f32) * 0.19;
-                    (
-                        cube_id,
-                        Vec3::splat(1.0),
-                        Quat::from_rotation_y(angle) * Quat::from_rotation_x(angle * 0.5),
-                    )
-                };
-
-                let mat = mat_ids[spawned % mat_ids.len()];
-                let entity = spawn_spatial(
-                    runtime.world_mut(),
-                    Transform::from_translation(pos)
-                        .with_rotation(rot)
-                        .with_scale(scale),
-                );
-                runtime
-                    .world_mut()
-                    .add_component(
-                        entity,
-                        MeshRenderer::new(mesh, mat)
-                            .with_phases(DrawPhaseMask::OPAQUE)
-                            .with_mobility(DrawMobility::StaticCacheable),
-                    )
-                    .unwrap();
-                runtime
-                    .world_mut()
-                    .add_component(entity, WorldBounds::new())
-                    .unwrap();
-                spawned += 1;
-            }
-        }
-    }
 
     Ok(StressGpuAssets {
         shaders,
         pipelines,
-        camera_entity: cam_entity,
+        camera_entity,
     })
 }
 
@@ -469,7 +573,177 @@ fn retire_scene_resources(runtime: &mut EngineRuntime, gpu_assets: StressGpuAsse
     }
 }
 
+/// CPU-only culling benchmark (no GPU/VRAM allocation) suitable for 100K–10M object tests.
+fn run_cull_only(args: &CliArgs) -> Result<(), String> {
+    let frames = args.max_frames.unwrap_or(10).max(1);
+    let (mut runtime, trace_sink) =
+        create_runtime(args.threads, args.trace, args.trace_json.as_ref());
+
+    let spawn_start = Instant::now();
+    let mut meshes = MeshRegistry::new();
+    let cube_id = meshes.register_external(
+        BufferId::new(1, 1),
+        None,
+        vec![SubmeshRange::new(0, 36, 0)],
+        Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+        1,
+    );
+    let sphere_id = meshes.register_external(
+        BufferId::new(2, 1),
+        None,
+        vec![SubmeshRange::new(0, 36, 0)],
+        Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+        1,
+    );
+    let mat_ids = [
+        MaterialId::new(1, 1),
+        MaterialId::new(2, 1),
+        MaterialId::new(3, 1),
+    ];
+
+    runtime.world_mut().insert_resource(meshes);
+    runtime.world_mut().insert_resource(CameraSweepState {
+        angle_rad: 0.0,
+        rad_per_sec: 0.7,
+        last_tick: Instant::now(),
+    });
+    runtime.world_mut().insert_resource(HierarchicalModeState {
+        enabled: args.hierarchical,
+    });
+
+    let _cam_entity = spawn_lattice_entities(
+        &mut runtime,
+        args.count,
+        cube_id,
+        sphere_id,
+        &mat_ids,
+        args.culling,
+        16.0 / 9.0,
+    );
+    let spawn_ms = spawn_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut builder = runtime.schedule_builder("frustum_stress_cull_only");
+    let sweep = builder.add_system(sweep_camera_system);
+    let clear = builder.add_system(clear_draw_lists_system);
+    let propagate = builder.add_system(propagate_transforms_system);
+    let bounds = builder.add_system(update_world_bounds_system);
+    let sync_spatial = builder.add_system(conditional_sync_spatial_index_system);
+    let extract = builder.add_system(extract_scene_system);
+
+    builder
+        .before(sweep, propagate)
+        .before(clear, extract)
+        .before(propagate, bounds)
+        .before(bounds, sync_spatial)
+        .before(sync_spatial, extract);
+    let mut schedule = builder.build().map_err(|e| e.to_string())?;
+
+    println!(
+        "Frustum culling stress test (CPU cull-only): {} objects (spawn={:.1}ms), {} worker thread(s), {} steady frame(s)/pass",
+        args.count,
+        spawn_ms,
+        runtime.pool().thread_count(),
+        frames
+    );
+
+    let reset_camera = |rt: &mut EngineRuntime| {
+        if let Some(sweep) = rt.world_mut().resource_mut::<CameraSweepState>() {
+            sweep.angle_rad = 0.0;
+            sweep.last_tick = Instant::now();
+        }
+    };
+
+    // Pass 1: Hierarchical BVH4 (1 warm-up build frame + `frames` steady-state frames).
+    if args.hierarchical && args.culling {
+        reset_camera(&mut runtime);
+        runtime
+            .world_mut()
+            .resource_mut::<HierarchicalModeState>()
+            .unwrap()
+            .enabled = true;
+
+        let build_start = Instant::now();
+        runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+        let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+        let idx_stats = runtime
+            .world()
+            .resource::<SceneSpatialIndex>()
+            .unwrap()
+            .stats();
+
+        let start = Instant::now();
+        let mut last_stats = SceneExtractionStats::default();
+        for _ in 0..frames {
+            runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+            last_stats = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        }
+        let avg_ms = (start.elapsed().as_secs_f64() * 1000.0) / frames as f64;
+        println!(
+            "  BVH4 (build={:.1}ms, items={}): avg={:.3}ms | bvh_tested={} bvh_culled={} clusters(in={}, x={}) leaf_tested={} leaf_culled={} (obb={}) submitted={}",
+            build_ms,
+            idx_stats.static_items + idx_stats.dynamic_items,
+            avg_ms,
+            last_stats.bvh_nodes_tested,
+            last_stats.bvh_nodes_culled,
+            last_stats.clusters_accepted_inside,
+            last_stats.clusters_tested_intersecting,
+            last_stats.tested_renderers,
+            last_stats.culled_renderers,
+            last_stats.obb_culled_renderers,
+            last_stats.submitted_instances,
+        );
+    }
+
+    // Pass 2: Flat SIMD baseline for direct speedup comparison.
+    if args.culling {
+        reset_camera(&mut runtime);
+        runtime
+            .world_mut()
+            .resource_mut::<HierarchicalModeState>()
+            .unwrap()
+            .enabled = false;
+        runtime
+            .world_mut()
+            .resource_mut::<SceneSpatialIndex>()
+            .unwrap()
+            .invalidate();
+
+        // Warm-up frame so WorldBounds are settled identically.
+        runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+
+        let start = Instant::now();
+        let mut last_stats = SceneExtractionStats::default();
+        for _ in 0..frames {
+            runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+            last_stats = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        }
+        let avg_ms = (start.elapsed().as_secs_f64() * 1000.0) / frames as f64;
+        let cull_pct = if last_stats.tested_renderers > 0 {
+            (last_stats.culled_renderers as f64 / last_stats.tested_renderers as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "  Flat SIMD              : avg={:.3}ms | tested={} culled={} ({:.1}%, obb={}) cached_hits={} submitted={}",
+            avg_ms,
+            last_stats.tested_renderers,
+            last_stats.culled_renderers,
+            cull_pct,
+            last_stats.obb_culled_renderers,
+            last_stats.cached_bounds_hits,
+            last_stats.submitted_instances,
+        );
+    }
+
+    emit_trace_output(trace_sink.as_ref(), args.trace_json.as_ref())?;
+    Ok(())
+}
+
 fn run_headless(args: &CliArgs) -> Result<(), String> {
+    if args.cull_only {
+        return run_cull_only(args);
+    }
+
     let frames = args.max_frames.unwrap_or(10).max(1);
     let config = GraphicsConfig {
         application_name: "replicant_frustum_culling_stress".to_string(),
@@ -486,6 +760,7 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         TextureFormat::Rgba8Unorm,
         args.count,
         args.culling,
+        args.hierarchical,
         16.0 / 9.0,
     )?;
     runtime.attach_headless(engine);
@@ -495,6 +770,7 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     let clear = builder.add_system(clear_draw_lists_system);
     let propagate = builder.add_system(propagate_transforms_system);
     let bounds = builder.add_system(update_world_bounds_system);
+    let sync_spatial = builder.add_system(conditional_sync_spatial_index_system);
     let extract = builder.add_system(extract_scene_system);
     let upload = builder.add_system(upload_frame_instances_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
@@ -503,7 +779,8 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         .before(sweep, propagate)
         .before(clear, extract)
         .before(propagate, bounds)
-        .before(bounds, extract)
+        .before(bounds, sync_spatial)
+        .before(sync_spatial, extract)
         .before(extract, upload)
         .before(upload, compile);
 
@@ -518,11 +795,22 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     let cam_entity = gpu_assets.camera_entity;
     let run_pass = |runtime: &mut EngineRuntime,
                     schedule: &mut replicant::cerberus::scheduler::Schedule,
-                    culling: bool|
+                    culling: bool,
+                    hierarchical: bool|
      -> Result<(f64, SceneExtractionStats, u32), String> {
         if let Some(cam) = runtime.world_mut().get_mut::<Camera>(cam_entity) {
             cam.frustum_culling = culling;
         }
+        if let Some(hier) = runtime.world_mut().resource_mut::<HierarchicalModeState>() {
+            hier.enabled = hierarchical;
+        }
+        if !hierarchical
+            && let Some(idx) = runtime.world_mut().resource_mut::<SceneSpatialIndex>()
+        {
+            idx.invalidate();
+        }
+        // Warm-up frame (builds BVH4 once when hierarchical is enabled).
+        runtime.step(schedule).map_err(|e| e.to_string())?;
 
         let start = Instant::now();
         let mut last_stats = SceneExtractionStats::default();
@@ -573,16 +861,34 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     );
 
     if args.culling {
-        let (cull_ms, cull_stats, cull_draws) = run_pass(&mut runtime, &mut schedule, true)?;
+        if args.hierarchical {
+            let (bvh_ms, bvh_stats, bvh_draws) =
+                run_pass(&mut runtime, &mut schedule, true, true)?;
+            println!(
+                "  BVH4 ON    : avg={:.2}ms | bvh_tested={} bvh_culled={} clusters(in={}, x={}) leaf_tested={} leaf_culled={} (obb={}) submitted={} draws={}",
+                bvh_ms,
+                bvh_stats.bvh_nodes_tested,
+                bvh_stats.bvh_nodes_culled,
+                bvh_stats.clusters_accepted_inside,
+                bvh_stats.clusters_tested_intersecting,
+                bvh_stats.tested_renderers,
+                bvh_stats.culled_renderers,
+                bvh_stats.obb_culled_renderers,
+                bvh_stats.submitted_instances,
+                bvh_draws,
+            );
+        }
+        let (cull_ms, cull_stats, cull_draws) =
+            run_pass(&mut runtime, &mut schedule, true, false)?;
         let (nocull_ms, nocull_stats, nocull_draws) =
-            run_pass(&mut runtime, &mut schedule, false)?;
+            run_pass(&mut runtime, &mut schedule, false, false)?;
         let cull_pct = if cull_stats.tested_renderers > 0 {
             (cull_stats.culled_renderers as f64 / cull_stats.tested_renderers as f64) * 100.0
         } else {
             0.0
         };
         println!(
-            "  Culling ON : avg={:.2}ms | tested={} culled={} ({:.1}%, obb={}) cached_hits={} submitted={} draws={}",
+            "  Flat SIMD  : avg={:.2}ms | tested={} culled={} ({:.1}%, obb={}) cached_hits={} submitted={} draws={}",
             cull_ms,
             cull_stats.tested_renderers,
             cull_stats.culled_renderers,
@@ -598,7 +904,7 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         );
     } else {
         let (nocull_ms, nocull_stats, nocull_draws) =
-            run_pass(&mut runtime, &mut schedule, false)?;
+            run_pass(&mut runtime, &mut schedule, false, false)?;
         println!(
             "  Culling OFF: avg={:.2}ms | submitted={} draws={}",
             nocull_ms, nocull_stats.submitted_instances, nocull_draws,
@@ -656,12 +962,14 @@ fn run_windowed(args: &CliArgs) -> Result<(), String> {
         viewport.format(),
         args.count,
         args.culling,
+        args.hierarchical,
         aspect,
     )?;
 
     if let Some(actions) = runtime.world_mut().resource_mut::<ActionMap>() {
         actions.bind_action("quit", InputBinding::Key(KeyCode::Escape));
         actions.bind_action("toggle_culling", InputBinding::Key(KeyCode::KeyC));
+        actions.bind_action("toggle_hierarchical", InputBinding::Key(KeyCode::KeyH));
     }
     if let Some(settings) = runtime.world_mut().resource_mut::<ViewportRenderSettings>() {
         settings.view = ViewId(0);
@@ -682,6 +990,7 @@ fn run_windowed(args: &CliArgs) -> Result<(), String> {
     let clear = builder.add_system(clear_draw_lists_system);
     let propagate = builder.add_system(propagate_transforms_system);
     let bounds = builder.add_system(update_world_bounds_system);
+    let sync_spatial = builder.add_system(conditional_sync_spatial_index_system);
     let extract = builder.add_system(extract_scene_system);
     let upload = builder.add_system(upload_frame_instances_system);
     let compile = builder.add_system(compile_scene_draw_lists_system);
@@ -695,12 +1004,14 @@ fn run_windowed(args: &CliArgs) -> Result<(), String> {
         .before(pump, sync_aspect)
         .before(win_ev, render)
         .before(quit, render)
+        .before(toggle, sync_spatial)
         .before(toggle, extract)
         .before(sync_aspect, extract)
         .before(sweep, propagate)
         .before(clear, extract)
         .before(propagate, bounds)
-        .before(bounds, extract)
+        .before(bounds, sync_spatial)
+        .before(sync_spatial, extract)
         .before(extract, upload)
         .before(upload, compile)
         .before(compile, render)
@@ -708,7 +1019,7 @@ fn run_windowed(args: &CliArgs) -> Result<(), String> {
 
     let mut schedule = builder.build().map_err(|e| e.to_string())?;
     println!(
-        "Windowed frustum culling stress test: {} objects, {} worker thread(s), present={:?}. Press C to toggle culling, Esc to quit.",
+        "Windowed frustum culling stress test: {} objects, {} worker thread(s), present={:?}. Press C to toggle culling, H to toggle BVH4/Flat, Esc to quit.",
         args.count,
         runtime.pool().thread_count(),
         present_mode
