@@ -3,12 +3,19 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 rust_library(
     name = "replicant_lib",
     srcs = [
+        "src/console/commands.rs",
+        "src/console/cvar.rs",
+        "src/console/logger.rs",
+        "src/console/mod.rs",
+        "src/console/parser.rs",
         "src/lib.rs",
+        "src/plugins/console.rs",
         "src/plugins/core.rs",
         "src/plugins/gltf.rs",
         "src/plugins/graphics.rs",
         "src/plugins/mod.rs",
         "src/plugins/render.rs",
+        "src/plugins/text.rs",
         "src/plugins/window.rs",
         "src/runtime.rs",
         "src/scene/camera.rs",
@@ -45,8 +52,10 @@ rust_library(
         "//crates/replicant_io",
         "//crates/replicant_platform",
         "//crates/replicant_rhi",
+        "//crates/replicant_text",
         "@cerberus//:cerberus",
         "@crates//:glam",
+        "@crates//:log",
         "@crates//:ron",
         "@crates//:serde",
     ],
@@ -97,6 +106,16 @@ rust_binary(
     edition = "2024",
     deps = [
         ":replicant_lib",
+    ],
+)
+
+rust_binary(
+    name = "debug_console_example",
+    srcs = ["examples/debug_console.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+        "@crates//:log",
     ],
 )
 

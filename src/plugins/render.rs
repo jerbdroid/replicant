@@ -8,14 +8,14 @@ use cerberus::ecs::World;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, RenderSet, ScheduleLabel};
 use replicant_gfx::{
-    CompiledFrameDrawLists, FrameDrawLists, FrameInstanceBufferPool, FrameSceneLightingPool,
-    GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig, IblBakeConfig, IblBaker,
-    IblEnvironment, ProceduralSkyDesc, RhiError, SurfaceFrameStatus, TextureFormat,
-    ViewportSurface,
+    CompiledFrameDrawLists, FrameDrawLists, FrameInstanceBufferPool, FrameOverlay,
+    FrameSceneLightingPool, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig,
+    IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc, RhiError, SurfaceFrameStatus,
+    TextureFormat, ViewportSurface, record_overlay_pass,
 };
 
 use crate::runtime::{
-    FrameControl, ViewportRenderSettings, clear_draw_lists_system,
+    FrameControl, ViewportRenderSettings, clear_draw_lists_system, clear_frame_overlay_system,
     render_viewport_draw_lists_system,
 };
 use crate::scene::{
@@ -52,6 +52,7 @@ impl Default for RenderCorePlugin {
 impl Plugin for RenderCorePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FrameDrawLists>()
+            .init_resource::<FrameOverlay>()
             .init_resource::<FrameInstanceStaging>()
             .init_resource::<CompiledFrameDrawLists>()
             .init_resource::<SceneExtractionStats>()
@@ -87,6 +88,7 @@ impl Plugin for RenderCorePlugin {
             ScheduleLabel::Render,
             (
                 clear_draw_lists_system.in_set(RenderSet::Clear),
+                clear_frame_overlay_system.in_set(RenderSet::Clear),
                 extract_scene_system.in_set(RenderSet::Extract),
                 compile_scene_draw_lists_system.in_set(RenderSet::Compile),
             ),
@@ -170,6 +172,7 @@ pub fn render_hdr_viewport_system(
     mut viewport: NonSendMut<ViewportSurface>,
     hdr_pipeline: NonSendMut<HdrForwardPipeline>,
     draw_lists: Res<CompiledFrameDrawLists>,
+    overlay: Res<FrameOverlay>,
     env: Res<SceneEnvironment>,
     mut lighting_staging: ResMut<FrameLightingStaging>,
     mut frame: ResMut<FrameControl>,
@@ -189,6 +192,7 @@ pub fn render_hdr_viewport_system(
             cluster_inputs.as_ref(),
             skybox_inputs.as_ref(),
         );
+        record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;
     frame.last_frame_status = Some(status);
     if let SurfaceFrameStatus::Presented { frame_number } = status {

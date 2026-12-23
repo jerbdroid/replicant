@@ -10,6 +10,8 @@ pub mod hdr_pipeline;
 pub mod ibl;
 pub mod material;
 pub mod mesh;
+pub mod overlay;
+pub mod screen_quad;
 pub mod texture;
 pub mod transient_pool;
 
@@ -52,6 +54,12 @@ pub use mesh::{
     Bvh4TraversalStats, ClusteredBvh4, Frustum, FrustumIntersection, FrustumSoa, FrustumSoaResult,
     MeshData, MeshRegistry, SPATIAL_CLUSTER_SIZE, SoaAabb4, SpatialCluster, SubmeshRange,
     morton_3d_10bit, pack_indices, primitives,
+};
+pub use overlay::{
+    FrameOverlay, OVERLAY_PUSH_CONSTANT_BYTES, OverlayPacket, record_overlay_pass,
+};
+pub use screen_quad::{
+    QuadBatch, QuadFilter, SCREEN_QUAD_FLAG_SOLID, ScreenQuad, ScreenQuadRenderer,
 };
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,

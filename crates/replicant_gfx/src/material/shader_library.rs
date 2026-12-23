@@ -109,6 +109,9 @@ pub mod builtin_shaders {
     /// Size in bytes of `SkyboxPushConstants` in `shaders/skybox.slang`.
     pub const SKYBOX_PUSH_CONSTANT_BYTES: u32 = 96;
 
+    /// Size in bytes of `ScreenQuadPushConstants` in `shaders/screen_quad.slang`.
+    pub const SCREEN_QUAD_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -134,6 +137,8 @@ pub mod builtin_shaders {
     const IBL_PREFILTER_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_IBL_PREFILTER_CS"));
     const SKYBOX_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SKYBOX_VS"));
     const SKYBOX_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SKYBOX_FS"));
+    const SCREEN_QUAD_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SCREEN_QUAD_VS"));
+    const SCREEN_QUAD_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SCREEN_QUAD_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -385,6 +390,36 @@ pub mod builtin_shaders {
             SKYBOX_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: SKYBOX_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in screen-space instanced quad vertex shader (`shaders/screen_quad.slang::vs_main`).
+    #[must_use]
+    pub fn screen_quad_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "screen_quad_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            SCREEN_QUAD_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SCREEN_QUAD_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in screen-space instanced quad fragment shader (`shaders/screen_quad.slang::fs_main`).
+    #[must_use]
+    pub fn screen_quad_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "screen_quad_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            SCREEN_QUAD_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SCREEN_QUAD_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

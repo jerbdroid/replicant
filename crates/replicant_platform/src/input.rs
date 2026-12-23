@@ -68,6 +68,26 @@ pub enum KeyCode {
     F10,
     F11,
     F12,
+    Backquote,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+    CapsLock,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    SuperLeft,
+    SuperRight,
     Unknown(u16),
 }
 
@@ -425,6 +445,21 @@ impl InputState {
         }
     }
 
+    /// Hides all keyboard state (held/edge key states and committed text) from
+    /// downstream systems for the remainder of the current frame.
+    ///
+    /// Intended for focus-capturing overlays (e.g. a debug console): systems that
+    /// read [`InputState`] or [`ActionMap`] after this call observe no keyboard
+    /// activity. Keys still physically held reappear as `JustPressed` only after
+    /// they are released and pressed again, preventing "leaked" presses when the
+    /// overlay closes.
+    pub fn suppress_keyboard(&mut self) {
+        for state in self.keys.values_mut() {
+            *state = ButtonState::Released;
+        }
+        self.committed_text.clear();
+    }
+
     pub fn key_state(&self, key: KeyCode) -> ButtonState {
         self.keys.get(&key).copied().unwrap_or_default()
     }
@@ -607,6 +642,39 @@ impl ActionMap {
 mod tests {
     use super::*;
     use crate::window::WindowId;
+
+    #[test]
+    fn suppress_keyboard_hides_keys_and_text_until_repressed() {
+        let win = WindowId::new(0, 1);
+        let mut input = InputState::new();
+        let key = |pressed, repeat| InputEvent::Key {
+            window: win,
+            physical_key: KeyCode::Escape,
+            pressed,
+            repeat,
+        };
+        input.begin_frame();
+        input.apply_event(&key(true, false));
+        input.apply_event(&InputEvent::CharCommitted {
+            window: win,
+            character: 'x',
+        });
+        assert!(input.is_key_just_pressed(KeyCode::Escape));
+        input.suppress_keyboard();
+        assert!(!input.is_key_down(KeyCode::Escape));
+        assert!(input.committed_text().is_empty());
+
+        // Auto-repeat while still held must not resurrect the key.
+        input.begin_frame();
+        input.apply_event(&key(true, true));
+        assert!(!input.is_key_down(KeyCode::Escape));
+
+        // Release + fresh press is observed normally.
+        input.begin_frame();
+        input.apply_event(&key(false, false));
+        input.apply_event(&key(true, false));
+        assert!(input.is_key_just_pressed(KeyCode::Escape));
+    }
 
     #[test]
     fn transitions_button_states_and_evaluates_action_map() {

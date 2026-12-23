@@ -152,3 +152,21 @@ slang_spirv_shader(
     stage = "fragment",
     out = "skybox.fs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "screen_quad_vs_main_spv",
+    src = "screen_quad.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "screen_quad.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "screen_quad_fs_main_spv",
+    src = "screen_quad.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "screen_quad.fs_main.spv",
+)

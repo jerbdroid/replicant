@@ -1,0 +1,8 @@
+[package]
+name = "replicant_text"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+replicant_gfx.workspace = true

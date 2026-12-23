@@ -17,9 +17,9 @@ use cerberus::scheduler::{
 };
 use replicant_assets::AssetServer;
 use replicant_gfx::{
-    CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDrawLists,
+    CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDrawLists, FrameOverlay,
     GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat, ViewId, ViewportDrawConfig,
-    ViewportSurface,
+    ViewportSurface, record_overlay_pass, record_viewport_draw_lists_pass,
 };
 use replicant_gltf::{GltfLoadEvent, GltfLoader};
 use replicant_io::{FileChangeEvent, FileChangeEvents, FileSystem, IoCompletion, IoEvents};
@@ -175,6 +175,7 @@ impl EngineRuntime {
         world.insert_resource(asset_server);
         world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());
+        world.insert_resource(FrameOverlay::new());
         world.insert_resource(FrameInstanceStaging::new());
         world.insert_resource(SceneExtractionStats::default());
         world.insert_resource(WorldBoundsSyncState::default());
@@ -547,13 +548,20 @@ pub fn clear_draw_lists_system(mut draw_lists: ResMut<FrameDrawLists>) {
     draw_lists.clear_all();
 }
 
-/// Main-thread system that renders the current frame's [`CompiledFrameDrawLists`] onto the
-/// primary [`ViewportSurface`] via [`GraphicsEngine::render_draw_lists_to_viewport`] and updates
-/// [`FrameControl`].
+/// Worker-eligible system that clears per-frame [`FrameOverlay`] packets while
+/// retaining allocated capacity.
+pub fn clear_frame_overlay_system(mut overlay: ResMut<FrameOverlay>) {
+    overlay.clear();
+}
+
+/// Main-thread system that renders the current frame's [`CompiledFrameDrawLists`]
+/// (and any trailing [`FrameOverlay`] packets) onto the primary [`ViewportSurface`]
+/// and updates [`FrameControl`].
 pub fn render_viewport_draw_lists_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut viewport: NonSendMut<ViewportSurface>,
     compiled: Res<CompiledFrameDrawLists>,
+    overlay: Res<FrameOverlay>,
     settings: Res<ViewportRenderSettings>,
     mut frame: ResMut<FrameControl>,
 ) -> Result<SystemOutcome, RhiError> {
@@ -563,7 +571,10 @@ pub fn render_viewport_draw_lists_system(
         phases: &settings.phases,
         depth_format: settings.depth_format,
     };
-    let status = engine.render_draw_lists_to_viewport(&mut viewport, &compiled, &config)?;
+    let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
+        record_viewport_draw_lists_pass(graph, backbuffer, dimensions, &compiled, &config);
+        record_overlay_pass(graph, backbuffer, dimensions, &overlay);
+    })?;
 
     frame.last_frame_status = Some(status);
     match status {

@@ -13,9 +13,7 @@ use replicant::gfx::{
     TextureFormat, TextureId, VertexLayoutRegistry, ViewportSurface, enumerate_adapters,
     primitives, probe_backends,
 };
-use replicant::platform::{
-    ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, Platform,
-};
+use replicant::platform::{ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, Platform};
 use replicant::plugins::{
     DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin, ViewportRenderPlugin,
     WindowPlugin,
@@ -246,8 +244,8 @@ fn animate_spinners_system(
     let t = fixed_time.elapsed_secs();
     spinners.for_each_slices(|_, (transforms, tags)| {
         for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
-            tf.rotation = Quat::from_rotation_y(t * tag.speed)
-                * Quat::from_rotation_x(t * tag.speed * 0.6);
+            tf.rotation =
+                Quat::from_rotation_y(t * tag.speed) * Quat::from_rotation_x(t * tag.speed * 0.6);
         }
     });
 }
@@ -260,8 +258,11 @@ fn animate_orbiters_system(
     orbiters.for_each_slices(|_, (transforms, tags)| {
         for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
             let angle = t * tag.speed;
-            tf.translation =
-                Vec3::new(angle.cos() * tag.radius, tag.height, angle.sin() * tag.radius);
+            tf.translation = Vec3::new(
+                angle.cos() * tag.radius,
+                tag.height,
+                angle.sin() * tag.radius,
+            );
             tf.rotation = Quat::from_rotation_y(-angle);
         }
     });
@@ -438,7 +439,11 @@ fn setup_demo_scene_system(world: &mut World) -> Result<(), String> {
             .upload_mesh(&mut engine, &primitives::utah_teapot_2026(1.4), layout_hash)
             .map_err(|e| e.to_string())?;
         let sphere_mesh = meshes
-            .upload_mesh(&mut engine, &primitives::uv_sphere(0.4, 24, 16), layout_hash)
+            .upload_mesh(
+                &mut engine,
+                &primitives::uv_sphere(0.4, 24, 16),
+                layout_hash,
+            )
             .map_err(|e| e.to_string())?;
         let plane_mesh = meshes
             .upload_mesh(&mut engine, &primitives::plane(8.0, 8.0), layout_hash)
@@ -515,7 +520,9 @@ fn retire_demo_gpu_handles_system(world: &mut World) {
     let presented = world
         .resource::<FrameControl>()
         .map_or(0, |f| f.presented_frames);
-    let threads = world.resource::<TaskPool>().map_or(1, TaskPool::thread_count);
+    let threads = world
+        .resource::<TaskPool>()
+        .map_or(1, TaskPool::thread_count);
 
     if let Some(handles) = world.remove_resource::<DemoGpuHandles>()
         && let Some(engine) = world.non_send_resource_mut::<GraphicsEngine>()

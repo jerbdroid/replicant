@@ -1,0 +1,18 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_text",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/replicant_gfx",
+        "@crates//:glam",
+    ],
+)
+
+rust_test(
+    name = "replicant_text_test",
+    crate = ":replicant_text",
+    edition = "2024",
+)

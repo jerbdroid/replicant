@@ -131,6 +131,20 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "skybox.fs_main.spv",
         env_var: "REPLICANT_SHADER_SKYBOX_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/screen_quad.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "screen_quad.vs_main.spv",
+        env_var: "REPLICANT_SHADER_SCREEN_QUAD_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/screen_quad.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "screen_quad.fs_main.spv",
+        env_var: "REPLICANT_SHADER_SCREEN_QUAD_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

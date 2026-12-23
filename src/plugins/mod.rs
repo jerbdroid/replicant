@@ -14,18 +14,29 @@
 //! )
 //! ```
 
+pub mod console;
 pub mod core;
 pub mod gltf;
 pub mod graphics;
 pub mod render;
+pub mod text;
 pub mod window;
 
+pub use console::{
+    CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin, FPS_HUD_OVERLAY_LAYER,
+    console_drain_log_system, console_execute_system, console_input_system, console_render_system,
+    fps_hud_system,
+};
 pub use core::{ActiveTraceSink, AssetPlugin, IoPlugin, ScenePlugin, TaskPoolPlugin, TimePlugin};
 pub use gltf::GltfPlugin;
 pub use graphics::GraphicsPlugin;
 pub use render::{
     HdrForwardPlugin, HdrProceduralSkyConfig, OwnedIblEnvironment, RenderCorePlugin,
     ViewportRenderPlugin, render_hdr_viewport_system,
+};
+pub use text::{
+    DebugText, TextGpuState, TextPlugin, TextScale, clear_debug_text_system, text_upload_system,
+    track_text_viewport_system,
 };
 pub use window::{WindowMode, WindowPlugin, sync_frame_control_to_app_control_system};
 

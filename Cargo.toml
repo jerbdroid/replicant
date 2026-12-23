@@ -8,6 +8,7 @@ members = [
     "crates/replicant_io",
     "crates/replicant_platform",
     "crates/replicant_rhi",
+    "crates/replicant_text",
 ]
 resolver = "3"
 
@@ -22,6 +23,7 @@ glam = { version = "0.29", features = ["serde"] }
 gltf = { version = "1.4", default-features = false, features = ["names", "utils", "KHR_lights_punctual"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ktx2 = "0.4"
+log = "0.4"
 raw-window-handle = "0.6"
 ron = "0.8"
 ruzstd = "0.7"
@@ -34,6 +36,7 @@ replicant_gltf = { path = "crates/replicant_gltf" }
 replicant_io = { path = "crates/replicant_io" }
 replicant_platform = { path = "crates/replicant_platform" }
 replicant_rhi = { path = "crates/replicant_rhi" }
+replicant_text = { path = "crates/replicant_text" }
 
 [package]
 name = "replicant"
@@ -48,6 +51,7 @@ basis-transcode = ["replicant_assets/basis-transcode"]
 [dependencies]
 cerberus.workspace = true
 glam.workspace = true
+log.workspace = true
 ron.workspace = true
 serde.workspace = true
 replicant_app.workspace = true
@@ -57,3 +61,4 @@ replicant_gltf.workspace = true
 replicant_io.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true
+replicant_text.workspace = true

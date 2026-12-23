@@ -8,6 +8,7 @@
 //!   and Slang shader assets.
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
+pub mod console;
 pub mod plugins;
 pub mod runtime;
 pub mod scene;
@@ -24,6 +25,7 @@ pub use replicant_gltf as gltf;
 pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
+pub use replicant_text as text;
 
 pub use app::{
     App, AppControl, AppError, BuiltApp, FixedUpdateSet, IntoSystemConfig, IntoSystemConfigs,
@@ -84,11 +86,17 @@ pub use platform::{
     MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
     WindowDesc, WindowEvent, WindowId,
 };
+pub use console::{
+    CVarChangeHook, CVarEntry, CVarRegistry, CVarValue, CapturedLog, CommandArgs, CommandFn,
+    CommandRegistry, CompleterFn, Console, ConsoleAppExt, ConsoleCommand, ConsoleLevel,
+    ConsoleLine, ConsoleOutput, IntoCVarValue, LineEditor, PendingConsoleCommands,
+};
 pub use plugins::{
-    ActiveTraceSink, AssetPlugin, DefaultPlugins, GltfPlugin, GraphicsPlugin, HdrForwardPlugin,
+    ActiveTraceSink, AssetPlugin, CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin, DebugText,
+    DefaultPlugins, FPS_HUD_OVERLAY_LAYER, GltfPlugin, GraphicsPlugin, HdrForwardPlugin,
     HdrProceduralSkyConfig, IoPlugin, MinimalPlugins, OwnedIblEnvironment, RenderCorePlugin,
-    ScenePlugin, TaskPoolPlugin, TimePlugin, ViewportRenderPlugin, WindowMode, WindowPlugin,
-    render_hdr_viewport_system, sync_frame_control_to_app_control_system,
+    ScenePlugin, TaskPoolPlugin, TextPlugin, TextScale, TimePlugin, ViewportRenderPlugin,
+    WindowMode, WindowPlugin, render_hdr_viewport_system, sync_frame_control_to_app_control_system,
 };
 pub use runtime::{
     EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
