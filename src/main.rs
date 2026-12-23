@@ -16,11 +16,11 @@ use replicant::gfx::{
 };
 use replicant::platform::{ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, Platform};
 use replicant::plugins::{
-    ConsolePlugin, DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin, TextPlugin,
-    ViewportRenderPlugin, WindowPlugin,
+    ConsolePlugin, DebugDrawPlugin, DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin,
+    TextPlugin, ViewportRenderPlugin, WindowPlugin,
 };
 use replicant::runtime::{FrameControl, ViewportRenderSettings};
-use replicant::scene::{Camera, MeshRenderer, Transform, spawn_spatial};
+use replicant::scene::{Camera, MeshRenderer, Transform, WorldBounds, spawn_spatial};
 use replicant::time::{FixedTime, Time};
 use replicant::{Quat, Vec3};
 
@@ -493,12 +493,18 @@ fn setup_demo_scene_system(world: &mut World) -> Result<(), String> {
         .add_component(teapot_entity, MeshRenderer::new(teapot_mesh, unlit_mat))
         .unwrap();
     world
+        .add_component(teapot_entity, WorldBounds::new())
+        .unwrap();
+    world
         .add_component(teapot_entity, SpinTag { speed: 0.7 })
         .unwrap();
 
     let sphere_entity = spawn_spatial(world, Transform::from_xyz(2.0, 0.8, 0.0));
     world
         .add_component(sphere_entity, MeshRenderer::new(sphere_mesh, unlit_mat))
+        .unwrap();
+    world
+        .add_component(sphere_entity, WorldBounds::new())
         .unwrap();
     world
         .add_component(
@@ -648,7 +654,8 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
             .add(ConsolePlugin {
                 echo_logs_to_stderr: true,
                 ..ConsolePlugin::default()
-            }),
+            })
+            .add(DebugDrawPlugin::default()),
     )
     .insert_resource(DemoSceneState::default())
     .add_systems(ScheduleLabel::Startup, setup_demo_scene_system)
