@@ -5,18 +5,90 @@
 //! - [`HdrForwardPlugin`]: swappable Clustered Forward+ HDR / shadow / IBL submitter.
 
 use cerberus::ecs::World;
+use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
-use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, RenderSet, ScheduleLabel};
+use glam::Vec2;
+use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
 use replicant_gfx::{
-    CompiledFrameDrawLists, FrameDrawLists, FrameInstanceBufferPool, FrameOverlay,
+    CompiledFrameDrawLists, FrameDebugDraw, FrameDrawLists, FrameInstanceBufferPool, FrameOverlay,
     FrameSceneLightingPool, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig,
     IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc, RhiError, SurfaceFrameStatus,
-    TextureFormat, ViewportSurface, record_overlay_pass,
+    TextureFormat, ViewportSurface, record_debug_draw_pass, record_overlay_pass,
 };
+use replicant_platform::WindowEvent;
+
+/// Tracks the primary window's physical extent and DPI scale factor for screen-space
+/// overlays, text, and debug drawing.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportScale {
+    pub scale_factor: f32,
+    pub viewport_physical: (u32, u32),
+}
+
+impl Default for ViewportScale {
+    fn default() -> Self {
+        Self {
+            scale_factor: 1.0,
+            viewport_physical: (1280, 720),
+        }
+    }
+}
+
+impl ViewportScale {
+    #[inline]
+    #[must_use]
+    pub fn viewport_logical(&self) -> Vec2 {
+        let s = self.scale_factor.max(0.25);
+        Vec2::new(
+            self.viewport_physical.0 as f32 / s,
+            self.viewport_physical.1 as f32 / s,
+        )
+    }
+}
+
+/// Updates [`ViewportScale`] from OS window lifecycle events during `PreUpdateSet::WindowEvents`.
+pub fn track_viewport_scale_system(
+    mut events: EventReader<WindowEvent>,
+    mut scale: ResMut<ViewportScale>,
+) {
+    for ev in events.read() {
+        match *ev {
+            WindowEvent::Created {
+                physical_extent,
+                scale_factor,
+                ..
+            } => {
+                scale.viewport_physical = (
+                    physical_extent.width.max(1),
+                    physical_extent.height.max(1),
+                );
+                scale.scale_factor = (scale_factor as f32).max(0.25);
+            }
+            WindowEvent::Resized {
+                physical_extent, ..
+            } => {
+                if physical_extent.width > 0 && physical_extent.height > 0 {
+                    scale.viewport_physical = (physical_extent.width, physical_extent.height);
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                physical_extent,
+                ..
+            } => {
+                scale.scale_factor = (scale_factor as f32).max(0.25);
+                if physical_extent.width > 0 && physical_extent.height > 0 {
+                    scale.viewport_physical = (physical_extent.width, physical_extent.height);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 use crate::runtime::{
-    FrameControl, ViewportRenderSettings, clear_draw_lists_system, clear_frame_overlay_system,
-    render_viewport_draw_lists_system,
+    FrameControl, ViewportRenderSettings, clear_draw_lists_system, clear_frame_debug_draw_system,
+    clear_frame_overlay_system, render_viewport_draw_lists_system,
 };
 use crate::scene::{
     FrameInstanceStaging, FrameLightingStaging, LightingExtractionStats, SceneEnvironment,
@@ -51,8 +123,12 @@ impl Default for RenderCorePlugin {
 
 impl Plugin for RenderCorePlugin {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<ViewportScale>() {
+            app.init_resource::<ViewportScale>();
+        }
         app.init_resource::<FrameDrawLists>()
             .init_resource::<FrameOverlay>()
+            .init_resource::<FrameDebugDraw>()
             .init_resource::<FrameInstanceStaging>()
             .init_resource::<CompiledFrameDrawLists>()
             .init_resource::<SceneExtractionStats>()
@@ -62,6 +138,26 @@ impl Plugin for RenderCorePlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), AppError> {
+        if let Some(vp) = app.world().non_send_resource::<ViewportSurface>() {
+            let dims = vp.dimensions();
+            if dims.0 > 0
+                && dims.1 > 0
+                && let Some(scale) = app.world_mut().resource_mut::<ViewportScale>()
+            {
+                scale.viewport_physical = dims;
+            }
+        }
+
+        if app
+            .world()
+            .contains_resource::<cerberus::events::Events<WindowEvent>>()
+        {
+            app.add_systems(
+                ScheduleLabel::PreUpdate,
+                track_viewport_scale_system.in_set(PreUpdateSet::WindowEvents),
+            );
+        }
+
         let has_engine = app
             .world()
             .non_send_resource::<GraphicsEngine>()
@@ -89,6 +185,7 @@ impl Plugin for RenderCorePlugin {
             (
                 clear_draw_lists_system.in_set(RenderSet::Clear),
                 clear_frame_overlay_system.in_set(RenderSet::Clear),
+                clear_frame_debug_draw_system.in_set(RenderSet::Clear),
                 extract_scene_system.in_set(RenderSet::Extract),
                 compile_scene_draw_lists_system.in_set(RenderSet::Compile),
             ),
@@ -172,7 +269,7 @@ pub fn render_hdr_viewport_system(
     mut viewport: NonSendMut<ViewportSurface>,
     hdr_pipeline: NonSendMut<HdrForwardPipeline>,
     draw_lists: Res<CompiledFrameDrawLists>,
-    overlay: Res<FrameOverlay>,
+    (debug_draw, overlay): (Res<FrameDebugDraw>, Res<FrameOverlay>),
     env: Res<SceneEnvironment>,
     mut lighting_staging: ResMut<FrameLightingStaging>,
     mut frame: ResMut<FrameControl>,
@@ -184,14 +281,16 @@ pub fn render_hdr_viewport_system(
     let skybox_inputs = lighting_staging.skybox_inputs(&env);
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
         lighting_staging.viewport_dimensions = dimensions;
-        hdr_pipeline.record_graph_full(
+        let outs = hdr_pipeline.record_graph_full_with_outputs(
             graph,
             backbuffer,
             dimensions,
             &draw_lists,
             cluster_inputs.as_ref(),
             skybox_inputs.as_ref(),
+            !debug_draw.is_empty(),
         );
+        record_debug_draw_pass(graph, backbuffer, Some(outs.scene_depth), dimensions, &debug_draw);
         record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;
     frame.last_frame_status = Some(status);

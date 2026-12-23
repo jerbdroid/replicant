@@ -11,6 +11,7 @@ rust_library(
         "src/lib.rs",
         "src/plugins/console.rs",
         "src/plugins/core.rs",
+        "src/plugins/debug_draw.rs",
         "src/plugins/gltf.rs",
         "src/plugins/graphics.rs",
         "src/plugins/mod.rs",

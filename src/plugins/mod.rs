@@ -16,6 +16,7 @@
 
 pub mod console;
 pub mod core;
+pub mod debug_draw;
 pub mod gltf;
 pub mod graphics;
 pub mod render;
@@ -28,11 +29,16 @@ pub use console::{
     fps_hud_system,
 };
 pub use core::{ActiveTraceSink, AssetPlugin, IoPlugin, ScenePlugin, TaskPoolPlugin, TimePlugin};
+pub use debug_draw::{
+    DebugDraw, DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle,
+    clear_debug_draw_system, debug_draw_upload_hdr_system, debug_draw_upload_no_depth_system,
+    debug_draw_upload_viewport_system, extract_debug_view_system,
+};
 pub use gltf::GltfPlugin;
 pub use graphics::GraphicsPlugin;
 pub use render::{
     HdrForwardPlugin, HdrProceduralSkyConfig, OwnedIblEnvironment, RenderCorePlugin,
-    ViewportRenderPlugin, render_hdr_viewport_system,
+    ViewportRenderPlugin, ViewportScale, render_hdr_viewport_system, track_viewport_scale_system,
 };
 pub use text::{
     DebugText, TextGpuState, TextPlugin, TextScale, clear_debug_text_system, text_upload_system,

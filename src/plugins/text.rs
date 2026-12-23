@@ -7,7 +7,6 @@
 //! apps (where `DebugText` layout still runs without creating GPU resources).
 
 use cerberus::ecs::World;
-use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use glam::Vec2;
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
@@ -21,33 +20,11 @@ use replicant_text::{
     FontRegistry, GlyphAtlas, Rect, TextBatch, TextLayoutOptions, TextStyle,
 };
 
-/// Tracks the primary window's physical extent and DPI scale factor for screen-space text.
-#[derive(Debug, Clone, Copy)]
-pub struct TextScale {
-    pub scale_factor: f32,
-    pub viewport_physical: (u32, u32),
-}
+pub use crate::plugins::render::ViewportScale;
+use crate::plugins::render::{RenderCorePlugin, track_viewport_scale_system};
 
-impl Default for TextScale {
-    fn default() -> Self {
-        Self {
-            scale_factor: 1.0,
-            viewport_physical: (1280, 720),
-        }
-    }
-}
-
-impl TextScale {
-    #[inline]
-    #[must_use]
-    pub fn viewport_logical(&self) -> Vec2 {
-        let s = self.scale_factor.max(0.25);
-        Vec2::new(
-            self.viewport_physical.0 as f32 / s,
-            self.viewport_physical.1 as f32 / s,
-        )
-    }
-}
+/// Backwards-compatible alias for [`ViewportScale`].
+pub type TextScale = ViewportScale;
 
 /// Immediate-mode screen-space text and rectangle builder resource.
 ///
@@ -319,45 +296,11 @@ impl TextGpuState {
     }
 }
 
-/// Updates [`TextScale`] and [`DebugText::scale_factor`] from window lifecycle events.
+/// Synchronizes [`DebugText::scale_factor`] from the shared [`ViewportScale`] resource.
 pub fn track_text_viewport_system(
-    mut events: EventReader<WindowEvent>,
-    mut scale: ResMut<TextScale>,
+    scale: Res<ViewportScale>,
     mut debug_text: ResMut<DebugText>,
 ) {
-    for ev in events.read() {
-        match *ev {
-            WindowEvent::Created {
-                physical_extent,
-                scale_factor,
-                ..
-            } => {
-                scale.viewport_physical = (
-                    physical_extent.width.max(1),
-                    physical_extent.height.max(1),
-                );
-                scale.scale_factor = (scale_factor as f32).max(0.25);
-            }
-            WindowEvent::Resized {
-                physical_extent, ..
-            } => {
-                if physical_extent.width > 0 && physical_extent.height > 0 {
-                    scale.viewport_physical = (physical_extent.width, physical_extent.height);
-                }
-            }
-            WindowEvent::ScaleFactorChanged {
-                scale_factor,
-                physical_extent,
-                ..
-            } => {
-                scale.scale_factor = (scale_factor as f32).max(0.25);
-                if physical_extent.width > 0 && physical_extent.height > 0 {
-                    scale.viewport_physical = (physical_extent.width, physical_extent.height);
-                }
-            }
-            _ => {}
-        }
-    }
     debug_text.scale_factor = scale.scale_factor;
 }
 
@@ -441,10 +384,21 @@ impl Plugin for TextPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), AppError> {
-        if app.world().contains_resource::<cerberus::events::Events<WindowEvent>>() {
+        if !app.is_plugin_added::<RenderCorePlugin>()
+            && app
+                .world()
+                .contains_resource::<cerberus::events::Events<WindowEvent>>()
+        {
             app.add_systems(
                 ScheduleLabel::PreUpdate,
-                track_text_viewport_system.in_set(PreUpdateSet::WindowEvents),
+                (track_viewport_scale_system, track_text_viewport_system)
+                    .chain()
+                    .in_set(PreUpdateSet::WindowEvents),
+            );
+        } else {
+            app.add_systems(
+                ScheduleLabel::PreUpdate,
+                track_text_viewport_system.after(PreUpdateSet::WindowEvents),
             );
         }
 

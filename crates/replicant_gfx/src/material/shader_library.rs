@@ -112,6 +112,9 @@ pub mod builtin_shaders {
     /// Size in bytes of `ScreenQuadPushConstants` in `shaders/screen_quad.slang`.
     pub const SCREEN_QUAD_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `DebugLinePushConstants` in `shaders/debug_line.slang`.
+    pub const DEBUG_LINE_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -139,6 +142,8 @@ pub mod builtin_shaders {
     const SKYBOX_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SKYBOX_FS"));
     const SCREEN_QUAD_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SCREEN_QUAD_VS"));
     const SCREEN_QUAD_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SCREEN_QUAD_FS"));
+    const DEBUG_LINE_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_VS"));
+    const DEBUG_LINE_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -420,6 +425,36 @@ pub mod builtin_shaders {
             SCREEN_QUAD_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: SCREEN_QUAD_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in thick debug line vertex shader (`shaders/debug_line.slang::vs_main`).
+    #[must_use]
+    pub fn debug_line_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "debug_line_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            DEBUG_LINE_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: DEBUG_LINE_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in thick debug line fragment shader (`shaders/debug_line.slang::fs_main`).
+    #[must_use]
+    pub fn debug_line_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "debug_line_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            DEBUG_LINE_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: DEBUG_LINE_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

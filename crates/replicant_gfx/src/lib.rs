@@ -4,6 +4,8 @@
 //! swapchain viewport lifecycle, frame timeline pacing, and Slang `ShaderAsset`s) from the
 //! low-level `replicant_rhi` Device API and OS windowing crates.
 
+pub mod color;
+pub mod debug_draw;
 pub mod draw_list;
 pub mod graph;
 pub mod hdr_pipeline;
@@ -11,10 +13,18 @@ pub mod ibl;
 pub mod material;
 pub mod mesh;
 pub mod overlay;
+pub mod ring_buffer;
 pub mod screen_quad;
 pub mod texture;
 pub mod transient_pool;
 
+pub use color::Color;
+pub use debug_draw::{
+    DEBUG_CLIP_W_EPS, DEBUG_LINE_HEADER_BYTES, DEFAULT_DEBUG_DEPTH_BIAS,
+    DEFAULT_XRAY_OCCLUDED_ALPHA, DebugDepthMode, DebugDepthPipelines, DebugDrawCmd,
+    DebugLineRenderer, DebugPipelineSet, DebugScreenBatch, DebugSegment, DebugWorldBatch,
+    FrameDebugDraw, clip_segment_near_plane, record_debug_draw_pass,
+};
 pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
@@ -34,7 +44,7 @@ pub use graph::{
 };
 pub use hdr_pipeline::{
     ClusterCullInputs, DEFAULT_CLUSTER_DIMS, DEFAULT_MAX_LIGHTS_PER_CLUSTER, HdrForwardPipeline,
-    HdrForwardPipelineConfig, SHADOW_VIEW_ID, SkyboxInputs,
+    HdrForwardPipelineConfig, HdrGraphOutputs, SHADOW_VIEW_ID, SkyboxInputs,
 };
 pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
 pub use material::{
@@ -58,6 +68,7 @@ pub use mesh::{
 pub use overlay::{
     FrameOverlay, OVERLAY_PUSH_CONSTANT_BYTES, OverlayPacket, record_overlay_pass,
 };
+pub use ring_buffer::RingStorageBuffer;
 pub use screen_quad::{
     QuadBatch, QuadFilter, SCREEN_QUAD_FLAG_SOLID, ScreenQuad, ScreenQuadRenderer,
 };
@@ -185,6 +196,27 @@ pub fn record_viewport_draw_lists_pass(
     draw_lists: &CompiledFrameDrawLists,
     config: &ViewportDrawConfig<'_>,
 ) {
+    let _ = record_viewport_draw_lists_pass_with_depth(
+        graph,
+        color_target,
+        dimensions,
+        draw_lists,
+        config,
+        false,
+    );
+}
+
+/// Same as [`record_viewport_draw_lists_pass`], returning the optional transient depth
+/// [`GraphTexture`] and using `StoreOp::Store` when `keep_depth` is `true` so downstream
+/// passes (such as [`record_debug_draw_pass`]) can load and depth-test against it.
+pub fn record_viewport_draw_lists_pass_with_depth(
+    graph: &mut RenderGraph,
+    color_target: GraphTexture,
+    dimensions: (u32, u32),
+    draw_lists: &CompiledFrameDrawLists,
+    config: &ViewportDrawConfig<'_>,
+    keep_depth: bool,
+) -> Option<GraphTexture> {
     let lists: Vec<std::sync::Arc<CompiledDrawList>> = config
         .phases
         .iter()
@@ -214,11 +246,16 @@ pub fn record_viewport_draw_lists_pass(
     });
 
     let clear_color = config.clear_color;
+    let depth_store_op = if keep_depth {
+        StoreOp::Store
+    } else {
+        StoreOp::DontCare
+    };
     graph.add_render_pass("viewport_draw_lists", |pass| {
         pass.weight(total_weight);
         pass.write_color(color_target, LoadOp::Clear(clear_color), StoreOp::Store);
         if let Some(depth) = depth_target {
-            pass.write_depth(depth, LoadOp::Clear(1.0), StoreOp::DontCare);
+            pass.write_depth(depth, LoadOp::Clear(1.0), depth_store_op);
         }
         move |encoder, _resources| {
             let viewport = Viewport::new(0.0, 0.0, dimensions.0 as f32, dimensions.1 as f32);
@@ -233,6 +270,8 @@ pub fn record_viewport_draw_lists_pass(
             }
         }
     });
+
+    depth_target
 }
 
 /// Result of attempting to render and present a single frame onto a `ViewportSurface`.

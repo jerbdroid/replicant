@@ -145,6 +145,20 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "screen_quad.fs_main.spv",
         env_var: "REPLICANT_SHADER_SCREEN_QUAD_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/debug_line.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "debug_line.vs_main.spv",
+        env_var: "REPLICANT_SHADER_DEBUG_LINE_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/debug_line.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "debug_line.fs_main.spv",
+        env_var: "REPLICANT_SHADER_DEBUG_LINE_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

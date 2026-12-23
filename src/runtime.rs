@@ -7,6 +7,7 @@
 //! surfaces before OS windows.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cerberus::ecs::World;
@@ -17,9 +18,10 @@ use cerberus::scheduler::{
 };
 use replicant_assets::AssetServer;
 use replicant_gfx::{
-    CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDrawLists, FrameOverlay,
-    GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat, ViewId, ViewportDrawConfig,
-    ViewportSurface, record_overlay_pass, record_viewport_draw_lists_pass,
+    CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, DrawPhase, FrameDebugDraw,
+    FrameDrawLists, FrameOverlay, GraphicsEngine, RhiError, SurfaceFrameStatus, TextureFormat,
+    ViewId, ViewportDrawConfig, ViewportSurface, record_debug_draw_pass, record_overlay_pass,
+    record_viewport_draw_lists_pass_with_depth,
 };
 use replicant_gltf::{GltfLoadEvent, GltfLoader};
 use replicant_io::{FileChangeEvent, FileChangeEvents, FileSystem, IoCompletion, IoEvents};
@@ -176,6 +178,7 @@ impl EngineRuntime {
         world.insert_resource(GltfLoader::new());
         world.insert_resource(FrameDrawLists::new());
         world.insert_resource(FrameOverlay::new());
+        world.insert_resource(FrameDebugDraw::new());
         world.insert_resource(FrameInstanceStaging::new());
         world.insert_resource(SceneExtractionStats::default());
         world.insert_resource(WorldBoundsSyncState::default());
@@ -554,17 +557,35 @@ pub fn clear_frame_overlay_system(mut overlay: ResMut<FrameOverlay>) {
     overlay.clear();
 }
 
+/// Worker-eligible system that clears per-frame [`FrameDebugDraw`] commands while
+/// retaining allocated capacity.
+pub fn clear_frame_debug_draw_system(mut debug_draw: ResMut<FrameDebugDraw>) {
+    debug_draw.clear();
+}
+
+static WARNED_NO_DEPTH_DEBUG_DRAW: AtomicBool = AtomicBool::new(false);
+
 /// Main-thread system that renders the current frame's [`CompiledFrameDrawLists`]
-/// (and any trailing [`FrameOverlay`] packets) onto the primary [`ViewportSurface`]
-/// and updates [`FrameControl`].
+/// (plus any [`FrameDebugDraw`] and trailing [`FrameOverlay`] passes) onto the
+/// primary [`ViewportSurface`] and updates [`FrameControl`].
 pub fn render_viewport_draw_lists_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut viewport: NonSendMut<ViewportSurface>,
     compiled: Res<CompiledFrameDrawLists>,
+    debug_draw: Res<FrameDebugDraw>,
     overlay: Res<FrameOverlay>,
     settings: Res<ViewportRenderSettings>,
     mut frame: ResMut<FrameControl>,
 ) -> Result<SystemOutcome, RhiError> {
+    if settings.depth_format.is_none()
+        && debug_draw.has_depth_tested_draws()
+        && !WARNED_NO_DEPTH_DEBUG_DRAW.swap(true, Ordering::Relaxed)
+    {
+        log::warn!(
+            "ViewportRenderSettings::depth_format is None; 3D debug draw depth testing will fall back to always-on-top."
+        );
+    }
+
     let config = ViewportDrawConfig {
         view: settings.view,
         clear_color: settings.clear_color,
@@ -572,7 +593,15 @@ pub fn render_viewport_draw_lists_system(
         depth_format: settings.depth_format,
     };
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
-        record_viewport_draw_lists_pass(graph, backbuffer, dimensions, &compiled, &config);
+        let depth = record_viewport_draw_lists_pass_with_depth(
+            graph,
+            backbuffer,
+            dimensions,
+            &compiled,
+            &config,
+            !debug_draw.is_empty(),
+        );
+        record_debug_draw_pass(graph, backbuffer, depth, dimensions, &debug_draw);
         record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;
 
@@ -606,7 +635,7 @@ pub fn check_quit_action_system(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-use std::time::Duration;
+    use std::time::Duration;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 

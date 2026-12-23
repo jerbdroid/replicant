@@ -170,3 +170,21 @@ slang_spirv_shader(
     stage = "fragment",
     out = "screen_quad.fs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "debug_line_vs_main_spv",
+    src = "debug_line.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "debug_line.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "debug_line_fs_main_spv",
+    src = "debug_line.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "debug_line.fs_main.spv",
+)

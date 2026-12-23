@@ -5,15 +5,15 @@
 //! debug overlays. Emits [`OverlayPacket`]s into [`FrameOverlay`].
 
 use replicant_rhi::{
-    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex, BufferDesc, BufferId,
-    BufferUsage, ColorTargetState, CullMode, FrontFace, GraphicsPipelineDesc, MemoryLocation,
-    PipelineId, PolygonMode, PrimitiveTopology, RhiResult, SamplerDesc, SamplerId, ScissorRect,
-    ShaderModuleId, TextureFormat,
+    BindlessSamplerIndex, BindlessTextureIndex, ColorTargetState, CullMode, FrontFace,
+    GraphicsPipelineDesc, PipelineId, PolygonMode, PrimitiveTopology, RhiResult, SamplerDesc,
+    SamplerId, ScissorRect, ShaderModuleId, TextureFormat,
 };
 
 use crate::GraphicsEngine;
 use crate::material::builtin_shaders;
 use crate::overlay::{FrameOverlay, OverlayPacket};
+use crate::ring_buffer::RingStorageBuffer;
 
 /// Quad flag: ignore atlas texture and render a solid-color rectangle.
 pub const SCREEN_QUAD_FLAG_SOLID: u32 = 1 << 0;
@@ -136,13 +136,6 @@ pub struct QuadBatch<'a> {
     pub sort_key: u32,
 }
 
-#[derive(Debug)]
-struct QuadRingSlot {
-    buffer: BufferId,
-    bindless: BindlessStorageBufferIndex,
-    capacity: usize,
-}
-
 /// Ring-buffered screen-space quad uploader and pipeline owner.
 ///
 /// Allocates one `CpuToGpu` storage buffer per `frames_in_flight` slot so CPU
@@ -156,8 +149,7 @@ pub struct ScreenQuadRenderer {
     linear_sampler: SamplerId,
     linear_sampler_bindless: BindlessSamplerIndex,
     output_is_srgb: bool,
-    ring: Vec<QuadRingSlot>,
-    cursor: usize,
+    ring: RingStorageBuffer,
     staging_bytes: Vec<u8>,
 }
 
@@ -166,28 +158,6 @@ fn is_srgb_format(format: TextureFormat) -> bool {
         format,
         TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb
     )
-}
-
-fn allocate_quad_slot(
-    engine: &mut GraphicsEngine,
-    capacity: usize,
-    slot_idx: usize,
-) -> RhiResult<QuadRingSlot> {
-    let cap = capacity.max(1);
-    let buffer = engine.create_buffer(BufferDesc {
-        label: Some(format!("screen_quad_buf_slot{slot_idx}")),
-        size_bytes: (cap * ScreenQuad::STRIDE) as u64,
-        usage: BufferUsage::STORAGE,
-        memory: MemoryLocation::CpuToGpu,
-    })?;
-    let bindless = engine
-        .buffer_storage_index(buffer)?
-        .unwrap_or(BindlessStorageBufferIndex::INVALID);
-    Ok(QuadRingSlot {
-        buffer,
-        bindless,
-        capacity: cap,
-    })
 }
 
 impl ScreenQuadRenderer {
@@ -218,11 +188,11 @@ impl ScreenQuadRenderer {
             engine.create_sampler(&SamplerDesc::linear_clamp().with_label("screen_quad_linear"))?;
         let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
 
-        let slot_count = engine.frames_in_flight().max(1);
-        let mut ring = Vec::with_capacity(slot_count);
-        for i in 0..slot_count {
-            ring.push(allocate_quad_slot(engine, DEFAULT_INITIAL_QUAD_CAPACITY, i)?);
-        }
+        let ring = RingStorageBuffer::new(
+            engine,
+            DEFAULT_INITIAL_QUAD_CAPACITY * ScreenQuad::STRIDE,
+            "screen_quad_buf",
+        )?;
 
         Ok(Self {
             pipeline,
@@ -234,7 +204,6 @@ impl ScreenQuadRenderer {
             linear_sampler_bindless,
             output_is_srgb: is_srgb_format(target_format),
             ring,
-            cursor: 0,
             staging_bytes: Vec::with_capacity(DEFAULT_INITIAL_QUAD_CAPACITY * ScreenQuad::STRIDE),
         })
     }
@@ -254,20 +223,6 @@ impl ScreenQuadRenderer {
             return Ok(());
         }
 
-        let slot_idx = self.cursor % self.ring.len();
-        self.cursor = self.cursor.wrapping_add(1);
-
-        if total_quads > self.ring[slot_idx].capacity {
-            let new_cap = total_quads
-                .next_power_of_two()
-                .max(self.ring[slot_idx].capacity * 2);
-            let old = std::mem::replace(
-                &mut self.ring[slot_idx],
-                allocate_quad_slot(engine, new_cap, slot_idx)?,
-            );
-            engine.retire_buffer(old.buffer)?;
-        }
-
         self.staging_bytes.clear();
         self.staging_bytes.reserve(total_quads * ScreenQuad::STRIDE);
         for batch in batches {
@@ -276,8 +231,7 @@ impl ScreenQuadRenderer {
             }
         }
 
-        let slot = &self.ring[slot_idx];
-        engine.write_buffer(slot.buffer, 0, &self.staging_bytes)?;
+        let buf_bindless = self.ring.write_next(engine, &self.staging_bytes)?;
 
         let inv_w = 1.0 / (viewport_dimensions.0.max(1) as f32);
         let inv_h = 1.0 / (viewport_dimensions.1.max(1) as f32);
@@ -303,7 +257,7 @@ impl ScreenQuadRenderer {
             };
 
             let mut pc = [0u8; 32];
-            pc[0..4].copy_from_slice(&slot.bindless.raw().to_le_bytes());
+            pc[0..4].copy_from_slice(&buf_bindless.raw().to_le_bytes());
             pc[4..8].copy_from_slice(&atlas_idx.to_le_bytes());
             pc[8..12].copy_from_slice(&sampler_idx.to_le_bytes());
             pc[12..16].copy_from_slice(&base_instance.to_le_bytes());
@@ -329,9 +283,7 @@ impl ScreenQuadRenderer {
 
     /// Retires all GPU resources owned by this renderer.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
-        for slot in self.ring {
-            engine.retire_buffer(slot.buffer)?;
-        }
+        self.ring.retire(engine)?;
         engine.retire_sampler(self.nearest_sampler)?;
         engine.retire_sampler(self.linear_sampler)?;
         engine.retire_graphics_pipeline(self.pipeline)?;

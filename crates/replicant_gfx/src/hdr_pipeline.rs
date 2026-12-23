@@ -267,6 +267,12 @@ impl ClusteredLightBuffers {
     }
 }
 
+/// Transient render-graph handles produced by [`HdrForwardPipeline::record_graph_full_with_outputs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HdrGraphOutputs {
+    pub scene_depth: GraphTexture,
+}
+
 /// Reusable multi-pass HDR rendering pipeline owning the persistent directional shadow map,
 /// Clustered Forward+ compute buffers/PSOs, samplers, compute bloom-extract PSO, and
 /// fullscreen-triangle ACES tonemap PSO.
@@ -506,6 +512,31 @@ impl HdrForwardPipeline {
         cluster_inputs: Option<&ClusterCullInputs>,
         skybox_inputs: Option<&SkyboxInputs>,
     ) {
+        let _ = self.record_graph_full_with_outputs(
+            graph,
+            output_target,
+            dimensions,
+            draw_lists,
+            cluster_inputs,
+            skybox_inputs,
+            false,
+        );
+    }
+
+    /// Same as [`Self::record_graph_full`], returning [`HdrGraphOutputs`] and optionally
+    /// preserving `scene_depth` (`StoreOp::Store`) when a downstream pass (such as
+    /// [`crate::record_debug_draw_pass`]) will read it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_graph_full_with_outputs(
+        &self,
+        graph: &mut RenderGraph,
+        output_target: GraphTexture,
+        dimensions: (u32, u32),
+        draw_lists: &CompiledFrameDrawLists,
+        cluster_inputs: Option<&ClusterCullInputs>,
+        skybox_inputs: Option<&SkyboxInputs>,
+        keep_depth: bool,
+    ) -> HdrGraphOutputs {
         let width = dimensions.0.max(1);
         let height = dimensions.1.max(1);
         let shadow_res = self.config.shadow_map_resolution.max(64);
@@ -662,6 +693,12 @@ impl HdrForwardPipeline {
         let skybox_pipeline = self.skybox_pipeline;
         let skybox_pc = skybox_inputs.map(|sb| sb.to_push_constants(self.linear_sampler_bindless));
 
+        let depth_store_op = if keep_depth {
+            StoreOp::Store
+        } else {
+            StoreOp::DontCare
+        };
+
         graph.add_render_pass("hdr_forward", |pass| {
             pass.weight(forward_weight);
             pass.read_texture(shadow_tex);
@@ -670,7 +707,7 @@ impl HdrForwardPipeline {
                 pass.read_buffer(indices_g);
             }
             pass.write_color(hdr_color, LoadOp::Clear(clear_color), StoreOp::Store);
-            pass.write_depth(scene_depth, LoadOp::Clear(1.0), StoreOp::DontCare);
+            pass.write_depth(scene_depth, LoadOp::Clear(1.0), depth_store_op);
             move |encoder, _resources| {
                 let vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
                 let sc = ScissorRect::new(0, 0, width, height);
@@ -776,6 +813,8 @@ impl HdrForwardPipeline {
                 }
             }
         });
+
+        HdrGraphOutputs { scene_depth }
     }
 
     /// Retires all GPU resources owned by this pipeline.
