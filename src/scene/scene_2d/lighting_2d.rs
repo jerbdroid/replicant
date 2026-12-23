@@ -1,0 +1,367 @@
+//! 2D lighting ECS components (`PointLight2d`, `LightOccluder2d`), `AmbientLight2d` resource,
+//! and worker-eligible 2D light & shadow-occluder extraction.
+
+use cerberus::ecs::QueryView;
+use cerberus::scheduler::{Res, ResMut};
+use glam::{Vec2, Vec3};
+use replicant_gfx::{
+    GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, ViewId,
+};
+use serde::{Deserialize, Serialize};
+
+use super::camera_2d::{Camera2d, Rect2d};
+use crate::scene::transform::GlobalTransform;
+
+/// Scene-wide 2D ambient light and lighting toggle stored as a resource in [`cerberus::ecs::World`].
+///
+/// By default `enabled` is `false` so unlit 2D games incur zero lightmap overhead;
+/// spawning any enabled [`PointLight2d`] or setting `enabled = true` activates the 2D lighting pass.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AmbientLight2d {
+    /// Linear RGB ambient color.
+    pub color: [f32; 3],
+    /// Ambient brightness multiplier (`0.0` = pitch black shadows, `1.0` = full unlit).
+    pub intensity: f32,
+    /// Post-multiply exposure multiplier in `composite_2d.slang`.
+    pub exposure: f32,
+    /// Forces the 2D lighting pass on even when zero [`PointLight2d`] entities exist.
+    pub enabled: bool,
+}
+
+impl Default for AmbientLight2d {
+    fn default() -> Self {
+        Self {
+            color: [0.18, 0.22, 0.32],
+            intensity: 1.0,
+            exposure: 1.0,
+            enabled: false,
+        }
+    }
+}
+
+impl AmbientLight2d {
+    #[must_use]
+    pub const fn new(color: [f32; 3], intensity: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            exposure: 1.0,
+            enabled: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: f32) -> Self {
+        self.exposure = exposure;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn effective_rgb(&self) -> [f32; 3] {
+        let i = self.intensity.max(0.0);
+        [self.color[0] * i, self.color[1] * i, self.color[2] * i]
+    }
+}
+
+/// 2D point or cone light ECS component positioned by [`GlobalTransform::translation()`].
+///
+/// For directional 2D cones (`outer_angle_rad < PI`), the cone points along the entity's
+/// local `+X` axis (`GlobalTransform::right().truncate()`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PointLight2d {
+    /// Linear RGB light color.
+    pub color: [f32; 3],
+    /// Brightness multiplier.
+    pub intensity: f32,
+    /// Smoothly windowed cutoff radius in world units (> 0).
+    pub radius: f32,
+    /// Radial falloff exponent (default `2.0`).
+    pub falloff: f32,
+    /// Half-angle of inner full-brightness cone in radians (`>= PI` for 360° point light).
+    pub inner_angle_rad: f32,
+    /// Half-angle of outer cone cutoff in radians (`>= PI` for 360° point light).
+    pub outer_angle_rad: f32,
+    /// Virtual Z elevation above the 2D plane (for normal-mapped lighting).
+    pub height_z: f32,
+    /// Whether this light evaluates analytical 2D shadows against [`LightOccluder2d`]s.
+    pub casts_shadows: bool,
+    /// World-space light source radius controlling shadow penumbra softness (`0.0` = hard shadows).
+    pub shadow_softness: f32,
+    pub enabled: bool,
+}
+
+impl Default for PointLight2d {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.92, 0.78],
+            intensity: 1.8,
+            radius: 6.0,
+            falloff: 2.0,
+            inner_angle_rad: std::f32::consts::PI,
+            outer_angle_rad: std::f32::consts::PI,
+            height_z: 0.5,
+            casts_shadows: true,
+            shadow_softness: 0.12,
+            enabled: true,
+        }
+    }
+}
+
+impl PointLight2d {
+    #[must_use]
+    pub fn new(color: [f32; 3], intensity: f32, radius: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            radius,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_falloff(mut self, falloff: f32) -> Self {
+        self.falloff = falloff;
+        self
+    }
+
+    /// Converts this point light into a 2D spotlight cone pointing along local `+X`.
+    #[inline]
+    #[must_use]
+    pub const fn with_cone(mut self, inner_half_angle_rad: f32, outer_half_angle_rad: f32) -> Self {
+        self.inner_angle_rad = inner_half_angle_rad;
+        self.outer_angle_rad = outer_half_angle_rad;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shadows(mut self, enabled: bool, softness: f32) -> Self {
+        self.casts_shadows = enabled;
+        self.shadow_softness = softness;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+/// 2D shadow-casting occluder geometry in local entity space, transformed by [`GlobalTransform`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightOccluder2d {
+    pub segments: Vec<[Vec2; 2]>,
+    pub enabled: bool,
+}
+
+impl Default for LightOccluder2d {
+    fn default() -> Self {
+        Self {
+            segments: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl LightOccluder2d {
+    /// Creates a single local-space shadow-casting segment `a -> b`.
+    #[must_use]
+    pub fn segment(a: Vec2, b: Vec2) -> Self {
+        Self {
+            segments: vec![[a, b]],
+            enabled: true,
+        }
+    }
+
+    /// Creates a closed 4-segment rectangular occluder centered at `(0, 0)`.
+    #[must_use]
+    pub fn rect(size: Vec2) -> Self {
+        Self::rect_with_anchor(size, Vec2::splat(0.5))
+    }
+
+    /// Creates a closed 4-segment rectangular occluder matching a [`super::Sprite`] anchor.
+    #[must_use]
+    pub fn rect_with_anchor(size: Vec2, anchor: Vec2) -> Self {
+        let min = -size * anchor;
+        let max = min + size;
+        let p0 = Vec2::new(min.x, min.y);
+        let p1 = Vec2::new(max.x, min.y);
+        let p2 = Vec2::new(max.x, max.y);
+        let p3 = Vec2::new(min.x, max.y);
+        Self {
+            segments: vec![[p0, p1], [p1, p2], [p2, p3], [p3, p0]],
+            enabled: true,
+        }
+    }
+
+    /// Creates a closed polygon occluder from ordered vertices.
+    #[must_use]
+    pub fn polygon(points: &[Vec2]) -> Self {
+        if points.len() < 2 {
+            return Self::default();
+        }
+        let mut segments = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            segments.push([points[i], points[(i + 1) % points.len()]]);
+        }
+        Self {
+            segments,
+            enabled: true,
+        }
+    }
+}
+
+/// Per-frame 2D lighting extraction telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Light2dExtractionStats {
+    pub tested_lights: u32,
+    pub culled_lights: u32,
+    pub submitted_lights: u32,
+    pub submitted_occluder_segments: u32,
+}
+
+/// Per-frame CPU staging buffer populated by [`extract_lighting_2d_system`].
+#[derive(Debug, Default)]
+pub struct FrameLight2dStaging {
+    pub active: bool,
+    pub ambient_rgb: [f32; 3],
+    pub exposure: f32,
+    pub lights: Vec<GpuLight2d>,
+    pub occluders: Vec<GpuOccluderSegment2d>,
+}
+
+impl FrameLight2dStaging {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.lights.clear();
+        self.occluders.clear();
+    }
+}
+
+/// Worker-eligible system that extracts visible [`PointLight2d`]s and [`LightOccluder2d`]
+/// segments for the active primary [`Camera2d`].
+pub fn extract_lighting_2d_system(
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
+    mut lights: QueryView<(&GlobalTransform, &PointLight2d)>,
+    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d)>,
+    ambient: Res<AmbientLight2d>,
+    mut staging: ResMut<FrameLight2dStaging>,
+    mut stats: ResMut<Light2dExtractionStats>,
+) {
+    staging.clear();
+    *stats = Light2dExtractionStats::default();
+
+    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|_, (tfs, cams)| {
+        for (tf, cam) in tfs.iter().zip(cams.iter()) {
+            if !cam.active {
+                continue;
+            }
+            if cam.view_id == ViewId(0) || active_cam.is_none() {
+                active_cam = Some((*tf, *cam));
+            }
+        }
+    });
+
+    let Some((cam_tf, cam)) = active_cam else {
+        return;
+    };
+
+    let view_rect = cam.world_rect(&cam_tf);
+    let mut max_light_radius: f32 = 0.0;
+    let mut any_shadow_caster = false;
+
+    lights.for_each_slices(|_, (tfs, light_slice)| {
+        for (tf, light) in tfs.iter().zip(light_slice.iter()) {
+            if !light.enabled || light.intensity <= 0.0 || light.radius <= 0.0 {
+                continue;
+            }
+            let pos = tf.translation().truncate();
+            let light_bounds =
+                Rect2d::from_center_half_extents(pos, Vec2::splat(light.radius));
+            if cam.culling {
+                stats.tested_lights += 1;
+                if !view_rect.intersects(light_bounds) {
+                    stats.culled_lights += 1;
+                    continue;
+                }
+            }
+
+            max_light_radius = max_light_radius.max(light.radius);
+            let dir = tf.right().truncate().normalize_or(Vec2::X);
+            let (cos_inner, cos_outer) = if light.outer_angle_rad >= std::f32::consts::PI - 1e-4 {
+                (-1.0, -2.0)
+            } else {
+                (light.inner_angle_rad.cos(), light.outer_angle_rad.cos())
+            };
+            let mut flags = 0u32;
+            if light.casts_shadows {
+                flags |= LIGHT_2D_FLAG_CASTS_SHADOWS;
+                any_shadow_caster = true;
+            }
+
+            staging.lights.push(GpuLight2d {
+                pos_radius_falloff: [pos.x, pos.y, light.radius, light.falloff.max(0.1)],
+                color_intensity: [
+                    light.color[0],
+                    light.color[1],
+                    light.color[2],
+                    light.intensity,
+                ],
+                cone_params: [dir.x, dir.y, cos_inner, cos_outer],
+                height_softness: [light.height_z, light.shadow_softness.max(0.0)],
+                flags,
+                _pad0: 0,
+            });
+            stats.submitted_lights += 1;
+        }
+    });
+
+    if !ambient.enabled && staging.lights.is_empty() {
+        return;
+    }
+
+    staging.active = true;
+    staging.ambient_rgb = ambient.effective_rgb();
+    staging.exposure = ambient.exposure;
+
+    if any_shadow_caster {
+        // Expand culling rect by max_light_radius so off-screen occluders can still cast
+        // shadows onto the visible viewport.
+        let occ_cull_rect = Rect2d::new(
+            view_rect.min - Vec2::splat(max_light_radius),
+            view_rect.max + Vec2::splat(max_light_radius),
+        );
+        occluders.for_each_slices(|_, (tfs, occ_slice)| {
+            for (tf, occ) in tfs.iter().zip(occ_slice.iter()) {
+                if !occ.enabled || occ.segments.is_empty() {
+                    continue;
+                }
+                let mat = tf.to_mat4();
+                for &[la, lb] in &occ.segments {
+                    let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
+                    let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+                    let seg_rect = Rect2d::new(wa.min(wb), wa.max(wb));
+                    if cam.culling && !occ_cull_rect.intersects(seg_rect) {
+                        continue;
+                    }
+                    staging.occluders.push(GpuOccluderSegment2d {
+                        a: [wa.x, wa.y],
+                        b: [wb.x, wb.y],
+                    });
+                    stats.submitted_occluder_segments += 1;
+                }
+            }
+        });
+    }
+}

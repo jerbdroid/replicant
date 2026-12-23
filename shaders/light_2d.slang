@@ -1,0 +1,172 @@
+// Additive 2D light accumulation + analytical soft-shadow shader for Replicant.
+//
+// Draws 1 bounding quad per visible `PointLight2d` (`draw(6, light_count, 0, 0)`).
+// Reads:
+//   - 64-byte `ViewHeader2d` (`float4x4 view_proj`) at offset 0 of `pc.light_buf`
+//   - 64-byte `GpuLight2d` records starting at offset 64 of `pc.light_buf`
+//   - Optional 16-byte `GpuOccluderSegment2d` records (`float4(ax, ay, bx, by)`) from `pc.occluder_buf`
+//
+// `GpuLight2d` layout (64 bytes, 16-byte aligned):
+//   float4 pos_radius_falloff  (offset  0: x, y, radius, falloff)
+//   float4 color_intensity     (offset 16: r, g, b, intensity)
+//   float4 cone_params         (offset 32: dir_x, dir_y, cos_inner, cos_outer)
+//   float4 extra               (offset 48: height_z, shadow_softness, asfloat(flags), _pad0)
+
+import bindless;
+
+static const uint LIGHT_2D_FLAG_CASTS_SHADOWS = 1u << 0u;
+
+struct Light2dPushConstants {
+    uint light_buf;
+    uint occluder_buf;
+    uint occluder_count;
+    uint header_byte_offset;
+    uint light_base_byte_offset;
+    uint base_light;
+    uint _pad0;
+    uint _pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<Light2dPushConstants> l2d_pc;
+
+struct VertexOutput {
+    float4 clip_position : SV_Position;
+    float2 world_xy      : TEXCOORD0;
+    nointerpolation float4 pos_radius_falloff : TEXCOORD1;
+    nointerpolation float4 color_intensity    : TEXCOORD2;
+    nointerpolation float4 cone_params        : TEXCOORD3;
+    nointerpolation float2 height_softness    : TEXCOORD4;
+    nointerpolation uint   light_flags        : TEXCOORD5;
+};
+
+float4x4 load_mat4(ByteAddressBuffer buf, uint byte_offset) {
+    float4 c0 = asfloat(buf.Load4(byte_offset +  0u));
+    float4 c1 = asfloat(buf.Load4(byte_offset + 16u));
+    float4 c2 = asfloat(buf.Load4(byte_offset + 32u));
+    float4 c3 = asfloat(buf.Load4(byte_offset + 48u));
+    return transpose(float4x4(c0, c1, c2, c3));
+}
+
+// Tests whether the 2D ray from `origin` to `target` intersects segment `(a, b)`.
+// Returns `0.0` if fully blocked, `1.0` if unoccluded, or a smooth soft-penumbra factor.
+float ray_segment_visibility(float2 origin, float2 target, float2 a, float2 b, float softness) {
+    float2 r = target - origin;
+    float2 s = b - a;
+    float rxs = r.x * s.y - r.y * s.x;
+    if (abs(rxs) < 1e-6) {
+        return 1.0;
+    }
+    float2 q_minus_p = a - origin;
+    float t = (q_minus_p.x * s.y - q_minus_p.y * s.x) / rxs;
+    float u = (q_minus_p.x * r.y - q_minus_p.y * r.x) / rxs;
+
+    // Only occlude if the segment sits strictly between the light and the fragment.
+    if (t <= 0.001 || t >= 0.999) {
+        return 1.0;
+    }
+
+    if (softness <= 1e-4) {
+        return (u >= 0.0 && u <= 1.0) ? 0.0 : 1.0;
+    }
+
+    // Soft penumbra: distance outside [0, 1] along the segment scaled by segment length
+    // and proportional to how far behind the occluder the fragment is (`(1 - t) / t`).
+    float seg_len = max(length(s), 1e-4);
+    float penumbra_world = softness * (1.0 - t) / max(t, 0.05);
+    float penumbra_u = penumbra_world / seg_len;
+
+    if (u < -penumbra_u || u > 1.0 + penumbra_u) {
+        return 1.0;
+    }
+    float edge_dist = min(u, 1.0 - u);
+    return smoothstep(penumbra_u, -penumbra_u, edge_dist);
+}
+
+[shader("vertex")]
+VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    VertexOutput out;
+
+    static const float2 CORNERS[6] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2( 1.0,  1.0),
+        float2(-1.0, -1.0),
+        float2( 1.0,  1.0),
+        float2(-1.0,  1.0),
+    };
+    float2 corner = CORNERS[vertex_id % 6u];
+
+    ByteAddressBuffer buf = g_buffers[NonUniformResourceIndex(l2d_pc.light_buf)];
+    float4x4 view_proj = load_mat4(buf, l2d_pc.header_byte_offset);
+
+    uint idx = l2d_pc.base_light + instance_id;
+    uint off = l2d_pc.light_base_byte_offset + idx * 64u;
+
+    float4 pos_rf = asfloat(buf.Load4(off +  0u));
+    float4 col_in = asfloat(buf.Load4(off + 16u));
+    float4 cone   = asfloat(buf.Load4(off + 32u));
+    uint4  extra  = buf.Load4(off + 48u);
+
+    float2 world_xy = pos_rf.xy + corner * pos_rf.z;
+    out.clip_position = mul(view_proj, float4(world_xy.x, world_xy.y, 0.0, 1.0));
+    out.world_xy = world_xy;
+    out.pos_radius_falloff = pos_rf;
+    out.color_intensity = col_in;
+    out.cone_params = cone;
+    out.height_softness = float2(asfloat(extra.x), asfloat(extra.y));
+    out.light_flags = extra.z;
+    return out;
+}
+
+[shader("fragment")]
+float4 fs_main(VertexOutput input) : SV_Target0 {
+    float2 light_pos = input.pos_radius_falloff.xy;
+    float  radius    = max(input.pos_radius_falloff.z, 1e-4);
+    float  falloff   = max(input.pos_radius_falloff.w, 0.1);
+
+    float2 delta = input.world_xy - light_pos;
+    float dist = length(delta);
+    if (dist >= radius) {
+        discard;
+    }
+
+    // Smooth radial attenuation (zero at `dist == radius`).
+    float norm_d = dist / radius;
+    float radial = pow(saturate(1.0 - norm_d * norm_d), falloff);
+
+    // Optional 2D spotlight cone attenuation.
+    float cos_outer = input.cone_params.w;
+    float cone_atten = 1.0;
+    if (cos_outer > -0.999 && dist > 1e-4) {
+        float2 dir_to_frag = delta / dist;
+        float cos_angle = dot(dir_to_frag, normalize(input.cone_params.xy));
+        float cos_inner = max(input.cone_params.z, cos_outer + 1e-4);
+        cone_atten = smoothstep(cos_outer, cos_inner, cos_angle);
+        if (cone_atten <= 1e-4) {
+            discard;
+        }
+    }
+
+    // Optional 2D analytical soft shadows against visible occluder segments.
+    float visibility = 1.0;
+    if ((input.light_flags & LIGHT_2D_FLAG_CASTS_SHADOWS) != 0u
+        && l2d_pc.occluder_count > 0u
+        && l2d_pc.occluder_buf != BINDLESS_INVALID)
+    {
+        ByteAddressBuffer occ_buf = g_buffers[NonUniformResourceIndex(l2d_pc.occluder_buf)];
+        float softness = input.height_softness.y;
+        uint count = min(l2d_pc.occluder_count, 512u);
+        for (uint i = 0u; i < count; i++) {
+            float4 seg = asfloat(occ_buf.Load4(i * 16u));
+            visibility *= ray_segment_visibility(light_pos, input.world_xy, seg.xy, seg.zw, softness);
+            if (visibility <= 0.002) {
+                visibility = 0.0;
+                break;
+            }
+        }
+    }
+
+    float3 radiance = input.color_intensity.rgb * (input.color_intensity.a * radial * cone_atten * visibility);
+    return float4(radiance, 1.0);
+}

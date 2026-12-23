@@ -1,0 +1,415 @@
+//! 2D additive lightmap renderer, analytical soft-shadow occluders, and fullscreen composite pass.
+
+use glam::Mat4;
+use replicant_rhi::{
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex, BlendFactor, BlendOp,
+    ColorBlendState, ColorTargetState, CullMode, FrontFace, GraphicsPipelineDesc, LoadOp,
+    PipelineId, PolygonMode, PrimitiveTopology, RhiResult, SamplerDesc, SamplerId, ScissorRect,
+    ShaderModuleId, StoreOp, TextureFormat, Viewport,
+};
+
+use crate::GraphicsEngine;
+use crate::graph::{GraphTexture, RenderGraph};
+use crate::material::builtin_shaders;
+use crate::ring_buffer::RingStorageBuffer;
+use crate::sprite_2d::SPRITE_2D_HEADER_BYTES;
+
+/// Light flag: evaluate analytical 2D soft shadows against visible occluder segments.
+pub const LIGHT_2D_FLAG_CASTS_SHADOWS: u32 = 1 << 0;
+
+/// Default `Rgba16Float` HDR lightmap format.
+pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+const DEFAULT_INITIAL_LIGHT_CAPACITY: usize = 64;
+const DEFAULT_INITIAL_OCCLUDER_CAPACITY: usize = 256;
+
+/// 64-byte GPU 2D light record matching `shaders/light_2d.slang`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuLight2d {
+    /// `[x, y, radius, falloff]`
+    pub pos_radius_falloff: [f32; 4],
+    /// `[r, g, b, intensity]`
+    pub color_intensity: [f32; 4],
+    /// `[dir_x, dir_y, cos_inner, cos_outer]` (`cos_outer <= -1.0` for omnidirectional point light)
+    pub cone_params: [f32; 4],
+    /// `[height_z, shadow_softness]`
+    pub height_softness: [f32; 2],
+    /// Bitmask of `LIGHT_2D_FLAG_*`.
+    pub flags: u32,
+    pub _pad0: u32,
+}
+
+impl GpuLight2d {
+    pub const STRIDE: usize = 64;
+
+    /// Serializes this light into 64 little-endian bytes.
+    #[inline]
+    pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
+        for v in self.pos_radius_falloff {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.color_intensity {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.cone_params {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.height_softness {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        dst.extend_from_slice(&self.flags.to_le_bytes());
+        dst.extend_from_slice(&self._pad0.to_le_bytes());
+    }
+}
+
+/// 16-byte GPU 2D shadow-casting line segment (`a -> b` in world space).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuOccluderSegment2d {
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+}
+
+impl GpuOccluderSegment2d {
+    pub const STRIDE: usize = 16;
+
+    #[inline]
+    pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&self.a[0].to_le_bytes());
+        dst.extend_from_slice(&self.a[1].to_le_bytes());
+        dst.extend_from_slice(&self.b[0].to_le_bytes());
+        dst.extend_from_slice(&self.b[1].to_le_bytes());
+    }
+}
+
+/// Per-frame 2D lighting pass payload attached to [`crate::Frame2dDraw`] when 2D lighting is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLight2dData {
+    pub ambient_clear: [f32; 4],
+    pub exposure: f32,
+    pub light_pipeline: PipelineId,
+    pub light_push_constants: [u8; 32],
+    pub light_count: u32,
+    pub composite_pipeline: PipelineId,
+    pub composite_sampler: BindlessSamplerIndex,
+}
+
+/// Ring-buffered 2D lightmap & composite renderer.
+pub struct Light2dRenderer {
+    light_pipeline: PipelineId,
+    light_vs: ShaderModuleId,
+    light_fs: ShaderModuleId,
+    composite_pipeline: PipelineId,
+    composite_vs: ShaderModuleId,
+    composite_fs: ShaderModuleId,
+    linear_sampler: SamplerId,
+    linear_sampler_bindless: BindlessSamplerIndex,
+    light_ring: RingStorageBuffer,
+    occluder_ring: RingStorageBuffer,
+    light_staging: Vec<u8>,
+    occluder_staging: Vec<u8>,
+}
+
+impl Light2dRenderer {
+    /// Creates the additive `Rgba16Float` 2D light pipeline, fullscreen composite pipeline
+    /// targeting `output_format`, and ring storage buffers.
+    pub fn new(engine: &mut GraphicsEngine, output_format: TextureFormat) -> RhiResult<Self> {
+        let light_vs = engine.create_shader_asset(&builtin_shaders::light_2d_vs())?;
+        let light_fs = engine.create_shader_asset(&builtin_shaders::light_2d_fs())?;
+        let composite_vs = engine.create_shader_asset(&builtin_shaders::composite_2d_vs())?;
+        let composite_fs = engine.create_shader_asset(&builtin_shaders::composite_2d_fs())?;
+
+        // Pure additive blending onto Rgba16Float lightmap.
+        let additive_blend = ColorBlendState {
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::One,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            alpha_op: BlendOp::Add,
+        };
+
+        let mut light_desc = GraphicsPipelineDesc::new(light_vs);
+        light_desc.label = Some("light_2d_additive".to_string());
+        light_desc.fragment_shader = Some(light_fs);
+        light_desc.topology = PrimitiveTopology::TriangleList;
+        light_desc.cull_mode = CullMode::None;
+        light_desc.front_face = FrontFace::CounterClockwise;
+        light_desc.polygon_mode = PolygonMode::Fill;
+        light_desc.depth_stencil = None;
+        light_desc.color_targets = vec![ColorTargetState {
+            format: LIGHTMAP_2D_FORMAT,
+            blend: Some(additive_blend),
+        }];
+        light_desc.push_constant_bytes = builtin_shaders::LIGHT_2D_PUSH_CONSTANT_BYTES;
+        let light_pipeline = engine.create_graphics_pipeline(&light_desc)?;
+
+        let mut comp_desc = GraphicsPipelineDesc::new(composite_vs);
+        comp_desc.label = Some("composite_2d".to_string());
+        comp_desc.fragment_shader = Some(composite_fs);
+        comp_desc.topology = PrimitiveTopology::TriangleList;
+        comp_desc.cull_mode = CullMode::None;
+        comp_desc.front_face = FrontFace::CounterClockwise;
+        comp_desc.polygon_mode = PolygonMode::Fill;
+        comp_desc.depth_stencil = None;
+        comp_desc.color_targets = vec![ColorTargetState::opaque(output_format)];
+        comp_desc.push_constant_bytes = builtin_shaders::COMPOSITE_2D_PUSH_CONSTANT_BYTES;
+        let composite_pipeline = engine.create_graphics_pipeline(&comp_desc)?;
+
+        let linear_sampler =
+            engine.create_sampler(&SamplerDesc::linear_clamp().with_label("light_2d_linear"))?;
+        let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
+
+        let light_bytes =
+            SPRITE_2D_HEADER_BYTES + DEFAULT_INITIAL_LIGHT_CAPACITY * GpuLight2d::STRIDE;
+        let light_ring = RingStorageBuffer::new(engine, light_bytes, "light_2d_buf")?;
+        let occ_bytes = DEFAULT_INITIAL_OCCLUDER_CAPACITY * GpuOccluderSegment2d::STRIDE;
+        let occluder_ring = RingStorageBuffer::new(engine, occ_bytes, "occluder_2d_buf")?;
+
+        Ok(Self {
+            light_pipeline,
+            light_vs,
+            light_fs,
+            composite_pipeline,
+            composite_vs,
+            composite_fs,
+            linear_sampler,
+            linear_sampler_bindless,
+            light_ring,
+            occluder_ring,
+            light_staging: Vec::with_capacity(light_bytes),
+            occluder_staging: Vec::with_capacity(occ_bytes),
+        })
+    }
+
+    /// Uploads the frame's 2D lights and occluder segments and returns a [`FrameLight2dData`]
+    /// packet ready for [`record_light_2d_pass`] and [`record_composite_2d_pass`].
+    pub fn upload_and_build(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        ambient_rgb: [f32; 3],
+        exposure: f32,
+        lights: &[GpuLight2d],
+        occluders: &[GpuOccluderSegment2d],
+    ) -> RhiResult<FrameLight2dData> {
+        let mut light_pc = [0u8; 32];
+        let light_count = lights.len() as u32;
+
+        if light_count > 0 {
+            let total_light_bytes =
+                SPRITE_2D_HEADER_BYTES + lights.len() * GpuLight2d::STRIDE;
+            self.light_staging.clear();
+            self.light_staging.reserve(total_light_bytes);
+            for col in view_proj.to_cols_array_2d() {
+                for v in col {
+                    self.light_staging.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            for light in lights {
+                light.write_le_bytes(&mut self.light_staging);
+            }
+            let light_buf_idx = self.light_ring.write_next(engine, &self.light_staging)?;
+
+            let occ_buf_idx = if !occluders.is_empty() {
+                self.occluder_staging.clear();
+                self.occluder_staging
+                    .reserve(occluders.len() * GpuOccluderSegment2d::STRIDE);
+                for seg in occluders {
+                    seg.write_le_bytes(&mut self.occluder_staging);
+                }
+                self.occluder_ring.write_next(engine, &self.occluder_staging)?
+            } else {
+                BindlessStorageBufferIndex::INVALID
+            };
+
+            let header_offset: u32 = 0;
+            let light_base_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
+            let base_light: u32 = 0;
+
+            light_pc[0..4].copy_from_slice(&light_buf_idx.raw().to_le_bytes());
+            light_pc[4..8].copy_from_slice(&occ_buf_idx.raw().to_le_bytes());
+            light_pc[8..12].copy_from_slice(&(occluders.len() as u32).to_le_bytes());
+            light_pc[12..16].copy_from_slice(&header_offset.to_le_bytes());
+            light_pc[16..20].copy_from_slice(&light_base_offset.to_le_bytes());
+            light_pc[20..24].copy_from_slice(&base_light.to_le_bytes());
+        }
+
+        Ok(FrameLight2dData {
+            ambient_clear: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
+            exposure: exposure.max(0.0),
+            light_pipeline: self.light_pipeline,
+            light_push_constants: light_pc,
+            light_count,
+            composite_pipeline: self.composite_pipeline,
+            composite_sampler: self.linear_sampler_bindless,
+        })
+    }
+
+    /// Retires all GPU resources owned by this renderer.
+    pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        self.light_ring.retire(engine)?;
+        self.occluder_ring.retire(engine)?;
+        engine.retire_sampler(self.linear_sampler)?;
+        engine.retire_graphics_pipeline(self.light_pipeline)?;
+        engine.retire_graphics_pipeline(self.composite_pipeline)?;
+        engine.retire_shader_module(self.light_vs)?;
+        engine.retire_shader_module(self.light_fs)?;
+        engine.retire_shader_module(self.composite_vs)?;
+        engine.retire_shader_module(self.composite_fs)?;
+        Ok(())
+    }
+}
+
+/// Appends the additive 2D lightmap accumulation pass onto `lightmap_target` (`Rgba16Float`).
+pub fn record_light_2d_pass(
+    graph: &mut RenderGraph,
+    lightmap_target: GraphTexture,
+    dimensions: (u32, u32),
+    light_data: FrameLight2dData,
+) {
+    let width = dimensions.0.max(1);
+    let height = dimensions.1.max(1);
+
+    graph.add_render_pass("light_2d", |pass| {
+        pass.weight((light_data.light_count * 2).max(15));
+        pass.write_color(
+            lightmap_target,
+            LoadOp::Clear(light_data.ambient_clear),
+            StoreOp::Store,
+        );
+        move |encoder, _resources| {
+            let vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
+            let sc = ScissorRect::new(0, 0, width, height);
+            encoder.set_viewport(vp);
+            encoder.set_scissor(sc);
+            if light_data.light_count > 0 {
+                encoder.set_pipeline(light_data.light_pipeline);
+                encoder.set_push_constants(&light_data.light_push_constants);
+                encoder.draw(6, light_data.light_count, 0, 0);
+            }
+        }
+    });
+}
+
+/// Appends the fullscreen composite pass multiplying `albedo_tex` by `lightmap_tex` into `dst_target`.
+pub fn record_composite_2d_pass(
+    graph: &mut RenderGraph,
+    albedo_tex: GraphTexture,
+    lightmap_tex: GraphTexture,
+    dst_target: GraphTexture,
+    dimensions: (u32, u32),
+    light_data: FrameLight2dData,
+) {
+    let width = dimensions.0.max(1);
+    let height = dimensions.1.max(1);
+
+    graph.add_render_pass("composite_2d", |pass| {
+        pass.weight(15);
+        pass.read_texture(albedo_tex);
+        pass.read_texture(lightmap_tex);
+        pass.write_color(dst_target, LoadOp::DontCare, StoreOp::Store);
+        move |encoder, resources| {
+            let albedo_idx = resources
+                .texture_sampled_index(albedo_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let light_idx = resources
+                .texture_sampled_index(lightmap_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            encoder.set_viewport(Viewport::new(0.0, 0.0, width as f32, height as f32));
+            encoder.set_scissor(ScissorRect::new(0, 0, width, height));
+            encoder.set_pipeline(light_data.composite_pipeline);
+
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&albedo_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&light_idx.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&light_data.composite_sampler.raw().to_le_bytes());
+            pc[12..16].copy_from_slice(&light_data.exposure.to_le_bytes());
+            encoder.set_push_constants(&pc);
+            encoder.draw(3, 1, 0, 0);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GraphicsConfig;
+    use replicant_rhi::{TextureDesc, TextureDimension, TextureUsage};
+
+    #[test]
+    fn gpu_light_and_occluder_sizes_match_slang_layout() {
+        assert_eq!(std::mem::size_of::<GpuLight2d>(), 64);
+        assert_eq!(std::mem::size_of::<GpuOccluderSegment2d>(), 16);
+    }
+
+    #[test]
+    fn light_2d_renderer_boots_uploads_and_encodes_passes_on_headless_gpu() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "light_2d_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut renderer = Light2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let lights = vec![GpuLight2d {
+            pos_radius_falloff: [0.0, 0.0, 5.0, 2.0],
+            color_intensity: [1.0, 0.8, 0.5, 2.0],
+            cone_params: [1.0, 0.0, -1.0, -2.0],
+            height_softness: [0.5, 0.15],
+            flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
+            _pad0: 0,
+        }];
+        let occluders = vec![GpuOccluderSegment2d {
+            a: [-1.0, 1.0],
+            b: [1.0, 1.0],
+        }];
+
+        let data = renderer
+            .upload_and_build(&mut engine, Mat4::IDENTITY, [0.1, 0.12, 0.18], 1.0, &lights, &occluders)
+            .unwrap();
+        assert_eq!(data.light_count, 1);
+
+        let mut graph = RenderGraph::new();
+        let albedo = graph.create_transient_texture(TextureDesc {
+            label: Some("albedo".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let lightmap = graph.create_transient_texture(TextureDesc {
+            label: Some("lightmap".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHTMAP_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let output = graph.create_color_target("out", 64, 64, TextureFormat::Rgba8Unorm);
+
+        // Seed albedo pass so graph has a writer for albedo.
+        graph.add_render_pass("albedo_clear", |pass| {
+            pass.write_color(albedo, LoadOp::Clear([0.5, 0.5, 0.5, 1.0]), StoreOp::Store);
+            move |_enc, _res| {}
+        });
+        record_light_2d_pass(&mut graph, lightmap, (64, 64), data);
+        record_composite_2d_pass(&mut graph, albedo, lightmap, output, (64, 64), data);
+
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 3);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+}

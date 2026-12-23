@@ -201,6 +201,34 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "pixel_upscale_2d.fs_main.spv",
         env_var: "REPLICANT_SHADER_PIXEL_UPSCALE_2D_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/light_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "light_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_LIGHT_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/light_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "light_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_LIGHT_2D_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/composite_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "composite_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_COMPOSITE_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/composite_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "composite_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_COMPOSITE_2D_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

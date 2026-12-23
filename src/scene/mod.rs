@@ -38,12 +38,14 @@ pub use lighting::{
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use scene_2d::{
-    AtlasGridDesc, AtlasRegion, AtlasRegionId, Camera2d, ExtractedSprite, ExtractedTileChunk,
-    Frame2dStaging, FrameTilemap2dStaging, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, PackedTile,
-    PixelSnapMode, Rect2d, ScalingMode2d, SortOrder2d, SortingLayer, Sprite, SpriteExtractionStats,
-    SpriteSortKey, StagedVirtualCanvas, TextureAtlas, TextureAtlasFile, TextureAtlasLoader,
-    TileChunk, Tilemap, TilemapExtractionStats, Tileset, VirtualFit, clear_frame_2d_system,
-    extract_sprites_2d_system, extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
+    AmbientLight2d, AtlasGridDesc, AtlasRegion, AtlasRegionId, Camera2d, ExtractedSprite,
+    ExtractedTileChunk, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
+    Light2dExtractionStats, LightOccluder2d, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, PackedTile,
+    PixelSnapMode, PointLight2d, Rect2d, ScalingMode2d, SortOrder2d, SortingLayer, Sprite,
+    SpriteExtractionStats, SpriteSortKey, StagedVirtualCanvas, TextureAtlas, TextureAtlasFile,
+    TextureAtlasLoader, TileChunk, Tilemap, TilemapExtractionStats, Tileset, VirtualFit,
+    clear_frame_2d_system, extract_lighting_2d_system, extract_sprites_2d_system,
+    extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
 };
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,

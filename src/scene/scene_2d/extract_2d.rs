@@ -84,16 +84,18 @@ impl Frame2dStaging {
     }
 }
 
-/// Clears [`Frame2dDraw`], [`Frame2dStaging`], and [`super::tilemap::FrameTilemap2dStaging`]
-/// at `RenderSet::Clear`.
+/// Clears [`Frame2dDraw`], [`Frame2dStaging`], [`super::tilemap::FrameTilemap2dStaging`],
+/// and [`super::lighting_2d::FrameLight2dStaging`] at `RenderSet::Clear`.
 pub fn clear_frame_2d_system(
     mut frame_2d: ResMut<Frame2dDraw>,
     mut staging: ResMut<Frame2dStaging>,
     mut tilemap_staging: ResMut<super::tilemap::FrameTilemap2dStaging>,
+    mut light_staging: ResMut<super::lighting_2d::FrameLight2dStaging>,
 ) {
     frame_2d.clear();
     staging.clear();
     tilemap_staging.clear();
+    light_staging.clear();
 }
 
 #[derive(Default)]
@@ -211,7 +213,7 @@ fn extract_sprite_slice(
             flags |= SPRITE_FLAG_FLIP_Y;
         }
 
-        let instance = GpuSpriteInstance::from_world_matrix(
+        let mut instance = GpuSpriteInstance::from_world_matrix(
             world,
             size,
             sprite.anchor,
@@ -222,6 +224,13 @@ fn extract_sprite_slice(
             tex_bindless,
             BindlessSamplerIndex::INVALID,
         );
+        if let Some(ref norm_handle) = sprite.normal_map {
+            if let Some(norm_asset) = assets.and_then(|s| s.get(norm_handle.id())) {
+                instance.normal_idx = norm_asset.bindless_index.raw();
+            }
+        } else if let Some(norm_idx) = sprite.bindless_normal_map {
+            instance.normal_idx = norm_idx.raw();
+        }
 
         let sort = sort_orders.map_or_else(SortOrder2d::default, |s| s[idx]);
         let sort_key = SpriteSortKey::build(

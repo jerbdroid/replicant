@@ -10,6 +10,7 @@ pub mod draw_list;
 pub mod graph;
 pub mod hdr_pipeline;
 pub mod ibl;
+pub mod light_2d;
 pub mod material;
 pub mod mesh;
 pub mod overlay;
@@ -49,6 +50,10 @@ pub use hdr_pipeline::{
     HdrForwardPipelineConfig, HdrGraphOutputs, SHADOW_VIEW_ID, SkyboxInputs,
 };
 pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
+pub use light_2d::{
+    FrameLight2dData, GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
+    LIGHTMAP_2D_FORMAT, Light2dRenderer, record_composite_2d_pass, record_light_2d_pass,
+};
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
     ClusterBuildPushConstants, ClusterCullPushConstants, FrameInstanceBufferPool,

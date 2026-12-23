@@ -11,18 +11,20 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
 use replicant_assets::AssetServer;
 use replicant_gfx::{
-    Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphicsEngine, LoadOp, RhiError, Sprite2dRenderer,
-    SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
-    Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_pass,
-    record_debug_draw_pass, record_overlay_pass, record_pixel_upscale_pass,
+    Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer,
+    LoadOp, RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension,
+    TextureFormat, TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget,
+    record_2d_pass, record_composite_2d_pass, record_debug_draw_pass, record_light_2d_pass,
+    record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
 use crate::plugins::render::{RenderCorePlugin, ViewportScale, track_viewport_scale_system};
 use crate::runtime::FrameControl;
 use crate::scene::{
-    Frame2dStaging, FrameTilemap2dStaging, SpriteExtractionStats, TextureAtlasLoader,
-    TilemapExtractionStats, clear_frame_2d_system, extract_sprites_2d_system,
+    AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
+    Light2dExtractionStats, SpriteExtractionStats, TextureAtlasLoader, TilemapExtractionStats,
+    clear_frame_2d_system, extract_lighting_2d_system, extract_sprites_2d_system,
     extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
 };
 
@@ -30,6 +32,7 @@ use crate::scene::{
 pub struct Sprite2dGpuState {
     renderer: Sprite2dRenderer,
     tilemap_renderer: Tilemap2dRenderer,
+    light_renderer: Light2dRenderer,
 }
 
 impl Sprite2dGpuState {
@@ -42,26 +45,37 @@ impl Sprite2dGpuState {
                 return Err(err);
             }
         };
+        let light_renderer = match Light2dRenderer::new(engine, target_format) {
+            Ok(lr) => lr,
+            Err(err) => {
+                let _ = tilemap_renderer.retire(engine);
+                let _ = renderer.retire(engine);
+                return Err(err);
+            }
+        };
         Ok(Self {
             renderer,
             tilemap_renderer,
+            light_renderer,
         })
     }
 
     fn retire(self, engine: &mut GraphicsEngine) -> Result<(), RhiError> {
+        self.light_renderer.retire(engine)?;
         self.tilemap_renderer.retire(engine)?;
         self.renderer.retire(engine)
     }
 }
 
 /// Main-thread system that stamps bindless sampler indices for each extracted sprite and
-/// tilemap chunk, uploads them into [`Sprite2dRenderer`] / [`Tilemap2dRenderer`], and
-/// emits sorted draw packets into [`Frame2dDraw`] during `RenderSet::Upload`.
+/// tilemap chunk, uploads sprites, tilemaps, and 2D lights, and emits draw packets into
+/// [`Frame2dDraw`] during `RenderSet::Upload`.
 pub fn upload_sprites_2d_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut gpu: NonSendMut<Sprite2dGpuState>,
     mut staging: ResMut<Frame2dStaging>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
+    light_staging: Res<FrameLight2dStaging>,
     mut frame_2d: ResMut<Frame2dDraw>,
 ) -> Result<(), RhiError> {
     if !staging.has_active_camera {
@@ -122,12 +136,24 @@ pub fn upload_sprites_2d_system(
         )?;
     }
 
+    if light_staging.active {
+        let light_data = gpu.light_renderer.upload_and_build(
+            &mut engine,
+            staging.view_proj,
+            light_staging.ambient_rgb,
+            light_staging.exposure,
+            &light_staging.lights,
+            &light_staging.occluders,
+        )?;
+        frame_2d.lighting_2d = Some(light_data);
+    }
+
     Ok(())
 }
 
-/// Main-thread standalone 2D viewport submitter that renders [`Frame2dDraw`] (optionally via
-/// a transient low-resolution virtual canvas + upscale pass), [`FrameDebugDraw`], and
-/// [`FrameOverlay`] onto the primary [`ViewportSurface`].
+/// Main-thread standalone 2D viewport submitter that renders [`Frame2dDraw`] (optionally with
+/// 2D lighting + soft shadows and/or a transient low-resolution virtual canvas + upscale pass),
+/// [`FrameDebugDraw`], and [`FrameOverlay`] onto the primary [`ViewportSurface`].
 pub fn render_2d_viewport_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut viewport: NonSendMut<ViewportSurface>,
@@ -142,8 +168,9 @@ pub fn render_2d_viewport_system(
     let clear_color = frame_2d.clear_color;
     let target_format = viewport.format();
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
-        if let Some(vc) = frame_2d.virtual_canvas {
-            let virtual_color = graph.create_transient_texture(TextureDesc {
+        let (scene_dims, final_2d_target, virtual_target) = if let Some(vc) = frame_2d.virtual_canvas
+        {
+            let vtex = graph.create_transient_texture(TextureDesc {
                 label: Some("virtual_canvas_2d_color".to_string()),
                 width: vc.width.max(1),
                 height: vc.height.max(1),
@@ -153,23 +180,56 @@ pub fn render_2d_viewport_system(
                 usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
                 dimension: TextureDimension::D2,
             });
-            record_2d_pass(
+            ((vc.width.max(1), vc.height.max(1)), vtex, Some((vtex, vc)))
+        } else {
+            (dimensions, backbuffer, None)
+        };
+
+        if let Some(light_data) = frame_2d.lighting_2d {
+            let albedo = graph.create_transient_texture(TextureDesc {
+                label: Some("scene_2d_albedo".to_string()),
+                width: scene_dims.0.max(1),
+                height: scene_dims.1.max(1),
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: target_format,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            let lightmap = graph.create_transient_texture(TextureDesc {
+                label: Some("lightmap_2d".to_string()),
+                width: scene_dims.0.max(1),
+                height: scene_dims.1.max(1),
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: LIGHTMAP_2D_FORMAT,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            record_2d_pass(graph, albedo, scene_dims, &frame_2d, LoadOp::Clear(clear_color));
+            record_light_2d_pass(graph, lightmap, scene_dims, light_data);
+            record_composite_2d_pass(
                 graph,
-                virtual_color,
-                (vc.width, vc.height),
-                &frame_2d,
-                LoadOp::Clear(clear_color),
+                albedo,
+                lightmap,
+                final_2d_target,
+                scene_dims,
+                light_data,
             );
-            record_pixel_upscale_pass(graph, virtual_color, backbuffer, dimensions, vc);
         } else {
             record_2d_pass(
                 graph,
-                backbuffer,
-                dimensions,
+                final_2d_target,
+                scene_dims,
                 &frame_2d,
                 LoadOp::Clear(clear_color),
             );
         }
+
+        if let Some((vtex, vc)) = virtual_target {
+            record_pixel_upscale_pass(graph, vtex, backbuffer, dimensions, vc);
+        }
+
         record_debug_draw_pass(graph, backbuffer, None, dimensions, &debug_draw);
         record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;
@@ -213,11 +273,20 @@ impl Plugin for Sprite2dPlugin {
         if !app.world().contains_resource::<FrameTilemap2dStaging>() {
             app.init_resource::<FrameTilemap2dStaging>();
         }
+        if !app.world().contains_resource::<AmbientLight2d>() {
+            app.init_resource::<AmbientLight2d>();
+        }
+        if !app.world().contains_resource::<FrameLight2dStaging>() {
+            app.init_resource::<FrameLight2dStaging>();
+        }
         if !app.world().contains_resource::<SpriteExtractionStats>() {
             app.init_resource::<SpriteExtractionStats>();
         }
         if !app.world().contains_resource::<TilemapExtractionStats>() {
             app.init_resource::<TilemapExtractionStats>();
+        }
+        if !app.world().contains_resource::<Light2dExtractionStats>() {
+            app.init_resource::<Light2dExtractionStats>();
         }
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(TextureAtlasLoader);
@@ -263,6 +332,7 @@ impl Plugin for Sprite2dPlugin {
                 (extract_tilemaps_2d_system, extract_sprites_2d_system)
                     .chain()
                     .in_set(RenderSet::Extract),
+                extract_lighting_2d_system.in_set(RenderSet::Extract),
             ),
         );
 

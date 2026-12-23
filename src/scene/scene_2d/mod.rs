@@ -4,6 +4,7 @@
 pub mod atlas;
 pub mod camera_2d;
 pub mod extract_2d;
+pub mod lighting_2d;
 pub mod sprite;
 pub mod tilemap;
 
@@ -16,6 +17,10 @@ pub use camera_2d::{
 pub use extract_2d::{
     ExtractedSprite, Frame2dStaging, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, SpriteExtractionStats,
     StagedVirtualCanvas, clear_frame_2d_system, extract_sprites_2d_system,
+};
+pub use lighting_2d::{
+    AmbientLight2d, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d, PointLight2d,
+    extract_lighting_2d_system,
 };
 pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteSortKey};
 pub use tilemap::{
@@ -115,6 +120,7 @@ mod tests {
         runtime.world_mut().insert_resource(replicant_gfx::Frame2dDraw::new());
         runtime.world_mut().insert_resource(Frame2dStaging::new());
         runtime.world_mut().insert_resource(FrameTilemap2dStaging::new());
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
         runtime.world_mut().insert_resource(SpriteExtractionStats::default());
 
         let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
@@ -225,6 +231,7 @@ mod tests {
         runtime.world_mut().insert_resource(replicant_gfx::Frame2dDraw::new());
         runtime.world_mut().insert_resource(Frame2dStaging::new());
         runtime.world_mut().insert_resource(FrameTilemap2dStaging::new());
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
         runtime.world_mut().insert_resource(SpriteExtractionStats::default());
         runtime.world_mut().insert_resource(TilemapExtractionStats::default());
 
@@ -297,5 +304,60 @@ mod tests {
         let sp_staging = runtime.world().resource::<Frame2dStaging>().unwrap();
         // Tile at y=2 renders behind hero at y=0.
         assert_eq!(sp_staging.instances[0].texture_idx, 7);
+    }
+
+    #[test]
+    fn extract_lighting_2d_culls_lights_and_transforms_occluders() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(AmbientLight2d::new([0.1, 0.1, 0.2], 1.0));
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
+        runtime.world_mut().insert_resource(Light2dExtractionStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(cam_e, Camera2d::fixed_height(10.0).with_viewport(1000, 500))
+            .unwrap();
+
+        // Visible point light with shadows.
+        let l1 = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 2.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(l1, PointLight2d::new([1.0, 0.8, 0.5], 2.0, 6.0))
+            .unwrap();
+
+        // Off-screen point light -> culled.
+        let l2 = spawn_spatial(runtime.world_mut(), Transform::from_xyz(100.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(l2, PointLight2d::new([0.5, 0.5, 1.0], 1.0, 3.0))
+            .unwrap();
+
+        // Pillar occluder (4 segments).
+        let occ = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(occ, LightOccluder2d::rect(Vec2::splat(1.0)))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("light_2d_extract_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let stats = *runtime.world().resource::<Light2dExtractionStats>().unwrap();
+        assert_eq!(stats.tested_lights, 2);
+        assert_eq!(stats.culled_lights, 1);
+        assert_eq!(stats.submitted_lights, 1);
+        assert_eq!(stats.submitted_occluder_segments, 4);
+
+        let staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert!(staging.active);
+        assert_eq!(staging.lights.len(), 1);
+        assert_eq!(staging.occluders.len(), 4);
     }
 }

@@ -124,6 +124,12 @@ pub mod builtin_shaders {
     /// Size in bytes of `PixelUpscalePushConstants` in `shaders/pixel_upscale_2d.slang`.
     pub const PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `Light2dPushConstants` in `shaders/light_2d.slang`.
+    pub const LIGHT_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
+    /// Size in bytes of `Composite2dPushConstants` in `shaders/composite_2d.slang`.
+    pub const COMPOSITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -163,6 +169,10 @@ pub mod builtin_shaders {
         include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_VS"));
     const PIXEL_UPSCALE_2D_FS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_FS"));
+    const LIGHT_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_VS"));
+    const LIGHT_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_FS"));
+    const COMPOSITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_VS"));
+    const COMPOSITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -564,6 +574,66 @@ pub mod builtin_shaders {
             PIXEL_UPSCALE_2D_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D additive light + soft-shadow vertex shader (`shaders/light_2d.slang::vs_main`).
+    #[must_use]
+    pub fn light_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "light_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            LIGHT_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: LIGHT_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D additive light + soft-shadow fragment shader (`shaders/light_2d.slang::fs_main`).
+    #[must_use]
+    pub fn light_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "light_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            LIGHT_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: LIGHT_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D lighting composite vertex shader (`shaders/composite_2d.slang::vs_main`).
+    #[must_use]
+    pub fn composite_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "composite_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            COMPOSITE_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: COMPOSITE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D lighting composite fragment shader (`shaders/composite_2d.slang::fs_main`).
+    #[must_use]
+    pub fn composite_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "composite_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            COMPOSITE_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: COMPOSITE_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

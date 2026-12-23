@@ -30,6 +30,7 @@ rust_library(
         "src/scene/scene_2d/atlas.rs",
         "src/scene/scene_2d/camera_2d.rs",
         "src/scene/scene_2d/extract_2d.rs",
+        "src/scene/scene_2d/lighting_2d.rs",
         "src/scene/scene_2d/mod.rs",
         "src/scene/scene_2d/sprite.rs",
         "src/scene/scene_2d/tilemap.rs",

@@ -8,11 +8,12 @@
 use replicant::cerberus::ecs::{QueryView, World};
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
-    App, BlendMode2d, Camera2d, Color, DebugText, DefaultPlugins, GraphicsEngine, InputState,
-    KeyCode, PackedTile, PixelSnapMode, PluginGroup, Render2dPlugin, ScheduleLabel, SortOrder2d,
-    SortingLayer, Sprite, Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, TextPlugin,
-    TextureAtlas, TextureFormat, TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time,
-    Transform, Vec2, ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
+    AmbientLight2d, App, BlendMode2d, Camera2d, Color, DebugText, DefaultPlugins, GraphicsEngine,
+    InputState, KeyCode, Light2dExtractionStats, LightOccluder2d, PackedTile, PixelSnapMode,
+    PluginGroup, PointLight2d, Render2dPlugin, ScheduleLabel, SortOrder2d, SortingLayer, Sprite,
+    Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, TextPlugin, TextureAtlas, TextureFormat,
+    TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time, Transform, Vec2,
+    ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -144,7 +145,10 @@ fn setup_scene(world: &mut World) {
         .add_component(map_entity, SortOrder2d::new(SortingLayer::GROUND, 0))
         .unwrap();
 
-    // Static Y-sorted pillars on SortingLayer::ENTITIES.
+    // Configure atmospheric twilight ambient light for Phase 3 2D lighting.
+    world.insert_resource(AmbientLight2d::new([0.16, 0.20, 0.30], 1.0));
+
+    // Static Y-sorted pillars with 2D shadow-casting occluders on SortingLayer::ENTITIES.
     for &(px, py) in &[(-3.0, 1.0), (0.0, 0.0), (3.0, -1.0), (-1.5, -2.0), (2.0, 2.0)] {
         let e = spawn_spatial(world, Transform::from_xyz(px, py, 0.0));
         world
@@ -158,10 +162,22 @@ fn setup_scene(world: &mut World) {
         world
             .add_component(e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
             .unwrap();
+        world
+            .add_component(
+                e,
+                LightOccluder2d::rect_with_anchor(Vec2::new(0.85, 0.85), Vec2::new(0.5, 0.0)),
+            )
+            .unwrap();
     }
 
-    // Orbiting Y-sorted characters + additive VFX glows.
+    // Orbiting Y-sorted characters + dynamic shadow-casting PointLight2d + additive VFX glows.
     let tints = [Color::WHITE, Color::CYAN, Color::ORANGE, Color::MAGENTA];
+    let light_colors = [
+        [1.0, 0.92, 0.72],
+        [0.35, 0.90, 1.0],
+        [1.0, 0.58, 0.25],
+        [0.95, 0.38, 0.95],
+    ];
     for (i, &tint) in tints.iter().enumerate() {
         let phase = i as f32 * std::f32::consts::FRAC_PI_2;
         let e = spawn_spatial(world, Transform::IDENTITY);
@@ -176,6 +192,12 @@ fn setup_scene(world: &mut World) {
             .unwrap();
         world
             .add_component(e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+        world
+            .add_component(
+                e,
+                PointLight2d::new(light_colors[i], 1.7, 7.5).with_shadows(true, 0.14),
+            )
             .unwrap();
         world
             .add_component(
@@ -235,11 +257,26 @@ fn camera_and_hud_system(
     time: Res<Time>,
     input: Res<InputState>,
     mut cameras: QueryView<(&mut Camera2d, &mut Transform)>,
+    mut lights: QueryView<&mut PointLight2d>,
+    mut ambient: ResMut<AmbientLight2d>,
     mut text: ResMut<DebugText>,
-    stats: Res<SpriteExtractionStats>,
-    tm_stats: Res<TilemapExtractionStats>,
+    (stats, tm_stats, l_stats): (
+        Res<SpriteExtractionStats>,
+        Res<TilemapExtractionStats>,
+        Res<Light2dExtractionStats>,
+    ),
 ) {
     let dt = time.delta_secs();
+    if input.is_key_just_pressed(KeyCode::KeyL) {
+        ambient.enabled = !ambient.enabled;
+        let on = ambient.enabled;
+        lights.for_each_slices(|_, slice| {
+            for l in slice.iter_mut() {
+                l.enabled = on;
+            }
+        });
+    }
+
     let mut snap_label = "Off";
     cameras.for_each_slices(|_, (cams, tfs)| {
         for (cam, tf) in cams.iter_mut().zip(tfs.iter_mut()) {
@@ -303,11 +340,11 @@ fn camera_and_hud_system(
     text.print(
         (12.0, 12.0),
         format!(
-            "Replicant 2D (Phase 2) | Sprites: {} (batches: {}) | TileChunks: {} (culled: {}) | Mode [P]: {} | WASD",
+            "Replicant 2D (Phase 3) | Sprites: {} | Chunks: {} | Lights: {} (OccSegs: {}) [L] | Mode [P]: {} | WASD",
             stats.submitted_sprites,
-            stats.batch_count,
             tm_stats.submitted_chunks,
-            tm_stats.culled_chunks,
+            l_stats.submitted_lights,
+            l_stats.submitted_occluder_segments,
             snap_label
         ),
     );

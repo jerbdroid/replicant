@@ -146,6 +146,10 @@ pub struct Sprite {
     pub texture: Option<Handle<TextureAsset>>,
     /// Direct bindless texture override (used when `texture` is `None`).
     pub bindless_texture: Option<BindlessTextureIndex>,
+    /// Optional managed 2D normal-map texture asset for lit sprites.
+    pub normal_map: Option<Handle<TextureAsset>>,
+    /// Direct bindless 2D normal-map override (used when `normal_map` is `None`).
+    pub bindless_normal_map: Option<BindlessTextureIndex>,
     /// Optional texture atlas handle providing sub-region UVs and pixel size.
     pub atlas: Option<Handle<TextureAtlas>>,
     /// Region inside `atlas` to sample.
@@ -171,6 +175,8 @@ impl Default for Sprite {
         Self {
             texture: None,
             bindless_texture: None,
+            normal_map: None,
+            bindless_normal_map: None,
             atlas: None,
             region: None,
             uv_rect: None,
@@ -291,6 +297,20 @@ impl Sprite {
     #[must_use]
     pub const fn with_visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_normal_map(mut self, normal_map: Handle<TextureAsset>) -> Self {
+        self.normal_map = Some(normal_map);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_bindless_normal_map(mut self, index: BindlessTextureIndex) -> Self {
+        self.bindless_normal_map = Some(index);
         self
     }
 }

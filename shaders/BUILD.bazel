@@ -242,3 +242,39 @@ slang_spirv_shader(
     stage = "fragment",
     out = "pixel_upscale_2d.fs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "light_2d_vs_main_spv",
+    src = "light_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "light_2d.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "light_2d_fs_main_spv",
+    src = "light_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "light_2d.fs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "composite_2d_vs_main_spv",
+    src = "composite_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "composite_2d.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "composite_2d_fs_main_spv",
+    src = "composite_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "composite_2d.fs_main.spv",
+)
