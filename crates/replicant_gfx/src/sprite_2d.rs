@@ -1,0 +1,628 @@
+//! World-space 2D bindless mega-batched sprite renderer and `RenderGraph` pass hook.
+//!
+//! Uses vertex pulling (`draw(6, instance_count, 0, 0)`) from the global bindless
+//! `g_buffers[]` heap via [`RingStorageBuffer`]. Because each [`GpuSpriteInstance`]
+//! carries its own [`BindlessTextureIndex`] and [`BindlessSamplerIndex`], sprites
+//! using different textures, atlases, or filter modes merge into a single draw call;
+//! batches only break on [`BlendMode2d`] or [`ScissorRect`] changes.
+
+use glam::{Mat4, Vec2};
+use replicant_rhi::{
+    BindlessSamplerIndex, BindlessTextureIndex, BlendFactor, BlendOp, ColorBlendState,
+    ColorTargetState, CullMode, FrontFace, GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode,
+    PrimitiveTopology, RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, StoreOp,
+    TextureFormat, Viewport,
+};
+
+use crate::GraphicsEngine;
+use crate::color::Color;
+use crate::graph::{GraphTexture, RenderGraph};
+use crate::material::builtin_shaders;
+use crate::ring_buffer::RingStorageBuffer;
+
+/// Byte size of the per-view header (`Mat4 view_proj`) prepended before sprite instances.
+pub const SPRITE_2D_HEADER_BYTES: usize = 64;
+
+/// Sprite flag: ignore texture and render a solid-color quad.
+pub const SPRITE_FLAG_SOLID: u32 = 1 << 0;
+
+/// Sprite flag: mirror texture horizontally.
+pub const SPRITE_FLAG_FLIP_X: u32 = 1 << 1;
+
+/// Sprite flag: mirror texture vertically.
+pub const SPRITE_FLAG_FLIP_Y: u32 = 1 << 2;
+
+/// Push-constant flag: convert sRGB tint color to linear for `*Srgb` render targets.
+const PC_FLAG_OUTPUT_LINEAR: u32 = 1 << 0;
+
+/// Default initial sprite instance capacity per ring-buffered frame slot.
+const DEFAULT_INITIAL_SPRITE_CAPACITY: usize = 2048;
+
+/// Texture sampling filter for a 2D sprite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum SpriteFilter {
+    /// Crisp nearest-neighbor sampling (ideal for pixel art).
+    #[default]
+    Nearest = 0,
+    /// Smooth bilinear filtering (for vector/HD 2D art).
+    Linear = 1,
+}
+
+/// Hardware color blend mode for a 2D sprite batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum BlendMode2d {
+    /// Standard straight-alpha blending (`src.rgb * src.a + dst.rgb * (1 - src.a)`).
+    #[default]
+    Alpha = 0,
+    /// Premultiplied alpha blending (`src.rgb + dst.rgb * (1 - src.a)`).
+    Premultiplied = 1,
+    /// Additive glow/VFX blending (`src.rgb * src.a + dst.rgb`).
+    Additive = 2,
+    /// Multiplicative darkening/tinting (`src.rgb * dst.rgb`).
+    Multiply = 3,
+}
+
+impl BlendMode2d {
+    pub const COUNT: usize = 4;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Alpha,
+        Self::Premultiplied,
+        Self::Additive,
+        Self::Multiply,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn blend_state(self) -> ColorBlendState {
+        match self {
+            Self::Alpha => ColorBlendState {
+                src_color: BlendFactor::SrcAlpha,
+                dst_color: BlendFactor::OneMinusSrcAlpha,
+                color_op: BlendOp::Add,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                alpha_op: BlendOp::Add,
+            },
+            Self::Premultiplied => ColorBlendState {
+                src_color: BlendFactor::One,
+                dst_color: BlendFactor::OneMinusSrcAlpha,
+                color_op: BlendOp::Add,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                alpha_op: BlendOp::Add,
+            },
+            Self::Additive => ColorBlendState {
+                src_color: BlendFactor::SrcAlpha,
+                dst_color: BlendFactor::One,
+                color_op: BlendOp::Add,
+                src_alpha: BlendFactor::Zero,
+                dst_alpha: BlendFactor::One,
+                alpha_op: BlendOp::Add,
+            },
+            Self::Multiply => ColorBlendState {
+                src_color: BlendFactor::DstColor,
+                dst_color: BlendFactor::OneMinusSrcAlpha,
+                color_op: BlendOp::Add,
+                src_alpha: BlendFactor::Zero,
+                dst_alpha: BlendFactor::One,
+                alpha_op: BlendOp::Add,
+            },
+        }
+    }
+}
+
+/// 64-byte GPU-friendly 2D sprite instance (vertex-pulled via `g_buffers[]`).
+///
+/// Layout matches `shaders/sprite_2d.slang` verbatim.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSpriteInstance {
+    /// 2D world basis vectors pre-scaled by sprite world size:
+    /// `[col0.x, col0.y, col1.x, col1.y]`.
+    pub basis_xy: [f32; 4],
+    /// Bottom-left world-space quad origin `(origin.x, origin.y)`, `world_z`, and reserved float.
+    pub origin_z: [f32; 4],
+    /// Atlas UV top-left encoded as normalized `u16` (`0..=65535`).
+    pub uv_min: [u16; 2],
+    /// Atlas UV bottom-right encoded as normalized `u16` (`0..=65535`).
+    pub uv_max: [u16; 2],
+    /// Packed RGBA8 sRGB-encoded tint (`r | (g << 8) | (b << 16) | (a << 24)`).
+    pub color: u32,
+    /// Bitmask of `SPRITE_FLAG_*`.
+    pub flags: u32,
+    /// Global bindless texture index (or `BindlessTextureIndex::INVALID` for solid quads).
+    pub texture_idx: u32,
+    /// Global bindless sampler index.
+    pub sampler_idx: u32,
+    /// Reserved for Phase 3 2D normal-map bindless texture index.
+    pub normal_idx: u32,
+    /// Reserved for Phase 3 custom per-sprite payload.
+    pub custom_data: u32,
+}
+
+impl GpuSpriteInstance {
+    pub const STRIDE: usize = 64;
+
+    /// Encodes a `[0.0, 1.0]` UV coordinate as `u16`.
+    #[inline]
+    #[must_use]
+    pub fn pack_uv(uv: [f32; 2]) -> [u16; 2] {
+        [
+            (uv[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
+            (uv[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
+        ]
+    }
+
+    /// Builds a [`GpuSpriteInstance`] from a world 4×4 transform matrix, sprite size,
+    /// normalized anchor (`[0.5, 0.5]` = center, `[0.5, 0.0]` = bottom-center), UV rect,
+    /// color tint, flags, and bindless texture/sampler indices.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[must_use]
+    pub fn from_world_matrix(
+        world: Mat4,
+        size: Vec2,
+        anchor: Vec2,
+        uv_min: [f32; 2],
+        uv_max: [f32; 2],
+        color: Color,
+        flags: u32,
+        texture: Option<BindlessTextureIndex>,
+        sampler: BindlessSamplerIndex,
+    ) -> Self {
+        let col0 = world.x_axis.truncate().truncate() * size.x;
+        let col1 = world.y_axis.truncate().truncate() * size.y;
+        let trans = world.w_axis.truncate();
+        let origin = trans.truncate() - col0 * anchor.x - col1 * anchor.y;
+
+        let (texture_idx, eff_flags) = match texture {
+            Some(tex) if tex.is_valid() => (tex.raw(), flags),
+            _ => (BindlessTextureIndex::INVALID.raw(), flags | SPRITE_FLAG_SOLID),
+        };
+
+        Self {
+            basis_xy: [col0.x, col0.y, col1.x, col1.y],
+            origin_z: [origin.x, origin.y, trans.z, 0.0],
+            uv_min: Self::pack_uv(uv_min),
+            uv_max: Self::pack_uv(uv_max),
+            color: color.pack_rgba8(),
+            flags: eff_flags,
+            texture_idx,
+            sampler_idx: sampler.raw(),
+            normal_idx: BindlessTextureIndex::INVALID.raw(),
+            custom_data: 0,
+        }
+    }
+
+    /// Serializes this sprite instance into 64 little-endian bytes.
+    #[inline]
+    pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
+        for v in self.basis_xy {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.origin_z {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        let uv_min_pack = (self.uv_min[0] as u32) | ((self.uv_min[1] as u32) << 16);
+        let uv_max_pack = (self.uv_max[0] as u32) | ((self.uv_max[1] as u32) << 16);
+        dst.extend_from_slice(&uv_min_pack.to_le_bytes());
+        dst.extend_from_slice(&uv_max_pack.to_le_bytes());
+        dst.extend_from_slice(&self.color.to_le_bytes());
+        dst.extend_from_slice(&self.flags.to_le_bytes());
+        dst.extend_from_slice(&self.texture_idx.to_le_bytes());
+        dst.extend_from_slice(&self.sampler_idx.to_le_bytes());
+        dst.extend_from_slice(&self.normal_idx.to_le_bytes());
+        dst.extend_from_slice(&self.custom_data.to_le_bytes());
+    }
+}
+
+/// Contiguous slice of [`GpuSpriteInstance`]s sharing a hardware [`BlendMode2d`] and optional scissor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sprite2dBatch {
+    pub blend: BlendMode2d,
+    pub scissor: Option<ScissorRect>,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+/// Recorded GPU draw packet emitted by [`Sprite2dRenderer::upload_and_emit`] into [`Frame2dDraw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sprite2dDrawPacket {
+    pub pipeline: PipelineId,
+    pub push_constants: [u8; 32],
+    pub scissor: Option<ScissorRect>,
+    pub instance_count: u32,
+}
+
+/// Per-frame 2D draw packets cleared at `RenderSet::Clear` and replayed by [`record_2d_pass`].
+#[derive(Debug, Default)]
+pub struct Frame2dDraw {
+    packets: Vec<Sprite2dDrawPacket>,
+    pub clear_color: [f32; 4],
+}
+
+impl Frame2dDraw {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            packets: Vec::new(),
+            clear_color: [0.06, 0.08, 0.14, 1.0],
+        }
+    }
+
+    pub fn push(&mut self, packet: Sprite2dDrawPacket) {
+        if packet.instance_count > 0 {
+            self.packets.push(packet);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.packets.clear();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn packets(&self) -> &[Sprite2dDrawPacket] {
+        &self.packets
+    }
+}
+
+fn is_srgb_format(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// Ring-buffered 2D bindless mega-batching sprite renderer.
+///
+/// Owns one graphics pipeline per [`BlendMode2d`], nearest & linear clamp samplers,
+/// and a per-frame-in-flight [`RingStorageBuffer`].
+pub struct Sprite2dRenderer {
+    pipelines: [PipelineId; BlendMode2d::COUNT],
+    vs_module: ShaderModuleId,
+    fs_module: ShaderModuleId,
+    nearest_sampler: SamplerId,
+    nearest_sampler_bindless: BindlessSamplerIndex,
+    linear_sampler: SamplerId,
+    linear_sampler_bindless: BindlessSamplerIndex,
+    output_is_srgb: bool,
+    ring: RingStorageBuffer,
+    staging_bytes: Vec<u8>,
+}
+
+impl Sprite2dRenderer {
+    /// Creates all 4 blend-mode pipelines, nearest & linear samplers, and the ring storage
+    /// buffer targeting `target_format`.
+    pub fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> RhiResult<Self> {
+        let vs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_vs())?;
+        let fs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_fs())?;
+
+        let mut pipelines = [PipelineId::new(0, 0); BlendMode2d::COUNT];
+        for (i, blend) in BlendMode2d::ALL.iter().enumerate() {
+            let mut desc = GraphicsPipelineDesc::new(vs_module);
+            desc.label = Some(format!("sprite_2d_{blend:?}"));
+            desc.fragment_shader = Some(fs_module);
+            desc.topology = PrimitiveTopology::TriangleList;
+            desc.cull_mode = CullMode::None;
+            desc.front_face = FrontFace::CounterClockwise;
+            desc.polygon_mode = PolygonMode::Fill;
+            desc.depth_stencil = None;
+            desc.color_targets = vec![ColorTargetState {
+                format: target_format,
+                blend: Some(blend.blend_state()),
+            }];
+            desc.push_constant_bytes = builtin_shaders::SPRITE_2D_PUSH_CONSTANT_BYTES;
+            pipelines[i] = engine.create_graphics_pipeline(&desc)?;
+        }
+
+        let nearest_sampler =
+            engine.create_sampler(&SamplerDesc::nearest_clamp().with_label("sprite_2d_nearest"))?;
+        let nearest_sampler_bindless = engine.sampler_bindless_index(nearest_sampler)?;
+
+        let linear_sampler =
+            engine.create_sampler(&SamplerDesc::linear_clamp().with_label("sprite_2d_linear"))?;
+        let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
+
+        let initial_bytes =
+            SPRITE_2D_HEADER_BYTES + DEFAULT_INITIAL_SPRITE_CAPACITY * GpuSpriteInstance::STRIDE;
+        let ring = RingStorageBuffer::new(engine, initial_bytes, "sprite_2d_buf")?;
+
+        Ok(Self {
+            pipelines,
+            vs_module,
+            fs_module,
+            nearest_sampler,
+            nearest_sampler_bindless,
+            linear_sampler,
+            linear_sampler_bindless,
+            output_is_srgb: is_srgb_format(target_format),
+            ring,
+            staging_bytes: Vec::with_capacity(initial_bytes),
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn nearest_sampler_bindless(&self) -> BindlessSamplerIndex {
+        self.nearest_sampler_bindless
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn linear_sampler_bindless(&self) -> BindlessSamplerIndex {
+        self.linear_sampler_bindless
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn sampler_for_filter(&self, filter: SpriteFilter) -> BindlessSamplerIndex {
+        match filter {
+            SpriteFilter::Nearest => self.nearest_sampler_bindless,
+            SpriteFilter::Linear => self.linear_sampler_bindless,
+        }
+    }
+
+    /// Uploads `view_proj` and `instances` into the next ring slot and emits one
+    /// [`Sprite2dDrawPacket`] per non-empty batch into `out`.
+    pub fn upload_and_emit(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        instances: &[GpuSpriteInstance],
+        batches: &[Sprite2dBatch],
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        if instances.is_empty() || batches.is_empty() {
+            return Ok(());
+        }
+
+        let total_bytes = SPRITE_2D_HEADER_BYTES + instances.len() * GpuSpriteInstance::STRIDE;
+        self.staging_bytes.clear();
+        self.staging_bytes.reserve(total_bytes);
+
+        for col in view_proj.to_cols_array_2d() {
+            for v in col {
+                self.staging_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(self.staging_bytes.len(), SPRITE_2D_HEADER_BYTES);
+
+        for inst in instances {
+            inst.write_le_bytes(&mut self.staging_bytes);
+        }
+
+        let buf_bindless = self.ring.write_next(engine, &self.staging_bytes)?;
+        let pc_flags = if self.output_is_srgb {
+            PC_FLAG_OUTPUT_LINEAR
+        } else {
+            0
+        };
+
+        let header_byte_offset: u32 = 0;
+        let instance_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
+
+        for batch in batches {
+            if batch.instance_count == 0 {
+                continue;
+            }
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&buf_bindless.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&header_byte_offset.to_le_bytes());
+            pc[8..12].copy_from_slice(&instance_base_byte_offset.to_le_bytes());
+            pc[12..16].copy_from_slice(&batch.first_instance.to_le_bytes());
+            pc[16..20].copy_from_slice(&pc_flags.to_le_bytes());
+
+            out.push(Sprite2dDrawPacket {
+                pipeline: self.pipelines[batch.blend.as_index()],
+                push_constants: pc,
+                scissor: batch.scissor,
+                instance_count: batch.instance_count,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Retires all GPU resources owned by this renderer.
+    pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        self.ring.retire(engine)?;
+        engine.retire_sampler(self.nearest_sampler)?;
+        engine.retire_sampler(self.linear_sampler)?;
+        for pipeline in self.pipelines {
+            engine.retire_graphics_pipeline(pipeline)?;
+        }
+        engine.retire_shader_module(self.vs_module)?;
+        engine.retire_shader_module(self.fs_module)?;
+        Ok(())
+    }
+}
+
+/// Appends a 2D sprite render pass onto `target` at `dimensions`.
+///
+/// - When `load_op` is `LoadOp::Load` and `frame_2d.is_empty()`, this is a no-op.
+/// - When `load_op` is `LoadOp::Clear(_)`, the pass still executes so the target is cleared.
+pub fn record_2d_pass(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+    load_op: LoadOp<[f32; 4]>,
+) {
+    if frame_2d.is_empty() && matches!(load_op, LoadOp::Load) {
+        return;
+    }
+
+    let width = dimensions.0.max(1);
+    let height = dimensions.1.max(1);
+    let packets = frame_2d.packets.clone();
+    let pass_weight = (packets.len() as u32).saturating_mul(4).max(15);
+
+    graph.add_render_pass("sprite_2d", |pass| {
+        pass.weight(pass_weight);
+        pass.write_color(target, load_op, StoreOp::Store);
+        move |encoder, _resources| {
+            let full_vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
+            let full_sc = ScissorRect::new(0, 0, width, height);
+            encoder.set_viewport(full_vp);
+
+            if packets.is_empty() {
+                encoder.set_scissor(full_sc);
+                return;
+            }
+
+            let mut current_pipeline: Option<PipelineId> = None;
+            let mut current_scissor: Option<ScissorRect> = None;
+
+            for packet in &packets {
+                if current_pipeline != Some(packet.pipeline) {
+                    encoder.set_pipeline(packet.pipeline);
+                    current_pipeline = Some(packet.pipeline);
+                }
+
+                let desired_scissor = packet.scissor.unwrap_or(full_sc);
+                let x = desired_scissor.x.clamp(0, width as i32);
+                let y = desired_scissor.y.clamp(0, height as i32);
+                let max_w = width.saturating_sub(x as u32);
+                let max_h = height.saturating_sub(y as u32);
+                let clamped = ScissorRect::new(
+                    x,
+                    y,
+                    desired_scissor.width.min(max_w),
+                    desired_scissor.height.min(max_h),
+                );
+                if clamped.width == 0 || clamped.height == 0 {
+                    continue;
+                }
+                if current_scissor != Some(clamped) {
+                    encoder.set_scissor(clamped);
+                    current_scissor = Some(clamped);
+                }
+
+                encoder.set_push_constants(&packet.push_constants);
+                encoder.draw(6, packet.instance_count, 0, 0);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GraphicsConfig;
+
+    #[test]
+    fn gpu_sprite_instance_is_64_bytes_and_serializes_correctly() {
+        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 64);
+        assert_eq!(GpuSpriteInstance::STRIDE, 64);
+
+        let inst = GpuSpriteInstance::from_world_matrix(
+            Mat4::from_translation(glam::Vec3::new(10.0, 20.0, 0.5)),
+            Vec2::new(4.0, 6.0),
+            Vec2::new(0.5, 0.0),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::RED,
+            SPRITE_FLAG_FLIP_X,
+            None,
+            BindlessSamplerIndex::new(3),
+        );
+        // Anchor (0.5, 0.0) with size (4, 6) at (10, 20) -> origin at (8, 20).
+        assert_eq!(inst.origin_z, [8.0, 20.0, 0.5, 0.0]);
+        assert_eq!(inst.basis_xy, [4.0, 0.0, 0.0, 6.0]);
+        assert_eq!(inst.flags, SPRITE_FLAG_FLIP_X | SPRITE_FLAG_SOLID);
+        assert_eq!(inst.sampler_idx, 3);
+
+        let mut bytes = Vec::new();
+        inst.write_le_bytes(&mut bytes);
+        assert_eq!(bytes.len(), 64);
+    }
+
+    #[test]
+    fn sprite_2d_renderer_boots_uploads_and_records_pass_on_headless_gpu() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "sprite_2d_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut renderer = Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let sampler = renderer.nearest_sampler_bindless();
+        let instances = vec![
+            GpuSpriteInstance::from_world_matrix(
+                Mat4::IDENTITY,
+                Vec2::new(2.0, 2.0),
+                Vec2::splat(0.5),
+                [0.0, 0.0],
+                [1.0, 1.0],
+                Color::CYAN,
+                0,
+                None,
+                sampler,
+            ),
+            GpuSpriteInstance::from_world_matrix(
+                Mat4::from_translation(glam::Vec3::new(3.0, 0.0, 0.0)),
+                Vec2::new(1.0, 1.0),
+                Vec2::splat(0.5),
+                [0.0, 0.0],
+                [1.0, 1.0],
+                Color::YELLOW,
+                0,
+                None,
+                sampler,
+            ),
+        ];
+        let batches = vec![Sprite2dBatch {
+            blend: BlendMode2d::Alpha,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 2,
+        }];
+
+        let mut frame_2d = Frame2dDraw::new();
+        renderer
+            .upload_and_emit(&mut engine, Mat4::IDENTITY, &instances, &batches, &mut frame_2d)
+            .unwrap();
+        assert_eq!(frame_2d.len(), 1);
+
+        let mut graph = RenderGraph::new();
+        let target = graph.create_color_target("target", 64, 64, TextureFormat::Rgba8Unorm);
+        record_2d_pass(
+            &mut graph,
+            target,
+            (64, 64),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 1);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+}

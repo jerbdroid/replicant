@@ -159,6 +159,20 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "debug_line.fs_main.spv",
         env_var: "REPLICANT_SHADER_DEBUG_LINE_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/sprite_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "sprite_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_SPRITE_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/sprite_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "sprite_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_SPRITE_2D_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

@@ -20,6 +20,7 @@ pub mod debug_draw;
 pub mod gltf;
 pub mod graphics;
 pub mod render;
+pub mod render_2d;
 pub mod text;
 pub mod window;
 
@@ -41,6 +42,10 @@ pub use graphics::GraphicsPlugin;
 pub use render::{
     HdrForwardPlugin, HdrProceduralSkyConfig, OwnedIblEnvironment, RenderCorePlugin,
     ViewportRenderPlugin, ViewportScale, render_hdr_viewport_system, track_viewport_scale_system,
+};
+pub use render_2d::{
+    Render2dPlugin, Sprite2dGpuState, Sprite2dPlugin, render_2d_viewport_system,
+    upload_sprites_2d_system,
 };
 pub use text::{
     DebugText, TextGpuState, TextPlugin, TextScale, clear_debug_text_system, text_upload_system,

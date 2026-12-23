@@ -26,6 +26,8 @@ rust_library(
         "//shaders:screen_quad_fs_main_spv",
         "//shaders:debug_line_vs_main_spv",
         "//shaders:debug_line_fs_main_spv",
+        "//shaders:sprite_2d_vs_main_spv",
+        "//shaders:sprite_2d_fs_main_spv",
     ],
     edition = "2024",
     rustc_env = {
@@ -50,6 +52,8 @@ rust_library(
         "REPLICANT_SHADER_SCREEN_QUAD_FS": "$(execpath //shaders:screen_quad_fs_main_spv)",
         "REPLICANT_SHADER_DEBUG_LINE_VS": "$(execpath //shaders:debug_line_vs_main_spv)",
         "REPLICANT_SHADER_DEBUG_LINE_FS": "$(execpath //shaders:debug_line_fs_main_spv)",
+        "REPLICANT_SHADER_SPRITE_2D_VS": "$(execpath //shaders:sprite_2d_vs_main_spv)",
+        "REPLICANT_SHADER_SPRITE_2D_FS": "$(execpath //shaders:sprite_2d_fs_main_spv)",
     },
     visibility = ["//visibility:public"],
     deps = [

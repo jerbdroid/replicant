@@ -16,6 +16,7 @@ pub mod gltf_spawn;
 pub mod hierarchy;
 pub mod lighting;
 pub mod mesh_renderer;
+pub mod scene_2d;
 pub mod serialization;
 pub mod spatial_index;
 pub mod transform;
@@ -36,6 +37,13 @@ pub use lighting::{
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
+pub use scene_2d::{
+    AtlasGridDesc, AtlasRegion, AtlasRegionId, Camera2d, ExtractedSprite, Frame2dStaging,
+    PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, PixelSnapMode, Rect2d, ScalingMode2d, SortOrder2d,
+    SortingLayer, Sprite, SpriteExtractionStats, SpriteSortKey, TextureAtlas, TextureAtlasFile,
+    TextureAtlasLoader, clear_frame_2d_system, extract_sprites_2d_system,
+    sync_camera_2d_viewport_system,
+};
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,
     EntityMap, GltfSceneRef, LoadedGltfHandles, MaterialSource, MeshSource, PendingPrefabInstance,

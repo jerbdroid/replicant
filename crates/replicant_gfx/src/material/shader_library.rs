@@ -115,6 +115,9 @@ pub mod builtin_shaders {
     /// Size in bytes of `DebugLinePushConstants` in `shaders/debug_line.slang`.
     pub const DEBUG_LINE_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `Sprite2dPushConstants` in `shaders/sprite_2d.slang`.
+    pub const SPRITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -144,6 +147,8 @@ pub mod builtin_shaders {
     const SCREEN_QUAD_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SCREEN_QUAD_FS"));
     const DEBUG_LINE_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_VS"));
     const DEBUG_LINE_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_FS"));
+    const SPRITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_VS"));
+    const SPRITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -455,6 +460,36 @@ pub mod builtin_shaders {
             DEBUG_LINE_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: DEBUG_LINE_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D bindless sprite vertex shader (`shaders/sprite_2d.slang::vs_main`).
+    #[must_use]
+    pub fn sprite_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "sprite_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            SPRITE_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SPRITE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D bindless sprite fragment shader (`shaders/sprite_2d.slang::fs_main`).
+    #[must_use]
+    pub fn sprite_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "sprite_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            SPRITE_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SPRITE_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

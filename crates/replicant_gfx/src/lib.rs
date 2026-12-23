@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod overlay;
 pub mod ring_buffer;
 pub mod screen_quad;
+pub mod sprite_2d;
 pub mod texture;
 pub mod transient_pool;
 
@@ -71,6 +72,11 @@ pub use overlay::{
 pub use ring_buffer::RingStorageBuffer;
 pub use screen_quad::{
     QuadBatch, QuadFilter, SCREEN_QUAD_FLAG_SOLID, ScreenQuad, ScreenQuadRenderer,
+};
+pub use sprite_2d::{
+    BlendMode2d, Frame2dDraw, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
+    SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket, Sprite2dRenderer,
+    SpriteFilter, record_2d_pass,
 };
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,

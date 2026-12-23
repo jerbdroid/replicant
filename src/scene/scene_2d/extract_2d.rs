@@ -1,0 +1,357 @@
+//! Split-thread 2D sprite extraction, 2D AABB culling, sorting, and batch coalescing.
+
+use std::cell::UnsafeCell;
+
+use cerberus::ecs::{Entity, QueryView};
+use cerberus::scheduler::{Res, ResMut, TaskPool};
+use glam::{Mat4, Vec2};
+use replicant_assets::AssetServer;
+use replicant_gfx::{
+    BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Frame2dDraw, GpuSpriteInstance,
+    SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, ViewId,
+};
+
+use super::atlas::TextureAtlas;
+use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
+use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
+use crate::scene::transform::GlobalTransform;
+
+/// Entity slice chunk size for parallel 2D sprite extraction on [`TaskPool`].
+pub const PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE: usize = 256;
+
+/// Per-frame 2D extraction and batching telemetry populated by [`extract_sprites_2d_system`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SpriteExtractionStats {
+    pub active_cameras: u32,
+    pub tested_sprites: u32,
+    pub culled_sprites: u32,
+    pub submitted_sprites: u32,
+    pub batch_count: u32,
+}
+
+/// CPU-staged extracted sprite waiting for sampler resolution and GPU upload.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractedSprite {
+    pub sort_key: SpriteSortKey,
+    pub blend: BlendMode2d,
+    pub filter: SpriteFilter,
+    pub instance: GpuSpriteInstance,
+}
+
+/// Per-frame CPU staging buffer populated off-main-thread by [`extract_sprites_2d_system`]
+/// and consumed on the main thread by `upload_sprites_2d_system`.
+#[derive(Debug, Default)]
+pub struct Frame2dStaging {
+    pub has_active_camera: bool,
+    pub view_proj: Mat4,
+    pub clear_color: [f32; 4],
+    pub extracted: Vec<ExtractedSprite>,
+    pub instances: Vec<GpuSpriteInstance>,
+    pub batches: Vec<Sprite2dBatch>,
+}
+
+impl Frame2dStaging {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.has_active_camera = false;
+        self.view_proj = Mat4::IDENTITY;
+        self.extracted.clear();
+        self.instances.clear();
+        self.batches.clear();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+}
+
+/// Clears [`Frame2dDraw`] and [`Frame2dStaging`] at `RenderSet::Clear`.
+pub fn clear_frame_2d_system(
+    mut frame_2d: ResMut<Frame2dDraw>,
+    mut staging: ResMut<Frame2dStaging>,
+) {
+    frame_2d.clear();
+    staging.clear();
+}
+
+#[derive(Default)]
+struct SpriteExtractShard {
+    sprites: Vec<ExtractedSprite>,
+    tested: u32,
+    culled: u32,
+}
+
+struct SyncSpriteShardSlot(UnsafeCell<SpriteExtractShard>);
+// SAFETY: Each index `0..len` is written at most once by `TaskPool::parallel_for`.
+unsafe impl Sync for SyncSpriteShardSlot {}
+
+#[inline]
+fn sprite_world_aabb(world: Mat4, size: Vec2, anchor: Vec2) -> Rect2d {
+    let col0 = world.x_axis.truncate().truncate() * size.x;
+    let col1 = world.y_axis.truncate().truncate() * size.y;
+    let trans = world.w_axis.truncate().truncate();
+    let origin = trans - col0 * anchor.x - col1 * anchor.y;
+
+    let c0 = origin;
+    let c1 = origin + col0;
+    let c2 = origin + col1;
+    let c3 = origin + col0 + col1;
+
+    let min = c0.min(c1).min(c2).min(c3);
+    let max = c0.max(c1).max(c2).max(c3);
+    Rect2d::new(min, max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_sprite_slice(
+    entities: &[Entity],
+    transforms: &[GlobalTransform],
+    sprites: &[Sprite],
+    sort_orders: Option<&[SortOrder2d]>,
+    cam: &Camera2d,
+    view_rect: Rect2d,
+    sprite_ppu: f32,
+    assets: Option<&AssetServer>,
+    out: &mut SpriteExtractShard,
+) {
+    for (idx, (&entity, sprite)) in entities.iter().zip(sprites.iter()).enumerate() {
+        if !sprite.visible {
+            continue;
+        }
+
+        // Resolve texture bindless index and intrinsic pixel size.
+        let (tex_bindless, tex_px_size): (Option<BindlessTextureIndex>, Option<Vec2>) =
+            if let Some(ref handle) = sprite.texture {
+                if let Some(asset) = assets.and_then(|s| s.get(handle.id())) {
+                    (
+                        Some(asset.bindless_index),
+                        Some(Vec2::new(asset.width as f32, asset.height as f32)),
+                    )
+                } else {
+                    // Texture still loading; skip until ready so we don't flash a solid white box.
+                    continue;
+                }
+            } else if let Some(bindless) = sprite.bindless_texture {
+                (Some(bindless), None)
+            } else {
+                (None, None)
+            };
+
+        // Resolve atlas UVs & region pixel size.
+        let (uv_min, uv_max, region_px_size) = if let Some((u0, u1)) = sprite.uv_rect {
+            (u0, u1, None)
+        } else if let (Some(atlas_handle), Some(region_id)) = (&sprite.atlas, sprite.region) {
+            if let Some(atlas) = assets.and_then(|s| s.get::<TextureAtlas>(atlas_handle.id())) {
+                if let Some((u0, u1)) = atlas.uv_rect(region_id) {
+                    (u0, u1, atlas.pixel_size(region_id))
+                } else {
+                    continue;
+                }
+            } else {
+                // Atlas still loading.
+                continue;
+            }
+        } else {
+            ([0.0, 0.0], [1.0, 1.0], None)
+        };
+
+        let size = sprite.custom_size.unwrap_or_else(|| {
+            region_px_size
+                .or(tex_px_size)
+                .map(|px| px / sprite_ppu)
+                .unwrap_or(Vec2::ONE)
+        });
+
+        let mut world = transforms[idx].to_mat4();
+        if matches!(cam.pixel_snap, PixelSnapMode::WorldGrid { .. }) {
+            let snapped = cam.snap_world_xy(world.w_axis.truncate().truncate());
+            world.w_axis.x = snapped.x;
+            world.w_axis.y = snapped.y;
+        }
+
+        if cam.culling {
+            out.tested += 1;
+            let bounds = sprite_world_aabb(world, size, sprite.anchor);
+            if !view_rect.intersects(bounds) {
+                out.culled += 1;
+                continue;
+            }
+        }
+
+        let mut flags = 0u32;
+        if sprite.flip_x {
+            flags |= SPRITE_FLAG_FLIP_X;
+        }
+        if sprite.flip_y {
+            flags |= SPRITE_FLAG_FLIP_Y;
+        }
+
+        let instance = GpuSpriteInstance::from_world_matrix(
+            world,
+            size,
+            sprite.anchor,
+            uv_min,
+            uv_max,
+            sprite.color,
+            flags,
+            tex_bindless,
+            BindlessSamplerIndex::INVALID,
+        );
+
+        let sort = sort_orders.map_or_else(SortOrder2d::default, |s| s[idx]);
+        let sort_key = SpriteSortKey::build(
+            sort,
+            world.w_axis.y,
+            world.w_axis.z,
+            sprite.blend,
+            entity.index(),
+        );
+
+        out.sprites.push(ExtractedSprite {
+            sort_key,
+            blend: sprite.blend,
+            filter: sprite.filter,
+            instance,
+        });
+    }
+}
+
+/// Worker-eligible system that extracts visible [`Sprite`] entities for the active primary
+/// [`Camera2d`] (`ViewId(0)`), performs 2D AABB culling in parallel across [`TaskPool`],
+/// sorts by [`SpriteSortKey`], and coalesces adjacent sprites into minimal [`Sprite2dBatch`]es.
+pub fn extract_sprites_2d_system(
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
+    mut sprites: QueryView<(&GlobalTransform, &Sprite, Option<&SortOrder2d>)>,
+    assets: Res<AssetServer>,
+    pool: Res<TaskPool>,
+    mut staging: ResMut<Frame2dStaging>,
+    mut stats: ResMut<SpriteExtractionStats>,
+) {
+    staging.clear();
+    *stats = SpriteExtractionStats::default();
+
+    // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
+    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|_, (tfs, cams)| {
+        for (tf, cam) in tfs.iter().zip(cams.iter()) {
+            if !cam.active {
+                continue;
+            }
+            stats.active_cameras += 1;
+            if cam.view_id == ViewId(0) || active_cam.is_none() {
+                active_cam = Some((*tf, *cam));
+            }
+        }
+    });
+
+    let Some((cam_tf, cam)) = active_cam else {
+        return;
+    };
+
+    staging.has_active_camera = true;
+    staging.view_proj = cam.view_projection(&cam_tf);
+    staging.clear_color = cam.clear_color;
+
+    let view_rect = cam.world_rect(&cam_tf);
+    let sprite_ppu = cam.sprite_ppu();
+    let assets_ref: Option<&AssetServer> = Some(&*assets);
+
+    sprites.for_each_slices(|entities, (transforms, sprite_slice, sort_slice)| {
+        let len = entities.len();
+        if len >= PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+            let chunk_count = len.div_ceil(PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE);
+            let slots: Vec<SyncSpriteShardSlot> = (0..chunk_count)
+                .map(|_| SyncSpriteShardSlot(UnsafeCell::new(SpriteExtractShard::default())))
+                .collect();
+
+            pool.parallel_for(chunk_count, |chunk_idx| {
+                let start = chunk_idx * PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE;
+                let end = (start + PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE).min(len);
+                // SAFETY: `chunk_idx` is unique across all parallel workers.
+                let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                extract_sprite_slice(
+                    &entities[start..end],
+                    &transforms[start..end],
+                    &sprite_slice[start..end],
+                    sort_slice.map(|s| &s[start..end]),
+                    &cam,
+                    view_rect,
+                    sprite_ppu,
+                    assets_ref,
+                    shard,
+                );
+            });
+
+            for slot in slots {
+                let mut shard = slot.0.into_inner();
+                stats.tested_sprites += shard.tested;
+                stats.culled_sprites += shard.culled;
+                staging.extracted.append(&mut shard.sprites);
+            }
+        } else {
+            let mut shard = SpriteExtractShard::default();
+            extract_sprite_slice(
+                entities,
+                transforms,
+                sprite_slice,
+                sort_slice,
+                &cam,
+                view_rect,
+                sprite_ppu,
+                assets_ref,
+                &mut shard,
+            );
+            stats.tested_sprites += shard.tested;
+            stats.culled_sprites += shard.culled;
+            staging.extracted.append(&mut shard.sprites);
+        }
+    });
+
+    if staging.extracted.is_empty() {
+        return;
+    }
+
+    // Sort back-to-front deterministically.
+    staging.extracted.sort_unstable_by_key(|s| s.sort_key);
+
+    // Coalesce adjacent sprites sharing the same BlendMode2d into mega-batches.
+    let count = staging.extracted.len();
+    staging.instances.reserve(count);
+    let mut current_blend = staging.extracted[0].blend;
+    let mut batch_start: u32 = 0;
+
+    for i in 0..count {
+        let item = staging.extracted[i];
+        if item.blend != current_blend {
+            let batch_len = (i as u32) - batch_start;
+            staging.batches.push(Sprite2dBatch {
+                blend: current_blend,
+                scissor: None,
+                first_instance: batch_start,
+                instance_count: batch_len,
+            });
+            current_blend = item.blend;
+            batch_start = i as u32;
+        }
+        staging.instances.push(item.instance);
+    }
+
+    let final_len = (count as u32) - batch_start;
+    if final_len > 0 {
+        staging.batches.push(Sprite2dBatch {
+            blend: current_blend,
+            scissor: None,
+            first_instance: batch_start,
+            instance_count: final_len,
+        });
+    }
+
+    stats.submitted_sprites = count as u32;
+    stats.batch_count = staging.batches.len() as u32;
+}

@@ -16,6 +16,7 @@ rust_library(
         "src/plugins/graphics.rs",
         "src/plugins/mod.rs",
         "src/plugins/render.rs",
+        "src/plugins/render_2d.rs",
         "src/plugins/text.rs",
         "src/plugins/window.rs",
         "src/runtime.rs",
@@ -26,6 +27,11 @@ rust_library(
         "src/scene/lighting.rs",
         "src/scene/mesh_renderer.rs",
         "src/scene/mod.rs",
+        "src/scene/scene_2d/atlas.rs",
+        "src/scene/scene_2d/camera_2d.rs",
+        "src/scene/scene_2d/extract_2d.rs",
+        "src/scene/scene_2d/mod.rs",
+        "src/scene/scene_2d/sprite.rs",
         "src/scene/serialization/asset_refs.rs",
         "src/scene/serialization/builtins.rs",
         "src/scene/serialization/entity_map.rs",
@@ -151,6 +157,15 @@ rust_binary(
 rust_binary(
     name = "debug_draw_example",
     srcs = ["examples/debug_draw.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
+
+rust_binary(
+    name = "sprites_2d_example",
+    srcs = ["examples/sprites_2d.rs"],
     edition = "2024",
     deps = [
         ":replicant_lib",
