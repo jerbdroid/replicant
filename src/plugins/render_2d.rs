@@ -14,8 +14,8 @@ use replicant_gfx::{
     Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer,
     LoadOp, RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension,
     TextureFormat, TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget,
-    record_2d_pass, record_composite_2d_pass, record_debug_draw_pass, record_light_2d_pass,
-    record_overlay_pass, record_pixel_upscale_pass,
+    record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass,
+    record_debug_draw_pass, record_light_2d_pass, record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -23,9 +23,11 @@ use crate::plugins::render::{RenderCorePlugin, ViewportScale, track_viewport_sca
 use crate::runtime::FrameControl;
 use crate::scene::{
     AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
-    Light2dExtractionStats, SpriteExtractionStats, TextureAtlasLoader, TilemapExtractionStats,
-    advance_sprite_animations_system, clear_frame_2d_system, extract_lighting_2d_system,
-    extract_sprites_2d_system, extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
+    Light2dExtractionStats, Particle2dStats, ParticleEffect2dLoader, SpriteExtractionStats,
+    TextureAtlasLoader, TilemapExtractionStats, advance_sprite_animations_system,
+    clear_frame_2d_system, extract_lighting_2d_system, extract_particles_2d_system,
+    extract_sprites_2d_system, extract_tilemaps_2d_system, simulate_particles_2d_system,
+    sync_camera_2d_viewport_system,
 };
 
 /// Main-thread GPU state owned by [`Sprite2dPlugin`] when a [`GraphicsEngine`] is present.
@@ -95,7 +97,9 @@ pub fn upload_sprites_2d_system(
     let nearest = gpu.renderer.nearest_sampler_bindless().raw();
     let linear = gpu.renderer.linear_sampler_bindless().raw();
 
-    if !staging.instances.is_empty() && !staging.batches.is_empty() {
+    if !staging.instances.is_empty()
+        && (!staging.batches.is_empty() || !staging.unlit_batches.is_empty())
+    {
         let staging_ref = &mut *staging;
         for (inst, meta) in staging_ref
             .instances
@@ -108,11 +112,12 @@ pub fn upload_sprites_2d_system(
             };
         }
 
-        gpu.renderer.upload_and_emit(
+        gpu.renderer.upload_and_emit_split(
             &mut engine,
             staging_ref.view_proj,
             &staging_ref.instances,
             &staging_ref.batches,
+            &staging_ref.unlit_batches,
             &mut frame_2d,
         )?;
     }
@@ -206,7 +211,7 @@ pub fn render_2d_viewport_system(
                 usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
                 dimension: TextureDimension::D2,
             });
-            record_2d_pass(graph, albedo, scene_dims, &frame_2d, LoadOp::Clear(clear_color));
+            record_2d_lit_pass(graph, albedo, scene_dims, &frame_2d, LoadOp::Clear(clear_color));
             record_light_2d_pass(graph, lightmap, scene_dims, light_data);
             record_composite_2d_pass(
                 graph,
@@ -216,6 +221,7 @@ pub fn render_2d_viewport_system(
                 scene_dims,
                 light_data,
             );
+            record_2d_unlit_pass(graph, final_2d_target, scene_dims, &frame_2d);
         } else {
             record_2d_pass(
                 graph,
@@ -288,8 +294,12 @@ impl Plugin for Sprite2dPlugin {
         if !app.world().contains_resource::<Light2dExtractionStats>() {
             app.init_resource::<Light2dExtractionStats>();
         }
+        if !app.world().contains_resource::<Particle2dStats>() {
+            app.init_resource::<Particle2dStats>();
+        }
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(TextureAtlasLoader);
+            server.register_loader(ParticleEffect2dLoader);
         }
     }
 
@@ -325,13 +335,23 @@ impl Plugin for Sprite2dPlugin {
             scale.viewport_physical = dims;
         }
 
-        app.add_systems(ScheduleLabel::Update, advance_sprite_animations_system);
+        app.add_systems(
+            ScheduleLabel::Update,
+            (
+                advance_sprite_animations_system,
+                simulate_particles_2d_system,
+            ),
+        );
 
         app.add_systems(
             ScheduleLabel::Render,
             (
                 clear_frame_2d_system.in_set(RenderSet::Clear),
-                (extract_tilemaps_2d_system, extract_sprites_2d_system)
+                (
+                    extract_tilemaps_2d_system,
+                    extract_particles_2d_system,
+                    extract_sprites_2d_system,
+                )
                     .chain()
                     .in_set(RenderSet::Extract),
                 extract_lighting_2d_system.in_set(RenderSet::Extract),

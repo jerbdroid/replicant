@@ -36,6 +36,8 @@ pub struct ExtractedSprite {
     pub sort_key: SpriteSortKey,
     pub blend: BlendMode2d,
     pub filter: SpriteFilter,
+    /// When `true`, renders in the post-composite unlit VFX pass when 2D lighting is active.
+    pub unlit: bool,
     pub instance: GpuSpriteInstance,
 }
 
@@ -61,6 +63,7 @@ pub struct Frame2dStaging {
     pub extracted: Vec<ExtractedSprite>,
     pub instances: Vec<GpuSpriteInstance>,
     pub batches: Vec<Sprite2dBatch>,
+    pub unlit_batches: Vec<Sprite2dBatch>,
 }
 
 impl Frame2dStaging {
@@ -76,6 +79,7 @@ impl Frame2dStaging {
         self.extracted.clear();
         self.instances.clear();
         self.batches.clear();
+        self.unlit_batches.clear();
     }
 
     #[inline]
@@ -251,6 +255,7 @@ fn extract_sprite_slice(
                         sort_key,
                         blend: sprite.blend,
                         filter: sprite.filter,
+                        unlit: false,
                         instance,
                     });
                 },
@@ -274,6 +279,7 @@ fn extract_sprite_slice(
                 sort_key,
                 blend: sprite.blend,
                 filter: sprite.filter,
+                unlit: false,
                 instance,
             });
         }
@@ -296,11 +302,11 @@ pub fn extract_sprites_2d_system(
     mut staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<SpriteExtractionStats>,
 ) {
-    // Note: `staging.extracted` may already contain Y-sorted tiles emitted by
-    // `extract_tilemaps_2d_system` earlier in `RenderSet::Extract`; preserve them and
-    // reset only the compiled output slices.
+    // Note: `staging.extracted` may already contain Y-sorted tiles or particles emitted
+    // earlier in `RenderSet::Extract`; preserve them and reset only the compiled output slices.
     staging.instances.clear();
     staging.batches.clear();
+    staging.unlit_batches.clear();
     *stats = SpriteExtractionStats::default();
 
     // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
@@ -400,30 +406,40 @@ pub fn extract_sprites_2d_system(
     // Sort back-to-front deterministically.
     staging.extracted.sort_unstable_by_key(|s| s.sort_key);
 
-    // Coalesce adjacent sprites sharing the same BlendMode2d and SortingLayer into mega-batches
-    // (breaking on SortingLayer ensures tilemap layers interleave cleanly between sprite layers).
+    // Coalesce adjacent sprites sharing the same BlendMode2d, SortingLayer, and lit/unlit
+    // flag into mega-batches (breaking on SortingLayer ensures tilemap layers interleave
+    // cleanly between sprite layers, and breaking on `unlit` lets emissive VFX render
+    // post-composite when 2D lighting is active).
     let count = staging.extracted.len();
     staging.instances.reserve(count);
     let layer_of = |sk: SpriteSortKey| (sk.0 >> 56) as u8;
     let mut current_blend = staging.extracted[0].blend;
     let mut current_layer = layer_of(staging.extracted[0].sort_key);
+    let mut current_unlit = staging.extracted[0].unlit;
     let mut batch_start: u32 = 0;
     let mut batch_sort_key = staging.extracted[0].sort_key.0;
 
     for i in 0..count {
         let item = staging.extracted[i];
         let item_layer = layer_of(item.sort_key);
-        if item.blend != current_blend || item_layer != current_layer {
+        if item.blend != current_blend || item_layer != current_layer || item.unlit != current_unlit
+        {
             let batch_len = (i as u32) - batch_start;
-            staging.batches.push(Sprite2dBatch {
+            let batch = Sprite2dBatch {
                 blend: current_blend,
                 scissor: None,
                 first_instance: batch_start,
                 instance_count: batch_len,
                 sort_key: batch_sort_key,
-            });
+            };
+            if current_unlit {
+                staging.unlit_batches.push(batch);
+            } else {
+                staging.batches.push(batch);
+            }
             current_blend = item.blend;
             current_layer = item_layer;
+            current_unlit = item.unlit;
             batch_start = i as u32;
             batch_sort_key = item.sort_key.0;
         }
@@ -432,15 +448,20 @@ pub fn extract_sprites_2d_system(
 
     let final_len = (count as u32) - batch_start;
     if final_len > 0 {
-        staging.batches.push(Sprite2dBatch {
+        let batch = Sprite2dBatch {
             blend: current_blend,
             scissor: None,
             first_instance: batch_start,
             instance_count: final_len,
             sort_key: batch_sort_key,
-        });
+        };
+        if current_unlit {
+            staging.unlit_batches.push(batch);
+        } else {
+            staging.batches.push(batch);
+        }
     }
 
     stats.submitted_sprites = count as u32;
-    stats.batch_count = staging.batches.len() as u32;
+    stats.batch_count = (staging.batches.len() + staging.unlit_batches.len()) as u32;
 }

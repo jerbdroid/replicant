@@ -274,10 +274,12 @@ pub struct VirtualCanvasTarget {
     pub sampler: BindlessSamplerIndex,
 }
 
-/// Per-frame 2D draw packets cleared at `RenderSet::Clear` and replayed by [`record_2d_pass`].
+/// Per-frame 2D draw packets cleared at `RenderSet::Clear` and replayed by [`record_2d_pass`],
+/// [`record_2d_lit_pass`], and [`record_2d_unlit_pass`].
 #[derive(Debug, Default)]
 pub struct Frame2dDraw {
     packets: Vec<Sprite2dDrawPacket>,
+    unlit_packets: Vec<Sprite2dDrawPacket>,
     pub clear_color: [f32; 4],
     pub virtual_canvas: Option<VirtualCanvasTarget>,
     pub lighting_2d: Option<FrameLight2dData>,
@@ -288,6 +290,7 @@ impl Frame2dDraw {
     pub fn new() -> Self {
         Self {
             packets: Vec::new(),
+            unlit_packets: Vec::new(),
             clear_color: [0.06, 0.08, 0.14, 1.0],
             virtual_canvas: None,
             lighting_2d: None,
@@ -300,8 +303,18 @@ impl Frame2dDraw {
         }
     }
 
+    /// Appends an unlit/emissive draw packet (e.g. additive VFX particles) that renders
+    /// **after** `composite_2d` when 2D lighting is enabled, or interleaves into the main
+    /// `"sprite_2d"` pass when lighting is disabled.
+    pub fn push_unlit(&mut self, packet: Sprite2dDrawPacket) {
+        if packet.instance_count > 0 {
+            self.unlit_packets.push(packet);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.unlit_packets.clear();
         self.virtual_canvas = None;
         self.lighting_2d = None;
     }
@@ -309,19 +322,37 @@ impl Frame2dDraw {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.packets.is_empty()
+        self.packets.is_empty() && self.unlit_packets.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_unlit_empty(&self) -> bool {
+        self.unlit_packets.is_empty()
     }
 
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.packets.len()
+        self.packets.len() + self.unlit_packets.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn unlit_len(&self) -> usize {
+        self.unlit_packets.len()
     }
 
     #[inline]
     #[must_use]
     pub fn packets(&self) -> &[Sprite2dDrawPacket] {
         &self.packets
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn unlit_packets(&self) -> &[Sprite2dDrawPacket] {
+        &self.unlit_packets
     }
 }
 
@@ -468,7 +499,21 @@ impl Sprite2dRenderer {
         batches: &[Sprite2dBatch],
         out: &mut Frame2dDraw,
     ) -> RhiResult<()> {
-        if instances.is_empty() || batches.is_empty() {
+        self.upload_and_emit_split(engine, view_proj, instances, batches, &[], out)
+    }
+
+    /// Uploads `view_proj` and `instances` once into the next ring slot and emits
+    /// `lit_batches` into `out.packets` and `unlit_batches` into `out.unlit_packets`.
+    pub fn upload_and_emit_split(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        instances: &[GpuSpriteInstance],
+        lit_batches: &[Sprite2dBatch],
+        unlit_batches: &[Sprite2dBatch],
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        if instances.is_empty() || (lit_batches.is_empty() && unlit_batches.is_empty()) {
             return Ok(());
         }
 
@@ -497,10 +542,7 @@ impl Sprite2dRenderer {
         let header_byte_offset: u32 = 0;
         let instance_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
 
-        for batch in batches {
-            if batch.instance_count == 0 {
-                continue;
-            }
+        let build_packet = |batch: &Sprite2dBatch| {
             let mut pc = [0u8; 32];
             pc[0..4].copy_from_slice(&buf_bindless.raw().to_le_bytes());
             pc[4..8].copy_from_slice(&header_byte_offset.to_le_bytes());
@@ -508,13 +550,24 @@ impl Sprite2dRenderer {
             pc[12..16].copy_from_slice(&batch.first_instance.to_le_bytes());
             pc[16..20].copy_from_slice(&pc_flags.to_le_bytes());
 
-            out.push(Sprite2dDrawPacket {
+            Sprite2dDrawPacket {
                 pipeline: self.pipelines[batch.blend.as_index()],
                 push_constants: pc,
                 scissor: batch.scissor,
                 instance_count: batch.instance_count,
                 sort_key: batch.sort_key,
-            });
+            }
+        };
+
+        for batch in lit_batches {
+            if batch.instance_count > 0 {
+                out.push(build_packet(batch));
+            }
+        }
+        for batch in unlit_batches {
+            if batch.instance_count > 0 {
+                out.push_unlit(build_packet(batch));
+            }
         }
 
         Ok(())
@@ -537,28 +590,24 @@ impl Sprite2dRenderer {
     }
 }
 
-/// Appends a 2D sprite render pass onto `target` at `dimensions`.
-///
-/// - When `load_op` is `LoadOp::Load` and `frame_2d.is_empty()`, this is a no-op.
-/// - When `load_op` is `LoadOp::Clear(_)`, the pass still executes so the target is cleared.
-pub fn record_2d_pass(
+fn record_2d_packets_pass(
     graph: &mut RenderGraph,
+    pass_name: &'static str,
     target: GraphTexture,
     dimensions: (u32, u32),
-    frame_2d: &Frame2dDraw,
+    mut packets: Vec<Sprite2dDrawPacket>,
     load_op: LoadOp<[f32; 4]>,
 ) {
-    if frame_2d.is_empty() && matches!(load_op, LoadOp::Load) {
+    if packets.is_empty() && matches!(load_op, LoadOp::Load) {
         return;
     }
 
     let width = dimensions.0.max(1);
     let height = dimensions.1.max(1);
-    let mut packets = frame_2d.packets.clone();
     packets.sort_by_key(|p| p.sort_key);
     let pass_weight = (packets.len() as u32).saturating_mul(4).max(15);
 
-    graph.add_render_pass("sprite_2d", |pass| {
+    graph.add_render_pass(pass_name, |pass| {
         pass.weight(pass_weight);
         pass.write_color(target, load_op, StoreOp::Store);
         move |encoder, _resources| {
@@ -604,6 +653,68 @@ pub fn record_2d_pass(
             }
         }
     });
+}
+
+/// Appends a 2D sprite render pass onto `target` at `dimensions`, drawing both lit and
+/// unlit packets sorted together (used when 2D lighting is disabled).
+///
+/// - When `load_op` is `LoadOp::Load` and `frame_2d.is_empty()`, this is a no-op.
+/// - When `load_op` is `LoadOp::Clear(_)`, the pass still executes so the target is cleared.
+pub fn record_2d_pass(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+    load_op: LoadOp<[f32; 4]>,
+) {
+    if frame_2d.is_empty() && matches!(load_op, LoadOp::Load) {
+        return;
+    }
+
+    let mut packets = Vec::with_capacity(frame_2d.packets.len() + frame_2d.unlit_packets.len());
+    packets.extend_from_slice(&frame_2d.packets);
+    packets.extend_from_slice(&frame_2d.unlit_packets);
+    record_2d_packets_pass(graph, "sprite_2d", target, dimensions, packets, load_op);
+}
+
+/// Appends the lit-only 2D albedo pass onto `target` (used before `light_2d` + `composite_2d`
+/// when 2D lighting is enabled).
+pub fn record_2d_lit_pass(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+    load_op: LoadOp<[f32; 4]>,
+) {
+    record_2d_packets_pass(
+        graph,
+        "sprite_2d",
+        target,
+        dimensions,
+        frame_2d.packets.clone(),
+        load_op,
+    );
+}
+
+/// Appends the post-composite unlit/emissive 2D VFX pass onto `target` using `LoadOp::Load`
+/// (no-op when `frame_2d.is_unlit_empty()`).
+pub fn record_2d_unlit_pass(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+) {
+    if frame_2d.unlit_packets.is_empty() {
+        return;
+    }
+    record_2d_packets_pass(
+        graph,
+        "sprite_2d_unlit",
+        target,
+        dimensions,
+        frame_2d.unlit_packets.clone(),
+        LoadOp::Load,
+    );
 }
 
 /// Appends a fullscreen upscale pass that presents a low-resolution `src_virtual`
@@ -751,6 +862,91 @@ mod tests {
         );
         let compiled = graph.compile();
         assert_eq!(compiled.pass_count(), 1);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn sprite_2d_split_lit_and_unlit_passes_encode_cleanly() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "sprite_2d_unlit_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut renderer = Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let sampler = renderer.nearest_sampler_bindless();
+        let instances = vec![
+            GpuSpriteInstance::from_world_matrix(
+                Mat4::IDENTITY,
+                Vec2::ONE,
+                Vec2::splat(0.5),
+                [0.0, 0.0],
+                [1.0, 1.0],
+                Color::WHITE,
+                0,
+                None,
+                sampler,
+            ),
+            GpuSpriteInstance::from_world_matrix(
+                Mat4::from_translation(glam::Vec3::new(1.0, 0.0, 0.0)),
+                Vec2::ONE,
+                Vec2::splat(0.5),
+                [0.0, 0.0],
+                [1.0, 1.0],
+                Color::ORANGE,
+                0,
+                None,
+                sampler,
+            ),
+        ];
+        let lit_batches = vec![Sprite2dBatch {
+            blend: BlendMode2d::Alpha,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 1,
+            sort_key: 10,
+        }];
+        let unlit_batches = vec![Sprite2dBatch {
+            blend: BlendMode2d::Additive,
+            scissor: None,
+            first_instance: 1,
+            instance_count: 1,
+            sort_key: 20,
+        }];
+
+        let mut frame_2d = Frame2dDraw::new();
+        renderer
+            .upload_and_emit_split(
+                &mut engine,
+                Mat4::IDENTITY,
+                &instances,
+                &lit_batches,
+                &unlit_batches,
+                &mut frame_2d,
+            )
+            .unwrap();
+        assert_eq!(frame_2d.packets().len(), 1);
+        assert_eq!(frame_2d.unlit_packets().len(), 1);
+        assert_eq!(frame_2d.len(), 2);
+
+        let mut graph = RenderGraph::new();
+        let target = graph.create_color_target("target", 64, 64, TextureFormat::Rgba8Unorm);
+        record_2d_lit_pass(
+            &mut graph,
+            target,
+            (64, 64),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+        record_2d_unlit_pass(&mut graph, target, (64, 64), &frame_2d);
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 2);
         let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
         transient.release(&mut engine.device).unwrap();
 

@@ -82,7 +82,8 @@ pub use screen_quad::{
 pub use sprite_2d::{
     BlendMode2d, Frame2dDraw, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
     SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket, Sprite2dRenderer,
-    SpriteFilter, UpscaleFilter, VirtualCanvasTarget, record_2d_pass, record_pixel_upscale_pass,
+    SpriteFilter, UpscaleFilter, VirtualCanvasTarget, record_2d_lit_pass, record_2d_pass,
+    record_2d_unlit_pass, record_pixel_upscale_pass,
 };
 pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{

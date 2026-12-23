@@ -38,15 +38,19 @@ pub use lighting::{
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use scene_2d::{
-    AmbientLight2d, AtlasGridDesc, AtlasRegion, AtlasRegionId, Camera2d, ExtractedSprite,
-    ExtractedTileChunk, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
-    Light2dExtractionStats, LightOccluder2d, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, PackedTile,
-    PixelSnapMode, PointLight2d, Rect2d, ScalingMode2d, SortOrder2d, SortingLayer, Sprite,
-    SpriteExtractionStats, SpriteSheetAnimation, SpriteSlice, SpriteSortKey, StagedVirtualCanvas,
-    TextureAtlas, TextureAtlasFile, TextureAtlasLoader, TileChunk, Tilemap,
-    TilemapExtractionStats, Tileset, VirtualFit, advance_sprite_animations_system,
-    clear_frame_2d_system, extract_lighting_2d_system, extract_sprites_2d_system,
-    extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
+    AmbientLight2d, AtlasGridDesc, AtlasRegion, AtlasRegionId, Camera2d, ColorGradient, ColorStop,
+    Curve1d, EmitterShape2d, ExtractedSprite, ExtractedTileChunk, Frame2dStaging,
+    FrameLight2dStaging, FrameTilemap2dStaging, Light2dExtractionStats, LightOccluder2d,
+    PARALLEL_PARTICLE_SIM_THRESHOLD, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, PackedTile,
+    Particle2dStats, ParticleBlendMode, ParticleBurst2d, ParticleEffect2d, ParticleEffect2dFile,
+    ParticleEffect2dLoader, ParticleEffectSource, ParticleEmitter2d, ParticleFilter, PixelSnapMode,
+    PointLight2d, RangeF32, RangeU32, RangeVec2, Rect2d, ScalingMode2d, SimulationSpace2d,
+    SortOrder2d, SortingLayer, Sprite, SpriteExtractionStats, SpriteSheetAnimation, SpriteSlice,
+    SpriteSortKey, StagedVirtualCanvas, TextureAtlas, TextureAtlasFile, TextureAtlasLoader,
+    TileChunk, Tilemap, TilemapExtractionStats, Tileset, VirtualFit,
+    advance_sprite_animations_system, clear_frame_2d_system, extract_lighting_2d_system,
+    extract_particles_2d_system, extract_sprites_2d_system, extract_tilemaps_2d_system,
+    simulate_particles_2d_system, sync_camera_2d_viewport_system,
 };
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,

@@ -594,6 +594,7 @@ pub fn extract_tilemaps_2d_system(
                                 sort_key,
                                 blend: BlendMode2d::Alpha,
                                 filter: map.tileset.filter,
+                                unlit: false,
                                 instance: inst,
                             });
                             stats.y_sorted_tiles_emitted += 1;

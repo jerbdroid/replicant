@@ -6,6 +6,7 @@ pub mod camera_2d;
 pub mod extract_2d;
 pub mod helpers;
 pub mod lighting_2d;
+pub mod particles_2d;
 pub mod sprite;
 pub mod tilemap;
 
@@ -23,6 +24,13 @@ pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_s
 pub use lighting_2d::{
     AmbientLight2d, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d, PointLight2d,
     extract_lighting_2d_system,
+};
+pub use particles_2d::{
+    ColorGradient, ColorStop, Curve1d, EmitterShape2d, PARALLEL_PARTICLE_SIM_THRESHOLD,
+    Particle2dStats, ParticleBlendMode, ParticleBurst2d, ParticleEffect2d, ParticleEffect2dFile,
+    ParticleEffect2dLoader, ParticleEffectSource, ParticleEmitter2d, ParticleFilter, RangeF32,
+    RangeU32, RangeVec2, SimulationSpace2d, extract_particles_2d_system,
+    simulate_particles_2d_system,
 };
 pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteSortKey};
 pub use tilemap::{
@@ -487,5 +495,209 @@ mod tests {
             }
         }
         assert!(found_cam && found_prop);
+    }
+
+    #[test]
+    fn particles_2d_deterministic_sim_bursts_swap_remove_and_culling() {
+        let effect = ParticleEffect2d::default()
+            .with_capacity(64)
+            .with_spawn_rate(0.0)
+            .with_burst(ParticleBurst2d::once(0.0, 10))
+            .with_lifetime(RangeF32::constant(0.5))
+            .with_initial_speed(RangeF32::new(1.0, 2.0))
+            .with_gravity(Vec2::new(0.0, -4.0));
+
+        let mut e1 = ParticleEmitter2d::new(effect.clone()).with_seed(12345);
+        let mut e2 = ParticleEmitter2d::new(effect).with_seed(12345);
+
+        // Step 0.1s -> burst of 10 particles spawns identically on both emitters.
+        e1.step(0.1, Vec2::ZERO, None);
+        e2.step(0.1, Vec2::ZERO, None);
+        assert_eq!(e1.alive_count(), 10);
+        assert_eq!(e2.alive_count(), 10);
+        assert_eq!(e1.runtime.pos_x[..10], e2.runtime.pos_x[..10]);
+        assert_eq!(e1.runtime.pos_y[..10], e2.runtime.pos_y[..10]);
+
+        // Manual burst adds 5 more particles.
+        e1.emit_burst(5);
+        e1.step(0.1, Vec2::ZERO, None);
+        assert_eq!(e1.alive_count(), 15);
+
+        // Advance past the first burst's 0.5s lifetime -> first 10 expire, manual 5 remain.
+        e1.step(0.45, Vec2::ZERO, None);
+        assert_eq!(e1.alive_count(), 5);
+
+        // Advance past the manual burst's lifetime -> all expire.
+        e1.step(0.15, Vec2::ZERO, None);
+        assert_eq!(e1.alive_count(), 0);
+
+        // Prewarm populates particles immediately on the first tick.
+        let prewarm_fx = ParticleEffect2d::default()
+            .with_capacity(32)
+            .with_spawn_rate(40.0)
+            .with_lifetime(RangeF32::constant(0.5))
+            .with_prewarm(true);
+        let mut pw = ParticleEmitter2d::new(prewarm_fx).with_seed(7);
+        pw.step(0.016, Vec2::ZERO, None);
+        assert!(pw.alive_count() >= 15);
+    }
+
+    #[test]
+    fn particles_2d_y_sort_interleaving_and_unlit_batch_split() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(replicant_gfx::Frame2dDraw::new());
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime.world_mut().insert_resource(FrameTilemap2dStaging::new());
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
+        runtime.world_mut().insert_resource(SpriteExtractionStats::default());
+        runtime.world_mut().insert_resource(Particle2dStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(cam_e, Camera2d::fixed_height(10.0).with_viewport(1000, 500))
+            .unwrap();
+
+        // Lit alpha smoke emitter at y = 2.0 (behind hero at y = 0.0).
+        let smoke_fx = ParticleEffect2d::default()
+            .with_capacity(16)
+            .with_spawn_rate(0.0)
+            .with_burst(ParticleBurst2d::once(0.0, 3))
+            .with_initial_speed(RangeF32::constant(0.0))
+            .with_blend(BlendMode2d::Alpha)
+            .with_lit(true);
+        let smoke_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 2.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(smoke_e, ParticleEmitter2d::new(smoke_fx))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(smoke_e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        // Hero sprite at y = 0.0.
+        let hero = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(hero, Sprite::solid(Vec2::ONE, Color::CYAN))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(hero, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        // Unlit additive fire sparks on VFX layer -> must route to `staging.unlit_batches`.
+        let fire_fx = ParticleEffect2d::default()
+            .with_capacity(16)
+            .with_spawn_rate(0.0)
+            .with_burst(ParticleBurst2d::once(0.0, 4))
+            .with_initial_speed(RangeF32::constant(0.0))
+            .with_blend(BlendMode2d::Additive)
+            .with_lit(false);
+        let fire_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(fire_e, ParticleEmitter2d::new(fire_fx))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(fire_e, SortOrder2d::new(SortingLayer::VFX, 0))
+            .unwrap();
+
+        // Off-screen emitter -> must be culled.
+        let far_fx = ParticleEffect2d::default()
+            .with_capacity(8)
+            .with_spawn_rate(0.0)
+            .with_burst(ParticleBurst2d::once(0.0, 2))
+            .with_initial_speed(RangeF32::constant(0.0));
+        let far_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(100.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(far_e, ParticleEmitter2d::new(far_fx))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("particles_2d_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let sim = builder.add_system(simulate_particles_2d_system);
+        let clear = builder.add_system(clear_frame_2d_system);
+        let ext_p = builder.add_system(extract_particles_2d_system);
+        let ext_s = builder.add_system(extract_sprites_2d_system);
+        builder
+            .before(prop, sim)
+            .before(sim, ext_p)
+            .before(clear, ext_p)
+            .before(ext_p, ext_s);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let p_stats = *runtime.world().resource::<Particle2dStats>().unwrap();
+        assert_eq!(p_stats.active_emitters, 3);
+        assert_eq!(p_stats.alive_particles, 9);
+        assert_eq!(p_stats.culled_emitters, 1);
+        assert_eq!(p_stats.submitted_particles, 7);
+
+        let staging = runtime.world().resource::<Frame2dStaging>().unwrap();
+        // Lit batch merges the 3 smoke particles + 1 hero sprite = 4 instances!
+        assert_eq!(staging.batches.len(), 1);
+        assert_eq!(staging.batches[0].blend, BlendMode2d::Alpha);
+        assert_eq!(staging.batches[0].instance_count, 4);
+        // Unlit batch holds the 4 additive fire sparks.
+        assert_eq!(staging.unlit_batches.len(), 1);
+        assert_eq!(staging.unlit_batches[0].blend, BlendMode2d::Additive);
+        assert_eq!(staging.unlit_batches[0].instance_count, 4);
+    }
+
+    #[test]
+    fn particles_2d_ron_asset_loader_decodes_and_discovers_dependencies() {
+        use replicant_assets::{AssetLoader, AssetPath, LoadContext, LoadedDependencies};
+        use replicant_io::VfsUri;
+
+        let ron_src = r#"(
+            capacity: 128,
+            space: World,
+            spawn_rate: 45.0,
+            shape: Cone(angle: 1.570796, spread: 0.5),
+            lifetime: (min: 0.3, max: 0.8),
+            initial_speed: (min: 2.0, max: 4.5),
+            gravity: (0.0, 1.5),
+            linear_drag: 0.8,
+            size_over_life: (keys: [(0.0, 1.0), (1.0, 0.0)]),
+            color_over_life: (stops: [
+                (t: 0.0, color: (255, 220, 100, 255)),
+                (t: 1.0, color: (255, 60, 10, 0)),
+            ]),
+            texture_path: Some("../textures/spark.png"),
+            atlas_path: Some("vfx.atlas.ron"),
+            frames: [0, 1, 2],
+            filter: Linear,
+            blend: Additive,
+            lit: false,
+        )"#;
+
+        let uri = VfsUri::parse("assets://vfx/fire.particle.ron").unwrap();
+        let ctx = LoadContext::new(AssetPath::from(uri));
+        let loader = ParticleEffect2dLoader;
+
+        let deps = loader
+            .discover_dependencies(ron_src.as_bytes(), &ctx)
+            .unwrap();
+        assert_eq!(deps.len(), 2);
+
+        let decoded = loader
+            .decode(ron_src.as_bytes(), &LoadedDependencies::new(), &ctx)
+            .unwrap();
+        assert_eq!(decoded.capacity, 128);
+        assert_eq!(decoded.blend, BlendMode2d::Additive);
+        assert_eq!(decoded.filter, replicant_gfx::SpriteFilter::Linear);
+        assert!(!decoded.lit);
+        assert_eq!(decoded.frames.len(), 3);
+        assert!((decoded.size_over_life.sample(0.5) - 0.5).abs() < 1e-5);
+        assert_eq!(decoded.color_over_life.sample(0.0), Color::rgba(255, 220, 100, 255));
+        assert_eq!(decoded.color_over_life.sample(1.0), Color::rgba(255, 60, 10, 0));
     }
 }
