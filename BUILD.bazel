@@ -32,6 +32,7 @@ rust_library(
         "src/scene/scene_2d/extract_2d.rs",
         "src/scene/scene_2d/mod.rs",
         "src/scene/scene_2d/sprite.rs",
+        "src/scene/scene_2d/tilemap.rs",
         "src/scene/serialization/asset_refs.rs",
         "src/scene/serialization/builtins.rs",
         "src/scene/serialization/entity_map.rs",

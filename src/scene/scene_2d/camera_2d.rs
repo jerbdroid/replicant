@@ -3,7 +3,7 @@
 use cerberus::ecs::QueryView;
 use cerberus::scheduler::Res;
 use glam::{Mat4, Vec2, Vec4};
-use replicant_gfx::ViewId;
+use replicant_gfx::{UpscaleFilter, ViewId};
 use serde::{Deserialize, Serialize};
 
 use crate::plugins::render::ViewportScale;
@@ -119,6 +119,20 @@ impl Default for ScalingMode2d {
     }
 }
 
+/// How a [`PixelSnapMode::VirtualCanvas`] fits inside the physical window backbuffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum VirtualFit {
+    /// Largest integer scale (`>= 1`) that fits inside the backbuffer, centered with letterbox bars.
+    #[default]
+    IntegerScale,
+    /// Aspect-preserving floating-point scale centered with letterbox bars.
+    Letterbox,
+    /// Aspect-preserving scale that fills the backbuffer, cropping overflow edges.
+    Crop,
+    /// Non-uniformly stretches the virtual canvas to fill the entire backbuffer.
+    Stretch,
+}
+
 /// Pixel-snapping strategy for crisp pixel-art rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum PixelSnapMode {
@@ -128,6 +142,15 @@ pub enum PixelSnapMode {
     /// Snaps camera translation and sprite world positions to the texel grid (`1.0 / ppu`),
     /// applying a half-texel offset on odd viewport dimensions so texel centers align 1:1.
     WorldGrid { ppu: f32 },
+    /// Renders the entire 2D scene into a low-resolution transient offscreen texture
+    /// (`width x height`), then upscales to the backbuffer using [`VirtualFit`] and
+    /// [`UpscaleFilter`] while keeping UI/text overlays at native DPI resolution.
+    VirtualCanvas {
+        width: u32,
+        height: u32,
+        fit: VirtualFit,
+        upscale_sharp_bilinear: bool,
+    },
 }
 
 /// Dedicated 2D orthographic camera ECS component paired with [`GlobalTransform`].
@@ -217,6 +240,26 @@ impl Camera2d {
         }
     }
 
+    /// Creates a virtual-resolution pixel-art camera (e.g. `320x180` at `16` PPU) that renders
+    /// to an offscreen low-res target and integer-upscales to the backbuffer.
+    #[must_use]
+    pub fn virtual_canvas(width: u32, height: u32, ppu: f32) -> Self {
+        Self {
+            scaling: ScalingMode2d::PixelsPerUnit {
+                ppu,
+                zoom: 1.0,
+                use_dpi_scale: false,
+            },
+            pixel_snap: PixelSnapMode::VirtualCanvas {
+                width: width.max(1),
+                height: height.max(1),
+                fit: VirtualFit::IntegerScale,
+                upscale_sharp_bilinear: false,
+            },
+            ..Self::default()
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_view_id(mut self, view_id: ViewId) -> Self {
@@ -267,11 +310,77 @@ impl Camera2d {
         self
     }
 
-    /// Returns the effective pixels-per-world-unit ratio for the current viewport.
+    /// Returns the dimensions of the active 2D render target (the virtual canvas size when
+    /// [`PixelSnapMode::VirtualCanvas`] is enabled, or `viewport_physical` otherwise).
+    #[inline]
+    #[must_use]
+    pub fn render_target_dimensions(&self) -> (u32, u32) {
+        match self.pixel_snap {
+            PixelSnapMode::VirtualCanvas { width, height, .. } => (width.max(1), height.max(1)),
+            PixelSnapMode::Disabled | PixelSnapMode::WorldGrid { .. } => (
+                self.viewport_physical.0.max(1),
+                self.viewport_physical.1.max(1),
+            ),
+        }
+    }
+
+    /// Computes the destination viewport rectangle `[x, y, width, height]` on the physical
+    /// backbuffer for [`PixelSnapMode::VirtualCanvas`], or `None` when rendering directly
+    /// to the backbuffer.
+    #[must_use]
+    pub fn virtual_canvas_rect(&self) -> Option<([i32; 4], (u32, u32), UpscaleFilter)> {
+        let PixelSnapMode::VirtualCanvas {
+            width,
+            height,
+            fit,
+            upscale_sharp_bilinear,
+        } = self.pixel_snap
+        else {
+            return None;
+        };
+        let vw = width.max(1);
+        let vh = height.max(1);
+        let bw = self.viewport_physical.0.max(1);
+        let bh = self.viewport_physical.1.max(1);
+
+        let (dw, dh) = match fit {
+            VirtualFit::IntegerScale => {
+                let scale = (bw / vw).min(bh / vh).max(1);
+                (vw * scale, vh * scale)
+            }
+            VirtualFit::Letterbox => {
+                let s = (bw as f32 / vw as f32).min(bh as f32 / vh as f32);
+                (
+                    ((vw as f32 * s).round() as u32).max(1),
+                    ((vh as f32 * s).round() as u32).max(1),
+                )
+            }
+            VirtualFit::Crop => {
+                let s = (bw as f32 / vw as f32).max(bh as f32 / vh as f32);
+                (
+                    ((vw as f32 * s).round() as u32).max(1),
+                    ((vh as f32 * s).round() as u32).max(1),
+                )
+            }
+            VirtualFit::Stretch => (bw, bh),
+        };
+
+        let x = (bw as i32 - dw as i32) / 2;
+        let y = (bh as i32 - dh as i32) / 2;
+        let filter = if upscale_sharp_bilinear {
+            UpscaleFilter::SharpBilinear
+        } else {
+            UpscaleFilter::Nearest
+        };
+        Some(([x, y, dw as i32, dh as i32], (vw, vh), filter))
+    }
+
+    /// Returns the effective pixels-per-world-unit ratio for the current render target.
     #[must_use]
     pub fn effective_ppu(&self) -> f32 {
-        let w = self.viewport_physical.0.max(1) as f32;
-        let h = self.viewport_physical.1.max(1) as f32;
+        let (rw, rh) = self.render_target_dimensions();
+        let w = rw as f32;
+        let h = rh as f32;
         match self.scaling {
             ScalingMode2d::FixedHeight(height) => h / height.max(1e-4),
             ScalingMode2d::FixedWidth(width) => w / width.max(1e-4),
@@ -280,7 +389,9 @@ impl Camera2d {
                 zoom,
                 use_dpi_scale,
             } => {
-                let dpi = if use_dpi_scale {
+                let dpi = if use_dpi_scale
+                    && !matches!(self.pixel_snap, PixelSnapMode::VirtualCanvas { .. })
+                {
                     self.scale_factor.max(0.25)
                 } else {
                     1.0
@@ -298,7 +409,7 @@ impl Camera2d {
             ScalingMode2d::PixelsPerUnit { ppu, .. } => ppu.max(1e-4),
             ScalingMode2d::FixedHeight(_) | ScalingMode2d::FixedWidth(_) => match self.pixel_snap {
                 PixelSnapMode::WorldGrid { ppu } => ppu.max(1e-4),
-                PixelSnapMode::Disabled => 1.0,
+                PixelSnapMode::Disabled | PixelSnapMode::VirtualCanvas { .. } => 1.0,
             },
         }
     }
@@ -306,8 +417,9 @@ impl Camera2d {
     /// Computes orthographic half-width and half-height in world units.
     #[must_use]
     pub fn half_extents(&self) -> Vec2 {
-        let w = self.viewport_physical.0.max(1) as f32;
-        let h = self.viewport_physical.1.max(1) as f32;
+        let (rw, rh) = self.render_target_dimensions();
+        let w = rw as f32;
+        let h = rh as f32;
         let aspect = w / h;
         match self.scaling {
             ScalingMode2d::FixedHeight(height) => {
@@ -326,7 +438,7 @@ impl Camera2d {
     }
 
     /// Snaps a 2D world-space coordinate to the configured pixel grid when
-    /// [`PixelSnapMode::WorldGrid`] is active; returns `pos` unchanged otherwise.
+    /// [`PixelSnapMode::WorldGrid`] or [`PixelSnapMode::VirtualCanvas`] is active.
     #[inline]
     #[must_use]
     pub fn snap_world_xy(&self, pos: Vec2) -> Vec2 {
@@ -334,6 +446,10 @@ impl Camera2d {
             PixelSnapMode::Disabled => pos,
             PixelSnapMode::WorldGrid { ppu } => {
                 let p = ppu.max(1e-4);
+                Vec2::new((pos.x * p).round() / p, (pos.y * p).round() / p)
+            }
+            PixelSnapMode::VirtualCanvas { .. } => {
+                let p = self.effective_ppu();
                 Vec2::new((pos.x * p).round() / p, (pos.y * p).round() / p)
             }
         }
@@ -397,16 +513,32 @@ impl Camera2d {
         Rect2d::from_center_half_extents(center, Vec2::new(ex, ey))
     }
 
-    /// Converts a physical pixel coordinate (origin at top-left, `+Y` down) to a 2D world point.
+    /// Converts a physical pixel coordinate (origin at top-left, `+Y` down) to a 2D world point,
+    /// accounting for [`PixelSnapMode::VirtualCanvas`] letterboxing/cropping when active.
     #[must_use]
     pub fn screen_to_world(&self, transform: &GlobalTransform, physical_px: Vec2) -> Vec2 {
-        let w = self.viewport_physical.0.max(1) as f32;
-        let h = self.viewport_physical.1.max(1) as f32;
-        let ndc_x = (physical_px.x / w) * 2.0 - 1.0;
-        let ndc_y = if self.flip_y {
-            (physical_px.y / h) * 2.0 - 1.0
+        let (rx, ry, rw, rh) = if let Some((rect, _, _)) = self.virtual_canvas_rect() {
+            (
+                rect[0] as f32,
+                rect[1] as f32,
+                rect[2].max(1) as f32,
+                rect[3].max(1) as f32,
+            )
         } else {
-            1.0 - (physical_px.y / h) * 2.0
+            (
+                0.0,
+                0.0,
+                self.viewport_physical.0.max(1) as f32,
+                self.viewport_physical.1.max(1) as f32,
+            )
+        };
+        let u = (physical_px.x - rx) / rw;
+        let v = (physical_px.y - ry) / rh;
+        let ndc_x = u * 2.0 - 1.0;
+        let ndc_y = if self.flip_y {
+            v * 2.0 - 1.0
+        } else {
+            1.0 - v * 2.0
         };
         let inv_vp = self.view_projection(transform).inverse();
         let world = inv_vp * Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
@@ -420,19 +552,32 @@ impl Camera2d {
     /// Converts a 2D world point to a physical pixel coordinate (origin at top-left, `+Y` down).
     #[must_use]
     pub fn world_to_screen(&self, transform: &GlobalTransform, world_pos: Vec2) -> Vec2 {
-        let w = self.viewport_physical.0.max(1) as f32;
-        let h = self.viewport_physical.1.max(1) as f32;
+        let (rx, ry, rw, rh) = if let Some((rect, _, _)) = self.virtual_canvas_rect() {
+            (
+                rect[0] as f32,
+                rect[1] as f32,
+                rect[2].max(1) as f32,
+                rect[3].max(1) as f32,
+            )
+        } else {
+            (
+                0.0,
+                0.0,
+                self.viewport_physical.0.max(1) as f32,
+                self.viewport_physical.1.max(1) as f32,
+            )
+        };
         let clip = self.view_projection(transform) * Vec4::new(world_pos.x, world_pos.y, 0.0, 1.0);
         let ndc = if clip.w.abs() > 1e-6 {
             clip.truncate() / clip.w
         } else {
             clip.truncate()
         };
-        let px_x = (ndc.x * 0.5 + 0.5) * w;
+        let px_x = rx + (ndc.x * 0.5 + 0.5) * rw;
         let px_y = if self.flip_y {
-            (ndc.y * 0.5 + 0.5) * h
+            ry + (ndc.y * 0.5 + 0.5) * rh
         } else {
-            (0.5 - ndc.y * 0.5) * h
+            ry + (0.5 - ndc.y * 0.5) * rh
         };
         Vec2::new(px_x, px_y)
     }

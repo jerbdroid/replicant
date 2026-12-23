@@ -9,10 +9,10 @@ use replicant::cerberus::ecs::{QueryView, World};
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
     App, BlendMode2d, Camera2d, Color, DebugText, DefaultPlugins, GraphicsEngine, InputState,
-    KeyCode, PixelSnapMode, PluginGroup, Render2dPlugin, ScheduleLabel, SortOrder2d, SortingLayer,
-    Sprite, Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, TextPlugin, TextureAtlas,
-    TextureFormat, TextureRegistry, Time, Transform, Vec2, ViewportRenderPlugin, WindowPlugin,
-    spawn_spatial,
+    KeyCode, PackedTile, PixelSnapMode, PluginGroup, Render2dPlugin, ScheduleLabel, SortOrder2d,
+    SortingLayer, Sprite, Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, TextPlugin,
+    TextureAtlas, TextureFormat, TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time,
+    Transform, Vec2, ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -114,7 +114,6 @@ fn setup_scene(world: &mut World) {
     };
 
     let atlas = TextureAtlas::from_grid((32, 32), (16, 16), 2, 2, (0, 0), (0, 0));
-    let uv_ground = atlas.uv_rect(atlas.id_by_name("cell_0_0").unwrap()).unwrap();
     let uv_actor = atlas.uv_rect(atlas.id_by_name("cell_1_0").unwrap()).unwrap();
     let uv_pillar = atlas.uv_rect(atlas.id_by_name("cell_0_1").unwrap()).unwrap();
     let uv_glow = atlas.uv_rect(atlas.id_by_name("cell_1_1").unwrap()).unwrap();
@@ -128,23 +127,22 @@ fn setup_scene(world: &mut World) {
         )
         .unwrap();
 
-    // Ground grid on SortingLayer::GROUND.
-    for gy in -5..=5 {
-        for gx in -8..=8 {
-            let e = spawn_spatial(world, Transform::from_xyz(gx as f32, gy as f32, 0.0));
-            world
-                .add_component(
-                    e,
-                    Sprite::from_bindless(sheet_bindless, Vec2::ONE)
-                        .with_uv_rect(uv_ground.0, uv_ground.1)
-                        .with_filter(SpriteFilter::Nearest),
-                )
-                .unwrap();
-            world
-                .add_component(e, SortOrder2d::new(SortingLayer::GROUND, 0))
-                .unwrap();
-        }
+    // Chunked GPU tilemap ground on SortingLayer::GROUND (32x24 tiles -> 4 chunks total!).
+    let tileset = Tileset::from_grid((32, 32), (16, 16), 2, 2)
+        .with_bindless_texture(sheet_bindless)
+        .with_filter(SpriteFilter::Nearest);
+    let mut ground_map = Tilemap::new(tileset, Vec2::ONE).with_chunk_size(16, 16);
+    ground_map.fill_rect(-16, -12, 32, 24, PackedTile::new(0));
+    // Add decorative rotated/flipped border tiles.
+    for x in -8..=8 {
+        ground_map.set_tile(x, -5, PackedTile::new(2).with_rotation_90(1));
+        ground_map.set_tile(x, 5, PackedTile::new(2).with_rotation_90(3));
     }
+    let map_entity = spawn_spatial(world, Transform::IDENTITY);
+    world.add_component(map_entity, ground_map).unwrap();
+    world
+        .add_component(map_entity, SortOrder2d::new(SortingLayer::GROUND, 0))
+        .unwrap();
 
     // Static Y-sorted pillars on SortingLayer::ENTITIES.
     for &(px, py) in &[(-3.0, 1.0), (0.0, 0.0), (3.0, -1.0), (-1.5, -2.0), (2.0, 2.0)] {
@@ -239,6 +237,7 @@ fn camera_and_hud_system(
     mut cameras: QueryView<(&mut Camera2d, &mut Transform)>,
     mut text: ResMut<DebugText>,
     stats: Res<SpriteExtractionStats>,
+    tm_stats: Res<TilemapExtractionStats>,
 ) {
     let dt = time.delta_secs();
     let mut snap_label = "Off";
@@ -264,13 +263,39 @@ fn camera_and_hud_system(
             }
             if input.is_key_just_pressed(KeyCode::KeyP) {
                 cam.pixel_snap = match cam.pixel_snap {
+                    PixelSnapMode::WorldGrid { .. } => PixelSnapMode::VirtualCanvas {
+                        width: 320,
+                        height: 180,
+                        fit: VirtualFit::IntegerScale,
+                        upscale_sharp_bilinear: false,
+                    },
+                    PixelSnapMode::VirtualCanvas {
+                        upscale_sharp_bilinear: false,
+                        ..
+                    } => PixelSnapMode::VirtualCanvas {
+                        width: 320,
+                        height: 180,
+                        fit: VirtualFit::Letterbox,
+                        upscale_sharp_bilinear: true,
+                    },
+                    PixelSnapMode::VirtualCanvas {
+                        upscale_sharp_bilinear: true,
+                        ..
+                    } => PixelSnapMode::Disabled,
                     PixelSnapMode::Disabled => PixelSnapMode::WorldGrid { ppu: 16.0 },
-                    PixelSnapMode::WorldGrid { .. } => PixelSnapMode::Disabled,
                 };
             }
             snap_label = match cam.pixel_snap {
                 PixelSnapMode::Disabled => "Disabled",
                 PixelSnapMode::WorldGrid { .. } => "WorldGrid (16 PPU)",
+                PixelSnapMode::VirtualCanvas {
+                    upscale_sharp_bilinear: false,
+                    ..
+                } => "VirtualCanvas 320x180 (Integer Nearest)",
+                PixelSnapMode::VirtualCanvas {
+                    upscale_sharp_bilinear: true,
+                    ..
+                } => "VirtualCanvas 320x180 (SharpBilinear)",
             };
         }
     });
@@ -278,8 +303,12 @@ fn camera_and_hud_system(
     text.print(
         (12.0, 12.0),
         format!(
-            "Replicant 2D (Phase 1) | Sprites: {} (culled: {}) | Batches: {} | PixelSnap [P]: {} | WASD to pan",
-            stats.submitted_sprites, stats.culled_sprites, stats.batch_count, snap_label
+            "Replicant 2D (Phase 2) | Sprites: {} (batches: {}) | TileChunks: {} (culled: {}) | Mode [P]: {} | WASD",
+            stats.submitted_sprites,
+            stats.batch_count,
+            tm_stats.submitted_chunks,
+            tm_stats.culled_chunks,
+            snap_label
         ),
     );
 }

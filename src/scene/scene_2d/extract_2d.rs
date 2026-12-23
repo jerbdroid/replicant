@@ -8,7 +8,7 @@ use glam::{Mat4, Vec2};
 use replicant_assets::AssetServer;
 use replicant_gfx::{
     BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Frame2dDraw, GpuSpriteInstance,
-    SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, ViewId,
+    SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, UpscaleFilter, ViewId,
 };
 
 use super::atlas::TextureAtlas;
@@ -38,6 +38,17 @@ pub struct ExtractedSprite {
     pub instance: GpuSpriteInstance,
 }
 
+/// Per-frame virtual-canvas metadata passed from `extract_sprites_2d_system` to
+/// `upload_sprites_2d_system`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StagedVirtualCanvas {
+    pub width: u32,
+    pub height: u32,
+    pub dst_rect: [i32; 4],
+    pub filter: UpscaleFilter,
+    pub border_color: [f32; 4],
+}
+
 /// Per-frame CPU staging buffer populated off-main-thread by [`extract_sprites_2d_system`]
 /// and consumed on the main thread by `upload_sprites_2d_system`.
 #[derive(Debug, Default)]
@@ -45,6 +56,7 @@ pub struct Frame2dStaging {
     pub has_active_camera: bool,
     pub view_proj: Mat4,
     pub clear_color: [f32; 4],
+    pub virtual_canvas: Option<StagedVirtualCanvas>,
     pub extracted: Vec<ExtractedSprite>,
     pub instances: Vec<GpuSpriteInstance>,
     pub batches: Vec<Sprite2dBatch>,
@@ -59,6 +71,7 @@ impl Frame2dStaging {
     pub fn clear(&mut self) {
         self.has_active_camera = false;
         self.view_proj = Mat4::IDENTITY;
+        self.virtual_canvas = None;
         self.extracted.clear();
         self.instances.clear();
         self.batches.clear();
@@ -71,13 +84,16 @@ impl Frame2dStaging {
     }
 }
 
-/// Clears [`Frame2dDraw`] and [`Frame2dStaging`] at `RenderSet::Clear`.
+/// Clears [`Frame2dDraw`], [`Frame2dStaging`], and [`super::tilemap::FrameTilemap2dStaging`]
+/// at `RenderSet::Clear`.
 pub fn clear_frame_2d_system(
     mut frame_2d: ResMut<Frame2dDraw>,
     mut staging: ResMut<Frame2dStaging>,
+    mut tilemap_staging: ResMut<super::tilemap::FrameTilemap2dStaging>,
 ) {
     frame_2d.clear();
     staging.clear();
+    tilemap_staging.clear();
 }
 
 #[derive(Default)]
@@ -169,7 +185,10 @@ fn extract_sprite_slice(
         });
 
         let mut world = transforms[idx].to_mat4();
-        if matches!(cam.pixel_snap, PixelSnapMode::WorldGrid { .. }) {
+        if matches!(
+            cam.pixel_snap,
+            PixelSnapMode::WorldGrid { .. } | PixelSnapMode::VirtualCanvas { .. }
+        ) {
             let snapped = cam.snap_world_xy(world.w_axis.truncate().truncate());
             world.w_axis.x = snapped.x;
             world.w_axis.y = snapped.y;
@@ -233,7 +252,11 @@ pub fn extract_sprites_2d_system(
     mut staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<SpriteExtractionStats>,
 ) {
-    staging.clear();
+    // Note: `staging.extracted` may already contain Y-sorted tiles emitted by
+    // `extract_tilemaps_2d_system` earlier in `RenderSet::Extract`; preserve them and
+    // reset only the compiled output slices.
+    staging.instances.clear();
+    staging.batches.clear();
     *stats = SpriteExtractionStats::default();
 
     // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
@@ -257,6 +280,15 @@ pub fn extract_sprites_2d_system(
     staging.has_active_camera = true;
     staging.view_proj = cam.view_projection(&cam_tf);
     staging.clear_color = cam.clear_color;
+    staging.virtual_canvas = cam
+        .virtual_canvas_rect()
+        .map(|(dst_rect, (w, h), filter)| StagedVirtualCanvas {
+            width: w,
+            height: h,
+            dst_rect,
+            filter,
+            border_color: [0.0, 0.0, 0.0, 1.0],
+        });
 
     let view_rect = cam.world_rect(&cam_tf);
     let sprite_ppu = cam.sprite_ppu();
@@ -320,24 +352,32 @@ pub fn extract_sprites_2d_system(
     // Sort back-to-front deterministically.
     staging.extracted.sort_unstable_by_key(|s| s.sort_key);
 
-    // Coalesce adjacent sprites sharing the same BlendMode2d into mega-batches.
+    // Coalesce adjacent sprites sharing the same BlendMode2d and SortingLayer into mega-batches
+    // (breaking on SortingLayer ensures tilemap layers interleave cleanly between sprite layers).
     let count = staging.extracted.len();
     staging.instances.reserve(count);
+    let layer_of = |sk: SpriteSortKey| (sk.0 >> 56) as u8;
     let mut current_blend = staging.extracted[0].blend;
+    let mut current_layer = layer_of(staging.extracted[0].sort_key);
     let mut batch_start: u32 = 0;
+    let mut batch_sort_key = staging.extracted[0].sort_key.0;
 
     for i in 0..count {
         let item = staging.extracted[i];
-        if item.blend != current_blend {
+        let item_layer = layer_of(item.sort_key);
+        if item.blend != current_blend || item_layer != current_layer {
             let batch_len = (i as u32) - batch_start;
             staging.batches.push(Sprite2dBatch {
                 blend: current_blend,
                 scissor: None,
                 first_instance: batch_start,
                 instance_count: batch_len,
+                sort_key: batch_sort_key,
             });
             current_blend = item.blend;
+            current_layer = item_layer;
             batch_start = i as u32;
+            batch_sort_key = item.sort_key.0;
         }
         staging.instances.push(item.instance);
     }
@@ -349,6 +389,7 @@ pub fn extract_sprites_2d_system(
             scissor: None,
             first_instance: batch_start,
             instance_count: final_len,
+            sort_key: batch_sort_key,
         });
     }
 

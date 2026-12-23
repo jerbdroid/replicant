@@ -5,18 +5,23 @@ pub mod atlas;
 pub mod camera_2d;
 pub mod extract_2d;
 pub mod sprite;
+pub mod tilemap;
 
 pub use atlas::{
     AtlasGridDesc, AtlasRegion, AtlasRegionId, TextureAtlas, TextureAtlasFile, TextureAtlasLoader,
 };
 pub use camera_2d::{
-    Camera2d, PixelSnapMode, Rect2d, ScalingMode2d, sync_camera_2d_viewport_system,
+    Camera2d, PixelSnapMode, Rect2d, ScalingMode2d, VirtualFit, sync_camera_2d_viewport_system,
 };
 pub use extract_2d::{
     ExtractedSprite, Frame2dStaging, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, SpriteExtractionStats,
-    clear_frame_2d_system, extract_sprites_2d_system,
+    StagedVirtualCanvas, clear_frame_2d_system, extract_sprites_2d_system,
 };
 pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteSortKey};
+pub use tilemap::{
+    ExtractedTileChunk, FrameTilemap2dStaging, PackedTile, TileChunk, Tilemap,
+    TilemapExtractionStats, Tileset, extract_tilemaps_2d_system,
+};
 
 #[cfg(test)]
 mod tests {
@@ -109,6 +114,7 @@ mod tests {
         let mut runtime = EngineRuntime::new(Some(2));
         runtime.world_mut().insert_resource(replicant_gfx::Frame2dDraw::new());
         runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime.world_mut().insert_resource(FrameTilemap2dStaging::new());
         runtime.world_mut().insert_resource(SpriteExtractionStats::default());
 
         let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
@@ -191,5 +197,105 @@ mod tests {
         // s1 (y=2.0) must sort before s2 (y=-1.0) because y_sort renders lower Y in front.
         assert_eq!(staging.instances[0].texture_idx, 10);
         assert_eq!(staging.instances[1].texture_idx, 42);
+    }
+
+    #[test]
+    fn virtual_canvas_integer_scale_and_screen_world_picking() {
+        // 320x180 virtual canvas on a 1000x600 window -> max integer scale is 3x (960x540),
+        // centered at (20, 30).
+        let cam = Camera2d::virtual_canvas(320, 180, 16.0).with_viewport(1000, 600);
+        let (rect, (vw, vh), _) = cam.virtual_canvas_rect().unwrap();
+        assert_eq!((vw, vh), (320, 180));
+        assert_eq!(rect, [20, 30, 960, 540]);
+
+        let tf = GlobalTransform::from(Transform::from_xyz(4.0, -3.0, 0.0));
+        // Center of virtual canvas on backbuffer: (20 + 480, 30 + 270) = (500, 300).
+        let center_w = cam.screen_to_world(&tf, Vec2::new(500.0, 300.0));
+        assert!((center_w - Vec2::new(4.0, -3.0)).length() < 1e-4);
+
+        let pt = Vec2::new(7.5, -1.0);
+        let screen = cam.world_to_screen(&tf, pt);
+        let back = cam.screen_to_world(&tf, screen);
+        assert!((back - pt).length() < 1e-4);
+    }
+
+    #[test]
+    fn tilemap_chunk_culling_and_y_sort_interleaving() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(replicant_gfx::Frame2dDraw::new());
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime.world_mut().insert_resource(FrameTilemap2dStaging::new());
+        runtime.world_mut().insert_resource(SpriteExtractionStats::default());
+        runtime.world_mut().insert_resource(TilemapExtractionStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(cam_e, Camera2d::fixed_height(10.0).with_viewport(1000, 500))
+            .unwrap();
+
+        let tileset = Tileset::from_grid((32, 32), (16, 16), 2, 2)
+            .with_bindless_texture(BindlessTextureIndex::new(7));
+
+        // Ground chunked tilemap: 1 visible chunk at (0,0) + 1 offscreen chunk at (100, 0).
+        let mut ground = Tilemap::new(tileset.clone(), Vec2::ONE).with_chunk_size(4, 4);
+        ground.set_tile(0, 0, PackedTile::new(0));
+        ground.set_tile(100, 0, PackedTile::new(1));
+        let ground_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime.world_mut().add_component(ground_e, ground).unwrap();
+        runtime
+            .world_mut()
+            .add_component(ground_e, SortOrder2d::new(SortingLayer::GROUND, 0))
+            .unwrap();
+
+        // Foreground Y-sorted tilemap: 1 tile at (0, 2) that interleaves with a character at (0, 0).
+        let mut fg = Tilemap::new(tileset, Vec2::ONE)
+            .with_chunk_size(4, 4)
+            .with_y_sort_tiles(true);
+        fg.set_tile(0, 2, PackedTile::new(2).with_flip_x(true));
+        let fg_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime.world_mut().add_component(fg_e, fg).unwrap();
+        runtime
+            .world_mut()
+            .add_component(fg_e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        let hero = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(hero, Sprite::solid(Vec2::ONE, Color::CYAN))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(hero, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("tilemap_2d_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let clear = builder.add_system(clear_frame_2d_system);
+        let ext_tm = builder.add_system(extract_tilemaps_2d_system);
+        let ext_sp = builder.add_system(extract_sprites_2d_system);
+        builder
+            .before(prop, ext_tm)
+            .before(clear, ext_tm)
+            .before(ext_tm, ext_sp);
+        let mut schedule = builder.build().unwrap();
+        assert_eq!(schedule.main_thread_system_count(), 0);
+
+        runtime.step(&mut schedule).unwrap();
+
+        let tm_stats = *runtime.world().resource::<TilemapExtractionStats>().unwrap();
+        assert_eq!(tm_stats.tested_chunks, 3);
+        assert_eq!(tm_stats.culled_chunks, 1);
+        assert_eq!(tm_stats.submitted_chunks, 1);
+        assert_eq!(tm_stats.y_sorted_tiles_emitted, 1);
+
+        let sp_stats = *runtime.world().resource::<SpriteExtractionStats>().unwrap();
+        // Both the Y-sorted tile (y=2) and the hero sprite (y=0) are merged into 1 Alpha batch!
+        assert_eq!(sp_stats.submitted_sprites, 2);
+        assert_eq!(sp_stats.batch_count, 1);
+        let sp_staging = runtime.world().resource::<Frame2dStaging>().unwrap();
+        // Tile at y=2 renders behind hero at y=0.
+        assert_eq!(sp_staging.instances[0].texture_idx, 7);
     }
 }

@@ -173,6 +173,34 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "sprite_2d.fs_main.spv",
         env_var: "REPLICANT_SHADER_SPRITE_2D_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/tilemap_chunk_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "tilemap_chunk_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_TILEMAP_CHUNK_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/tilemap_chunk_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "tilemap_chunk_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/pixel_upscale_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "pixel_upscale_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_PIXEL_UPSCALE_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/pixel_upscale_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "pixel_upscale_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_PIXEL_UPSCALE_2D_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

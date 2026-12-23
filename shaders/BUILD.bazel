@@ -206,3 +206,39 @@ slang_spirv_shader(
     stage = "fragment",
     out = "sprite_2d.fs_main.spv",
 )
+
+slang_spirv_shader(
+    name = "tilemap_chunk_2d_vs_main_spv",
+    src = "tilemap_chunk_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "tilemap_chunk_2d.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "tilemap_chunk_2d_fs_main_spv",
+    src = "tilemap_chunk_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "tilemap_chunk_2d.fs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "pixel_upscale_2d_vs_main_spv",
+    src = "pixel_upscale_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "vs_main",
+    stage = "vertex",
+    out = "pixel_upscale_2d.vs_main.spv",
+)
+
+slang_spirv_shader(
+    name = "pixel_upscale_2d_fs_main_spv",
+    src = "pixel_upscale_2d.slang",
+    deps = ["bindless.slang"],
+    entry = "fs_main",
+    stage = "fragment",
+    out = "pixel_upscale_2d.fs_main.spv",
+)

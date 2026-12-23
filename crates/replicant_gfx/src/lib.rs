@@ -17,6 +17,7 @@ pub mod ring_buffer;
 pub mod screen_quad;
 pub mod sprite_2d;
 pub mod texture;
+pub mod tilemap_2d;
 pub mod transient_pool;
 
 pub use color::Color;
@@ -76,8 +77,9 @@ pub use screen_quad::{
 pub use sprite_2d::{
     BlendMode2d, Frame2dDraw, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
     SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket, Sprite2dRenderer,
-    SpriteFilter, record_2d_pass,
+    SpriteFilter, UpscaleFilter, VirtualCanvasTarget, record_2d_pass, record_pixel_upscale_pass,
 };
+pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{
     CachedSampler, ProceduralTextureData, SamplerCache, TextureAssetTag, TextureHandle,
     TextureRegistry, mip_level_count,

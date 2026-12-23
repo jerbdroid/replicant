@@ -12,77 +12,122 @@ use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, Rend
 use replicant_assets::AssetServer;
 use replicant_gfx::{
     Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphicsEngine, LoadOp, RhiError, Sprite2dRenderer,
-    SurfaceFrameStatus, TextureFormat, ViewportSurface, record_2d_pass, record_debug_draw_pass,
-    record_overlay_pass,
+    SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
+    Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_pass,
+    record_debug_draw_pass, record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
 use crate::plugins::render::{RenderCorePlugin, ViewportScale, track_viewport_scale_system};
 use crate::runtime::FrameControl;
 use crate::scene::{
-    Frame2dStaging, SpriteExtractionStats, TextureAtlasLoader, clear_frame_2d_system,
-    extract_sprites_2d_system, sync_camera_2d_viewport_system,
+    Frame2dStaging, FrameTilemap2dStaging, SpriteExtractionStats, TextureAtlasLoader,
+    TilemapExtractionStats, clear_frame_2d_system, extract_sprites_2d_system,
+    extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
 };
 
 /// Main-thread GPU state owned by [`Sprite2dPlugin`] when a [`GraphicsEngine`] is present.
 pub struct Sprite2dGpuState {
     renderer: Sprite2dRenderer,
+    tilemap_renderer: Tilemap2dRenderer,
 }
 
 impl Sprite2dGpuState {
     fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> Result<Self, RhiError> {
+        let renderer = Sprite2dRenderer::new(engine, target_format)?;
+        let tilemap_renderer = match Tilemap2dRenderer::new(engine, target_format) {
+            Ok(tm) => tm,
+            Err(err) => {
+                let _ = renderer.retire(engine);
+                return Err(err);
+            }
+        };
         Ok(Self {
-            renderer: Sprite2dRenderer::new(engine, target_format)?,
+            renderer,
+            tilemap_renderer,
         })
     }
 
     fn retire(self, engine: &mut GraphicsEngine) -> Result<(), RhiError> {
+        self.tilemap_renderer.retire(engine)?;
         self.renderer.retire(engine)
     }
 }
 
-/// Main-thread system that stamps bindless sampler indices for each extracted sprite's
-/// [`replicant_gfx::SpriteFilter`], uploads the frame's sprite instances into
-/// [`Sprite2dRenderer`], and emits draw packets into [`Frame2dDraw`] during `RenderSet::Upload`.
+/// Main-thread system that stamps bindless sampler indices for each extracted sprite and
+/// tilemap chunk, uploads them into [`Sprite2dRenderer`] / [`Tilemap2dRenderer`], and
+/// emits sorted draw packets into [`Frame2dDraw`] during `RenderSet::Upload`.
 pub fn upload_sprites_2d_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut gpu: NonSendMut<Sprite2dGpuState>,
     mut staging: ResMut<Frame2dStaging>,
+    mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
     mut frame_2d: ResMut<Frame2dDraw>,
 ) -> Result<(), RhiError> {
     if !staging.has_active_camera {
         return Ok(());
     }
     frame_2d.clear_color = staging.clear_color;
-    if staging.instances.is_empty() || staging.batches.is_empty() {
-        return Ok(());
-    }
+    frame_2d.virtual_canvas = staging.virtual_canvas.map(|vc| VirtualCanvasTarget {
+        width: vc.width,
+        height: vc.height,
+        dst_rect: vc.dst_rect,
+        filter: vc.filter,
+        border_color: vc.border_color,
+        pipeline: gpu.renderer.upscale_pipeline(),
+        sampler: gpu.renderer.sampler_for_upscale(vc.filter),
+    });
 
     let nearest = gpu.renderer.nearest_sampler_bindless().raw();
     let linear = gpu.renderer.linear_sampler_bindless().raw();
-    let staging_ref = &mut *staging;
-    for (inst, meta) in staging_ref
-        .instances
-        .iter_mut()
-        .zip(staging_ref.extracted.iter())
-    {
-        inst.sampler_idx = match meta.filter {
-            replicant_gfx::SpriteFilter::Nearest => nearest,
-            replicant_gfx::SpriteFilter::Linear => linear,
-        };
+
+    if !staging.instances.is_empty() && !staging.batches.is_empty() {
+        let staging_ref = &mut *staging;
+        for (inst, meta) in staging_ref
+            .instances
+            .iter_mut()
+            .zip(staging_ref.extracted.iter())
+        {
+            inst.sampler_idx = match meta.filter {
+                replicant_gfx::SpriteFilter::Nearest => nearest,
+                replicant_gfx::SpriteFilter::Linear => linear,
+            };
+        }
+
+        gpu.renderer.upload_and_emit(
+            &mut engine,
+            staging_ref.view_proj,
+            &staging_ref.instances,
+            &staging_ref.batches,
+            &mut frame_2d,
+        )?;
     }
 
-    gpu.renderer.upload_and_emit(
-        &mut engine,
-        staging_ref.view_proj,
-        &staging_ref.instances,
-        &staging_ref.batches,
-        &mut frame_2d,
-    )
+    if !tilemap_staging.chunks.is_empty() && !tilemap_staging.batches.is_empty() {
+        let tm_ref = &mut *tilemap_staging;
+        for (chunk, meta) in tm_ref.chunks.iter_mut().zip(tm_ref.extracted.iter()) {
+            chunk.bindings[1] = match meta.filter {
+                replicant_gfx::SpriteFilter::Nearest => nearest,
+                replicant_gfx::SpriteFilter::Linear => linear,
+            };
+        }
+
+        gpu.tilemap_renderer.upload_and_emit(
+            &mut engine,
+            staging.view_proj,
+            &tm_ref.chunks,
+            &tm_ref.tile_data,
+            &tm_ref.batches,
+            &mut frame_2d,
+        )?;
+    }
+
+    Ok(())
 }
 
-/// Main-thread standalone 2D viewport submitter that renders [`Frame2dDraw`],
-/// [`FrameDebugDraw`], and [`FrameOverlay`] onto the primary [`ViewportSurface`].
+/// Main-thread standalone 2D viewport submitter that renders [`Frame2dDraw`] (optionally via
+/// a transient low-resolution virtual canvas + upscale pass), [`FrameDebugDraw`], and
+/// [`FrameOverlay`] onto the primary [`ViewportSurface`].
 pub fn render_2d_viewport_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut viewport: NonSendMut<ViewportSurface>,
@@ -95,14 +140,36 @@ pub fn render_2d_viewport_system(
         return Ok(());
     }
     let clear_color = frame_2d.clear_color;
+    let target_format = viewport.format();
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
-        record_2d_pass(
-            graph,
-            backbuffer,
-            dimensions,
-            &frame_2d,
-            LoadOp::Clear(clear_color),
-        );
+        if let Some(vc) = frame_2d.virtual_canvas {
+            let virtual_color = graph.create_transient_texture(TextureDesc {
+                label: Some("virtual_canvas_2d_color".to_string()),
+                width: vc.width.max(1),
+                height: vc.height.max(1),
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: target_format,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            record_2d_pass(
+                graph,
+                virtual_color,
+                (vc.width, vc.height),
+                &frame_2d,
+                LoadOp::Clear(clear_color),
+            );
+            record_pixel_upscale_pass(graph, virtual_color, backbuffer, dimensions, vc);
+        } else {
+            record_2d_pass(
+                graph,
+                backbuffer,
+                dimensions,
+                &frame_2d,
+                LoadOp::Clear(clear_color),
+            );
+        }
         record_debug_draw_pass(graph, backbuffer, None, dimensions, &debug_draw);
         record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;
@@ -143,8 +210,14 @@ impl Plugin for Sprite2dPlugin {
         if !app.world().contains_resource::<Frame2dStaging>() {
             app.init_resource::<Frame2dStaging>();
         }
+        if !app.world().contains_resource::<FrameTilemap2dStaging>() {
+            app.init_resource::<FrameTilemap2dStaging>();
+        }
         if !app.world().contains_resource::<SpriteExtractionStats>() {
             app.init_resource::<SpriteExtractionStats>();
+        }
+        if !app.world().contains_resource::<TilemapExtractionStats>() {
+            app.init_resource::<TilemapExtractionStats>();
         }
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(TextureAtlasLoader);
@@ -187,7 +260,9 @@ impl Plugin for Sprite2dPlugin {
             ScheduleLabel::Render,
             (
                 clear_frame_2d_system.in_set(RenderSet::Clear),
-                extract_sprites_2d_system.in_set(RenderSet::Extract),
+                (extract_tilemaps_2d_system, extract_sprites_2d_system)
+                    .chain()
+                    .in_set(RenderSet::Extract),
             ),
         );
 

@@ -232,15 +232,45 @@ pub struct Sprite2dBatch {
     pub scissor: Option<ScissorRect>,
     pub first_instance: u32,
     pub instance_count: u32,
+    /// Painter's-order sort key used to interleave sprite batches with tilemap chunk batches.
+    pub sort_key: u64,
 }
 
-/// Recorded GPU draw packet emitted by [`Sprite2dRenderer::upload_and_emit`] into [`Frame2dDraw`].
+/// Recorded GPU draw packet emitted into [`Frame2dDraw`] by [`Sprite2dRenderer`] or
+/// [`crate::Tilemap2dRenderer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sprite2dDrawPacket {
     pub pipeline: PipelineId,
     pub push_constants: [u8; 32],
     pub scissor: Option<ScissorRect>,
     pub instance_count: u32,
+    /// Ascending draw order inside the `"sprite_2d"` pass.
+    pub sort_key: u64,
+}
+
+/// Upscaling filter used when presenting a low-resolution pixel-art virtual canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum UpscaleFilter {
+    /// Crisp nearest-neighbor sampling (ideal for integer scaling).
+    #[default]
+    Nearest = 0,
+    /// Pixel-art anti-aliased sharp bilinear sampling (crisp at non-integer scales).
+    SharpBilinear = 1,
+}
+
+/// Per-frame virtual-canvas presentation descriptor attached to [`Frame2dDraw`] when
+/// `PixelSnapMode::VirtualCanvas` is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualCanvasTarget {
+    pub width: u32,
+    pub height: u32,
+    /// Destination viewport rectangle `[x, y, width, height]` on the physical backbuffer.
+    pub dst_rect: [i32; 4],
+    pub filter: UpscaleFilter,
+    pub border_color: [f32; 4],
+    pub pipeline: PipelineId,
+    pub sampler: BindlessSamplerIndex,
 }
 
 /// Per-frame 2D draw packets cleared at `RenderSet::Clear` and replayed by [`record_2d_pass`].
@@ -248,6 +278,7 @@ pub struct Sprite2dDrawPacket {
 pub struct Frame2dDraw {
     packets: Vec<Sprite2dDrawPacket>,
     pub clear_color: [f32; 4],
+    pub virtual_canvas: Option<VirtualCanvasTarget>,
 }
 
 impl Frame2dDraw {
@@ -256,6 +287,7 @@ impl Frame2dDraw {
         Self {
             packets: Vec::new(),
             clear_color: [0.06, 0.08, 0.14, 1.0],
+            virtual_canvas: None,
         }
     }
 
@@ -267,6 +299,7 @@ impl Frame2dDraw {
 
     pub fn clear(&mut self) {
         self.packets.clear();
+        self.virtual_canvas = None;
     }
 
     #[inline]
@@ -303,6 +336,9 @@ pub struct Sprite2dRenderer {
     pipelines: [PipelineId; BlendMode2d::COUNT],
     vs_module: ShaderModuleId,
     fs_module: ShaderModuleId,
+    upscale_pipeline: PipelineId,
+    upscale_vs_module: ShaderModuleId,
+    upscale_fs_module: ShaderModuleId,
     nearest_sampler: SamplerId,
     nearest_sampler_bindless: BindlessSamplerIndex,
     linear_sampler: SamplerId,
@@ -313,8 +349,8 @@ pub struct Sprite2dRenderer {
 }
 
 impl Sprite2dRenderer {
-    /// Creates all 4 blend-mode pipelines, nearest & linear samplers, and the ring storage
-    /// buffer targeting `target_format`.
+    /// Creates all 4 blend-mode pipelines, the virtual-canvas upscale pipeline, nearest &
+    /// linear samplers, and the ring storage buffer targeting `target_format`.
     pub fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> RhiResult<Self> {
         let vs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_vs())?;
         let fs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_fs())?;
@@ -337,6 +373,22 @@ impl Sprite2dRenderer {
             pipelines[i] = engine.create_graphics_pipeline(&desc)?;
         }
 
+        let upscale_vs_module =
+            engine.create_shader_asset(&builtin_shaders::pixel_upscale_2d_vs())?;
+        let upscale_fs_module =
+            engine.create_shader_asset(&builtin_shaders::pixel_upscale_2d_fs())?;
+        let mut up_desc = GraphicsPipelineDesc::new(upscale_vs_module);
+        up_desc.label = Some("pixel_upscale_2d".to_string());
+        up_desc.fragment_shader = Some(upscale_fs_module);
+        up_desc.topology = PrimitiveTopology::TriangleList;
+        up_desc.cull_mode = CullMode::None;
+        up_desc.front_face = FrontFace::CounterClockwise;
+        up_desc.polygon_mode = PolygonMode::Fill;
+        up_desc.depth_stencil = None;
+        up_desc.color_targets = vec![ColorTargetState::opaque(target_format)];
+        up_desc.push_constant_bytes = builtin_shaders::PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES;
+        let upscale_pipeline = engine.create_graphics_pipeline(&up_desc)?;
+
         let nearest_sampler =
             engine.create_sampler(&SamplerDesc::nearest_clamp().with_label("sprite_2d_nearest"))?;
         let nearest_sampler_bindless = engine.sampler_bindless_index(nearest_sampler)?;
@@ -353,6 +405,9 @@ impl Sprite2dRenderer {
             pipelines,
             vs_module,
             fs_module,
+            upscale_pipeline,
+            upscale_vs_module,
+            upscale_fs_module,
             nearest_sampler,
             nearest_sampler_bindless,
             linear_sampler,
@@ -361,6 +416,21 @@ impl Sprite2dRenderer {
             ring,
             staging_bytes: Vec::with_capacity(initial_bytes),
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn upscale_pipeline(&self) -> PipelineId {
+        self.upscale_pipeline
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn sampler_for_upscale(&self, filter: UpscaleFilter) -> BindlessSamplerIndex {
+        match filter {
+            UpscaleFilter::Nearest => self.nearest_sampler_bindless,
+            UpscaleFilter::SharpBilinear => self.linear_sampler_bindless,
+        }
     }
 
     #[inline]
@@ -439,6 +509,7 @@ impl Sprite2dRenderer {
                 push_constants: pc,
                 scissor: batch.scissor,
                 instance_count: batch.instance_count,
+                sort_key: batch.sort_key,
             });
         }
 
@@ -453,8 +524,11 @@ impl Sprite2dRenderer {
         for pipeline in self.pipelines {
             engine.retire_graphics_pipeline(pipeline)?;
         }
+        engine.retire_graphics_pipeline(self.upscale_pipeline)?;
         engine.retire_shader_module(self.vs_module)?;
         engine.retire_shader_module(self.fs_module)?;
+        engine.retire_shader_module(self.upscale_vs_module)?;
+        engine.retire_shader_module(self.upscale_fs_module)?;
         Ok(())
     }
 }
@@ -476,7 +550,8 @@ pub fn record_2d_pass(
 
     let width = dimensions.0.max(1);
     let height = dimensions.1.max(1);
-    let packets = frame_2d.packets.clone();
+    let mut packets = frame_2d.packets.clone();
+    packets.sort_by_key(|p| p.sort_key);
     let pass_weight = (packets.len() as u32).saturating_mul(4).max(15);
 
     graph.add_render_pass("sprite_2d", |pass| {
@@ -523,6 +598,58 @@ pub fn record_2d_pass(
                 encoder.set_push_constants(&packet.push_constants);
                 encoder.draw(6, packet.instance_count, 0, 0);
             }
+        }
+    });
+}
+
+/// Appends a fullscreen upscale pass that presents a low-resolution `src_virtual`
+/// [`GraphTexture`] onto `dst_target` inside `vc.dst_rect` (clearing letterbox bars with
+/// `vc.border_color`).
+pub fn record_pixel_upscale_pass(
+    graph: &mut RenderGraph,
+    src_virtual: GraphTexture,
+    dst_target: GraphTexture,
+    dst_dimensions: (u32, u32),
+    vc: VirtualCanvasTarget,
+) {
+    let dst_w = dst_dimensions.0.max(1);
+    let dst_h = dst_dimensions.1.max(1);
+
+    graph.add_render_pass("pixel_upscale_2d", |pass| {
+        pass.weight(15);
+        pass.read_texture(src_virtual);
+        pass.write_color(dst_target, LoadOp::Clear(vc.border_color), StoreOp::Store);
+        move |encoder, resources| {
+            let src_idx = resources
+                .texture_sampled_index(src_virtual)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let rx = vc.dst_rect[0];
+            let ry = vc.dst_rect[1];
+            let rw = vc.dst_rect[2].max(1) as u32;
+            let rh = vc.dst_rect[3].max(1) as u32;
+
+            encoder.set_viewport(Viewport::new(rx as f32, ry as f32, rw as f32, rh as f32));
+
+            let sc_x = rx.clamp(0, dst_w as i32);
+            let sc_y = ry.clamp(0, dst_h as i32);
+            let sc_w = rw.min(dst_w.saturating_sub(sc_x as u32));
+            let sc_h = rh.min(dst_h.saturating_sub(sc_y as u32));
+            if sc_w == 0 || sc_h == 0 {
+                return;
+            }
+            encoder.set_scissor(ScissorRect::new(sc_x, sc_y, sc_w, sc_h));
+            encoder.set_pipeline(vc.pipeline);
+
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&src_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&vc.sampler.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&(vc.width.max(1) as f32).to_le_bytes());
+            pc[12..16].copy_from_slice(&(vc.height.max(1) as f32).to_le_bytes());
+            pc[16..20].copy_from_slice(&(rw as f32).to_le_bytes());
+            pc[20..24].copy_from_slice(&(rh as f32).to_le_bytes());
+            pc[24..28].copy_from_slice(&(vc.filter as u32).to_le_bytes());
+            encoder.set_push_constants(&pc);
+            encoder.draw(3, 1, 0, 0);
         }
     });
 }
@@ -600,6 +727,7 @@ mod tests {
             scissor: None,
             first_instance: 0,
             instance_count: 2,
+            sort_key: 0,
         }];
 
         let mut frame_2d = Frame2dDraw::new();

@@ -118,6 +118,12 @@ pub mod builtin_shaders {
     /// Size in bytes of `Sprite2dPushConstants` in `shaders/sprite_2d.slang`.
     pub const SPRITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `TilemapChunkPushConstants` in `shaders/tilemap_chunk_2d.slang`.
+    pub const TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
+    /// Size in bytes of `PixelUpscalePushConstants` in `shaders/pixel_upscale_2d.slang`.
+    pub const PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -149,6 +155,14 @@ pub mod builtin_shaders {
     const DEBUG_LINE_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_FS"));
     const SPRITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_VS"));
     const SPRITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS"));
+    const TILEMAP_CHUNK_2D_VS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_VS"));
+    const TILEMAP_CHUNK_2D_FS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS"));
+    const PIXEL_UPSCALE_2D_VS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_VS"));
+    const PIXEL_UPSCALE_2D_FS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -490,6 +504,66 @@ pub mod builtin_shaders {
             SPRITE_2D_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: SPRITE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D chunked tilemap vertex shader (`shaders/tilemap_chunk_2d.slang::vs_main`).
+    #[must_use]
+    pub fn tilemap_chunk_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "tilemap_chunk_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            TILEMAP_CHUNK_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D chunked tilemap fragment shader (`shaders/tilemap_chunk_2d.slang::fs_main`).
+    #[must_use]
+    pub fn tilemap_chunk_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "tilemap_chunk_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            TILEMAP_CHUNK_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D virtual-canvas upscale vertex shader (`shaders/pixel_upscale_2d.slang::vs_main`).
+    #[must_use]
+    pub fn pixel_upscale_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "pixel_upscale_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            PIXEL_UPSCALE_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D virtual-canvas upscale fragment shader (`shaders/pixel_upscale_2d.slang::fs_main`).
+    #[must_use]
+    pub fn pixel_upscale_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "pixel_upscale_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            PIXEL_UPSCALE_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )
