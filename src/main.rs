@@ -6,6 +6,7 @@ use replicant::app::{
     App, AppControl, IntoSystemConfigs, PluginGroup, PreUpdateSet, RenderSet, ScheduleLabel,
     UpdateSet,
 };
+use replicant::console::{CVarRegistry, ConsoleAppExt, set_cvar_in_world};
 use replicant::gfx::{
     BackendPreference, DrawPhaseMask, GraphicsConfig, GraphicsEngine, LoadOp, MaterialDesc,
     MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable, PipelineRegistry,
@@ -15,8 +16,8 @@ use replicant::gfx::{
 };
 use replicant::platform::{ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, Platform};
 use replicant::plugins::{
-    DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin, ViewportRenderPlugin,
-    WindowPlugin,
+    ConsolePlugin, DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin, TextPlugin,
+    ViewportRenderPlugin, WindowPlugin,
 };
 use replicant::runtime::{FrameControl, ViewportRenderSettings};
 use replicant::scene::{Camera, MeshRenderer, Transform, spawn_spatial};
@@ -239,13 +240,15 @@ fn update_demo_camera_system(
 
 fn animate_spinners_system(
     fixed_time: Res<FixedTime>,
+    cvars: Res<CVarRegistry>,
     mut spinners: QueryView<(&mut Transform, &SpinTag)>,
 ) {
     let t = fixed_time.elapsed_secs();
+    let speed = cvars.get_f32("demo.spin_speed").unwrap_or(0.6);
     spinners.for_each_slices(|_, (transforms, tags)| {
         for (tf, tag) in transforms.iter_mut().zip(tags.iter()) {
-            tf.rotation =
-                Quat::from_rotation_y(t * tag.speed) * Quat::from_rotation_x(t * tag.speed * 0.6);
+            tf.rotation = Quat::from_rotation_y(t * tag.speed + speed)
+                * Quat::from_rotation_x(t * (tag.speed + speed) * 0.6);
         }
     });
 }
@@ -640,7 +643,12 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
                     depth_format: Some(TextureFormat::Depth32Float),
                     ..ViewportRenderSettings::default()
                 },
-            )),
+            ))
+            .add(TextPlugin::default())
+            .add(ConsolePlugin {
+                echo_logs_to_stderr: true,
+                ..ConsolePlugin::default()
+            }),
     )
     .insert_resource(DemoSceneState::default())
     .add_systems(ScheduleLabel::Startup, setup_demo_scene_system)
@@ -661,6 +669,18 @@ fn run_windowed(cli: &CliOptions) -> Result<(), String> {
         update_window_title_system.after(RenderSet::Submit),
     )
     .add_systems(ScheduleLabel::Shutdown, retire_demo_gpu_handles_system);
+
+    app.register_cvar("demo.spin_speed", 0.6f64, "Teapot rotation speed (rad/s).");
+    // .add_console_command(
+    //     "spin",
+    //     "Set teapot rotation speed in rad/s (shortcut for demo.spin_speed).",
+    //     |world, args, out| {
+    //         let speed: f64 = args.get(0)?;
+    //         set_cvar_in_world(world, "demo.spin_speed", &speed.to_string())?;
+    //         out.info(format!("spin speed set to {speed:.2} rad/s"));
+    //         Ok(())
+    //     },
+    // );
 
     app.run().map_err(|e| e.to_string())
 }

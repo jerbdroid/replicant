@@ -33,10 +33,12 @@ use replicant::gfx::{
     SHADOW_VIEW_ID, TextureFormat, ViewportSurface, primitives,
 };
 use replicant::gltf::{GltfAssetId, GltfLoadEvent, GltfLoader};
-use replicant::io::{FileSystem, IoPriority, MemoryBackend, NativeFsBackend, StorageDomain, VfsPath};
+use replicant::io::{
+    FileSystem, IoPriority, MemoryBackend, NativeFsBackend, StorageDomain, VfsPath,
+};
 use replicant::plugins::{
-    DefaultPlugins, GltfPlugin, GraphicsPlugin, HdrForwardPlugin, HdrProceduralSkyConfig,
-    ViewportRenderPlugin, WindowPlugin,
+    ConsolePlugin, DefaultPlugins, GltfPlugin, GraphicsPlugin, HdrForwardPlugin,
+    HdrProceduralSkyConfig, TextPlugin, ViewportRenderPlugin, WindowPlugin,
 };
 use replicant::scene::{
     Camera, DirectionalLight, FrameLightingStaging, PointLight, Projection, SceneEnvironment,
@@ -197,7 +199,13 @@ fn build_demo_pbr_glb() -> Vec<u8> {
             ],
             "buffers": [{{ "byteLength": {} }}]
         }}"#,
-        min[0], min[1], min[2], max[0], max[1], max[2], bin.len()
+        min[0],
+        min[1],
+        min[2],
+        max[0],
+        max[1],
+        max[2],
+        bin.len()
     );
 
     let mut json_bytes = json.into_bytes();
@@ -466,6 +474,11 @@ fn main() -> Result<(), String> {
                     ..GraphicsConfig::default()
                 },
                 headless: false,
+            })
+            .add(TextPlugin::default())
+            .add(ConsolePlugin {
+                echo_logs_to_stderr: true,
+                ..ConsolePlugin::default()
             });
     }
 
