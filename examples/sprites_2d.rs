@@ -1,20 +1,22 @@
-//! Phase 1 2D rendering showcase:
-//! - Pixel-snapped orthographic [`Camera2d`] (`WASD`/Arrows to pan, `P` to toggle pixel snap)
-//! - Procedural 2x2 spritesheet sampled via [`TextureAtlas::from_grid`]
-//! - Bindless mega-batching across solid + textured sprites
-//! - Deterministic [`SortingLayer`] + Y-sorting for actors and additive VFX glows
-//! - Live [`SpriteExtractionStats`] HUD via [`TextPlugin`]
+//! 2D rendering & particle system showcase:
+//! - Pixel-snapped orthographic [`Camera2d`] (`WASD`/Arrows to pan, `P` to cycle snap/virtual-canvas)
+//! - Procedural 4x2 spritesheet sampled via [`TextureAtlas::from_grid`]
+//! - Chunked GPU tilemap, bindless mega-batched sprites, and 2D soft-shadow lighting (`L` to toggle)
+//! - CPU SoA 2D particle emitters: unlit additive brazier fire + lit Y-sorted smoke + orbiting
+//!   magic trails + interactive velocity-stretched spark bursts (`Space`)
+//! - Live stats HUD via [`TextPlugin`]
 
 use replicant::cerberus::ecs::{QueryView, World};
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
-    AmbientLight2d, App, AssetServer, AtlasRegionId, BlendMode2d, Camera2d, Color, DebugText,
-    DefaultPlugins, GraphicsEngine, InputState, KeyCode, Light2dExtractionStats, LightOccluder2d,
-    PackedTile, PixelSnapMode, PluginGroup, PointLight2d, Render2dPlugin, ScheduleLabel,
-    SortOrder2d, SortingLayer, Sprite, Sprite2dPlugin, SpriteExtractionStats, SpriteFilter,
-    SpriteSheetAnimation, TextPlugin, TextureAtlas, TextureFormat, TextureRegistry, Tilemap,
-    TilemapExtractionStats, Tileset, Time, Transform, Vec2, ViewportRenderPlugin, VirtualFit,
-    WindowPlugin, spawn_spatial,
+    AmbientLight2d, App, AssetServer, AtlasRegionId, BlendMode2d, Camera2d, Color, ColorGradient,
+    ColorStop, Curve1d, DebugText, DefaultPlugins, EmitterShape2d, GraphicsEngine, InputState,
+    KeyCode, Light2dExtractionStats, LightOccluder2d, PackedTile, Particle2dStats,
+    ParticleEffect2d, ParticleEmitter2d, PixelSnapMode, PluginGroup, PointLight2d, RangeF32,
+    RangeVec2, Render2dPlugin, ScheduleLabel, SimulationSpace2d, SortOrder2d, SortingLayer, Sprite,
+    Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, SpriteSheetAnimation, TextPlugin,
+    TextureAtlas, TextureFormat, TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time,
+    Transform, Vec2, ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +26,9 @@ struct OrbitActor {
     speed: f32,
     phase: f32,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct SparkBurstEmitter;
 
 /// Builds a crisp 64x32 RGBA8 4x2 tile spritesheet (16x16 per cell).
 /// Row 0: grass, stone pillar (x2 for tilemap index 2), radial glow.
@@ -263,7 +268,141 @@ fn setup_scene(world: &mut World) {
                 },
             )
             .unwrap();
+
+        // Subtle unlit additive magic sparkle trail following each orbiting actor.
+        let trail_fx = ParticleEffect2d::default()
+            .with_capacity(64)
+            .with_space(SimulationSpace2d::World)
+            .with_spawn_rate(28.0)
+            .with_shape(EmitterShape2d::Circle {
+                radius: 0.14,
+                edge_only: false,
+            })
+            .with_lifetime(RangeF32::new(0.25, 0.55))
+            .with_initial_speed(RangeF32::new(0.1, 0.45))
+            .with_initial_size(RangeVec2::uniform(0.16, 0.28))
+            .with_size_over_life(Curve1d::linear(1.0, 0.0))
+            .with_color_over_life(ColorGradient::linear(
+                tint.with_alpha(210),
+                tint.with_alpha(0),
+            ))
+            .with_bindless_texture(sheet_bindless)
+            .with_atlas(atlas_handle.clone(), vec![AtlasRegionId(3)])
+            .with_filter(SpriteFilter::Linear)
+            .with_blend(BlendMode2d::Additive)
+            .with_lit(false);
+        let trail = spawn_spatial(world, Transform::IDENTITY);
+        world
+            .add_component(trail, ParticleEmitter2d::new(trail_fx).with_seed(100 + i as u64))
+            .unwrap();
+        world
+            .add_component(trail, SortOrder2d::new(SortingLayer::VFX, 0))
+            .unwrap();
+        world
+            .add_component(
+                trail,
+                OrbitActor {
+                    center: Vec2::ZERO,
+                    radius: 2.5 + (i as f32) * 0.45,
+                    speed: 0.9 + (i as f32) * 0.15,
+                    phase,
+                },
+            )
+            .unwrap();
     }
+
+    // Center brazier: unlit additive fire (glows brightly even in twilight 2D lighting).
+    let fire_fx = ParticleEffect2d::default()
+        .with_capacity(160)
+        .with_prewarm(true)
+        .with_spawn_rate(75.0)
+        .with_shape(EmitterShape2d::Cone {
+            angle: std::f32::consts::FRAC_PI_2,
+            spread: 0.55,
+        })
+        .with_lifetime(RangeF32::new(0.35, 0.75))
+        .with_initial_speed(RangeF32::new(1.2, 2.4))
+        .with_initial_size(RangeVec2::uniform(0.35, 0.55))
+        .with_gravity(Vec2::new(0.0, 1.2))
+        .with_linear_drag(0.8)
+        .with_size_over_life(Curve1d::from_keys(vec![(0.0, 0.7), (0.3, 1.1), (1.0, 0.0)]))
+        .with_color_over_life(ColorGradient::from_stops(vec![
+            ColorStop::new(0.0, Color::rgba(255, 245, 180, 240)),
+            ColorStop::new(0.4, Color::rgba(255, 140, 35, 210)),
+            ColorStop::new(1.0, Color::rgba(200, 30, 10, 0)),
+        ]))
+        .with_bindless_texture(sheet_bindless)
+        .with_atlas(atlas_handle.clone(), vec![AtlasRegionId(3)])
+        .with_filter(SpriteFilter::Linear)
+        .with_blend(BlendMode2d::Additive)
+        .with_lit(false);
+    let fire_e = spawn_spatial(world, Transform::from_xyz(0.0, 1.45, 0.0));
+    world
+        .add_component(fire_e, ParticleEmitter2d::new(fire_fx).with_seed(42))
+        .unwrap();
+    world
+        .add_component(fire_e, SortOrder2d::new(SortingLayer::VFX, 10))
+        .unwrap();
+
+    // Center brazier: lit Y-sorted smoke (receives dynamic 2D lighting from orbiting characters).
+    let smoke_fx = ParticleEffect2d::default()
+        .with_capacity(80)
+        .with_prewarm(true)
+        .with_spawn_rate(18.0)
+        .with_shape(EmitterShape2d::Cone {
+            angle: std::f32::consts::FRAC_PI_2,
+            spread: 0.45,
+        })
+        .with_lifetime(RangeF32::new(1.2, 2.2))
+        .with_initial_speed(RangeF32::new(0.6, 1.1))
+        .with_initial_size(RangeVec2::uniform(0.4, 0.65))
+        .with_gravity(Vec2::new(0.25, 0.35))
+        .with_linear_drag(0.35)
+        .with_size_over_life(Curve1d::linear(0.6, 2.2))
+        .with_color_over_life(ColorGradient::from_stops(vec![
+            ColorStop::new(0.0, Color::rgba(110, 115, 130, 0)),
+            ColorStop::new(0.2, Color::rgba(120, 125, 140, 130)),
+            ColorStop::new(1.0, Color::rgba(70, 75, 90, 0)),
+        ]))
+        .with_bindless_texture(sheet_bindless)
+        .with_atlas(atlas_handle, vec![AtlasRegionId(3)])
+        .with_filter(SpriteFilter::Linear)
+        .with_blend(BlendMode2d::Alpha)
+        .with_lit(true);
+    let smoke_e = spawn_spatial(world, Transform::from_xyz(0.0, 1.75, 0.0));
+    world
+        .add_component(smoke_e, ParticleEmitter2d::new(smoke_fx).with_seed(43))
+        .unwrap();
+    world
+        .add_component(smoke_e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+        .unwrap();
+
+    // Interactive one-shot spark burst emitter triggered with Space.
+    let sparks_fx = ParticleEffect2d::default()
+        .with_capacity(128)
+        .with_spawn_rate(0.0)
+        .with_shape(EmitterShape2d::Point)
+        .with_lifetime(RangeF32::new(0.35, 0.85))
+        .with_initial_speed(RangeF32::new(2.5, 6.5))
+        .with_initial_size(RangeVec2::new(Vec2::new(0.18, 0.06), Vec2::new(0.28, 0.09)))
+        .with_gravity(Vec2::new(0.0, -9.8))
+        .with_linear_drag(0.6)
+        .with_velocity_alignment(true, 0.06)
+        .with_size_over_life(Curve1d::linear(1.0, 0.2))
+        .with_color_over_life(ColorGradient::linear(
+            Color::rgba(255, 240, 160, 255),
+            Color::rgba(255, 110, 20, 0),
+        ))
+        .with_blend(BlendMode2d::Additive)
+        .with_lit(false);
+    let sparks_e = spawn_spatial(world, Transform::from_xyz(0.0, 1.5, 0.0));
+    world
+        .add_component(sparks_e, ParticleEmitter2d::new(sparks_fx).with_seed(99))
+        .unwrap();
+    world
+        .add_component(sparks_e, SortOrder2d::new(SortingLayer::VFX, 20))
+        .unwrap();
+    world.add_component(sparks_e, SparkBurstEmitter).unwrap();
 }
 
 fn animate_actors_system(
@@ -285,15 +424,24 @@ fn camera_and_hud_system(
     input: Res<InputState>,
     mut cameras: QueryView<(&mut Camera2d, &mut Transform)>,
     mut lights: QueryView<&mut PointLight2d>,
+    mut spark_bursts: QueryView<(&SparkBurstEmitter, &mut ParticleEmitter2d)>,
     mut ambient: ResMut<AmbientLight2d>,
     mut text: ResMut<DebugText>,
-    (stats, tm_stats, l_stats): (
+    (stats, tm_stats, l_stats, p_stats): (
         Res<SpriteExtractionStats>,
         Res<TilemapExtractionStats>,
         Res<Light2dExtractionStats>,
+        Res<Particle2dStats>,
     ),
 ) {
     let dt = time.delta_secs();
+    if input.is_key_just_pressed(KeyCode::Space) {
+        spark_bursts.for_each_slices(|_, (_, emitters)| {
+            for emitter in emitters.iter_mut() {
+                emitter.emit_burst(36);
+            }
+        });
+    }
     if input.is_key_just_pressed(KeyCode::KeyL) {
         ambient.enabled = !ambient.enabled;
         let on = ambient.enabled;
@@ -367,11 +515,12 @@ fn camera_and_hud_system(
     text.print(
         (12.0, 12.0),
         format!(
-            "Replicant 2D (Phase 3) | Sprites: {} | Chunks: {} | Lights: {} (OccSegs: {}) [L] | Mode [P]: {} | WASD",
+            "Replicant 2D | Sprites: {} | Particles: {} ({} emitters) [Space] | Chunks: {} | Lights: {} [L] | Mode [P]: {} | WASD",
             stats.submitted_sprites,
+            p_stats.submitted_particles,
+            p_stats.active_emitters,
             tm_stats.submitted_chunks,
             l_stats.submitted_lights,
-            l_stats.submitted_occluder_segments,
             snap_label
         ),
     );

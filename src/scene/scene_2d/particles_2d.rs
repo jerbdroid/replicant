@@ -685,7 +685,15 @@ pub struct ParticleEffect2dFile {
 
 impl Default for ParticleEffect2dFile {
     fn default() -> Self {
-        let d = ParticleEffect2d::default();
+        Self::from_effect(&ParticleEffect2d::default())
+    }
+}
+
+impl ParticleEffect2dFile {
+    /// Converts a runtime [`ParticleEffect2d`] into its serializable [`ParticleEffect2dFile`]
+    /// representation (excluding runtime GPU handles).
+    #[must_use]
+    pub fn from_effect(d: &ParticleEffect2d) -> Self {
         Self {
             capacity: d.capacity,
             space: d.space,
@@ -693,7 +701,7 @@ impl Default for ParticleEffect2dFile {
             looping: d.looping,
             prewarm: d.prewarm,
             spawn_rate: d.spawn_rate,
-            bursts: d.bursts,
+            bursts: d.bursts.clone(),
             shape: d.shape,
             lifetime: d.lifetime,
             initial_speed: d.initial_speed,
@@ -703,16 +711,55 @@ impl Default for ParticleEffect2dFile {
             initial_size: d.initial_size,
             gravity: d.gravity,
             linear_drag: d.linear_drag,
-            size_over_life: d.size_over_life,
-            color_over_life: d.color_over_life,
+            size_over_life: d.size_over_life.clone(),
+            color_over_life: d.color_over_life.clone(),
             align_to_velocity: d.align_to_velocity,
             velocity_stretch: d.velocity_stretch,
             texture_path: None,
             atlas_path: None,
-            frames: d.frames.into_iter().map(|id| id.0).collect(),
+            frames: d.frames.iter().map(|id| id.0).collect(),
             filter: d.filter.into(),
             blend: d.blend.into(),
             lit: d.lit,
+        }
+    }
+
+    /// Converts this serializable descriptor into a [`ParticleEffect2d`] with optional
+    /// pre-resolved texture and atlas handles.
+    #[must_use]
+    pub fn into_effect(
+        self,
+        texture: Option<Handle<TextureAsset>>,
+        atlas: Option<Handle<TextureAtlas>>,
+    ) -> ParticleEffect2d {
+        ParticleEffect2d {
+            capacity: self.capacity,
+            space: self.space,
+            duration: self.duration,
+            looping: self.looping,
+            prewarm: self.prewarm,
+            spawn_rate: self.spawn_rate,
+            bursts: self.bursts,
+            shape: self.shape,
+            lifetime: self.lifetime,
+            initial_speed: self.initial_speed,
+            initial_angle: self.initial_angle,
+            initial_rotation: self.initial_rotation,
+            angular_velocity: self.angular_velocity,
+            initial_size: self.initial_size,
+            gravity: self.gravity,
+            linear_drag: self.linear_drag,
+            size_over_life: self.size_over_life,
+            color_over_life: self.color_over_life,
+            align_to_velocity: self.align_to_velocity,
+            velocity_stretch: self.velocity_stretch,
+            texture,
+            bindless_texture: None,
+            atlas,
+            frames: self.frames.into_iter().map(AtlasRegionId).collect(),
+            filter: self.filter.into(),
+            blend: self.blend.into(),
+            lit: self.lit,
         }
     }
 }

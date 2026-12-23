@@ -20,9 +20,9 @@ use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegi
 use super::value::{SceneValue, from_scene_value, to_scene_value};
 use crate::scene::{
     AmbientLight2d, Camera, Camera2d, DirectionalLight, GlobalTransform, LightOccluder2d, Name,
-    PixelSnapMode, PointLight, PointLight2d, Projection, ScalingMode2d, SceneEnvironment,
-    SkyboxMode, SortOrder2d, SpotLight, SpriteSheetAnimation, SpriteSlice, Transform,
-    TransformCache,
+    ParticleEffect2d, ParticleEffect2dFile, ParticleEffectSource, ParticleEmitter2d, PixelSnapMode,
+    PointLight, PointLight2d, Projection, ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d,
+    SpotLight, SpriteSheetAnimation, SpriteSlice, Transform, TransformCache,
 };
 
 pub const TYPE_NAME_NAME: &str = "replicant::Name";
@@ -33,6 +33,7 @@ pub const TYPE_NAME_CAMERA_2D: &str = "replicant::Camera2d";
 pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
 pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
 pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
+pub const TYPE_NAME_PARTICLE_EMITTER_2D: &str = "replicant::ParticleEmitter2d";
 pub const TYPE_NAME_DIRECTIONAL_LIGHT: &str = "replicant::DirectionalLight";
 pub const TYPE_NAME_POINT_LIGHT: &str = "replicant::PointLight";
 pub const TYPE_NAME_SPOT_LIGHT: &str = "replicant::SpotLight";
@@ -84,6 +85,15 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
     registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
     registry.register::<SpriteSlice>(TYPE_NAME_SPRITE_SLICE)?;
     registry.register::<SpriteSheetAnimation>(TYPE_NAME_SPRITE_ANIMATION)?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_PARTICLE_EMITTER_2D,
+        type_id: TypeId::of::<ParticleEmitter2d>(),
+        is_tag: false,
+        serialize: serialize_particle_emitter_2d,
+        deserialize: deserialize_particle_emitter_2d,
+        remove: remove_particle_emitter_2d,
+        remap_entities: None,
+    })?;
     registry.register::<PointLight2d>(TYPE_NAME_POINT_LIGHT_2D)?;
     registry.register::<LightOccluder2d>(TYPE_NAME_LIGHT_OCCLUDER_2D)?;
     register_asset_ref_types(registry)?;
@@ -432,4 +442,97 @@ fn deserialize_camera_2d(
 
 fn remove_camera_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
     Ok(world.remove_component::<Camera2d>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// ParticleEmitter2d proxy (serializes Inline effect or Asset path; omits SoA pool)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ParticleEffectSourceProxy {
+    Inline(Box<ParticleEffect2dFile>),
+    AssetPath(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ParticleEmitter2dProxy {
+    source: ParticleEffectSourceProxy,
+    playing: bool,
+    emit_enabled: bool,
+    seed: u64,
+    bounds_padding: f32,
+}
+
+fn serialize_particle_emitter_2d(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let emitter = world.get::<ParticleEmitter2d>(entity)?;
+    let source = match &emitter.source {
+        ParticleEffectSource::Inline(effect) => {
+            ParticleEffectSourceProxy::Inline(Box::new(ParticleEffect2dFile::from_effect(effect)))
+        }
+        ParticleEffectSource::Asset(handle) => {
+            let server = world.resource::<replicant_assets::AssetServer>();
+            if let Some(effect) = server.and_then(|s| s.get::<ParticleEffect2d>(handle.id())) {
+                ParticleEffectSourceProxy::Inline(Box::new(ParticleEffect2dFile::from_effect(
+                    effect,
+                )))
+            } else {
+                ParticleEffectSourceProxy::Inline(Box::default())
+            }
+        }
+    };
+    let proxy = ParticleEmitter2dProxy {
+        source,
+        playing: emitter.playing,
+        emit_enabled: emitter.emit_enabled,
+        seed: emitter.seed,
+        bounds_padding: emitter.bounds_padding,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_particle_emitter_2d(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: ParticleEmitter2dProxy = from_scene_value(value)?;
+    let emitter = match proxy.source {
+        ParticleEffectSourceProxy::Inline(file) => {
+            let texture = file.texture_path.as_deref().and_then(|p| {
+                ctx.asset_server
+                    .and_then(|s| s.load_str::<replicant_assets::TextureAsset>(p).ok())
+            });
+            let atlas = file.atlas_path.as_deref().and_then(|p| {
+                ctx.asset_server
+                    .and_then(|s| s.load_str::<crate::scene::TextureAtlas>(p).ok())
+            });
+            ParticleEmitter2d::new(file.into_effect(texture, atlas))
+        }
+        ParticleEffectSourceProxy::AssetPath(path) => {
+            if let Some(server) = ctx.asset_server {
+                let handle = server
+                    .load_str::<ParticleEffect2d>(&path)
+                    .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
+                ParticleEmitter2d::from_asset(handle)
+            } else {
+                ParticleEmitter2d::new(ParticleEffect2d::default())
+            }
+        }
+    }
+    .with_playing(proxy.playing)
+    .with_emit_enabled(proxy.emit_enabled)
+    .with_seed(proxy.seed)
+    .with_bounds_padding(proxy.bounds_padding);
+
+    world.add_component(entity, emitter)?;
+    Ok(())
+}
+
+fn remove_particle_emitter_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<ParticleEmitter2d>(entity)?.is_some())
 }

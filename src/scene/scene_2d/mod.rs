@@ -453,6 +453,14 @@ mod tests {
         src.world_mut()
             .add_component(prop, LightOccluder2d::rect(Vec2::splat(1.0)))
             .unwrap();
+        let emitter_fx = ParticleEffect2d::default()
+            .with_capacity(96)
+            .with_spawn_rate(30.0)
+            .with_blend(BlendMode2d::Additive)
+            .with_lit(false);
+        src.world_mut()
+            .add_component(prop, ParticleEmitter2d::new(emitter_fx).with_seed(777))
+            .unwrap();
 
         let reg = src.world().resource::<SceneTypeRegistry>().unwrap().clone();
         let ron = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
@@ -491,6 +499,12 @@ mod tests {
                 assert!(dst.world().get::<SpriteSheetAnimation>(e).is_some());
                 assert!(dst.world().get::<PointLight2d>(e).is_some());
                 assert!(dst.world().get::<LightOccluder2d>(e).is_some());
+                let pe = dst.world().get::<ParticleEmitter2d>(e).unwrap();
+                assert_eq!(pe.seed, 777);
+                let fx = pe.resolve_effect(None).unwrap();
+                assert_eq!(fx.capacity, 96);
+                assert_eq!(fx.blend, BlendMode2d::Additive);
+                assert!(!fx.lit);
                 found_prop = true;
             }
         }
