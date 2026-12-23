@@ -3359,10 +3359,15 @@ impl VulkanDevice {
                                 StoreOp::Store => vk::AttachmentStoreOp::STORE,
                                 StoreOp::DontCare => vk::AttachmentStoreOp::DONT_CARE,
                             };
+                            let depth_layout = if depth.read_only {
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            } else {
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                            };
                             Some(
                                 vk::RenderingAttachmentInfo::default()
                                     .image_view(tex.view())
-                                    .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                    .image_layout(depth_layout)
                                     .load_op(load_op)
                                     .store_op(store_op)
                                     .clear_value(clear_value),
@@ -4924,6 +4929,7 @@ mod tests {
                     texture: depth_tex,
                     load_op: LoadOp::Clear(1.0),
                     store_op: StoreOp::Store,
+                    read_only: false,
                 }),
             });
         }
@@ -4937,6 +4943,7 @@ mod tests {
                     texture: depth_tex,
                     load_op: LoadOp::Load,
                     store_op: StoreOp::Store,
+                    read_only: false,
                 }),
             });
         }
@@ -5293,6 +5300,7 @@ mod tests {
                     texture: depth_tex,
                     load_op: LoadOp::Clear(1.0),
                     store_op: StoreOp::Store,
+                    read_only: false,
                 }),
             });
             rpass.set_pipeline(pipeline);

@@ -15,20 +15,23 @@ use cerberus::ecs::{QueryView, World};
 use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use replicant_app::{
-    App, AppError, IntoSystemConfigs, Plugin, PostUpdateSet, RenderSet, ScheduleLabel, Time,
+    App, AppError, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, RenderSet,
+    ScheduleLabel, Time,
 };
 use replicant_gfx::{
-    Color, DEFAULT_DEBUG_DEPTH_BIAS, DEFAULT_XRAY_OCCLUDED_ALPHA, DebugDepthMode,
-    DebugLineRenderer, DebugScreenBatch, DebugSegment, DebugWorldBatch, FrameDebugDraw,
-    FrameOverlay, GraphicsEngine, HdrForwardPipeline, RhiError, SHADOW_VIEW_ID, TextureFormat,
-    ViewId, ViewportSurface,
+    BVH4_EMPTY_CHILD, BVH4_LEAF_FLAG, ClusteredBvh4, Color, DEFAULT_DEBUG_DEPTH_BIAS,
+    DEFAULT_XRAY_OCCLUDED_ALPHA, DebugDepthMode, DebugLineRenderer, DebugScreenBatch, DebugSegment,
+    DebugWorldBatch, FrameDebugDraw, FrameOverlay, GraphicsEngine, HdrForwardPipeline, RhiError,
+    SHADOW_VIEW_ID, TextureFormat, ViewId, ViewportSurface,
 };
 
 use crate::console::{CVarRegistry, CommandRegistry};
 use crate::plugins::render::{HdrForwardPlugin, ViewportScale};
+use crate::plugins::text::DebugText;
 use crate::runtime::ViewportRenderSettings;
 use crate::scene::{
-    Camera, DirectionalLight, GlobalTransform, MeshRenderer, PointLight, SpotLight, WorldBounds,
+    Camera, DirectionalLight, GlobalTransform, MeshRenderer, PointLight, SceneSpatialIndex,
+    SpotLight, WorldBounds,
 };
 
 /// Lifetime policy for submitted debug draw primitives.
@@ -38,6 +41,9 @@ pub enum DebugLifetime {
     Frame,
     /// Retained for the specified duration in seconds (ticked by `Time::delta_seconds()`).
     Seconds(f32),
+    /// Kept until the next `ScheduleLabel::FixedUpdate` tick begins (prevents flicker
+    /// on frames with 0 fixed ticks).
+    FixedTick,
 }
 
 impl Default for DebugLifetime {
@@ -115,6 +121,13 @@ impl DebugStyle {
         self.lifetime = DebugLifetime::Seconds(secs);
         self
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn fixed_tick(mut self) -> Self {
+        self.lifetime = DebugLifetime::FixedTick;
+        self
+    }
 }
 
 /// Runtime configuration resource for [`DebugDrawPlugin`] and built-in visualizers.
@@ -135,6 +148,8 @@ pub struct DebugDrawConfig {
     pub overlay_sort_key: u32,
     /// Draw [`WorldBounds`] AABBs for all [`MeshRenderer`] entities.
     pub show_bounds: bool,
+    /// Draw [`SceneSpatialIndex`] BVH4 node AABBs (`0` = off, `> 0` = max depth, `< 0` = all).
+    pub show_bvh: i32,
     /// Draw frustums for inactive and non-main [`Camera`] entities.
     pub show_cameras: bool,
     /// Draw directional light arrows, point-light spheres, spot cones, and shadow frustums.
@@ -154,6 +169,7 @@ impl Default for DebugDrawConfig {
             xray_occluded_alpha: DEFAULT_XRAY_OCCLUDED_ALPHA,
             overlay_sort_key: 0,
             show_bounds: false,
+            show_bvh: 0,
             show_cameras: false,
             show_lights: false,
             show_grid: false,
@@ -189,6 +205,38 @@ struct RetainedBucket {
     entries: Vec<(DebugSegment, f32)>,
 }
 
+#[derive(Debug, Clone)]
+struct DebugLabel {
+    world_pos: Vec3,
+    text: String,
+    color: Color,
+}
+
+/// Projects a 3D world position into logical screen pixels for `[0, 1]` NDC depth.
+///
+/// Returns `None` if the point lies behind the near plane, beyond the far plane,
+/// or outside the `[-1, 1]` clip viewport.
+#[must_use]
+pub fn project_world_to_logical(
+    view_proj: Mat4,
+    world_pos: Vec3,
+    viewport_logical: Vec2,
+) -> Option<Vec2> {
+    let clip = view_proj * world_pos.extend(1.0);
+    if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    if !(-1.0..=1.0).contains(&ndc_x) || !(-1.0..=1.0).contains(&ndc_y) {
+        return None;
+    }
+    Some(Vec2::new(
+        (ndc_x * 0.5 + 0.5) * viewport_logical.x,
+        (ndc_y * 0.5 + 0.5) * viewport_logical.y,
+    ))
+}
+
 /// Computes a right-handed orthonormal tangent basis `(u, v)` perpendicular to `normal`.
 fn orthonormal_basis(normal: Vec3) -> (Vec3, Vec3) {
     let n = normal.normalize_or_zero();
@@ -206,6 +254,10 @@ fn orthonormal_basis(normal: Vec3) -> (Vec3, Vec3) {
 pub struct DebugDraw {
     buckets: Vec<SegmentBucket>,
     retained: Vec<RetainedBucket>,
+    fixed_buckets: Vec<SegmentBucket>,
+    labels: Vec<DebugLabel>,
+    retained_labels: Vec<(DebugLabel, f32)>,
+    fixed_labels: Vec<DebugLabel>,
     style_stack: Vec<DebugStyle>,
     pub default_style: DebugStyle,
     pub enabled: bool,
@@ -213,6 +265,7 @@ pub struct DebugDraw {
     max_segments: usize,
     immediate_segments: usize,
     retained_segments: usize,
+    fixed_segments: usize,
     warned_cap: bool,
     // Extracted active main-view camera state (ViewId(0)).
     view_proj: Mat4,
@@ -232,6 +285,10 @@ impl DebugDraw {
         Self {
             buckets: Vec::new(),
             retained: Vec::new(),
+            fixed_buckets: Vec::new(),
+            labels: Vec::new(),
+            retained_labels: Vec::new(),
+            fixed_labels: Vec::new(),
             style_stack: Vec::new(),
             default_style: DebugStyle {
                 thickness_px: default_thickness_px.max(0.5),
@@ -242,6 +299,7 @@ impl DebugDraw {
             max_segments: max_segments.max(1),
             immediate_segments: 0,
             retained_segments: 0,
+            fixed_segments: 0,
             warned_cap: false,
             view_proj: Mat4::IDENTITY,
             camera_position: Vec3::ZERO,
@@ -278,7 +336,9 @@ impl DebugDraw {
         if !self.enabled {
             return;
         }
-        if self.immediate_segments + self.retained_segments >= self.max_segments {
+        if self.immediate_segments + self.retained_segments + self.fixed_segments
+            >= self.max_segments
+        {
             if !self.warned_cap {
                 self.warned_cap = true;
                 log::warn!(
@@ -314,9 +374,20 @@ impl DebugDraw {
                 }
                 self.immediate_segments += 1;
             }
+            DebugLifetime::FixedTick => {
+                if let Some(bucket) = self.fixed_buckets.iter_mut().find(|b| b.key == key) {
+                    bucket.segments.push(seg);
+                } else {
+                    self.fixed_buckets.push(SegmentBucket {
+                        key,
+                        thickness_px: thickness,
+                        segments: vec![seg],
+                    });
+                }
+                self.fixed_segments += 1;
+            }
             DebugLifetime::Seconds(secs) => {
                 if secs <= 0.0 || !secs.is_finite() {
-                    // Treat non-positive duration as a single-frame draw.
                     if let Some(bucket) = self.buckets.iter_mut().find(|b| b.key == key) {
                         bucket.segments.push(seg);
                     } else {
@@ -338,6 +409,30 @@ impl DebugDraw {
                         });
                     }
                     self.retained_segments += 1;
+                }
+            }
+        }
+    }
+
+    /// Queues a world-space text label projected via the active main camera and forwarded
+    /// to [`DebugText`] (no-op if `TextPlugin` is not registered).
+    pub fn label(&mut self, world_pos: Vec3, text: impl Into<String>, color: impl Into<Color>) {
+        if !self.enabled {
+            return;
+        }
+        let label = DebugLabel {
+            world_pos,
+            text: text.into(),
+            color: color.into(),
+        };
+        match self.current_style().lifetime {
+            DebugLifetime::Frame => self.labels.push(label),
+            DebugLifetime::FixedTick => self.fixed_labels.push(label),
+            DebugLifetime::Seconds(secs) => {
+                if secs <= 0.0 || !secs.is_finite() {
+                    self.labels.push(label);
+                } else {
+                    self.retained_labels.push((label, secs));
                 }
             }
         }
@@ -855,21 +950,32 @@ impl DebugDraw {
     // Lifecycle & Inspection
     // -------------------------------------------------------------------------
 
-    /// Clears all immediate buckets while preserving allocated `Vec` capacities.
+    /// Clears all immediate buckets and frame labels while preserving allocated capacities.
     pub fn clear(&mut self) {
         for b in &mut self.buckets {
             b.segments.clear();
         }
+        self.labels.clear();
         self.immediate_segments = 0;
         self.warned_cap = false;
     }
 
-    /// Clears all retained (`Seconds`) segments while preserving allocated capacities.
+    /// Clears all retained (`Seconds`) segments and labels while preserving allocated capacities.
     pub fn clear_retained(&mut self) {
         for b in &mut self.retained {
             b.entries.clear();
         }
+        self.retained_labels.clear();
         self.retained_segments = 0;
+    }
+
+    /// Clears all `FixedTick` segments and labels (called at the start of each `FixedUpdate` tick).
+    pub fn clear_fixed_tick(&mut self) {
+        for b in &mut self.fixed_buckets {
+            b.segments.clear();
+        }
+        self.fixed_labels.clear();
+        self.fixed_segments = 0;
     }
 
     /// Clears immediate buckets and ticks/compacts retained `Seconds(t)` lifetimes by `dt_secs`.
@@ -884,13 +990,17 @@ impl DebugDraw {
             });
             remaining_total += b.entries.len();
         }
+        self.retained_labels.retain_mut(|(_, rem)| {
+            *rem -= dt;
+            *rem > 0.0
+        });
         self.retained_segments = remaining_total;
     }
 
     #[inline]
     #[must_use]
     pub fn segment_count(&self) -> usize {
-        self.immediate_segments + self.retained_segments
+        self.immediate_segments + self.retained_segments + self.fixed_segments
     }
 
     #[inline]
@@ -907,8 +1017,14 @@ impl DebugDraw {
 
     #[inline]
     #[must_use]
+    pub fn fixed_segment_count(&self) -> usize {
+        self.fixed_segments
+    }
+
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.immediate_segments == 0 && self.retained_segments == 0
+        self.immediate_segments == 0 && self.retained_segments == 0 && self.fixed_segments == 0
     }
 
     #[inline]
@@ -948,13 +1064,61 @@ impl DebugDraw {
     }
 }
 
+fn draw_bvh4_nodes(dd: &mut DebugDraw, bvh: &ClusteredBvh4, max_depth: i32) {
+    if bvh.is_empty() || max_depth == 0 {
+        return;
+    }
+    const PALETTE: [Color; 7] = [
+        Color::RED,
+        Color::ORANGE,
+        Color::YELLOW,
+        Color::GREEN,
+        Color::CYAN,
+        Color::BLUE,
+        Color::MAGENTA,
+    ];
+
+    let nodes = bvh.nodes();
+    if nodes.is_empty() {
+        for aabb in bvh.cluster_bounds() {
+            if aabb.is_valid() {
+                dd.aabb(aabb.min, aabb.max, PALETTE[0]);
+            }
+        }
+        return;
+    }
+
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    while let Some((node_idx, depth)) = stack.pop() {
+        let Some(node) = nodes.get(node_idx) else {
+            continue;
+        };
+        let color = PALETTE[depth % PALETTE.len()];
+        for lane in 0..4 {
+            let child = node.children[lane];
+            if child == BVH4_EMPTY_CHILD {
+                continue;
+            }
+            let center = Vec3::new(node.cx[lane], node.cy[lane], node.cz[lane]);
+            let extents = Vec3::new(node.ex[lane], node.ey[lane], node.ez[lane]);
+            dd.aabb(center - extents, center + extents, color);
+
+            let is_leaf = (child & BVH4_LEAF_FLAG) != 0;
+            let next_depth = depth + 1;
+            if !is_leaf && (max_depth < 0 || (next_depth as i32) < max_depth) {
+                stack.push((child as usize, next_depth));
+            }
+        }
+    }
+}
+
 /// Built-in scene visualizers controlled by [`DebugDrawConfig`] (and matching `debug_draw.*` CVars).
 ///
 /// Runs in `ScheduleLabel::PostUpdate` `.after(PostUpdateSet::BoundsAndSpatial)` so
-/// `GlobalTransform` and `WorldBounds` reflect the current frame.
+/// `GlobalTransform`, `WorldBounds`, and `SceneSpatialIndex` reflect the current frame.
 #[allow(clippy::type_complexity)]
 pub fn debug_draw_visualizers_system(
-    config: Res<DebugDrawConfig>,
+    (config, spatial): (Res<DebugDrawConfig>, Res<SceneSpatialIndex>),
     mut dd: ResMut<DebugDraw>,
     (mut bounds_q, mut cameras_q): (
         QueryView<(&MeshRenderer, &WorldBounds)>,
@@ -990,6 +1154,11 @@ pub fn debug_draw_visualizers_system(
                 }
             }
         });
+    }
+
+    if config.show_bvh != 0 && spatial.is_synced() {
+        draw_bvh4_nodes(&mut dd, spatial.static_bvh(), config.show_bvh);
+        draw_bvh4_nodes(&mut dd, spatial.dynamic_bvh(), config.show_bvh);
     }
 
     if config.show_cameras {
@@ -1085,6 +1254,45 @@ pub fn extract_debug_view_system(
     });
 }
 
+/// Projects queued world-space [`DebugDraw::label`] entries through the active main
+/// camera and forwards visible labels into [`DebugText`].
+///
+/// Runs in `RenderSet::Extract` after [`extract_debug_view_system`] so labels are
+/// batched before `text_upload_system` runs in `RenderSet::Upload`.
+pub fn forward_debug_labels_system(
+    debug_draw: Res<DebugDraw>,
+    config: Res<DebugDrawConfig>,
+    scale: Res<ViewportScale>,
+    mut debug_text: ResMut<DebugText>,
+) {
+    if !config.enabled || !debug_draw.has_active_view {
+        return;
+    }
+    let vp_logical = scale.viewport_logical();
+    let vp = debug_draw.view_proj;
+
+    let mut emit = |label: &DebugLabel| {
+        if let Some(pos) = project_world_to_logical(vp, label.world_pos, vp_logical) {
+            debug_text.print_colored(pos, &label.text, label.color.to_rgba_u8());
+        }
+    };
+
+    for label in &debug_draw.labels {
+        emit(label);
+    }
+    for (label, _) in &debug_draw.retained_labels {
+        emit(label);
+    }
+    for label in &debug_draw.fixed_labels {
+        emit(label);
+    }
+}
+
+/// Clears `DebugLifetime::FixedTick` segments and labels at the start of each fixed step.
+pub fn begin_fixed_tick_debug_draw_system(mut debug_draw: ResMut<DebugDraw>) {
+    debug_draw.clear_fixed_tick();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_debug_draw_inner(
     engine: &mut GraphicsEngine,
@@ -1103,14 +1311,30 @@ fn upload_debug_draw_inner(
     let dpi = scale.scale_factor.max(0.25);
     out_world.xray_occluded_alpha = config.xray_occluded_alpha;
 
-    // Merge immediate + live retained segments per BucketKey so matching buckets share a single draw.
+    // Merge immediate + live retained + fixed-tick segments per BucketKey.
     let mut merged_world: Vec<(BucketKey, f32, Vec<DebugSegment>)> = Vec::new();
     let mut merged_screen: Vec<(BucketKey, f32, Vec<DebugSegment>)> = Vec::new();
+
+    let push_world = |merged: &mut Vec<(BucketKey, f32, Vec<DebugSegment>)>,
+                      key: BucketKey,
+                      thickness_px: f32,
+                      segs: &[DebugSegment]| {
+        if let Some((_, _, dst)) = merged.iter_mut().find(|(k, _, _)| *k == key) {
+            dst.extend_from_slice(segs);
+        } else {
+            merged.push((key, (thickness_px * dpi).max(0.5), segs.to_vec()));
+        }
+    };
 
     if debug_draw.has_active_view {
         for b in &debug_draw.buckets {
             if b.key.space == DebugSpace::World && !b.segments.is_empty() {
-                merged_world.push((b.key, (b.thickness_px * dpi).max(0.5), b.segments.clone()));
+                push_world(&mut merged_world, b.key, b.thickness_px, &b.segments);
+            }
+        }
+        for fb in &debug_draw.fixed_buckets {
+            if fb.key.space == DebugSpace::World && !fb.segments.is_empty() {
+                push_world(&mut merged_world, fb.key, fb.thickness_px, &fb.segments);
             }
         }
         for rb in &debug_draw.retained {
@@ -1142,6 +1366,19 @@ fn upload_debug_draw_inner(
                 (b.thickness_px * dpi).max(0.5),
                 b.segments.iter().map(scale_2d).collect(),
             ));
+        }
+    }
+    for fb in &debug_draw.fixed_buckets {
+        if fb.key.space == DebugSpace::Screen && !fb.segments.is_empty() {
+            if let Some((_, _, segs)) = merged_screen.iter_mut().find(|(k, _, _)| *k == fb.key) {
+                segs.extend(fb.segments.iter().map(scale_2d));
+            } else {
+                merged_screen.push((
+                    fb.key,
+                    (fb.thickness_px * dpi).max(0.5),
+                    fb.segments.iter().map(scale_2d).collect(),
+                ));
+            }
         }
     }
     for rb in &debug_draw.retained {
@@ -1331,6 +1568,18 @@ fn register_debug_draw_console_bindings(app: &mut App) {
             })),
         );
         cvars.register_with_hook(
+            "debug_draw.show_bvh",
+            initial.show_bvh as i64,
+            "Draw SceneSpatialIndex BVH4 nodes (0 = off, > 0 = max depth, < 0 = all depths)",
+            Some(Box::new(|world, val| {
+                if let Some(v) = val.as_int()
+                    && let Some(cfg) = world.resource_mut::<DebugDrawConfig>()
+                {
+                    cfg.show_bvh = v.clamp(-1, 32) as i32;
+                }
+            })),
+        );
+        cvars.register_with_hook(
             "debug_draw.show_cameras",
             initial.show_cameras,
             "Draw frustums for inactive and non-main cameras",
@@ -1443,16 +1692,31 @@ impl Plugin for DebugDrawPlugin {
         register_debug_draw_console_bindings(app);
 
         app.add_systems(
+            ScheduleLabel::FixedUpdate,
+            begin_fixed_tick_debug_draw_system.before(FixedUpdateSet::PrePhysics),
+        )
+        .add_systems(
             ScheduleLabel::PostUpdate,
             debug_draw_visualizers_system.after(PostUpdateSet::BoundsAndSpatial),
         )
         .add_systems(
             ScheduleLabel::Render,
-            (
-                extract_debug_view_system.in_set(RenderSet::Extract),
-                clear_debug_draw_system.in_set(RenderSet::Submit),
-            ),
+            clear_debug_draw_system.in_set(RenderSet::Submit),
         );
+
+        if app.world().contains_resource::<DebugText>() {
+            app.add_systems(
+                ScheduleLabel::Render,
+                (extract_debug_view_system, forward_debug_labels_system)
+                    .chain()
+                    .in_set(RenderSet::Extract),
+            );
+        } else {
+            app.add_systems(
+                ScheduleLabel::Render,
+                extract_debug_view_system.in_set(RenderSet::Extract),
+            );
+        }
 
         let has_engine = app
             .world()
@@ -1802,6 +2066,138 @@ mod tests {
             let overlay = built.world().resource::<FrameOverlay>().unwrap();
             assert_eq!(overlay.len(), 1, "expected 2D screen-space overlay packet");
         }
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn fixed_tick_lifetime_persists_across_zero_tick_frames_and_clears_on_next_fixed_step() {
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(1)))
+                .add(DebugDrawPlugin::default()),
+        );
+        app.add_systems(
+            ScheduleLabel::FixedUpdate,
+            (|mut dd: ResMut<DebugDraw>| {
+                dd.with_style(DebugStyle::default().fixed_tick(), |dd| {
+                    dd.line(Vec3::ZERO, Vec3::Y, Color::GREEN);
+                });
+            })
+            .in_set(FixedUpdateSet::Simulation),
+        );
+
+        let mut built = app.build().unwrap();
+        built.run_startup().unwrap();
+
+        // Step 1: 20ms (> 16.67ms at 60Hz) triggers 1 fixed step -> 1 fixed segment kept after Submit.
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+        assert_eq!(
+            built
+                .world()
+                .resource::<DebugDraw>()
+                .unwrap()
+                .fixed_segment_count(),
+            1
+        );
+
+        // Step 2: 2ms (0 fixed steps) -> fixed-tick segment persists without flickering!
+        built.update_with_delta(Duration::from_millis(2)).unwrap();
+        assert_eq!(
+            built
+                .world()
+                .resource::<DebugDraw>()
+                .unwrap()
+                .fixed_segment_count(),
+            1
+        );
+
+        // Step 3: 20ms (1 fixed step) -> old cleared at PrePhysics, new emitted -> still exactly 1.
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+        assert_eq!(
+            built
+                .world()
+                .resource::<DebugDraw>()
+                .unwrap()
+                .fixed_segment_count(),
+            1
+        );
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn bvh4_visualizer_emits_node_boxes_respecting_max_depth() {
+        use replicant_gfx::{Aabb, Bvh4Input, DrawPhaseMask};
+
+        let inputs: Vec<Bvh4Input> = (0..150)
+            .map(|i| {
+                let p = Vec3::new((i % 10) as f32 * 2.0, 0.0, (i / 10) as f32 * 2.0);
+                Bvh4Input {
+                    aabb: Aabb::new(p, p + Vec3::ONE),
+                    phase_mask: DrawPhaseMask::OPAQUE,
+                    item_index: i,
+                }
+            })
+            .collect();
+        let bvh = ClusteredBvh4::build(&inputs, None);
+        assert!(!bvh.is_empty());
+
+        let mut dd_off = DebugDraw::default();
+        draw_bvh4_nodes(&mut dd_off, &bvh, 0);
+        assert_eq!(dd_off.segment_count(), 0);
+
+        let mut dd_depth1 = DebugDraw::default();
+        draw_bvh4_nodes(&mut dd_depth1, &bvh, 1);
+        assert!(dd_depth1.segment_count() >= 12);
+
+        let mut dd_all = DebugDraw::default();
+        draw_bvh4_nodes(&mut dd_all, &bvh, -1);
+        assert!(dd_all.segment_count() >= dd_depth1.segment_count());
+    }
+
+    #[test]
+    fn world_space_labels_project_and_forward_to_debug_text() {
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(1)))
+                .add(crate::plugins::TextPlugin::default())
+                .add(DebugDrawPlugin::default()),
+        );
+
+        app.add_systems(ScheduleLabel::Startup, |world: &mut World| {
+            let cam = spawn_spatial(
+                world,
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            world
+                .add_component(
+                    cam,
+                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0),
+                )
+                .unwrap();
+        });
+
+        app.add_systems(ScheduleLabel::Update, |mut dd: ResMut<DebugDraw>| {
+            dd.label(Vec3::ZERO, "Origin", Color::WHITE); // In front -> visible
+            dd.label(Vec3::new(0.0, 0.0, 10.0), "Behind", Color::RED); // Behind camera -> culled
+        });
+
+        let mut built = app.build().unwrap();
+        built.run_startup().unwrap();
+
+        // Inspect projected position math directly too.
+        let cam_tf = Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let cam = Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let vp = cam.view_projection(&GlobalTransform::from_mat4(cam_tf.to_mat4()));
+        let center = project_world_to_logical(vp, Vec3::ZERO, Vec2::new(1280.0, 720.0))
+            .expect("origin should project to screen center");
+        assert!((center.x - 640.0).abs() < 1.0);
+        assert!((center.y - 360.0).abs() < 1.0);
+        assert!(project_world_to_logical(vp, Vec3::new(0.0, 0.0, 10.0), Vec2::new(1280.0, 720.0)).is_none());
+
         built.update_with_delta(Duration::from_millis(16)).unwrap();
         built.shutdown().unwrap();
     }

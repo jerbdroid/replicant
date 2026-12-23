@@ -31,8 +31,10 @@ pub use console::{
 pub use core::{ActiveTraceSink, AssetPlugin, IoPlugin, ScenePlugin, TaskPoolPlugin, TimePlugin};
 pub use debug_draw::{
     DebugDraw, DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle,
-    clear_debug_draw_system, debug_draw_upload_hdr_system, debug_draw_upload_no_depth_system,
-    debug_draw_upload_viewport_system, debug_draw_visualizers_system, extract_debug_view_system,
+    begin_fixed_tick_debug_draw_system, clear_debug_draw_system, debug_draw_upload_hdr_system,
+    debug_draw_upload_no_depth_system, debug_draw_upload_viewport_system,
+    debug_draw_visualizers_system, extract_debug_view_system, forward_debug_labels_system,
+    project_world_to_logical,
 };
 pub use gltf::GltfPlugin;
 pub use graphics::GraphicsPlugin;

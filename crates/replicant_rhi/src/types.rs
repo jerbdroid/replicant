@@ -744,6 +744,8 @@ pub struct DepthAttachmentDesc {
     pub texture: TextureId,
     pub load_op: LoadOp<f32>,
     pub store_op: StoreOp,
+    /// When `true`, the attachment is bound in read-only depth layout (`DEPTH_STENCIL_READ_ONLY_OPTIMAL`).
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -181,7 +181,7 @@ impl GraphResources {
 enum PassCallback {
     Render {
         color_attachments: Vec<(GraphTexture, LoadOp<[f32; 4]>, StoreOp)>,
-        depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp)>,
+        depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp, bool)>,
         record: Box<dyn FnOnce(&mut RenderPassEncoder<'_>, &GraphResources) + Send>,
     },
     Compute {
@@ -655,7 +655,7 @@ pub struct RenderPassBuilder {
     texture_usages: Vec<(GraphTexture, ResourceState)>,
     buffer_usages: Vec<(GraphBuffer, ResourceState)>,
     color_attachments: Vec<(GraphTexture, LoadOp<[f32; 4]>, StoreOp)>,
-    depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp)>,
+    depth_attachment: Option<(GraphTexture, LoadOp<f32>, StoreOp, bool)>,
 }
 
 impl RenderPassBuilder {
@@ -700,7 +700,20 @@ impl RenderPassBuilder {
     ) -> GraphTexture {
         self.texture_usages
             .push((texture, ResourceState::DepthStencilWrite));
-        self.depth_attachment = Some((texture, load_op, store_op));
+        self.depth_attachment = Some((texture, load_op, store_op, false));
+        texture
+    }
+
+    /// Binds `texture` as a read-only depth attachment (`ResourceState::DepthStencilRead`,
+    /// e.g. for depth-tested post-passes that never write depth).
+    pub fn read_depth(
+        &mut self,
+        texture: GraphTexture,
+        load_op: LoadOp<f32>,
+    ) -> GraphTexture {
+        self.texture_usages
+            .push((texture, ResourceState::DepthStencilRead));
+        self.depth_attachment = Some((texture, load_op, StoreOp::DontCare, true));
         texture
     }
 
@@ -1098,11 +1111,12 @@ fn record_pass_into_encoder(
                         store_op,
                     })
                     .collect(),
-                depth_attachment: depth_attachment.map(|(tex, load_op, store_op)| {
+                depth_attachment: depth_attachment.map(|(tex, load_op, store_op, read_only)| {
                     DepthAttachmentDesc {
                         texture: resources.texture_id(tex),
                         load_op,
                         store_op,
+                        read_only,
                     }
                 }),
             };

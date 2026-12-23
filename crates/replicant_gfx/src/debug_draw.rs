@@ -588,7 +588,7 @@ pub fn record_debug_draw_pass(
         pass.weight(pass_weight);
         pass.write_color(target, LoadOp::Load, StoreOp::Store);
         if let Some((depth_tex, _)) = active_depth {
-            pass.write_depth(depth_tex, LoadOp::Load, StoreOp::DontCare);
+            pass.read_depth(depth_tex, LoadOp::Load);
         }
         move |encoder, _resources| {
             let vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
@@ -804,7 +804,9 @@ mod tests {
                     if desc.label.as_deref() == Some("debug_world") =>
                 {
                     assert_eq!(desc.color_attachments[0].load_op, LoadOp::Load);
-                    assert_eq!(desc.depth_attachment.as_ref().unwrap().load_op, LoadOp::Load);
+                    let depth_desc = desc.depth_attachment.as_ref().unwrap();
+                    assert_eq!(depth_desc.load_op, LoadOp::Load);
+                    assert!(depth_desc.read_only, "debug_world should bind depth read-only");
                 }
                 _ => {}
             }
