@@ -1,30 +1,28 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use cerberus::ecs::QueryView;
-use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut};
+use cerberus::ecs::{QueryView, World};
+use cerberus::scheduler::{NonSend, NonSendMut, Res, ResMut, TaskPool};
+use replicant::app::{
+    App, AppControl, IntoSystemConfigs, PluginGroup, PreUpdateSet, RenderSet, ScheduleLabel,
+    UpdateSet,
+};
 use replicant::gfx::{
-    BackendPreference, DrawPhaseMask, FrameInstanceBufferPool, GraphicsConfig, GraphicsEngine,
-    LoadOp, MaterialDesc, MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable,
-    PipelineRegistry, PresentMode, ProceduralTextureData, RhiError, SamplerDesc, ShaderLibrary,
-    StoreOp, TextureFormat, VertexLayoutRegistry, ViewportSurface, enumerate_adapters, primitives,
-    probe_backends,
+    BackendPreference, DrawPhaseMask, GraphicsConfig, GraphicsEngine, LoadOp, MaterialDesc,
+    MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable, PipelineRegistry,
+    PresentMode, ProceduralTextureData, RhiError, SamplerDesc, SamplerId, ShaderLibrary, StoreOp,
+    TextureFormat, TextureId, VertexLayoutRegistry, ViewportSurface, enumerate_adapters,
+    primitives, probe_backends,
 };
 use replicant::platform::{
-    ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, LogicalSize, Platform, WindowDesc,
+    ActionMap, Axis2DSource, InputBinding, InputState, KeyCode, Platform,
 };
-use replicant::runtime::{
-    EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
-    clear_draw_lists_system, handle_window_events_system, pump_platform_events_system,
-    render_viewport_draw_lists_system,
+use replicant::plugins::{
+    DefaultPlugins, GraphicsPlugin, MinimalPlugins, TaskPoolPlugin, ViewportRenderPlugin,
+    WindowPlugin,
 };
-use replicant::scene::{
-    Camera, MeshRenderer, Transform, compile_scene_draw_lists_system, extract_scene_system,
-    propagate_transforms_system, spawn_spatial, sync_camera_aspect_system,
-    upload_frame_instances_system,
-};
+use replicant::runtime::{FrameControl, ViewportRenderSettings};
+use replicant::scene::{Camera, MeshRenderer, Transform, spawn_spatial};
 use replicant::time::{FixedTime, Time};
-use replicant::trace::EngineTraceSink;
 use replicant::{Quat, Vec3};
 
 struct CliOptions {
@@ -156,36 +154,6 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     })
 }
 
-fn create_runtime(
-    threads: Option<usize>,
-    trace: bool,
-    trace_json: Option<&PathBuf>,
-) -> (EngineRuntime, Option<Arc<EngineTraceSink>>) {
-    if trace || trace_json.is_some() {
-        let sink = Arc::new(EngineTraceSink::new(trace_json.is_some()));
-        let runtime = EngineRuntime::with_trace_sink(threads, sink.clone());
-        (runtime, Some(sink))
-    } else {
-        (EngineRuntime::new(threads), None)
-    }
-}
-
-fn emit_trace_output(
-    sink: Option<&Arc<EngineTraceSink>>,
-    trace_json: Option<&PathBuf>,
-) -> Result<(), String> {
-    let Some(sink) = sink else {
-        return Ok(());
-    };
-    println!("{}", sink.format_summary());
-    if let Some(path) = trace_json {
-        sink.write_chrome_trace_json(path)
-            .map_err(|e| format!("failed to write trace JSON '{}': {e}", path.display()))?;
-        println!("Wrote Chrome Trace JSON to '{}'.", path.display());
-    }
-    Ok(())
-}
-
 fn print_backend_probe() {
     println!("Runtime Backend Probe (OS: {}):", std::env::consts::OS);
     for report in probe_backends("replicant") {
@@ -221,6 +189,13 @@ impl Default for DemoSceneState {
             cam_pos: Vec3::new(0.0, 1.8, 4.5),
         }
     }
+}
+
+/// Holds procedural GPU handles created by the demo so `Shutdown` retires them cleanly.
+struct DemoGpuHandles {
+    uv_grid_tex: TextureId,
+    checker_tex: TextureId,
+    demo_sampler: SamplerId,
 }
 
 fn handle_time_controls_system(
@@ -325,26 +300,263 @@ fn update_window_title_system(
     }
 }
 
-fn run_headless(cli: &CliOptions) -> Result<(), String> {
-    let config = GraphicsConfig {
-        application_name: "replicant".to_string(),
-        backend_preference: cli.preference,
-        enable_validation: cli.validation,
-        ..GraphicsConfig::default()
+fn setup_demo_scene_system(world: &mut World) -> Result<(), String> {
+    let (initial_dim, viewport_format) = {
+        let vp = world
+            .non_send_resource::<ViewportSurface>()
+            .ok_or("ViewportSurface missing")?;
+        (vp.dimensions(), vp.format())
     };
-    let engine = GraphicsEngine::new(config).map_err(|e| e.to_string())?;
-    println!(
-        "Initialized headless device '{}' on {} (Slang target: {}).",
-        engine.adapter_info().name,
-        engine.active_backend(),
-        engine.active_slang_target()
+    let initial_aspect = (initial_dim.0.max(1) as f32) / (initial_dim.1.max(1) as f32);
+
+    {
+        let platform = world
+            .non_send_resource::<Platform>()
+            .ok_or("Platform missing")?;
+        let engine = world
+            .non_send_resource::<GraphicsEngine>()
+            .ok_or("GraphicsEngine missing")?;
+        println!(
+            "Opened {} window ({}x{}) presenting via {} on '{}' (Slang target: {}).",
+            platform.backend_kind(),
+            initial_dim.0,
+            initial_dim.1,
+            engine.active_backend(),
+            engine.adapter_info().name,
+            engine.active_slang_target()
+        );
+        println!(
+            "Controls: WASD moves camera | P pauses sim | 1/2/3 sets 0.25x/1x/2x time scale | ESC or Close exits."
+        );
+    }
+
+    if let Some(actions) = world.resource_mut::<ActionMap>() {
+        actions
+            .bind_action("toggle_pause", InputBinding::Key(KeyCode::KeyP))
+            .bind_action("time_slow", InputBinding::Key(KeyCode::Digit1))
+            .bind_action("time_normal", InputBinding::Key(KeyCode::Digit2))
+            .bind_action("time_fast", InputBinding::Key(KeyCode::Digit3))
+            .bind_axis_2d(
+                "move",
+                Axis2DSource::WasdKeys {
+                    up: KeyCode::KeyW,
+                    down: KeyCode::KeyS,
+                    left: KeyCode::KeyA,
+                    right: KeyCode::KeyD,
+                },
+            )
+            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 })
+            .bind_axis_2d("look", Axis2DSource::RawMouseDelta { sensitivity: 0.002 });
+    }
+
+    // Pull registries & engine temporarily to upload procedural textures, materials, and meshes.
+    let mut shaders = world.remove_resource::<ShaderLibrary>().unwrap();
+    let mut pipelines = world.remove_resource::<PipelineRegistry>().unwrap();
+    let mut layouts = world.remove_resource::<VertexLayoutRegistry>().unwrap();
+    let mut materials = world.remove_resource::<MaterialRegistry>().unwrap();
+    let mut meshes = world.remove_resource::<MeshRegistry>().unwrap();
+    let mut engine = world.remove_non_send_resource::<GraphicsEngine>().unwrap();
+
+    let program = pipelines.register_builtin_mesh_unlit_program(&mut shaders);
+    let layout_hash = layouts.register_instanced_mesh_default();
+    let targets =
+        PhaseTargetTable::for_viewport(viewport_format, Some(TextureFormat::Depth32Float));
+
+    let upload_res = (|| -> Result<_, String> {
+        let uv_grid_tex = ProceduralTextureData::uv_grid(256, 256, 8)
+            .upload(&mut engine, Some("demo_uv_grid".to_string()), true)
+            .map_err(|e| e.to_string())?;
+        let checker_tex = ProceduralTextureData::checkerboard(
+            256,
+            256,
+            32,
+            [210, 220, 235, 255],
+            [45, 58, 78, 255],
+        )
+        .upload(&mut engine, Some("demo_ground_checker".to_string()), true)
+        .map_err(|e| e.to_string())?;
+        let demo_sampler = engine
+            .create_sampler(&SamplerDesc::anisotropic_repeat(8.0).with_label("demo_aniso_repeat"))
+            .map_err(|e| e.to_string())?;
+
+        let (uv_grid_pc, ground_pc) = if let (Some(uv_idx), Some(checker_idx), Ok(smp_idx)) = (
+            engine
+                .texture_bindless_index(uv_grid_tex)
+                .map_err(|e| e.to_string())?,
+            engine
+                .texture_bindless_index(checker_tex)
+                .map_err(|e| e.to_string())?,
+            engine.sampler_bindless_index(demo_sampler),
+        ) {
+            (
+                MaterialPushConstants::default().with_albedo_texture(uv_idx, smp_idx),
+                MaterialPushConstants::default().with_albedo_texture(checker_idx, smp_idx),
+            )
+        } else {
+            (
+                MaterialPushConstants::default(),
+                MaterialPushConstants::default(),
+            )
+        };
+
+        let unlit_mat = materials.create_material(
+            MaterialDesc::new(program)
+                .with_label("demo_uv_grid_unlit")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_material_push_constants(uv_grid_pc),
+        );
+        let ground_mat = materials.create_material(
+            MaterialDesc::new(program)
+                .with_label("demo_checker_ground")
+                .with_phases(DrawPhaseMask::OPAQUE)
+                .with_material_push_constants(ground_pc),
+        );
+        materials
+            .prepare_material_for_layout(
+                unlit_mat,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .map_err(|e| e.to_string())?;
+        materials
+            .prepare_material_for_layout(
+                ground_mat,
+                layout_hash,
+                &mut engine,
+                &mut pipelines,
+                &mut shaders,
+                &layouts,
+                &targets,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let teapot_mesh = meshes
+            .upload_mesh(&mut engine, &primitives::utah_teapot_2026(1.4), layout_hash)
+            .map_err(|e| e.to_string())?;
+        let sphere_mesh = meshes
+            .upload_mesh(&mut engine, &primitives::uv_sphere(0.4, 24, 16), layout_hash)
+            .map_err(|e| e.to_string())?;
+        let plane_mesh = meshes
+            .upload_mesh(&mut engine, &primitives::plane(8.0, 8.0), layout_hash)
+            .map_err(|e| e.to_string())?;
+
+        Ok((
+            DemoGpuHandles {
+                uv_grid_tex,
+                checker_tex,
+                demo_sampler,
+            },
+            unlit_mat,
+            ground_mat,
+            teapot_mesh,
+            sphere_mesh,
+            plane_mesh,
+        ))
+    })();
+
+    world.insert_non_send_resource(engine);
+    world.insert_resource(shaders);
+    world.insert_resource(pipelines);
+    world.insert_resource(layouts);
+    world.insert_resource(materials);
+    world.insert_resource(meshes);
+
+    let (gpu_handles, unlit_mat, ground_mat, teapot_mesh, sphere_mesh, plane_mesh) = upload_res?;
+    world.insert_resource(gpu_handles);
+
+    // Spawn main camera, spinning teapot, orbiting sphere, and ground plane.
+    let cam_entity = spawn_spatial(
+        world,
+        Transform::from_xyz(0.0, 1.8, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
     );
+    world
+        .add_component(
+            cam_entity,
+            Camera::perspective(60.0_f32.to_radians(), initial_aspect, 0.1, 100.0),
+        )
+        .unwrap();
 
-    let (mut runtime, trace_sink) = create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
-    runtime.attach_headless(engine);
+    let teapot_entity = spawn_spatial(world, Transform::from_xyz(0.0, 0.15, 0.0));
+    world
+        .add_component(teapot_entity, MeshRenderer::new(teapot_mesh, unlit_mat))
+        .unwrap();
+    world
+        .add_component(teapot_entity, SpinTag { speed: 0.7 })
+        .unwrap();
 
-    let mut builder = runtime.schedule_builder("headless_frame");
-    builder.add_system(
+    let sphere_entity = spawn_spatial(world, Transform::from_xyz(2.0, 0.8, 0.0));
+    world
+        .add_component(sphere_entity, MeshRenderer::new(sphere_mesh, unlit_mat))
+        .unwrap();
+    world
+        .add_component(
+            sphere_entity,
+            OrbitTag {
+                radius: 2.0,
+                speed: 1.4,
+                height: 0.8,
+            },
+        )
+        .unwrap();
+
+    let ground_entity = spawn_spatial(world, Transform::from_xyz(0.0, -0.8, 0.0));
+    world
+        .add_component(ground_entity, MeshRenderer::new(plane_mesh, ground_mat))
+        .unwrap();
+
+    Ok(())
+}
+
+fn retire_demo_gpu_handles_system(world: &mut World) {
+    let presented = world
+        .resource::<FrameControl>()
+        .map_or(0, |f| f.presented_frames);
+    let threads = world.resource::<TaskPool>().map_or(1, TaskPool::thread_count);
+
+    if let Some(handles) = world.remove_resource::<DemoGpuHandles>()
+        && let Some(engine) = world.non_send_resource_mut::<GraphicsEngine>()
+    {
+        let _ = engine.retire_texture(handles.uv_grid_tex);
+        let _ = engine.retire_texture(handles.checker_tex);
+        let _ = engine.retire_sampler(handles.demo_sampler);
+    }
+
+    println!(
+        "Cleanly shut down after presenting {presented} frame(s) via Cerberus Schedule ({threads} worker thread(s))."
+    );
+}
+
+fn run_headless(cli: &CliOptions) -> Result<(), String> {
+    let mut app = App::new();
+    app.add_plugins(
+        MinimalPlugins
+            .set(TaskPoolPlugin {
+                threads: cli.threads,
+                trace: cli.trace,
+                trace_json: cli.trace_json.clone(),
+            })
+            .add(GraphicsPlugin::headless(GraphicsConfig {
+                application_name: "replicant".to_string(),
+                backend_preference: cli.preference,
+                enable_validation: cli.validation,
+                ..GraphicsConfig::default()
+            })),
+    )
+    .init_resource::<FrameControl>()
+    .add_systems(ScheduleLabel::Startup, |engine: NonSend<GraphicsEngine>| {
+        println!(
+            "Initialized headless device '{}' on {} (Slang target: {}).",
+            engine.adapter_info().name,
+            engine.active_backend(),
+            engine.active_slang_target()
+        );
+    })
+    .add_systems(
+        ScheduleLabel::Render,
         |mut engine: NonSendMut<GraphicsEngine>,
          mut frame: ResMut<FrameControl>|
          -> Result<(), RhiError> {
@@ -372,346 +584,78 @@ fn run_headless(cli: &CliOptions) -> Result<(), String> {
             frame.frame_number = num;
             Ok(())
         },
+    )
+    .add_systems(
+        ScheduleLabel::Shutdown,
+        |frame: Res<FrameControl>, pool: Res<TaskPool>| {
+            println!(
+                "Completed headless RenderGraph frame #{} via Cerberus Schedule ({} worker thread(s)).",
+                frame.frame_number,
+                pool.thread_count()
+            );
+        },
     );
 
-    let mut schedule = builder.build().map_err(|e| e.to_string())?;
-    runtime.step(&mut schedule).map_err(|e| e.to_string())?;
+    app.world_mut()
+        .resource_mut::<AppControl>()
+        .unwrap()
+        .max_frames = Some(cli.max_frames.unwrap_or(1));
 
-    let frame = runtime
-        .world()
-        .resource::<FrameControl>()
-        .map_or(0, |f| f.frame_number);
-    runtime.shutdown_headless()?;
-    println!(
-        "Completed headless RenderGraph frame #{frame} via Cerberus Schedule ({} worker thread(s)).",
-        runtime.pool().thread_count()
-    );
-    emit_trace_output(trace_sink.as_ref(), cli.trace_json.as_ref())?;
-    Ok(())
+    app.run().map_err(|e| e.to_string())
 }
 
 fn run_windowed(cli: &CliOptions) -> Result<(), String> {
-    let preference = cli.preference;
-    let max_frames = cli.max_frames;
-    let mut platform = Platform::new_native().map_err(|e| e.to_string())?;
-    let window_id = platform
-        .create_window(&WindowDesc {
-            title: "Replicant Engine".to_string(),
-            logical_size: LogicalSize::new(1280.0, 720.0),
-            resizable: true,
-            decorated: true,
-            visible: true,
-            ..WindowDesc::default()
-        })
-        .map_err(|e| e.to_string())?;
+    let mut window_plugin = WindowPlugin::with_title("Replicant Engine");
+    window_plugin.max_frames = cli.max_frames;
 
-    let (mut engine, viewport) = {
-        let surface_target = platform
-            .surface_target(window_id)
-            .map_err(|e| e.to_string())?;
-        let extent = surface_target.physical_extent;
-
-        let config = GraphicsConfig {
-            application_name: "replicant".to_string(),
-            backend_preference: preference,
-            enable_validation: cli.validation,
-            present_mode: PresentMode::Fifo,
-            ..GraphicsConfig::default()
-        };
-        GraphicsEngine::new_with_surface(config, &surface_target, extent.width, extent.height)
-            .map_err(|e| e.to_string())?
-    };
-
-    let initial_dim = viewport.dimensions();
-    let initial_aspect = (initial_dim.0.max(1) as f32) / (initial_dim.1.max(1) as f32);
-    println!(
-        "Opened {} window ({}x{}) presenting via {} on '{}' (Slang target: {}).",
-        platform.backend_kind(),
-        initial_dim.0,
-        initial_dim.1,
-        engine.active_backend(),
-        engine.adapter_info().name,
-        engine.active_slang_target()
-    );
-    println!(
-        "Controls: WASD moves camera | P pauses sim | 1/2/3 sets 0.25x/1x/2x time scale | ESC or Close exits."
-    );
-
-    // Build GPU shaders, pipelines, materials, procedural meshes, and ring-buffered instance pool.
-    let mut shaders = ShaderLibrary::new();
-    let mut pipelines = PipelineRegistry::new();
-    let mut layouts = VertexLayoutRegistry::new();
-    let mut materials = MaterialRegistry::new();
-    let mut meshes = MeshRegistry::new();
-
-    let program = pipelines.register_builtin_mesh_unlit_program(&mut shaders);
-    let layout_hash = layouts.register_instanced_mesh_default();
-    let targets =
-        PhaseTargetTable::for_viewport(viewport.format(), Some(TextureFormat::Depth32Float));
-
-    // Generate and upload procedural textures (with GPU mipmaps) + an anisotropic sampler.
-    let uv_grid_tex = ProceduralTextureData::uv_grid(256, 256, 8)
-        .upload(&mut engine, Some("demo_uv_grid".to_string()), true)
-        .map_err(|e| e.to_string())?;
-    let checker_tex = ProceduralTextureData::checkerboard(
-        256,
-        256,
-        32,
-        [210, 220, 235, 255],
-        [45, 58, 78, 255],
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin {
+                threads: cli.threads,
+                trace: cli.trace,
+                trace_json: cli.trace_json.clone(),
+            })
+            .set(window_plugin)
+            .set(GraphicsPlugin {
+                config: GraphicsConfig {
+                    application_name: "replicant".to_string(),
+                    backend_preference: cli.preference,
+                    enable_validation: cli.validation,
+                    present_mode: PresentMode::Fifo,
+                    ..GraphicsConfig::default()
+                },
+                headless: false,
+            })
+            .set(ViewportRenderPlugin::with_settings(
+                ViewportRenderSettings {
+                    clear_color: [0.06, 0.08, 0.14, 1.0],
+                    depth_format: Some(TextureFormat::Depth32Float),
+                    ..ViewportRenderSettings::default()
+                },
+            )),
     )
-    .upload(&mut engine, Some("demo_ground_checker".to_string()), true)
-    .map_err(|e| e.to_string())?;
-    let demo_sampler = engine
-        .create_sampler(&SamplerDesc::anisotropic_repeat(8.0).with_label("demo_aniso_repeat"))
-        .map_err(|e| e.to_string())?;
+    .insert_resource(DemoSceneState::default())
+    .add_systems(ScheduleLabel::Startup, setup_demo_scene_system)
+    .add_systems(
+        ScheduleLabel::PreUpdate,
+        handle_time_controls_system.after(PreUpdateSet::Input),
+    )
+    .add_systems(
+        ScheduleLabel::FixedUpdate,
+        (animate_spinners_system, animate_orbiters_system).chain(),
+    )
+    .add_systems(
+        ScheduleLabel::Update,
+        update_demo_camera_system.in_set(UpdateSet::Gameplay),
+    )
+    .add_systems(
+        ScheduleLabel::Render,
+        update_window_title_system.after(RenderSet::Submit),
+    )
+    .add_systems(ScheduleLabel::Shutdown, retire_demo_gpu_handles_system);
 
-    let (uv_grid_pc, ground_pc) = if let (Some(uv_idx), Some(checker_idx), Ok(smp_idx)) = (
-        engine
-            .texture_bindless_index(uv_grid_tex)
-            .map_err(|e| e.to_string())?,
-        engine
-            .texture_bindless_index(checker_tex)
-            .map_err(|e| e.to_string())?,
-        engine.sampler_bindless_index(demo_sampler),
-    ) {
-        (
-            MaterialPushConstants::default().with_albedo_texture(uv_idx, smp_idx),
-            MaterialPushConstants::default().with_albedo_texture(checker_idx, smp_idx),
-        )
-    } else {
-        (
-            MaterialPushConstants::default(),
-            MaterialPushConstants::default(),
-        )
-    };
-
-    let unlit_mat = materials.create_material(
-        MaterialDesc::new(program)
-            .with_label("demo_uv_grid_unlit")
-            .with_phases(DrawPhaseMask::OPAQUE)
-            .with_material_push_constants(uv_grid_pc),
-    );
-    let ground_mat = materials.create_material(
-        MaterialDesc::new(program)
-            .with_label("demo_checker_ground")
-            .with_phases(DrawPhaseMask::OPAQUE)
-            .with_material_push_constants(ground_pc),
-    );
-    materials
-        .prepare_material_for_layout(
-            unlit_mat,
-            layout_hash,
-            &mut engine,
-            &mut pipelines,
-            &mut shaders,
-            &layouts,
-            &targets,
-        )
-        .map_err(|e| e.to_string())?;
-    materials
-        .prepare_material_for_layout(
-            ground_mat,
-            layout_hash,
-            &mut engine,
-            &mut pipelines,
-            &mut shaders,
-            &layouts,
-            &targets,
-        )
-        .map_err(|e| e.to_string())?;
-
-    let teapot_mesh = meshes
-        .upload_mesh(&mut engine, &primitives::utah_teapot_2026(1.4), layout_hash)
-        .map_err(|e| e.to_string())?;
-    let sphere_mesh = meshes
-        .upload_mesh(&mut engine, &primitives::uv_sphere(0.4, 24, 16), layout_hash)
-        .map_err(|e| e.to_string())?;
-    let plane_mesh = meshes
-        .upload_mesh(&mut engine, &primitives::plane(8.0, 8.0), layout_hash)
-        .map_err(|e| e.to_string())?;
-
-    let instance_pool =
-        FrameInstanceBufferPool::new(&mut engine, 1, 64, Some("demo_scene_instances"))
-            .map_err(|e| e.to_string())?;
-
-    let (mut runtime, trace_sink) = create_runtime(cli.threads, cli.trace, cli.trace_json.as_ref());
-    {
-        let actions = runtime
-            .world_mut()
-            .resource_mut::<ActionMap>()
-            .expect("ActionMap resource must be registered");
-        actions
-            .bind_action("quit", InputBinding::Key(KeyCode::Escape))
-            .bind_action("toggle_pause", InputBinding::Key(KeyCode::KeyP))
-            .bind_action("time_slow", InputBinding::Key(KeyCode::Digit1))
-            .bind_action("time_normal", InputBinding::Key(KeyCode::Digit2))
-            .bind_action("time_fast", InputBinding::Key(KeyCode::Digit3))
-            .bind_axis_2d(
-                "move",
-                Axis2DSource::WasdKeys {
-                    up: KeyCode::KeyW,
-                    down: KeyCode::KeyS,
-                    left: KeyCode::KeyA,
-                    right: KeyCode::KeyD,
-                },
-            )
-            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 })
-            .bind_axis_2d("look", Axis2DSource::RawMouseDelta { sensitivity: 0.002 });
-
-        let render_settings = runtime
-            .world_mut()
-            .resource_mut::<ViewportRenderSettings>()
-            .expect("ViewportRenderSettings must be registered");
-        render_settings.clear_color = [0.06, 0.08, 0.14, 1.0];
-        render_settings.depth_format = Some(TextureFormat::Depth32Float);
-    }
-
-    runtime
-        .world_mut()
-        .insert_resource(DemoSceneState::default());
-    runtime.world_mut().insert_resource(meshes);
-    runtime.world_mut().insert_resource(materials);
-    runtime.world_mut().insert_resource(instance_pool);
-
-    // Spawn main camera, spinning center cube, orbiting sphere, and ground plane.
-    {
-        let world = runtime.world_mut();
-        let cam_entity = spawn_spatial(
-            world,
-            Transform::from_xyz(0.0, 1.8, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
-        );
-        world
-            .add_component(
-                cam_entity,
-                Camera::perspective(60.0_f32.to_radians(), initial_aspect, 0.1, 100.0),
-            )
-            .unwrap();
-
-        let teapot_entity = spawn_spatial(world, Transform::from_xyz(0.0, 0.15, 0.0));
-        world
-            .add_component(teapot_entity, MeshRenderer::new(teapot_mesh, unlit_mat))
-            .unwrap();
-        world
-            .add_component(teapot_entity, SpinTag { speed: 0.7 })
-            .unwrap();
-
-        let sphere_entity = spawn_spatial(world, Transform::from_xyz(2.0, 0.8, 0.0));
-        world
-            .add_component(sphere_entity, MeshRenderer::new(sphere_mesh, unlit_mat))
-            .unwrap();
-        world
-            .add_component(
-                sphere_entity,
-                OrbitTag {
-                    radius: 2.0,
-                    speed: 1.4,
-                    height: 0.8,
-                },
-            )
-            .unwrap();
-
-        let ground_entity = spawn_spatial(world, Transform::from_xyz(0.0, -0.8, 0.0));
-        world
-            .add_component(ground_entity, MeshRenderer::new(plane_mesh, ground_mat))
-            .unwrap();
-    }
-
-    runtime.attach_windowed(platform, engine, viewport, window_id, max_frames);
-
-    let mut pre_builder = runtime.schedule_builder("pre_update");
-    let pump = pre_builder.add_system(pump_platform_events_system);
-    let handle_window = pre_builder.add_system(handle_window_events_system);
-    let sync_aspect = pre_builder.add_system(sync_camera_aspect_system);
-    let check_quit = pre_builder.add_system(check_quit_action_system);
-    let time_controls = pre_builder.add_system(handle_time_controls_system);
-    pre_builder
-        .before(pump, handle_window)
-        .before(pump, sync_aspect)
-        .before(pump, check_quit)
-        .before(pump, time_controls);
-    let mut pre_update = pre_builder.build().map_err(|e| e.to_string())?;
-
-    let mut fixed_builder = runtime.schedule_builder("fixed_update");
-    let animate_spinners = fixed_builder.add_system(animate_spinners_system);
-    let animate_orbiters = fixed_builder.add_system(animate_orbiters_system);
-    fixed_builder.before(animate_spinners, animate_orbiters);
-    let mut fixed_update = fixed_builder.build().map_err(|e| e.to_string())?;
-
-    let mut update_builder = runtime.schedule_builder("windowed_frame");
-    let clear_lists = update_builder.add_system(clear_draw_lists_system);
-    let update_camera = update_builder.add_system(update_demo_camera_system);
-    let propagate_transforms = update_builder.add_system(propagate_transforms_system);
-    let extract = update_builder.add_system(extract_scene_system);
-    let upload_instances = update_builder.add_system(upload_frame_instances_system);
-    let compile = update_builder.add_system(compile_scene_draw_lists_system);
-    let render = update_builder.add_system(render_viewport_draw_lists_system);
-    let title = update_builder.add_system(update_window_title_system);
-
-    update_builder
-        .before(update_camera, propagate_transforms)
-        .before(propagate_transforms, extract)
-        .before(clear_lists, extract)
-        .before(extract, upload_instances)
-        .before(upload_instances, compile)
-        .before(compile, render)
-        .before(render, title)
-        .with_weight(render, 500);
-
-    let mut update_schedule = update_builder.build().map_err(|e| e.to_string())?;
-
-    // Drop startup/upload elapsed time before entering the frame loop.
-    runtime.reset_clock();
-
-    let mut loop_error: Option<String> = None;
-    while runtime.is_running() {
-        if let Err(err) = runtime.step_frame(FrameSchedules {
-            pre_update: Some(&mut pre_update),
-            fixed_update: Some(&mut fixed_update),
-            update: &mut update_schedule,
-        }) {
-            loop_error = Some(err.to_string());
-            break;
-        }
-    }
-
-    let presented_frames = runtime.presented_frames();
-    // Retire scene GPU resources before shutting down the viewport and device.
-    {
-        let mut meshes = runtime.world_mut().remove_resource::<MeshRegistry>();
-        let instance_pool = runtime
-            .world_mut()
-            .remove_resource::<FrameInstanceBufferPool>();
-        if let Some(engine) = runtime
-            .world_mut()
-            .non_send_resource_mut::<GraphicsEngine>()
-        {
-            if let Some(m) = meshes.as_mut() {
-                let _ = m.retire_all(engine);
-            }
-            if let Some(p) = instance_pool {
-                let _ = p.retire(engine);
-            }
-            let _ = engine.retire_texture(uv_grid_tex);
-            let _ = engine.retire_texture(checker_tex);
-            let _ = engine.retire_sampler(demo_sampler);
-            let _ = pipelines.invalidate_all(engine);
-            let _ = shaders.retire_all(engine);
-        }
-    }
-    // Critical teardown ordering: idle GPU & destroy VkSwapchainKHR/VkSurfaceKHR BEFORE DestroyWindow(HWND).
-    runtime.shutdown_windowed()?;
-
-    if let Some(err) = loop_error {
-        return Err(err);
-    }
-
-    println!(
-        "Cleanly shut down after presenting {presented_frames} frame(s) via Cerberus Schedule ({} worker thread(s)).",
-        runtime.pool().thread_count()
-    );
-    emit_trace_output(trace_sink.as_ref(), cli.trace_json.as_ref())?;
-    Ok(())
+    app.run().map_err(|e| e.to_string())
 }
 
 fn main() {
