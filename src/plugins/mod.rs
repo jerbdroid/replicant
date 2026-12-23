@@ -32,7 +32,7 @@ pub use core::{ActiveTraceSink, AssetPlugin, IoPlugin, ScenePlugin, TaskPoolPlug
 pub use debug_draw::{
     DebugDraw, DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle,
     clear_debug_draw_system, debug_draw_upload_hdr_system, debug_draw_upload_no_depth_system,
-    debug_draw_upload_viewport_system, extract_debug_view_system,
+    debug_draw_upload_viewport_system, debug_draw_visualizers_system, extract_debug_view_system,
 };
 pub use gltf::GltfPlugin;
 pub use graphics::GraphicsPlugin;

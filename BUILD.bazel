@@ -147,3 +147,12 @@ rust_binary(
         ":replicant_lib",
     ],
 )
+
+rust_binary(
+    name = "debug_draw_example",
+    srcs = ["examples/debug_draw.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_lib",
+    ],
+)
