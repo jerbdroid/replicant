@@ -55,6 +55,10 @@ crate.spec(
     version = "0.4",
 )
 crate.spec(
+    package = "log",
+    version = "0.4",
+)
+crate.spec(
     package = "raw-window-handle",
     version = "0.6",
 )

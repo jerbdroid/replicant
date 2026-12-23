@@ -8,12 +8,13 @@
 use replicant::cerberus::ecs::{QueryView, World};
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
-    AmbientLight2d, App, BlendMode2d, Camera2d, Color, DebugText, DefaultPlugins, GraphicsEngine,
-    InputState, KeyCode, Light2dExtractionStats, LightOccluder2d, PackedTile, PixelSnapMode,
-    PluginGroup, PointLight2d, Render2dPlugin, ScheduleLabel, SortOrder2d, SortingLayer, Sprite,
-    Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, TextPlugin, TextureAtlas, TextureFormat,
-    TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time, Transform, Vec2,
-    ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
+    AmbientLight2d, App, AssetServer, AtlasRegionId, BlendMode2d, Camera2d, Color, DebugText,
+    DefaultPlugins, GraphicsEngine, InputState, KeyCode, Light2dExtractionStats, LightOccluder2d,
+    PackedTile, PixelSnapMode, PluginGroup, PointLight2d, Render2dPlugin, ScheduleLabel,
+    SortOrder2d, SortingLayer, Sprite, Sprite2dPlugin, SpriteExtractionStats, SpriteFilter,
+    SpriteSheetAnimation, TextPlugin, TextureAtlas, TextureFormat, TextureRegistry, Tilemap,
+    TilemapExtractionStats, Tileset, Time, Transform, Vec2, ViewportRenderPlugin, VirtualFit,
+    WindowPlugin, spawn_spatial,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -24,9 +25,11 @@ struct OrbitActor {
     phase: f32,
 }
 
-/// Builds a crisp 32x32 RGBA8 2x2 tile spritesheet (16x16 per cell).
+/// Builds a crisp 64x32 RGBA8 4x2 tile spritesheet (16x16 per cell).
+/// Row 0: grass, stone pillar (x2 for tilemap index 2), radial glow.
+/// Row 1: 4-frame animated character walk cycle (indices 4..8).
 fn build_procedural_spritesheet() -> Vec<u8> {
-    let w = 32usize;
+    let w = 64usize;
     let h = 32usize;
     let mut pixels = vec![0u8; w * h * 4];
     for y in 0..h {
@@ -47,36 +50,56 @@ fn build_procedural_spritesheet() -> Vec<u8> {
                         [58, 138, 72, 255]
                     }
                 }
-                // Cell (1, 0): Character sprite with transparent corners
-                (1, 0) => {
-                    let dx = lx as i32 - 8;
-                    let dy = ly as i32 - 8;
-                    if dx * dx + dy * dy > 49 {
-                        [0, 0, 0, 0]
-                    } else if ly < 6 {
-                        [245, 200, 150, 255]
-                    } else if lx == 6 || lx == 10 {
-                        [255, 255, 255, 255]
-                    } else {
-                        [70, 145, 240, 255]
-                    }
-                }
-                // Cell (0, 1): Stone pillar
-                (0, 1) => {
+                // Cell (1, 0) & (2, 0): Stone pillar
+                (1, 0) | (2, 0) => {
                     if border {
                         [70, 76, 92, 255]
                     } else {
                         [130, 140, 162, 255]
                     }
                 }
-                // Cell (1, 1): Soft radial glow for additive VFX
-                _ => {
+                // Cell (3, 0): Soft radial glow for additive VFX
+                (3, 0) => {
                     let dx = (lx as f32 - 7.5) / 7.5;
                     let dy = (ly as f32 - 7.5) / 7.5;
                     let r = (dx * dx + dy * dy).sqrt();
                     let a = ((1.0 - r).clamp(0.0, 1.0).powi(2) * 255.0) as u8;
                     [255, 220, 120, a]
                 }
+                // Row 1: 4-frame animated character walk cycle
+                (frame, 1) => {
+                    let bob: i32 = if frame % 2 == 1 { -1 } else { 0 };
+                    let ly_b = ly as i32 - bob;
+                    let dx = lx as i32 - 8;
+                    let dy = ly_b - 7;
+                    let left_leg_y = match frame {
+                        0 => 13,
+                        1 => 12,
+                        2 => 14,
+                        _ => 13,
+                    };
+                    let right_leg_y = match frame {
+                        0 => 13,
+                        1 => 14,
+                        2 => 12,
+                        _ => 13,
+                    };
+                    // Legs
+                    let on_left_leg = (lx == 5 || lx == 6) && ly as i32 >= 11 && ly as i32 <= left_leg_y;
+                    let on_right_leg = (lx == 9 || lx == 10) && ly as i32 >= 11 && ly as i32 <= right_leg_y;
+                    if on_left_leg || on_right_leg {
+                        [45, 70, 130, 255]
+                    } else if dx * dx + dy * dy > 36 {
+                        [0, 0, 0, 0]
+                    } else if ly_b < 6 {
+                        [245, 200, 150, 255]
+                    } else if (lx == 6 || lx == 10) && ly_b == 7 && frame != 2 {
+                        [255, 255, 255, 255]
+                    } else {
+                        [70, 145, 240, 255]
+                    }
+                }
+                _ => [0, 0, 0, 0],
             };
             let idx = (y * w + x) * 4;
             pixels[idx..idx + 4].copy_from_slice(&rgba);
@@ -99,7 +122,7 @@ fn setup_scene(world: &mut World) {
                 .upload_rgba8(
                     engine,
                     Some("sprites_2d_sheet".to_string()),
-                    32,
+                    64,
                     32,
                     TextureFormat::Rgba8UnormSrgb,
                     &sheet_bytes,
@@ -114,10 +137,14 @@ fn setup_scene(world: &mut World) {
         bindless
     };
 
-    let atlas = TextureAtlas::from_grid((32, 32), (16, 16), 2, 2, (0, 0), (0, 0));
-    let uv_actor = atlas.uv_rect(atlas.id_by_name("cell_1_0").unwrap()).unwrap();
-    let uv_pillar = atlas.uv_rect(atlas.id_by_name("cell_0_1").unwrap()).unwrap();
-    let uv_glow = atlas.uv_rect(atlas.id_by_name("cell_1_1").unwrap()).unwrap();
+    let atlas = TextureAtlas::from_grid((64, 32), (16, 16), 4, 2, (0, 0), (0, 0))
+        .with_half_texel_inset(true);
+    let uv_pillar = atlas.uv_rect(atlas.id_by_name("cell_1_0").unwrap()).unwrap();
+    let uv_glow = atlas.uv_rect(atlas.id_by_name("cell_3_0").unwrap()).unwrap();
+    let atlas_handle = world
+        .resource_mut::<AssetServer>()
+        .expect("AssetServer resource")
+        .add(atlas);
 
     // 2D pixel-perfect orthographic camera (16 px/unit at 3x zoom).
     let cam = spawn_spatial(world, Transform::IDENTITY);
@@ -129,7 +156,7 @@ fn setup_scene(world: &mut World) {
         .unwrap();
 
     // Chunked GPU tilemap ground on SortingLayer::GROUND (32x24 tiles -> 4 chunks total!).
-    let tileset = Tileset::from_grid((32, 32), (16, 16), 2, 2)
+    let tileset = Tileset::from_grid((64, 32), (16, 16), 4, 2)
         .with_bindless_texture(sheet_bindless)
         .with_filter(SpriteFilter::Nearest);
     let mut ground_map = Tilemap::new(tileset, Vec2::ONE).with_chunk_size(16, 16);
@@ -165,7 +192,7 @@ fn setup_scene(world: &mut World) {
         world
             .add_component(
                 e,
-                LightOccluder2d::rect_with_anchor(Vec2::new(0.85, 0.85), Vec2::new(0.5, 0.0)),
+                LightOccluder2d::rect_with_anchor(Vec2::new(1.0, 1.6), Vec2::new(0.5, 0.0)),
             )
             .unwrap();
     }
@@ -181,15 +208,15 @@ fn setup_scene(world: &mut World) {
     for (i, &tint) in tints.iter().enumerate() {
         let phase = i as f32 * std::f32::consts::FRAC_PI_2;
         let e = spawn_spatial(world, Transform::IDENTITY);
-        world
-            .add_component(
-                e,
-                Sprite::from_bindless(sheet_bindless, Vec2::splat(1.0))
-                    .with_anchor(Vec2::new(0.5, 0.0))
-                    .with_uv_rect(uv_actor.0, uv_actor.1)
-                    .with_color(tint),
-            )
-            .unwrap();
+        let mut actor_sprite = Sprite::from_bindless(sheet_bindless, Vec2::splat(1.0))
+            .with_anchor(Vec2::new(0.5, 0.0))
+            .with_color(tint);
+        actor_sprite.atlas = Some(atlas_handle.clone());
+        actor_sprite.region = Some(AtlasRegionId(4));
+        world.add_component(e, actor_sprite).unwrap();
+        let mut anim = SpriteSheetAnimation::from_range(4, 8, 6.0 + (i as f32) * 1.5);
+        anim.current_frame = i % 4;
+        world.add_component(e, anim).unwrap();
         world
             .add_component(e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
             .unwrap();

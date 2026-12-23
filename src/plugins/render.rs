@@ -10,10 +10,11 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use glam::Vec2;
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
 use replicant_gfx::{
-    CompiledFrameDrawLists, FrameDebugDraw, FrameDrawLists, FrameInstanceBufferPool, FrameOverlay,
-    FrameSceneLightingPool, GraphicsEngine, HdrForwardPipeline, HdrForwardPipelineConfig,
-    IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc, RhiError, SurfaceFrameStatus,
-    TextureFormat, ViewportSurface, record_debug_draw_pass, record_overlay_pass,
+    CompiledFrameDrawLists, Frame2dDraw, FrameDebugDraw, FrameDrawLists, FrameInstanceBufferPool,
+    FrameOverlay, FrameSceneLightingPool, GraphicsEngine, HdrForwardPipeline,
+    HdrForwardPipelineConfig, IblBakeConfig, IblBaker, IblEnvironment, LoadOp, ProceduralSkyDesc,
+    RhiError, SurfaceFrameStatus, TextureFormat, ViewportSurface, record_2d_pass,
+    record_debug_draw_pass, record_overlay_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -127,6 +128,7 @@ impl Plugin for RenderCorePlugin {
             app.init_resource::<ViewportScale>();
         }
         app.init_resource::<FrameDrawLists>()
+            .init_resource::<Frame2dDraw>()
             .init_resource::<FrameOverlay>()
             .init_resource::<FrameDebugDraw>()
             .init_resource::<FrameInstanceStaging>()
@@ -269,7 +271,7 @@ pub fn render_hdr_viewport_system(
     mut viewport: NonSendMut<ViewportSurface>,
     hdr_pipeline: NonSendMut<HdrForwardPipeline>,
     draw_lists: Res<CompiledFrameDrawLists>,
-    (debug_draw, overlay): (Res<FrameDebugDraw>, Res<FrameOverlay>),
+    (frame_2d, debug_draw, overlay): (Res<Frame2dDraw>, Res<FrameDebugDraw>, Res<FrameOverlay>),
     env: Res<SceneEnvironment>,
     mut lighting_staging: ResMut<FrameLightingStaging>,
     mut frame: ResMut<FrameControl>,
@@ -290,6 +292,7 @@ pub fn render_hdr_viewport_system(
             skybox_inputs.as_ref(),
             !debug_draw.is_empty(),
         );
+        record_2d_pass(graph, backbuffer, dimensions, &frame_2d, LoadOp::Load);
         record_debug_draw_pass(graph, backbuffer, Some(outs.scene_depth), dimensions, &debug_draw);
         record_overlay_pass(graph, backbuffer, dimensions, &overlay);
     })?;

@@ -13,6 +13,7 @@ use replicant_gfx::{
 
 use super::atlas::TextureAtlas;
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
+use super::helpers::SpriteSlice;
 use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
 use crate::scene::transform::GlobalTransform;
 
@@ -132,6 +133,7 @@ fn extract_sprite_slice(
     transforms: &[GlobalTransform],
     sprites: &[Sprite],
     sort_orders: Option<&[SortOrder2d]>,
+    slices: Option<&[SpriteSlice]>,
     cam: &Camera2d,
     view_rect: Rect2d,
     sprite_ppu: f32,
@@ -213,24 +215,13 @@ fn extract_sprite_slice(
             flags |= SPRITE_FLAG_FLIP_Y;
         }
 
-        let mut instance = GpuSpriteInstance::from_world_matrix(
-            world,
-            size,
-            sprite.anchor,
-            uv_min,
-            uv_max,
-            sprite.color,
-            flags,
-            tex_bindless,
-            BindlessSamplerIndex::INVALID,
-        );
-        if let Some(ref norm_handle) = sprite.normal_map {
-            if let Some(norm_asset) = assets.and_then(|s| s.get(norm_handle.id())) {
-                instance.normal_idx = norm_asset.bindless_index.raw();
-            }
-        } else if let Some(norm_idx) = sprite.bindless_normal_map {
-            instance.normal_idx = norm_idx.raw();
-        }
+        let norm_idx_raw = if let Some(ref norm_handle) = sprite.normal_map {
+            assets
+                .and_then(|s| s.get(norm_handle.id()))
+                .map(|a| a.bindless_index.raw())
+        } else {
+            sprite.bindless_normal_map.map(|i| i.raw())
+        };
 
         let sort = sort_orders.map_or_else(SortOrder2d::default, |s| s[idx]);
         let sort_key = SpriteSortKey::build(
@@ -241,12 +232,51 @@ fn extract_sprite_slice(
             entity.index(),
         );
 
-        out.sprites.push(ExtractedSprite {
-            sort_key,
-            blend: sprite.blend,
-            filter: sprite.filter,
-            instance,
-        });
+        if let Some(nine_slice) = slices.map(|s| &s[idx]) {
+            nine_slice.expand_instances(
+                world,
+                size,
+                sprite.anchor,
+                uv_min,
+                uv_max,
+                sprite.color,
+                flags,
+                tex_bindless,
+                BindlessSamplerIndex::INVALID,
+                |mut instance| {
+                    if let Some(n) = norm_idx_raw {
+                        instance.normal_idx = n;
+                    }
+                    out.sprites.push(ExtractedSprite {
+                        sort_key,
+                        blend: sprite.blend,
+                        filter: sprite.filter,
+                        instance,
+                    });
+                },
+            );
+        } else {
+            let mut instance = GpuSpriteInstance::from_world_matrix(
+                world,
+                size,
+                sprite.anchor,
+                uv_min,
+                uv_max,
+                sprite.color,
+                flags,
+                tex_bindless,
+                BindlessSamplerIndex::INVALID,
+            );
+            if let Some(n) = norm_idx_raw {
+                instance.normal_idx = n;
+            }
+            out.sprites.push(ExtractedSprite {
+                sort_key,
+                blend: sprite.blend,
+                filter: sprite.filter,
+                instance,
+            });
+        }
     }
 }
 
@@ -255,7 +285,12 @@ fn extract_sprite_slice(
 /// sorts by [`SpriteSortKey`], and coalesces adjacent sprites into minimal [`Sprite2dBatch`]es.
 pub fn extract_sprites_2d_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
-    mut sprites: QueryView<(&GlobalTransform, &Sprite, Option<&SortOrder2d>)>,
+    mut sprites: QueryView<(
+        &GlobalTransform,
+        &Sprite,
+        Option<&SortOrder2d>,
+        Option<&SpriteSlice>,
+    )>,
     assets: Res<AssetServer>,
     pool: Res<TaskPool>,
     mut staging: ResMut<Frame2dStaging>,
@@ -303,56 +338,60 @@ pub fn extract_sprites_2d_system(
     let sprite_ppu = cam.sprite_ppu();
     let assets_ref: Option<&AssetServer> = Some(&*assets);
 
-    sprites.for_each_slices(|entities, (transforms, sprite_slice, sort_slice)| {
-        let len = entities.len();
-        if len >= PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
-            let chunk_count = len.div_ceil(PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE);
-            let slots: Vec<SyncSpriteShardSlot> = (0..chunk_count)
-                .map(|_| SyncSpriteShardSlot(UnsafeCell::new(SpriteExtractShard::default())))
-                .collect();
+    sprites.for_each_slices(
+        |entities, (transforms, sprite_slice, sort_slice, nine_slices)| {
+            let len = entities.len();
+            if len >= PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
+                let chunk_count = len.div_ceil(PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE);
+                let slots: Vec<SyncSpriteShardSlot> = (0..chunk_count)
+                    .map(|_| SyncSpriteShardSlot(UnsafeCell::new(SpriteExtractShard::default())))
+                    .collect();
 
-            pool.parallel_for(chunk_count, |chunk_idx| {
-                let start = chunk_idx * PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE;
-                let end = (start + PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE).min(len);
-                // SAFETY: `chunk_idx` is unique across all parallel workers.
-                let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                pool.parallel_for(chunk_count, |chunk_idx| {
+                    let start = chunk_idx * PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE;
+                    let end = (start + PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE).min(len);
+                    // SAFETY: `chunk_idx` is unique across all parallel workers.
+                    let shard = unsafe { &mut *slots[chunk_idx].0.get() };
+                    extract_sprite_slice(
+                        &entities[start..end],
+                        &transforms[start..end],
+                        &sprite_slice[start..end],
+                        sort_slice.map(|s| &s[start..end]),
+                        nine_slices.map(|s| &s[start..end]),
+                        &cam,
+                        view_rect,
+                        sprite_ppu,
+                        assets_ref,
+                        shard,
+                    );
+                });
+
+                for slot in slots {
+                    let mut shard = slot.0.into_inner();
+                    stats.tested_sprites += shard.tested;
+                    stats.culled_sprites += shard.culled;
+                    staging.extracted.append(&mut shard.sprites);
+                }
+            } else {
+                let mut shard = SpriteExtractShard::default();
                 extract_sprite_slice(
-                    &entities[start..end],
-                    &transforms[start..end],
-                    &sprite_slice[start..end],
-                    sort_slice.map(|s| &s[start..end]),
+                    entities,
+                    transforms,
+                    sprite_slice,
+                    sort_slice,
+                    nine_slices,
                     &cam,
                     view_rect,
                     sprite_ppu,
                     assets_ref,
-                    shard,
+                    &mut shard,
                 );
-            });
-
-            for slot in slots {
-                let mut shard = slot.0.into_inner();
                 stats.tested_sprites += shard.tested;
                 stats.culled_sprites += shard.culled;
                 staging.extracted.append(&mut shard.sprites);
             }
-        } else {
-            let mut shard = SpriteExtractShard::default();
-            extract_sprite_slice(
-                entities,
-                transforms,
-                sprite_slice,
-                sort_slice,
-                &cam,
-                view_rect,
-                sprite_ppu,
-                assets_ref,
-                &mut shard,
-            );
-            stats.tested_sprites += shard.tested;
-            stats.culled_sprites += shard.culled;
-            staging.extracted.append(&mut shard.sprites);
-        }
-    });
+        },
+    );
 
     if staging.extracted.is_empty() {
         return;

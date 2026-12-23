@@ -24,8 +24,8 @@ use crate::runtime::FrameControl;
 use crate::scene::{
     AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
     Light2dExtractionStats, SpriteExtractionStats, TextureAtlasLoader, TilemapExtractionStats,
-    clear_frame_2d_system, extract_lighting_2d_system, extract_sprites_2d_system,
-    extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
+    advance_sprite_animations_system, clear_frame_2d_system, extract_lighting_2d_system,
+    extract_sprites_2d_system, extract_tilemaps_2d_system, sync_camera_2d_viewport_system,
 };
 
 /// Main-thread GPU state owned by [`Sprite2dPlugin`] when a [`GraphicsEngine`] is present.
@@ -324,6 +324,8 @@ impl Plugin for Sprite2dPlugin {
         {
             scale.viewport_physical = dims;
         }
+
+        app.add_systems(ScheduleLabel::Update, advance_sprite_animations_system);
 
         app.add_systems(
             ScheduleLabel::Render,

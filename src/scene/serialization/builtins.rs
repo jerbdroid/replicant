@@ -19,18 +19,27 @@ use super::error::SceneError;
 use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegistry};
 use super::value::{SceneValue, from_scene_value, to_scene_value};
 use crate::scene::{
-    Camera, DirectionalLight, GlobalTransform, Name, PointLight, Projection, SceneEnvironment,
-    SkyboxMode, SpotLight, Transform, TransformCache,
+    AmbientLight2d, Camera, Camera2d, DirectionalLight, GlobalTransform, LightOccluder2d, Name,
+    PixelSnapMode, PointLight, PointLight2d, Projection, ScalingMode2d, SceneEnvironment,
+    SkyboxMode, SortOrder2d, SpotLight, SpriteSheetAnimation, SpriteSlice, Transform,
+    TransformCache,
 };
 
 pub const TYPE_NAME_NAME: &str = "replicant::Name";
 pub const TYPE_NAME_PERSISTENT_ID: &str = "replicant::PersistentId";
 pub const TYPE_NAME_TRANSFORM: &str = "replicant::Transform";
 pub const TYPE_NAME_CAMERA: &str = "replicant::Camera";
+pub const TYPE_NAME_CAMERA_2D: &str = "replicant::Camera2d";
+pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
+pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
+pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
 pub const TYPE_NAME_DIRECTIONAL_LIGHT: &str = "replicant::DirectionalLight";
 pub const TYPE_NAME_POINT_LIGHT: &str = "replicant::PointLight";
 pub const TYPE_NAME_SPOT_LIGHT: &str = "replicant::SpotLight";
+pub const TYPE_NAME_POINT_LIGHT_2D: &str = "replicant::PointLight2d";
+pub const TYPE_NAME_LIGHT_OCCLUDER_2D: &str = "replicant::LightOccluder2d";
 pub const TYPE_NAME_SCENE_ENVIRONMENT: &str = "replicant::SceneEnvironment";
+pub const TYPE_NAME_AMBIENT_LIGHT_2D: &str = "replicant::AmbientLight2d";
 
 /// Registers all built-in Replicant scene components and resources on `registry`.
 pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<(), SceneError> {
@@ -63,6 +72,20 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
     registry.register::<DirectionalLight>(TYPE_NAME_DIRECTIONAL_LIGHT)?;
     registry.register::<PointLight>(TYPE_NAME_POINT_LIGHT)?;
     registry.register::<SpotLight>(TYPE_NAME_SPOT_LIGHT)?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_CAMERA_2D,
+        type_id: TypeId::of::<Camera2d>(),
+        is_tag: false,
+        serialize: serialize_camera_2d,
+        deserialize: deserialize_camera_2d,
+        remove: remove_camera_2d,
+        remap_entities: None,
+    })?;
+    registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
+    registry.register::<SpriteSlice>(TYPE_NAME_SPRITE_SLICE)?;
+    registry.register::<SpriteSheetAnimation>(TYPE_NAME_SPRITE_ANIMATION)?;
+    registry.register::<PointLight2d>(TYPE_NAME_POINT_LIGHT_2D)?;
+    registry.register::<LightOccluder2d>(TYPE_NAME_LIGHT_OCCLUDER_2D)?;
     register_asset_ref_types(registry)?;
 
     // SceneEnvironment uses a serde proxy that excludes runtime bindless GPU indices.
@@ -72,6 +95,7 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         serialize: serialize_scene_environment,
         deserialize: deserialize_scene_environment,
     })?;
+    registry.register_resource::<AmbientLight2d>(TYPE_NAME_AMBIENT_LIGHT_2D)?;
 
     Ok(())
 }
@@ -344,4 +368,68 @@ fn deserialize_scene_environment(
     let proxy: SceneEnvironmentProxy = from_scene_value(value)?;
     world.insert_resource(SceneEnvironment::from(proxy));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Camera2d proxy (excludes runtime viewport_physical / scale_factor)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Camera2dProxy {
+    view_id: u32,
+    scaling: ScalingMode2d,
+    pixel_snap: PixelSnapMode,
+    near: f32,
+    far: f32,
+    clear_color: [f32; 4],
+    flip_y: bool,
+    culling: bool,
+    active: bool,
+}
+
+fn serialize_camera_2d(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let cam = world.get::<Camera2d>(entity)?;
+    let proxy = Camera2dProxy {
+        view_id: cam.view_id.0,
+        scaling: cam.scaling,
+        pixel_snap: cam.pixel_snap,
+        near: cam.near,
+        far: cam.far,
+        clear_color: cam.clear_color,
+        flip_y: cam.flip_y,
+        culling: cam.culling,
+        active: cam.active,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_camera_2d(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    _ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: Camera2dProxy = from_scene_value(value)?;
+    let cam = Camera2d {
+        view_id: ViewId(proxy.view_id),
+        scaling: proxy.scaling,
+        pixel_snap: proxy.pixel_snap,
+        near: proxy.near,
+        far: proxy.far,
+        clear_color: proxy.clear_color,
+        flip_y: proxy.flip_y,
+        culling: proxy.culling,
+        active: proxy.active,
+        ..Camera2d::default()
+    };
+    world.add_component(entity, cam)?;
+    Ok(())
+}
+
+fn remove_camera_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<Camera2d>(entity)?.is_some())
 }

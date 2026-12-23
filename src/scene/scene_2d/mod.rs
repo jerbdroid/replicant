@@ -4,6 +4,7 @@
 pub mod atlas;
 pub mod camera_2d;
 pub mod extract_2d;
+pub mod helpers;
 pub mod lighting_2d;
 pub mod sprite;
 pub mod tilemap;
@@ -18,6 +19,7 @@ pub use extract_2d::{
     ExtractedSprite, Frame2dStaging, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, SpriteExtractionStats,
     StagedVirtualCanvas, clear_frame_2d_system, extract_sprites_2d_system,
 };
+pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_system};
 pub use lighting_2d::{
     AmbientLight2d, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d, PointLight2d,
     extract_lighting_2d_system,
@@ -359,5 +361,131 @@ mod tests {
         assert!(staging.active);
         assert_eq!(staging.lights.len(), 1);
         assert_eq!(staging.occluders.len(), 4);
+    }
+
+    #[test]
+    fn sprite_nine_slice_and_animation_helpers_work_in_schedule() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameTilemap2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(SpriteExtractionStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(cam_e, Camera2d::fixed_height(10.0).with_viewport(800, 600))
+            .unwrap();
+
+        // 9-slice panel entity should expand into 9 GpuSpriteInstances in 1 batch.
+        let panel = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(panel, Sprite::solid(Vec2::new(4.0, 3.0), Color::WHITE))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(panel, SpriteSlice::uniform(0.5, 0.25))
+            .unwrap();
+
+        // Animated sprite with 3 frames at 10 FPS (0.1s per frame).
+        let mut anim = SpriteSheetAnimation::from_range(0, 3, 10.0);
+        assert_eq!(anim.advance(0.05), Some(AtlasRegionId(0)));
+        assert_eq!(anim.advance(0.06), Some(AtlasRegionId(1)));
+        assert_eq!(anim.advance(0.10), Some(AtlasRegionId(2)));
+        assert_eq!(anim.advance(0.10), Some(AtlasRegionId(0))); // loops
+
+        let mut builder = runtime.schedule_builder("nine_slice_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let clear = builder.add_system(clear_frame_2d_system);
+        let ext = builder.add_system(extract_sprites_2d_system);
+        builder.before(prop, ext).before(clear, ext);
+        let mut schedule = builder.build().unwrap();
+
+        runtime.step(&mut schedule).unwrap();
+        let stats = *runtime.world().resource::<SpriteExtractionStats>().unwrap();
+        assert_eq!(stats.submitted_sprites, 9);
+        assert_eq!(stats.batch_count, 1);
+    }
+
+    #[test]
+    fn scene_serialization_roundtrips_2d_components_and_ambient_light() {
+        use crate::scene::{
+            SaveOptions, SceneTypeRegistry, SpawnOptions, save_world_to_ron, spawn_scene_from_ron,
+        };
+
+        let mut src = EngineRuntime::new(Some(1));
+        src.world_mut()
+            .insert_resource(AmbientLight2d::new([0.2, 0.3, 0.4], 0.8));
+
+        let cam = spawn_spatial(src.world_mut(), Transform::from_xyz(1.0, 2.0, 0.0));
+        src.world_mut()
+            .add_component(cam, Camera2d::virtual_canvas(320, 180, 16.0))
+            .unwrap();
+
+        let prop = spawn_spatial(src.world_mut(), Transform::from_xyz(3.0, -1.0, 0.0));
+        src.world_mut()
+            .add_component(prop, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 5))
+            .unwrap();
+        src.world_mut()
+            .add_component(prop, SpriteSlice::uniform(0.25, 0.2))
+            .unwrap();
+        src.world_mut()
+            .add_component(prop, SpriteSheetAnimation::from_range(0, 4, 8.0))
+            .unwrap();
+        src.world_mut()
+            .add_component(prop, PointLight2d::new([1.0, 0.5, 0.2], 2.0, 5.0))
+            .unwrap();
+        src.world_mut()
+            .add_component(prop, LightOccluder2d::rect(Vec2::splat(1.0)))
+            .unwrap();
+
+        let reg = src.world().resource::<SceneTypeRegistry>().unwrap().clone();
+        let ron = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
+
+        let mut dst = EngineRuntime::new(Some(1));
+        let spawned = spawn_scene_from_ron(
+            dst.world_mut(),
+            &reg,
+            &ron,
+            &SpawnOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(spawned.entity_map.len(), 2);
+
+        let amb = dst.world().resource::<AmbientLight2d>().unwrap();
+        assert!(amb.enabled);
+        assert!((amb.intensity - 0.8).abs() < 1e-5);
+
+        let mut found_cam = false;
+        let mut found_prop = false;
+        for (_, e) in spawned.entity_map.iter() {
+            if let Some(c) = dst.world().get::<Camera2d>(e) {
+                assert!(matches!(
+                    c.pixel_snap,
+                    PixelSnapMode::VirtualCanvas {
+                        width: 320,
+                        height: 180,
+                        ..
+                    }
+                ));
+                found_cam = true;
+            }
+            if let Some(so) = dst.world().get::<SortOrder2d>(e) {
+                assert_eq!(so.order_in_layer, 5);
+                assert!(dst.world().get::<SpriteSlice>(e).is_some());
+                assert!(dst.world().get::<SpriteSheetAnimation>(e).is_some());
+                assert!(dst.world().get::<PointLight2d>(e).is_some());
+                assert!(dst.world().get::<LightOccluder2d>(e).is_some());
+                found_prop = true;
+            }
+        }
+        assert!(found_cam && found_prop);
     }
 }

@@ -76,11 +76,16 @@ float ray_segment_visibility(float2 origin, float2 target, float2 a, float2 b, f
     float penumbra_world = softness * (1.0 - t) / max(t, 0.05);
     float penumbra_u = penumbra_world / seg_len;
 
-    if (u < -penumbra_u || u > 1.0 + penumbra_u) {
+    // Treat the solid segment [0, 1] as fully occluded so soft penumbras never
+    // leak light into the interior of a wall/pillar.
+    if (u >= 0.0 && u <= 1.0) {
+        return 0.0;
+    }
+    float outside_dist = (u < 0.0) ? -u : (u - 1.0);
+    if (outside_dist >= penumbra_u) {
         return 1.0;
     }
-    float edge_dist = min(u, 1.0 - u);
-    return smoothstep(penumbra_u, -penumbra_u, edge_dist);
+    return smoothstep(0.0, penumbra_u, outside_dist);
 }
 
 [shader("vertex")]
