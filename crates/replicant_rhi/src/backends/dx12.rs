@@ -86,6 +86,13 @@ impl Dx12Device {
         })
     }
 
+    pub fn read_buffer(&self, _id: BufferId, _offset: u64, _dst: &mut [u8]) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12Resource::Map buffer read pending",
+        })
+    }
+
     pub fn destroy_buffer(&mut self, _id: BufferId) -> RhiResult<()> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,

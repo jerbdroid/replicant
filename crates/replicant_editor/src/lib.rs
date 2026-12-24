@@ -1,0 +1,80 @@
+//! GPUI-based Editor workspace crate for the Replicant engine.
+
+pub mod host;
+pub mod ui;
+pub mod viewport;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
+
+pub use host::{EditorConfig, EditorStats, EngineHost};
+pub use ui::{EditorWorkspace, ViewportPanel};
+pub use viewport::{EditorCamera2d, EditorCamera2dTag, ViewportMode};
+
+/// Top-level builder for launching the GPUI-hosted Replicant Editor.
+pub struct EditorApp {
+    config: EditorConfig,
+}
+
+impl Default for EditorApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorApp {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            config: EditorConfig::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_config(mut self, config: EditorConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Starts the GPUI application event loop and opens the main editor window.
+    pub fn run(self) {
+        let config = self.config;
+        let title = config.title.clone();
+
+        Application::new().run(move |cx| {
+            let host = match EngineHost::new(config.clone()) {
+                Ok(host) => Rc::new(RefCell::new(host)),
+                Err(err) => {
+                    log::error!("Failed to initialize Replicant EngineHost: {err}");
+                    cx.quit();
+                    return;
+                }
+            };
+
+            let bounds = Bounds::centered(
+                None,
+                Size {
+                    width: px(1440.0),
+                    height: px(900.0),
+                },
+                cx,
+            );
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.clone().into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let host_for_window = Rc::clone(&host);
+            let _ = cx.open_window(window_options, move |_window, cx| {
+                cx.new(|cx| EditorWorkspace::new(host_for_window, cx))
+            });
+            cx.activate(true);
+        });
+    }
+}

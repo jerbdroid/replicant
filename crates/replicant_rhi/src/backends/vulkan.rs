@@ -1628,6 +1628,51 @@ impl VulkanDevice {
         Ok(())
     }
 
+    pub fn read_buffer(&self, id: BufferId, offset: u64, dst: &mut [u8]) -> RhiResult<()> {
+        let buf = self.buffers.get(id).ok_or(RhiError::InvalidHandle {
+            resource_kind: "buffer",
+        })?;
+
+        let mapped_ptr = buf.mapped_ptr.ok_or_else(|| RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!(
+                "buffer {id:?} has MemoryLocation::{:?} and is not host-visible; copy to a GpuToCpu staging buffer first",
+                buf.desc.memory
+            ),
+        })?;
+
+        let read_len = dst.len() as u64;
+        let end = offset.checked_add(read_len).ok_or_else(|| RhiError::ApiError {
+            backend: Backend::Vulkan,
+            message: format!("read_buffer offset ({offset}) + len ({read_len}) overflows u64"),
+        })?;
+
+        if end > buf.desc.size_bytes {
+            return Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: format!(
+                    "read_buffer range [{offset}..{end}) exceeds buffer size ({} bytes)",
+                    buf.desc.size_bytes
+                ),
+            });
+        }
+
+        if !dst.is_empty() {
+            // SAFETY: `mapped_ptr` is persistently mapped for `buf.desc.size_bytes` bytes of
+            // HOST_VISIBLE | HOST_COHERENT memory, `offset + dst.len() <= buf.desc.size_bytes`,
+            // and the caller guarantees GPU writes to this range have completed.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mapped_ptr.add(offset as usize),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
         let buffer = self.buffers.remove(id).ok_or(RhiError::InvalidHandle {
             resource_kind: "buffer",
@@ -3978,6 +4023,171 @@ impl VulkanDevice {
                                 src_buf.handle,
                                 dst_tex.image(),
                                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &[vk_region],
+                            );
+                        }
+                    }
+                    RecordedCommand::CopyTextureToBuffer { src, dst, region } => {
+                        let src_tex = self.textures.get(*src).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "texture",
+                        })?;
+                        let dst_buf = self.buffers.get(*dst).ok_or(RhiError::InvalidHandle {
+                            resource_kind: "buffer",
+                        })?;
+                        let src_format = src_tex.format().ok_or_else(|| RhiError::ApiError {
+                            backend: Backend::Vulkan,
+                            message: "copy_texture_to_buffer cannot read from a swapchain image"
+                                .to_string(),
+                        })?;
+
+                        if region.layer_count == 0
+                            || region.texture_extent[0] == 0
+                            || region.texture_extent[1] == 0
+                            || region.texture_extent[2] == 0
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message:
+                                    "copy_texture_to_buffer extent and layer_count must be non-zero"
+                                        .to_string(),
+                            });
+                        }
+
+                        if region.mip_level >= src_tex.mip_levels() {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_texture_to_buffer mip_level ({}) >= texture mip_levels ({})",
+                                    region.mip_level,
+                                    src_tex.mip_levels()
+                                ),
+                            });
+                        }
+
+                        let layer_end = region
+                            .base_array_layer
+                            .checked_add(region.layer_count)
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_texture_to_buffer array layer overflow".to_string(),
+                            })?;
+                        if layer_end > src_tex.array_layers() {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_texture_to_buffer layers [{}..{}) exceed texture array_layers ({})",
+                                    region.base_array_layer,
+                                    layer_end,
+                                    src_tex.array_layers()
+                                ),
+                            });
+                        }
+
+                        let (mip_w, mip_h) = src_tex.mip_extent(region.mip_level);
+                        let end_x = region.texture_offset[0].checked_add(region.texture_extent[0]);
+                        let end_y = region.texture_offset[1].checked_add(region.texture_extent[1]);
+                        let end_z = region.texture_offset[2].checked_add(region.texture_extent[2]);
+                        if end_x.is_none_or(|x| x > mip_w)
+                            || end_y.is_none_or(|y| y > mip_h)
+                            || end_z.is_none_or(|z| z > 1)
+                        {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_texture_to_buffer region ({:?} + {:?}) exceeds mip {} extent ({}x{}x1)",
+                                    region.texture_offset,
+                                    region.texture_extent,
+                                    region.mip_level,
+                                    mip_w,
+                                    mip_h
+                                ),
+                            });
+                        }
+
+                        let row_texels = if region.buffer_row_length == 0 {
+                            region.texture_extent[0]
+                        } else {
+                            if region.buffer_row_length < region.texture_extent[0] {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "copy_texture_to_buffer buffer_row_length ({}) < texture_extent[0] ({})",
+                                        region.buffer_row_length, region.texture_extent[0]
+                                    ),
+                                });
+                            }
+                            region.buffer_row_length
+                        };
+                        let image_rows = if region.buffer_image_height == 0 {
+                            region.texture_extent[1]
+                        } else {
+                            if region.buffer_image_height < region.texture_extent[1] {
+                                return Err(RhiError::ApiError {
+                                    backend: Backend::Vulkan,
+                                    message: format!(
+                                        "copy_texture_to_buffer buffer_image_height ({}) < texture_extent[1] ({})",
+                                        region.buffer_image_height, region.texture_extent[1]
+                                    ),
+                                });
+                            }
+                            region.buffer_image_height
+                        };
+
+                        let required_bytes = src_format
+                            .mip_byte_size(row_texels, image_rows)
+                            .and_then(|v| v.checked_mul(u64::from(region.texture_extent[2])))
+                            .and_then(|v| v.checked_mul(u64::from(region.layer_count)))
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_texture_to_buffer byte size overflow".to_string(),
+                            })?;
+                        let dst_end = region
+                            .buffer_offset
+                            .checked_add(required_bytes)
+                            .ok_or_else(|| RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: "copy_texture_to_buffer buffer_offset + size overflow"
+                                    .to_string(),
+                            })?;
+                        if dst_end > dst_buf.desc.size_bytes {
+                            return Err(RhiError::ApiError {
+                                backend: Backend::Vulkan,
+                                message: format!(
+                                    "copy_texture_to_buffer out of bounds (dst [{}..{}] exceeds buffer size {})",
+                                    region.buffer_offset, dst_end, dst_buf.desc.size_bytes
+                                ),
+                            });
+                        }
+
+                        let vk_region = vk::BufferImageCopy {
+                            buffer_offset: region.buffer_offset,
+                            buffer_row_length: region.buffer_row_length,
+                            buffer_image_height: region.buffer_image_height,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: src_tex.aspect(),
+                                mip_level: region.mip_level,
+                                base_array_layer: region.base_array_layer,
+                                layer_count: region.layer_count,
+                            },
+                            image_offset: vk::Offset3D {
+                                x: region.texture_offset[0] as i32,
+                                y: region.texture_offset[1] as i32,
+                                z: region.texture_offset[2] as i32,
+                            },
+                            image_extent: vk::Extent3D {
+                                width: region.texture_extent[0],
+                                height: region.texture_extent[1],
+                                depth: region.texture_extent[2],
+                            },
+                        };
+
+                        // SAFETY: Validated image/buffer handles and subresource bounds; caller transitions image to CopySrc.
+                        unsafe {
+                            self.device.cmd_copy_image_to_buffer(
+                                self.primary_cmd_buffer,
+                                src_tex.image(),
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                dst_buf.handle,
                                 &[vk_region],
                             );
                         }

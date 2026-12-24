@@ -1,0 +1,41 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_editor_lib",
+    srcs = [
+        "src/host/mod.rs",
+        "src/host/viewport_sink.rs",
+        "src/lib.rs",
+        "src/ui/mod.rs",
+        "src/ui/viewport_panel.rs",
+        "src/ui/workspace.rs",
+        "src/viewport/camera.rs",
+        "src/viewport/mod.rs",
+    ],
+    crate_name = "replicant_editor",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:replicant_lib",
+        "@cerberus//:cerberus",
+        "@crates//:glam",
+        "@crates//:gpui",
+        "@crates//:image",
+        "@crates//:log",
+    ],
+)
+
+rust_binary(
+    name = "replicant_editor",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    deps = [
+        ":replicant_editor_lib",
+    ],
+)
+
+rust_test(
+    name = "replicant_editor_test",
+    crate = ":replicant_editor_lib",
+    edition = "2024",
+)

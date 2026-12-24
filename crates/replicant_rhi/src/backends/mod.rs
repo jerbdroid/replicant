@@ -198,6 +198,17 @@ impl BackendDevice {
         }
     }
 
+    pub fn read_buffer(&self, id: BufferId, offset: u64, dst: &mut [u8]) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.read_buffer(id, offset, dst),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.read_buffer(id, offset, dst),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.read_buffer(id, offset, dst),
+        }
+    }
+
     pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
         match self {
             #[cfg(feature = "vulkan")]

@@ -42,6 +42,12 @@ crate.spec(
     ],
 )
 crate.spec(
+    package = "gpui",
+    version = "0.2.2",
+    default_features = False,
+    features = ["inspector"],
+)
+crate.spec(
     package = "image",
     version = "0.25",
     default_features = False,
@@ -80,6 +86,6 @@ crate.spec(
     version = "0.2",
 )
 crate.from_specs(
-    name = "crates",
+    name = "c",
 )
-use_repo(crate, "crates")
+use_repo(crate, crates = "c")

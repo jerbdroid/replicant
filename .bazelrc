@@ -1,3 +1,5 @@
 common --repo_env=USE_CLANG_CL=0
+# Shortens external repo paths under bazel-out so rustc's Windows PATH stays under 32KB with GPUI.
+common --experimental_sibling_repository_layout
 build --action_env=SLANGC
 build --action_env=VULKAN_SDK

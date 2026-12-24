@@ -1,0 +1,12 @@
+[package]
+name = "replicant_editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cerberus.workspace = true
+glam.workspace = true
+gpui.workspace = true
+image.workspace = true
+log.workspace = true
+replicant.workspace = true

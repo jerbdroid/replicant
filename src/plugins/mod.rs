@@ -44,8 +44,8 @@ pub use render::{
     ViewportRenderPlugin, ViewportScale, render_hdr_viewport_system, track_viewport_scale_system,
 };
 pub use render_2d::{
-    Render2dPlugin, Sprite2dGpuState, Sprite2dPlugin, render_2d_viewport_system,
-    upload_sprites_2d_system,
+    Render2dPlugin, Sprite2dGpuState, Sprite2dPlugin, record_2d_viewport_graph,
+    render_2d_viewport_system, upload_sprites_2d_system,
 };
 pub use text::{
     DebugText, TextGpuState, TextPlugin, TextScale, clear_debug_text_system, text_upload_system,

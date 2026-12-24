@@ -200,6 +200,13 @@ impl Device {
         self.inner.write_buffer(id, offset, data)
     }
 
+    /// Reads CPU bytes directly from a host-visible buffer (`MemoryLocation::GpuToCpu` or `CpuToGpu`).
+    ///
+    /// Caller must ensure any GPU writes to the buffer have completed (e.g. via timeline fence).
+    pub fn read_buffer(&self, id: BufferId, offset: u64, dst: &mut [u8]) -> RhiResult<()> {
+        self.inner.read_buffer(id, offset, dst)
+    }
+
     pub fn destroy_buffer(&mut self, id: BufferId) -> RhiResult<()> {
         self.inner.destroy_buffer(id)
     }

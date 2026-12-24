@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/replicant_app",
     "crates/replicant_assets",
+    "crates/replicant_editor",
     "crates/replicant_gfx",
     "crates/replicant_gltf",
     "crates/replicant_io",
@@ -21,6 +22,7 @@ ash = "0.38"
 cerberus = { path = "../cerberus" }
 glam = { version = "0.29", features = ["serde"] }
 gltf = { version = "1.4", default-features = false, features = ["names", "utils", "KHR_lights_punctual"] }
+gpui = "0.2.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ktx2 = "0.4"
 log = "0.4"
@@ -29,6 +31,7 @@ ron = "0.8"
 ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
 windows-link = "0.2"
+replicant = { path = "." }
 replicant_app = { path = "crates/replicant_app" }
 replicant_assets = { path = "crates/replicant_assets" }
 replicant_gfx = { path = "crates/replicant_gfx" }

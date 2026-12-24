@@ -296,6 +296,11 @@ pub enum RecordedCommand {
         dst: TextureId,
         region: BufferTextureCopy,
     },
+    CopyTextureToBuffer {
+        src: TextureId,
+        dst: BufferId,
+        region: BufferTextureCopy,
+    },
     BlitTexture {
         src: TextureId,
         dst: TextureId,
@@ -559,6 +564,17 @@ impl TransferEncoder<'_> {
         self.encoder
             .commands
             .push(RecordedCommand::CopyBufferToTexture { src, dst, region });
+    }
+
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        src: TextureId,
+        dst: BufferId,
+        region: BufferTextureCopy,
+    ) {
+        self.encoder
+            .commands
+            .push(RecordedCommand::CopyTextureToBuffer { src, dst, region });
     }
 
     pub fn blit_texture(

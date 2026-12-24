@@ -11,11 +11,12 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
 use replicant_assets::AssetServer;
 use replicant_gfx::{
-    Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer,
-    LoadOp, RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension,
-    TextureFormat, TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget,
-    record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass,
-    record_debug_draw_pass, record_light_2d_pass, record_overlay_pass, record_pixel_upscale_pass,
+    Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphTexture, GraphicsEngine, LIGHTMAP_2D_FORMAT,
+    Light2dRenderer, LoadOp, RenderGraph, RhiError, Sprite2dRenderer, SurfaceFrameStatus,
+    TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer, ViewportSurface,
+    VirtualCanvasTarget, record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass,
+    record_composite_2d_pass, record_debug_draw_pass, record_light_2d_pass, record_overlay_pass,
+    record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -156,6 +157,86 @@ pub fn upload_sprites_2d_system(
     Ok(())
 }
 
+/// Records the full 2D viewport `RenderGraph` (optional 2D lighting + soft shadows,
+/// optional low-resolution virtual canvas + upscale, [`FrameDebugDraw`], and [`FrameOverlay`])
+/// onto `target`. Shared between swapchain presentation ([`render_2d_viewport_system`]) and
+/// offscreen editor viewports.
+pub fn record_2d_viewport_graph(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    target_format: TextureFormat,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+    debug_draw: &FrameDebugDraw,
+    overlay: &FrameOverlay,
+) {
+    let clear_color = frame_2d.clear_color;
+    let (scene_dims, final_2d_target, virtual_target) = if let Some(vc) = frame_2d.virtual_canvas {
+        let vtex = graph.create_transient_texture(TextureDesc {
+            label: Some("virtual_canvas_2d_color".to_string()),
+            width: vc.width.max(1),
+            height: vc.height.max(1),
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: target_format,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        ((vc.width.max(1), vc.height.max(1)), vtex, Some((vtex, vc)))
+    } else {
+        (dimensions, target, None)
+    };
+
+    if let Some(light_data) = frame_2d.lighting_2d {
+        let albedo = graph.create_transient_texture(TextureDesc {
+            label: Some("scene_2d_albedo".to_string()),
+            width: scene_dims.0.max(1),
+            height: scene_dims.1.max(1),
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: target_format,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let lightmap = graph.create_transient_texture(TextureDesc {
+            label: Some("lightmap_2d".to_string()),
+            width: scene_dims.0.max(1),
+            height: scene_dims.1.max(1),
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHTMAP_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        record_2d_lit_pass(graph, albedo, scene_dims, frame_2d, LoadOp::Clear(clear_color));
+        record_light_2d_pass(graph, lightmap, scene_dims, light_data);
+        record_composite_2d_pass(
+            graph,
+            albedo,
+            lightmap,
+            final_2d_target,
+            scene_dims,
+            light_data,
+        );
+        record_2d_unlit_pass(graph, final_2d_target, scene_dims, frame_2d);
+    } else {
+        record_2d_pass(
+            graph,
+            final_2d_target,
+            scene_dims,
+            frame_2d,
+            LoadOp::Clear(clear_color),
+        );
+    }
+
+    if let Some((vtex, vc)) = virtual_target {
+        record_pixel_upscale_pass(graph, vtex, target, dimensions, vc);
+    }
+
+    record_debug_draw_pass(graph, target, None, dimensions, debug_draw);
+    record_overlay_pass(graph, target, dimensions, overlay);
+}
+
 /// Main-thread standalone 2D viewport submitter that renders [`Frame2dDraw`] (optionally with
 /// 2D lighting + soft shadows and/or a transient low-resolution virtual canvas + upscale pass),
 /// [`FrameDebugDraw`], and [`FrameOverlay`] onto the primary [`ViewportSurface`].
@@ -170,74 +251,17 @@ pub fn render_2d_viewport_system(
     if !frame.should_continue() {
         return Ok(());
     }
-    let clear_color = frame_2d.clear_color;
     let target_format = viewport.format();
     let status = engine.render_to_viewport(&mut viewport, |graph, backbuffer, dimensions| {
-        let (scene_dims, final_2d_target, virtual_target) = if let Some(vc) = frame_2d.virtual_canvas
-        {
-            let vtex = graph.create_transient_texture(TextureDesc {
-                label: Some("virtual_canvas_2d_color".to_string()),
-                width: vc.width.max(1),
-                height: vc.height.max(1),
-                depth_or_array_layers: 1,
-                mip_levels: 1,
-                format: target_format,
-                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
-                dimension: TextureDimension::D2,
-            });
-            ((vc.width.max(1), vc.height.max(1)), vtex, Some((vtex, vc)))
-        } else {
-            (dimensions, backbuffer, None)
-        };
-
-        if let Some(light_data) = frame_2d.lighting_2d {
-            let albedo = graph.create_transient_texture(TextureDesc {
-                label: Some("scene_2d_albedo".to_string()),
-                width: scene_dims.0.max(1),
-                height: scene_dims.1.max(1),
-                depth_or_array_layers: 1,
-                mip_levels: 1,
-                format: target_format,
-                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
-                dimension: TextureDimension::D2,
-            });
-            let lightmap = graph.create_transient_texture(TextureDesc {
-                label: Some("lightmap_2d".to_string()),
-                width: scene_dims.0.max(1),
-                height: scene_dims.1.max(1),
-                depth_or_array_layers: 1,
-                mip_levels: 1,
-                format: LIGHTMAP_2D_FORMAT,
-                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
-                dimension: TextureDimension::D2,
-            });
-            record_2d_lit_pass(graph, albedo, scene_dims, &frame_2d, LoadOp::Clear(clear_color));
-            record_light_2d_pass(graph, lightmap, scene_dims, light_data);
-            record_composite_2d_pass(
-                graph,
-                albedo,
-                lightmap,
-                final_2d_target,
-                scene_dims,
-                light_data,
-            );
-            record_2d_unlit_pass(graph, final_2d_target, scene_dims, &frame_2d);
-        } else {
-            record_2d_pass(
-                graph,
-                final_2d_target,
-                scene_dims,
-                &frame_2d,
-                LoadOp::Clear(clear_color),
-            );
-        }
-
-        if let Some((vtex, vc)) = virtual_target {
-            record_pixel_upscale_pass(graph, vtex, backbuffer, dimensions, vc);
-        }
-
-        record_debug_draw_pass(graph, backbuffer, None, dimensions, &debug_draw);
-        record_overlay_pass(graph, backbuffer, dimensions, &overlay);
+        record_2d_viewport_graph(
+            graph,
+            backbuffer,
+            target_format,
+            dimensions,
+            &frame_2d,
+            &debug_draw,
+            &overlay,
+        );
     })?;
     frame.last_frame_status = Some(status);
     if let SurfaceFrameStatus::Presented { frame_number } = status {

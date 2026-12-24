@@ -106,8 +106,8 @@ pub use plugins::{
     FPS_HUD_OVERLAY_LAYER, GltfPlugin, GraphicsPlugin, HdrForwardPlugin, HdrProceduralSkyConfig,
     IoPlugin, MinimalPlugins, OwnedIblEnvironment, Render2dPlugin, RenderCorePlugin, ScenePlugin,
     Sprite2dGpuState, Sprite2dPlugin, TaskPoolPlugin, TextPlugin, TextScale, TimePlugin,
-    ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin, render_2d_viewport_system,
-    render_hdr_viewport_system, sync_frame_control_to_app_control_system,
+    ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin, record_2d_viewport_graph,
+    render_2d_viewport_system, render_hdr_viewport_system, sync_frame_control_to_app_control_system,
     track_viewport_scale_system, upload_sprites_2d_system,
 };
 pub use runtime::{

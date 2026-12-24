@@ -725,6 +725,15 @@ impl GraphicsEngine {
         self.device.write_buffer(id, offset, data)
     }
 
+    /// Reads CPU bytes directly from a host-visible buffer
+    /// (`MemoryLocation::GpuToCpu` or `MemoryLocation::CpuToGpu`).
+    ///
+    /// Caller must ensure any GPU writes to the buffer have completed (e.g. via
+    /// [`Self::completed_frame`] or [`Self::wait_idle`]).
+    pub fn read_buffer(&self, id: BufferId, offset: u64, dst: &mut [u8]) -> RhiResult<()> {
+        self.device.read_buffer(id, offset, dst)
+    }
+
     /// Creates a persistent GPU buffer initialized with `data`.
     ///
     /// - For `MemoryLocation::CpuToGpu` and `MemoryLocation::GpuToCpu`, allocates the buffer
