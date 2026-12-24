@@ -1,41 +1,134 @@
-//! Root GPUI workspace layout: top toolbar, side panel placeholders, and central viewport.
+//! Root GPUI workspace layout: top toolbar (File, Undo/Redo, 2D/3D toggle),
+//! Hierarchy panel, central ViewportPanel, Inspector panel, and status bar.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 
 use crate::host::EngineHost;
-use crate::ui::ViewportPanel;
+use crate::ui::{EditorChanged, HierarchyPanel, InspectorPanel, ViewportPanel};
 use crate::viewport::ViewportMode;
 
 /// Root GPUI view for the Replicant Editor window.
 pub struct EditorWorkspace {
     host: Rc<RefCell<EngineHost>>,
+    focus_handle: FocusHandle,
+    hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
+    inspector: Entity<InspectorPanel>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EditorWorkspace {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
-        let viewport_host = Rc::clone(&host);
-        let viewport = cx.new(|_cx| ViewportPanel::new(viewport_host));
-        Self { host, viewport }
+        let focus_handle = cx.focus_handle();
+        let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
+        let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
+        let inspector = cx.new(|_cx| InspectorPanel::new(Rc::clone(&host)));
+
+        let sub_h = cx.subscribe(&hierarchy, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
+        let sub_i = cx.subscribe(&inspector, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
+
+        Self {
+            host,
+            focus_handle,
+            hierarchy,
+            viewport,
+            inspector,
+            _subscriptions: vec![sub_h, sub_i],
+        }
+    }
+
+    fn notify_all(&self, cx: &mut Context<Self>) {
+        cx.update_entity(&self.hierarchy, |_, cx| cx.notify());
+        cx.update_entity(&self.inspector, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn do_undo(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.host.borrow_mut().undo() {
+            log::error!("Undo failed: {err}");
+        }
+        self.notify_all(cx);
+    }
+
+    fn do_redo(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.host.borrow_mut().redo() {
+            log::error!("Redo failed: {err}");
+        }
+        self.notify_all(cx);
+    }
+
+    fn do_save(&mut self, cx: &mut Context<Self>) {
+        let path = self.host.borrow().default_scene_path();
+        if let Err(err) = self.host.borrow_mut().save_scene_to_path(&path) {
+            log::error!("Save scene failed ({}): {err}", path.display());
+        }
+        self.notify_all(cx);
+    }
+
+    fn do_open(&mut self, cx: &mut Context<Self>) {
+        let path = self.host.borrow().default_scene_path();
+        if let Err(err) = self.host.borrow_mut().open_scene_from_path(&path) {
+            log::error!("Open scene failed ({}): {err}", path.display());
+        }
+        self.notify_all(cx);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        match ks.key.as_str() {
+            "z" if ctrl_or_cmd && ks.modifiers.shift => self.do_redo(cx),
+            "z" if ctrl_or_cmd => self.do_undo(cx),
+            "y" if ctrl_or_cmd => self.do_redo(cx),
+            "s" if ctrl_or_cmd => self.do_save(cx),
+            "delete" | "backspace" => {
+                let _ = self.host.borrow_mut().delete_selected();
+                self.notify_all(cx);
+            }
+            _ => {}
+        }
     }
 }
 
 impl Render for EditorWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let stats = self.host.borrow().stats();
-        let show_grid = self.host.borrow().show_grid();
+        let (stats, show_grid, can_undo, can_redo, is_dirty, scene_label, status_text) = {
+            let h = self.host.borrow();
+            let path_label = h
+                .scene_path()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled.rscene.ron".to_string());
+            (
+                h.stats(),
+                h.show_grid(),
+                h.can_undo(),
+                h.can_redo(),
+                h.is_dirty(),
+                if h.is_dirty() {
+                    format!("{path_label}*")
+                } else {
+                    path_label
+                },
+                h.last_status().map(str::to_string),
+            )
+        };
         let is_2d = stats.mode == ViewportMode::Mode2D;
 
         let toolbar = div()
-            .h(px(36.0))
+            .h(px(38.0))
             .w_full()
-            .px(px(12.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .justify_between()
@@ -46,79 +139,102 @@ impl Render for EditorWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .pr(px(6.0))
+                            .text_sm()
                             .text_color(rgb(0xe5e9f0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Replicant Editor"),
+                            .child(format!("Replicant — {scene_label}")),
                     )
-                    .child(
-                        div()
-                            .id("mode-2d-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(if is_2d { rgb(0x3b82f6) } else { rgb(0x2b303b) })
-                            .text_color(rgb(0xffffff))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
-                                cx.notify();
-                            }))
-                            .child("2D"),
-                    )
-                    .child(
-                        div()
-                            .id("mode-3d-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(if !is_2d { rgb(0x3b82f6) } else { rgb(0x2b303b) })
-                            .text_color(rgb(0xffffff))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
-                                cx.notify();
-                            }))
-                            .child("3D"),
-                    )
-                    .child(
-                        div()
-                            .id("grid-toggle-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(if show_grid { rgb(0x334155) } else { rgb(0x2b303b) })
-                            .text_color(rgb(0xd8dee9))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.host.borrow_mut().toggle_grid();
-                                cx.notify();
-                            }))
-                            .child(if show_grid { "Grid: On" } else { "Grid: Off" }),
-                    )
-                    .child(
-                        div()
-                            .id("reset-cam-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(rgb(0x2b303b))
-                            .text_color(rgb(0xd8dee9))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.host.borrow_mut().reset_camera();
-                                cx.notify();
-                            }))
-                            .child("Reset View"),
-                    ),
+                    .child(toolbar_btn(
+                        "file-new",
+                        "New",
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().new_scene();
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "file-open",
+                        "Open",
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| this.do_open(cx)),
+                    ))
+                    .child(toolbar_btn(
+                        "file-save",
+                        if is_dirty { "Save*" } else { "Save" },
+                        is_dirty,
+                        true,
+                        cx.listener(|this, _, _, cx| this.do_save(cx)),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
+                        "edit-undo",
+                        "Undo",
+                        false,
+                        can_undo,
+                        cx.listener(|this, _, _, cx| this.do_undo(cx)),
+                    ))
+                    .child(toolbar_btn(
+                        "edit-redo",
+                        "Redo",
+                        false,
+                        can_redo,
+                        cx.listener(|this, _, _, cx| this.do_redo(cx)),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
+                        "mode-2d-btn",
+                        "2D",
+                        is_2d,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "mode-3d-btn",
+                        "3D",
+                        !is_2d,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "grid-toggle-btn",
+                        if show_grid { "Grid: On" } else { "Grid: Off" },
+                        show_grid,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().toggle_grid();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "reset-cam-btn",
+                        "Reset View",
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().reset_camera();
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div()
+                    .text_xs()
                     .text_color(rgb(0x9aa4b2))
                     .child(format!(
-                        "{} | {}x{} | Cam ({:.1}, {:.1}) {:.2}x | Frame {}",
+                        "{} | {}x{} | Cam ({:.1}, {:.1}) {:.2}x | F{}",
                         stats.mode.label(),
                         stats.viewport_size.0,
                         stats.viewport_size.1,
@@ -129,63 +245,30 @@ impl Render for EditorWorkspace {
                     )),
             );
 
-        let left_panel = div()
-            .w(px(220.0))
-            .h_full()
-            .p(px(10.0))
-            .bg(rgb(0x1c1f26))
-            .border_r_1()
-            .border_color(rgb(0x2e3340))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_color(rgb(0xcbd5e1))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Hierarchy"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0x64748b))
-                    .child("Scene tree (Phase 2)"),
-            );
-
-        let right_panel = div()
-            .w(px(260.0))
-            .h_full()
-            .p(px(10.0))
-            .bg(rgb(0x1c1f26))
-            .border_l_1()
-            .border_color(rgb(0x2e3340))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_color(rgb(0xcbd5e1))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Inspector"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0x64748b))
-                    .child("2D + SceneValue inspector (Phase 2)"),
-            );
-
         let status_bar = div()
             .h(px(24.0))
             .w_full()
             .px(px(10.0))
             .flex()
             .items_center()
+            .justify_between()
             .bg(rgb(0x181a20))
             .border_t_1()
             .border_color(rgb(0x2e3340))
+            .text_xs()
             .text_color(rgb(0x94a3b8))
-            .child("RMB/MMB Drag: Pan 2D  |  Scroll: Zoom to Cursor");
+            .child(
+                "RMB/MMB Drag: Pan 2D  |  Scroll: Zoom  |  Ctrl+Z/Y: Undo/Redo  |  Ctrl+S: Save  |  Del: Delete",
+            )
+            .child(
+                div()
+                    .text_color(rgb(0xcbd5e1))
+                    .child(status_text.unwrap_or_default()),
+            );
 
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -199,10 +282,43 @@ impl Render for EditorWorkspace {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .child(left_panel)
+                    .child(self.hierarchy.clone())
                     .child(self.viewport.clone())
-                    .child(right_panel),
+                    .child(self.inspector.clone()),
             )
             .child(status_bar)
     }
+}
+
+fn toolbar_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let mut el = div()
+        .id(id)
+        .px(px(7.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .text_xs()
+        .bg(if !enabled {
+            rgb(0x1e2129)
+        } else if active {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x2b303b)
+        })
+        .text_color(if !enabled {
+            rgb(0x475569)
+        } else if active {
+            rgb(0xffffff)
+        } else {
+            rgb(0xd8dee9)
+        });
+    if enabled {
+        el = el.cursor_pointer().on_click(on_click);
+    }
+    el.child(label)
 }

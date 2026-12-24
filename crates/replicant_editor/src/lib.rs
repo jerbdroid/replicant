@@ -1,5 +1,6 @@
 //! GPUI-based Editor workspace crate for the Replicant engine.
 
+pub mod commands;
 pub mod host;
 pub mod ui;
 pub mod viewport;
@@ -9,8 +10,13 @@ use std::rc::Rc;
 
 use gpui::{AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 
-pub use host::{EditorConfig, EditorStats, EngineHost};
-pub use ui::{EditorWorkspace, ViewportPanel};
+pub use commands::{
+    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetCamera2dCommand,
+    SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
+    SetTransformCommand, SpawnEntityCommand, UndoStack,
+};
+pub use host::{EditorConfig, EditorStats, EngineHost, EntityKind, HierarchyEntry, InspectedEntity};
+pub use ui::{EditorChanged, EditorWorkspace, HierarchyPanel, InspectorPanel, ViewportPanel};
 pub use viewport::{EditorCamera2d, EditorCamera2dTag, ViewportMode};
 
 /// Top-level builder for launching the GPUI-hosted Replicant Editor.

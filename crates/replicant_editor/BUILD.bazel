@@ -3,9 +3,13 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 rust_library(
     name = "replicant_editor_lib",
     srcs = [
+        "src/commands/mod.rs",
+        "src/commands/scene_ops.rs",
         "src/host/mod.rs",
         "src/host/viewport_sink.rs",
         "src/lib.rs",
+        "src/ui/hierarchy_panel.rs",
+        "src/ui/inspector_panel.rs",
         "src/ui/mod.rs",
         "src/ui/viewport_panel.rs",
         "src/ui/workspace.rs",
