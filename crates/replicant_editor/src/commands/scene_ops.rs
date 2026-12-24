@@ -3,12 +3,12 @@
 use std::any::Any;
 
 use cerberus::ecs::{Entity, World};
-use glam::Vec2;
+use glam::{Mat4, Vec2};
 use replicant::{
-    Camera2d, Children, Color, DeserializeContext, EntityMap, Name, Parent, PointLight2d,
-    SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer,
-    SpawnOptions, Sprite, Transform, UnknownTypePolicy, remove_parent, save_world, set_parent,
-    spawn_scene, spawn_spatial,
+    Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name, Parent,
+    PointLight2d, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue, SortOrder2d,
+    SortingLayer, SpawnOptions, Sprite, Transform, UnknownTypePolicy, remove_parent, save_world,
+    set_parent, spawn_scene, spawn_spatial,
 };
 
 use super::EditorCommand;
@@ -197,11 +197,14 @@ impl EditorCommand for DeleteEntityCommand {
     }
 }
 
-/// Reparents an entity to a new parent (or detaches it to root when `new_parent` is `None`).
+/// Reparents an entity to a new parent (or detaches it to root when `new_parent` is `None`),
+/// optionally adjusting its local [`Transform`] so its world-space transform is preserved.
 pub struct ReparentEntityCommand {
     entity: Entity,
     old_parent: Option<Entity>,
     new_parent: Option<Entity>,
+    old_transform: Option<Transform>,
+    new_transform: Option<Transform>,
 }
 
 impl ReparentEntityCommand {
@@ -211,8 +214,81 @@ impl ReparentEntityCommand {
             entity,
             old_parent,
             new_parent,
+            old_transform: None,
+            new_transform: None,
         }
     }
+
+    #[must_use]
+    pub fn with_preserved_world_transform(
+        mut self,
+        old_transform: Transform,
+        new_transform: Transform,
+    ) -> Self {
+        self.old_transform = Some(old_transform);
+        self.new_transform = Some(new_transform);
+        self
+    }
+
+    /// Computes a `ReparentEntityCommand` that preserves `entity`'s current world-space
+    /// [`Transform`] when reparented under `new_parent` (falling back to local-preserving if the
+    /// parent matrix is non-invertible or the entity has no `Transform`).
+    #[must_use]
+    pub fn preserving_world_transform(
+        world: &World,
+        entity: Entity,
+        new_parent: Option<Entity>,
+    ) -> Self {
+        let old_parent = world.get::<Parent>(entity).map(|p| p.entity());
+        let mut cmd = Self::new(entity, old_parent, new_parent);
+        let Some(old_tf) = world.get::<Transform>(entity).copied() else {
+            return cmd;
+        };
+
+        let child_world = compute_world_mat4(world, entity);
+        let parent_world = new_parent
+            .map(|p| compute_world_mat4(world, p))
+            .unwrap_or(Mat4::IDENTITY);
+        if parent_world.determinant().abs() <= 1e-8 {
+            return cmd;
+        }
+        let local_mat = parent_world.inverse() * child_world;
+        let (scale, rotation, translation) = local_mat.to_scale_rotation_translation();
+        if !scale.is_finite() || !rotation.is_finite() || !translation.is_finite() {
+            return cmd;
+        }
+        cmd.old_transform = Some(old_tf);
+        cmd.new_transform = Some(Transform {
+            translation,
+            rotation,
+            scale,
+        });
+        cmd
+    }
+}
+
+fn compute_world_mat4(world: &World, entity: Entity) -> Mat4 {
+    let max_steps = world.entity_records().len();
+    let mut chain = Vec::new();
+    let mut current = Some(entity);
+    let mut steps = 0usize;
+    while let Some(e) = current {
+        chain.push(e);
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        current = world.get::<Parent>(e).map(|p| p.entity());
+    }
+    let mut mat = Mat4::IDENTITY;
+    for e in chain.into_iter().rev() {
+        if let Some(tf) = world.get::<Transform>(e) {
+            mat *= tf.to_mat4();
+        } else if let Some(gt) = world.get::<GlobalTransform>(e) {
+            mat = gt.to_mat4();
+        }
+    }
+    mat
 }
 
 impl EditorCommand for ReparentEntityCommand {
@@ -222,22 +298,32 @@ impl EditorCommand for ReparentEntityCommand {
 
     fn apply(&mut self, world: &mut World) -> Result<(), String> {
         match self.new_parent {
-            Some(parent) => set_parent(world, self.entity, parent).map_err(|e| format!("{e:?}")),
+            Some(parent) => set_parent(world, self.entity, parent).map_err(|e| format!("{e:?}"))?,
             None => {
                 remove_parent(world, self.entity);
-                Ok(())
             }
         }
+        if let Some(new_tf) = self.new_transform
+            && let Some(tf) = world.get_mut::<Transform>(self.entity)
+        {
+            *tf = new_tf;
+        }
+        Ok(())
     }
 
     fn undo(&mut self, world: &mut World) -> Result<(), String> {
         match self.old_parent {
-            Some(parent) => set_parent(world, self.entity, parent).map_err(|e| format!("{e:?}")),
+            Some(parent) => set_parent(world, self.entity, parent).map_err(|e| format!("{e:?}"))?,
             None => {
                 remove_parent(world, self.entity);
-                Ok(())
             }
         }
+        if let Some(old_tf) = self.old_transform
+            && let Some(tf) = world.get_mut::<Transform>(self.entity)
+        {
+            *tf = old_tf;
+        }
+        Ok(())
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

@@ -7,13 +7,65 @@ use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use gpui::{
-    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
+    AppContext, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::commands::EntityPreset;
 use crate::host::{EngineHost, EntityKind};
 use crate::ui::EditorChanged;
+
+/// Drag payload carried when dragging an entity row inside the Hierarchy panel.
+#[derive(Clone)]
+struct DraggedHierarchyEntity {
+    entity: Entity,
+    name: String,
+    kind: EntityKind,
+}
+
+impl Render for DraggedHierarchyEntity {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x2d4a7c))
+            .border_1()
+            .border_color(rgb(0x60a5fa))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(badge_bg_for_kind(self.kind))
+                    .text_xs()
+                    .text_color(rgb(0xf8fafc))
+                    .child(self.kind.badge()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xffffff))
+                    .child(self.name.clone()),
+            )
+    }
+}
+
+fn entity_element_id(entity: Entity) -> u64 {
+    ((entity.generation() as u64) << 32) | (entity.index() as u64)
+}
+
+fn badge_bg_for_kind(kind: EntityKind) -> gpui::Rgba {
+    match kind {
+        EntityKind::Sprite => rgb(0x1d4ed8),
+        EntityKind::Camera2d => rgb(0x0f766e),
+        EntityKind::Light2d => rgb(0xb45309),
+        EntityKind::Node => rgb(0x475569),
+    }
+}
 
 /// GPUI view displaying the live ECS scene hierarchy.
 pub struct HierarchyPanel {
@@ -47,8 +99,14 @@ impl HierarchyPanel {
 
 impl Render for HierarchyPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.host.borrow().selected_entity();
-        let rows = self.host.borrow().hierarchy_snapshot(&self.collapsed);
+        let (selected, is_edit, rows) = {
+            let host = self.host.borrow();
+            (
+                host.selected_entity(),
+                host.editor_mode().is_edit(),
+                host.hierarchy_snapshot(&self.collapsed),
+            )
+        };
         let selected_has_parent = selected.is_some_and(|sel| {
             rows.iter()
                 .find(|r| r.entity == sel)
@@ -135,25 +193,29 @@ impl Render for HierarchyPanel {
                     .child("Empty scene. Click +Spr or +Ent above."),
             );
         } else {
-            for (row_idx, entry) in rows.into_iter().enumerate() {
+            for entry in rows {
                 let entity = entry.entity;
+                let row_key = entity_element_id(entity);
                 let is_selected = selected == Some(entity);
                 let is_collapsed = self.collapsed.contains(&entity);
                 let indent = (entry.depth as f32) * 14.0;
-                let badge_bg = match entry.kind {
-                    EntityKind::Sprite => rgb(0x1d4ed8),
-                    EntityKind::Camera2d => rgb(0x0f766e),
-                    EntityKind::Light2d => rgb(0xb45309),
-                    EntityKind::Node => rgb(0x475569),
-                };
+                let badge_bg = badge_bg_for_kind(entry.kind);
+                let row_name = entry.name.clone();
+                let row_kind = entry.kind;
 
                 let mut row = div()
-                    .id(("hier-row", row_idx))
+                    .id(("hier-row", row_key))
                     .w_full()
                     .pl(px(4.0 + indent))
                     .pr(px(6.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x1c1f26)
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -169,14 +231,67 @@ impl Render for HierarchyPanel {
                         cx.notify();
                     }));
 
+                if is_edit {
+                    let host_for_can_drop = Rc::clone(&self.host);
+                    let host_for_drag_over = Rc::clone(&self.host);
+                    row = row
+                        .on_drag(
+                            DraggedHierarchyEntity {
+                                entity,
+                                name: row_name,
+                                kind: row_kind,
+                            },
+                            |payload, _pos, _window, cx| cx.new(|_| payload.clone()),
+                        )
+                        .can_drop(move |any, _window, _cx| {
+                            any.downcast_ref::<DraggedHierarchyEntity>()
+                                .is_some_and(|payload| {
+                                    host_for_can_drop
+                                        .borrow()
+                                        .can_reparent(payload.entity, Some(entity))
+                                })
+                        })
+                        .drag_over::<DraggedHierarchyEntity>(move |style, payload, _window, _cx| {
+                            if host_for_drag_over
+                                .borrow()
+                                .can_reparent(payload.entity, Some(entity))
+                            {
+                                style
+                                    .bg(rgb(0x1f355c))
+                                    .border_color(rgb(0x60a5fa))
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            move |this, payload: &DraggedHierarchyEntity, _window, cx| {
+                                match this
+                                    .host
+                                    .borrow_mut()
+                                    .reparent_entity(payload.entity, Some(entity))
+                                {
+                                    Ok(()) => {
+                                        this.collapsed.remove(&entity);
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }
+                                    Err(err) => {
+                                        log::error!("Failed to reparent entity: {err}");
+                                    }
+                                }
+                            },
+                        ));
+                }
+
                 if entry.has_children {
                     row = row.child(
                         div()
-                            .id(("hier-toggle", row_idx))
+                            .id(("hier-toggle", row_key))
                             .w(px(14.0))
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 if !this.collapsed.remove(&entity) {
                                     this.collapsed.insert(entity);
                                 }
@@ -212,6 +327,55 @@ impl Render for HierarchyPanel {
                     );
 
                 list = list.child(row);
+            }
+
+            if is_edit {
+                let host_for_root_can_drop = Rc::clone(&self.host);
+                let host_for_root_drag_over = Rc::clone(&self.host);
+                list = list.child(
+                    div()
+                        .id("hier-root-drop-zone")
+                        .flex_1()
+                        .min_h(px(24.0))
+                        .w_full()
+                        .mt(px(4.0))
+                        .rounded(px(4.0))
+                        .border_t_1()
+                        .border_color(rgb(0x1c1f26))
+                        .can_drop(move |any, _window, _cx| {
+                            any.downcast_ref::<DraggedHierarchyEntity>()
+                                .is_some_and(|payload| {
+                                    host_for_root_can_drop
+                                        .borrow()
+                                        .can_reparent(payload.entity, None)
+                                })
+                        })
+                        .drag_over::<DraggedHierarchyEntity>(move |style, payload, _window, _cx| {
+                            if host_for_root_drag_over
+                                .borrow()
+                                .can_reparent(payload.entity, None)
+                            {
+                                style
+                                    .border_color(rgb(0x60a5fa))
+                                    .bg(rgb(0x1a263d))
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            |this, payload: &DraggedHierarchyEntity, _window, cx| {
+                                match this.host.borrow_mut().reparent_entity(payload.entity, None) {
+                                    Ok(()) => {
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }
+                                    Err(err) => {
+                                        log::error!("Failed to unparent entity: {err}");
+                                    }
+                                }
+                            },
+                        )),
+                );
             }
         }
 

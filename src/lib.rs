@@ -143,7 +143,7 @@ pub use scene::{
     SceneTypeRegistry, SceneValue, SerializeContext, SerializedEntity, SpawnGltfOptions, SpawnMode,
     SpawnOptions, SpawnedGltfScene, SpawnedPrefab, SpawnedScene, Transform, TransformCache,
     Transient, UnknownTypePolicy, WorldBounds, WorldBoundsSyncState,
-    compile_scene_draw_lists_system, extract_scene_system, from_scene_value,
+    compile_scene_draw_lists_system, extract_scene_system, from_scene_value, is_descendant_or_self,
     pending_prefab_spawn_system, pending_scene_spawn_system, prefab_hot_reload_system,
     propagate_transforms_system, register_asset_ref_types, register_builtin_scene_types,
     remove_parent, save_prefab, save_prefab_to_ron, save_world, save_world_to_ron, set_parent,

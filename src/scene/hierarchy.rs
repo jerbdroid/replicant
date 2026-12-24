@@ -74,12 +74,35 @@ pub fn spawn_spatial(world: &mut World, transform: Transform) -> Entity {
     entity
 }
 
+/// Returns `true` if `candidate` is `ancestor` or a descendant of `ancestor` in the
+/// [`Parent`] chain.
+///
+/// Includes a bounded step count so a pre-existing corrupted cycle cannot loop indefinitely.
+#[must_use]
+pub fn is_descendant_or_self(world: &World, ancestor: Entity, candidate: Entity) -> bool {
+    let max_steps = world.entity_records().len();
+    let mut current = Some(candidate);
+    let mut steps = 0usize;
+    while let Some(entity) = current {
+        if entity == ancestor {
+            return true;
+        }
+        steps += 1;
+        if steps > max_steps {
+            return false;
+        }
+        current = world.get::<Parent>(entity).map(|p| p.entity());
+    }
+    false
+}
+
 /// Attaches `child` under `parent`, keeping [`Parent`] and [`Children`] components synchronized.
 ///
-/// Detaches `child` from any previous parent first. Setting an entity as its own parent is a
-/// no-op that returns `Ok(())`.
+/// Detaches `child` from any previous parent first. Setting an entity as its own parent or
+/// under one of its own descendants (which would introduce a cycle) is a no-op that returns
+/// `Ok(())`.
 pub fn set_parent(world: &mut World, child: Entity, parent: Entity) -> Result<(), StaleEntityError> {
-    if child == parent {
+    if is_descendant_or_self(world, child, parent) {
         return Ok(());
     }
 
@@ -288,4 +311,38 @@ pub fn propagate_transforms_system(
     // `Option<&mut TransformCache>` for its entire duration—no concurrent writer could
     // have mutated either component in between.
     *last_run_tick = transforms.change_tick();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_parent_rejects_cycles_and_is_descendant_or_self_works() {
+        let mut world = World::new();
+        let root = spawn_spatial(&mut world, Transform::IDENTITY);
+        let child = spawn_spatial(&mut world, Transform::IDENTITY);
+        let grandchild = spawn_spatial(&mut world, Transform::IDENTITY);
+        let unrelated = spawn_spatial(&mut world, Transform::IDENTITY);
+
+        set_parent(&mut world, child, root).unwrap();
+        set_parent(&mut world, grandchild, child).unwrap();
+
+        assert!(is_descendant_or_self(&world, root, root));
+        assert!(is_descendant_or_self(&world, root, child));
+        assert!(is_descendant_or_self(&world, root, grandchild));
+        assert!(!is_descendant_or_self(&world, root, unrelated));
+        assert!(!is_descendant_or_self(&world, grandchild, root));
+
+        // Attempt to create a cycle: root -> grandchild -> child -> root.
+        set_parent(&mut world, root, grandchild).unwrap();
+        assert_eq!(world.get::<Parent>(root), None);
+        assert_eq!(world.get::<Parent>(child), Some(&Parent(root)));
+        assert_eq!(world.get::<Parent>(grandchild), Some(&Parent(child)));
+        assert!(
+            world
+                .get::<Children>(grandchild)
+                .is_none_or(|c| !c.as_slice().contains(&root))
+        );
+    }
 }

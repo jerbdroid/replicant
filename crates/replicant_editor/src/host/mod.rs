@@ -32,7 +32,8 @@ use replicant::{
     SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel, SerializeContext, SortOrder2d,
     SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform,
     Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
-    record_2d_viewport_graph, save_world_to_ron, spawn_scene_from_ron, spawn_spatial,
+    is_descendant_or_self, record_2d_viewport_graph, save_world_to_ron, spawn_scene_from_ron,
+    spawn_spatial,
 };
 
 use crate::commands::{
@@ -953,20 +954,59 @@ impl EngineHost {
         Ok(())
     }
 
+    /// Returns `true` if `child` can legally be reparented under `new_parent`
+    /// (`None` means unparent to root).
+    #[must_use]
+    pub fn can_reparent(&self, child: Entity, new_parent: Option<Entity>) -> bool {
+        if !self.editor_mode().is_edit() {
+            return false;
+        }
+        let Some(app) = self.app.as_ref() else {
+            return false;
+        };
+        let world = app.world();
+        if !world.is_alive(child) || world.has::<Transient>(child) {
+            return false;
+        }
+        let current_parent = world.get::<Parent>(child).map(|p| p.entity());
+        if current_parent == new_parent {
+            return false;
+        }
+        if let Some(parent) = new_parent {
+            if !world.is_alive(parent) || world.has::<Transient>(parent) {
+                return false;
+            }
+            if is_descendant_or_self(world, child, parent) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reparents `child` under `new_parent` (or detaches it to root when `None`) as a single
+    /// undoable command, preserving `child`'s world-space transform when possible.
+    pub fn reparent_entity(
+        &mut self,
+        child: Entity,
+        new_parent: Option<Entity>,
+    ) -> Result<(), String> {
+        if !self.can_reparent(child, new_parent) {
+            return Ok(());
+        }
+        let cmd = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            ReparentEntityCommand::preserving_world_transform(app.world(), child, new_parent)
+        };
+        self.execute_command(Box::new(cmd))
+    }
+
     pub fn unparent_selected(&mut self) -> Result<(), String> {
         let Some(entity) = self.selected_entity() else {
             return Ok(());
         };
-        let old_parent = self
-            .app
-            .as_ref()
-            .and_then(|a| a.world().get::<Parent>(entity).map(|p| p.entity()));
-        if old_parent.is_none() {
-            return Ok(());
-        }
-        self.execute_command(Box::new(ReparentEntityCommand::new(
-            entity, old_parent, None,
-        )))
+        self.reparent_entity(entity, None)
     }
 
     pub fn undo(&mut self) -> Result<Option<String>, String> {
@@ -1625,5 +1665,105 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn reparent_entity_preserves_world_transform_prevents_cycles_and_supports_undo() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let parent = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let child = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        let grandchild = host
+            .spawn_preset(EntityPreset::Empty, Some(child))
+            .unwrap()
+            .unwrap();
+
+        // Position parent at (10, 0, 0) and child at (13, 4, 0) in world space.
+        host.execute_command(Box::new(SetTransformCommand::new(
+            parent,
+            Transform::IDENTITY,
+            Transform::from_xyz(10.0, 0.0, 0.0),
+        )))
+        .unwrap();
+        host.execute_command(Box::new(SetTransformCommand::new(
+            child,
+            Transform::IDENTITY,
+            Transform::from_xyz(13.0, 4.0, 0.0),
+        )))
+        .unwrap();
+        host.step_frame().unwrap();
+
+        // Validation guards.
+        assert!(!host.can_reparent(child, Some(child))); // self
+        assert!(!host.can_reparent(child, None)); // already root
+        assert!(!host.can_reparent(child, Some(grandchild))); // cycle
+        assert!(host.can_reparent(child, Some(parent)));
+
+        // Reparent child under parent; local transform becomes (3, 4, 0) to keep world (13, 4, 0).
+        host.reparent_entity(child, Some(parent)).unwrap();
+        assert!(!host.can_reparent(parent, Some(child))); // cycle
+        assert!(!host.can_reparent(child, Some(parent))); // already child of parent
+        assert!(host.can_reparent(child, None)); // can unparent
+
+        let rows = host.hierarchy_snapshot(&HashSet::new());
+        let child_row = rows.iter().find(|r| r.entity == child).unwrap();
+        assert_eq!(child_row.parent, Some(parent));
+        assert_eq!(child_row.depth, 1);
+
+        host.select_entity(Some(child));
+        let local_after = host.inspect_selected().unwrap().transform.unwrap().translation;
+        assert!((local_after - glam::Vec3::new(3.0, 4.0, 0.0)).length() < 1e-3);
+
+        // Undo restores root parent and original local/world transform (13, 4, 0).
+        host.undo().unwrap();
+        let rows_undo = host.hierarchy_snapshot(&HashSet::new());
+        let child_undo = rows_undo.iter().find(|r| r.entity == child).unwrap();
+        assert_eq!(child_undo.parent, None);
+        assert_eq!(child_undo.depth, 0);
+        let local_undo = host.inspect_selected().unwrap().transform.unwrap().translation;
+        assert!((local_undo - glam::Vec3::new(13.0, 4.0, 0.0)).length() < 1e-3);
+
+        // Redo re-applies reparent.
+        host.redo().unwrap();
+        let rows_redo = host.hierarchy_snapshot(&HashSet::new());
+        let child_redo = rows_redo.iter().find(|r| r.entity == child).unwrap();
+        assert_eq!(child_redo.parent, Some(parent));
+
+        // Play mode blocks reparenting.
+        host.enter_play_mode().unwrap();
+        assert!(!host.can_reparent(child, None));
+        host.stop_play_mode().unwrap();
+
+        // After PIE restore, entities may have new handles; resolve them from the snapshot.
+        let rows_after_pie = host.hierarchy_snapshot(&HashSet::new());
+        let restored_child = rows_after_pie
+            .iter()
+            .find(|r| r.parent.is_some() && r.depth == 1)
+            .expect("restored child should still be parented")
+            .entity;
+        assert!(host.can_reparent(restored_child, None));
+
+        // Unparent moves child back to root while preserving world position (13, 4, 0).
+        host.reparent_entity(restored_child, None).unwrap();
+        let rows_root = host.hierarchy_snapshot(&HashSet::new());
+        let child_root = rows_root.iter().find(|r| r.entity == restored_child).unwrap();
+        assert_eq!(child_root.parent, None);
+        assert_eq!(child_root.depth, 0);
+        host.select_entity(Some(restored_child));
+        let local_root = host.inspect_selected().unwrap().transform.unwrap().translation;
+        assert!((local_root - glam::Vec3::new(13.0, 4.0, 0.0)).length() < 1e-3);
+
+        host.shutdown();
     }
 }

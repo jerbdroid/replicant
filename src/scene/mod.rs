@@ -29,8 +29,8 @@ pub use extract::{
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
-    Children, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, propagate_transforms_system, remove_parent,
-    set_parent, spawn_spatial,
+    Children, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, is_descendant_or_self,
+    propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
 };
 pub use lighting::{
     DirectionalLight, FrameLightingStaging, LightingExtractionStats, PointLight, SceneEnvironment,
