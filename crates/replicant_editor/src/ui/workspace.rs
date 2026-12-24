@@ -1,5 +1,5 @@
-//! Root GPUI workspace layout: top toolbar (File, Undo/Redo, 2D/3D toggle),
-//! Hierarchy panel, central ViewportPanel, Inspector panel, and status bar.
+//! Root GPUI workspace layout: top toolbar (File, Undo/Redo, Gizmo tools, PIE controls,
+//! 2D/3D toggle), Hierarchy panel, central ViewportPanel, Inspector panel, and status bar.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -9,9 +9,9 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 
-use crate::host::EngineHost;
+use crate::host::{EditorMode, EngineHost};
 use crate::ui::{EditorChanged, HierarchyPanel, InspectorPanel, ViewportPanel};
-use crate::viewport::ViewportMode;
+use crate::viewport::{GizmoTool, ViewportMode};
 
 /// Root GPUI view for the Replicant Editor window.
 pub struct EditorWorkspace {
@@ -36,6 +36,9 @@ impl EditorWorkspace {
         let sub_i = cx.subscribe(&inspector, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
+        let sub_v = cx.subscribe(&viewport, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
 
         Self {
             host,
@@ -43,7 +46,7 @@ impl EditorWorkspace {
             hierarchy,
             viewport,
             inspector,
-            _subscriptions: vec![sub_h, sub_i],
+            _subscriptions: vec![sub_h, sub_i, sub_v],
         }
     }
 
@@ -91,6 +94,26 @@ impl EditorWorkspace {
             "z" if ctrl_or_cmd => self.do_undo(cx),
             "y" if ctrl_or_cmd => self.do_redo(cx),
             "s" if ctrl_or_cmd => self.do_save(cx),
+            "q" if !ctrl_or_cmd => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                cx.notify();
+            }
+            "w" if !ctrl_or_cmd => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                cx.notify();
+            }
+            "e" if !ctrl_or_cmd => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                cx.notify();
+            }
+            "r" if !ctrl_or_cmd => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                cx.notify();
+            }
+            "f" if !ctrl_or_cmd => {
+                self.host.borrow_mut().focus_selected();
+                cx.notify();
+            }
             "delete" | "backspace" => {
                 let _ = self.host.borrow_mut().delete_selected();
                 self.notify_all(cx);
@@ -102,7 +125,17 @@ impl EditorWorkspace {
 
 impl Render for EditorWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (stats, show_grid, can_undo, can_redo, is_dirty, scene_label, status_text) = {
+        let (
+            stats,
+            show_grid,
+            can_undo,
+            can_redo,
+            is_dirty,
+            scene_label,
+            status_text,
+            gizmo_tool,
+            editor_mode,
+        ) = {
             let h = self.host.borrow();
             let path_label = h
                 .scene_path()
@@ -121,9 +154,13 @@ impl Render for EditorWorkspace {
                     path_label
                 },
                 h.last_status().map(str::to_string),
+                h.gizmo_tool(),
+                h.editor_mode(),
             )
         };
         let is_2d = stats.mode == ViewportMode::Mode2D;
+        let is_edit = editor_mode.is_edit();
+        let is_paused = editor_mode == EditorMode::Paused;
 
         let toolbar = div()
             .h(px(38.0))
@@ -139,7 +176,7 @@ impl Render for EditorWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .pr(px(6.0))
@@ -152,7 +189,7 @@ impl Render for EditorWorkspace {
                         "file-new",
                         "New",
                         false,
-                        true,
+                        is_edit,
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().new_scene();
                             this.notify_all(cx);
@@ -162,14 +199,14 @@ impl Render for EditorWorkspace {
                         "file-open",
                         "Open",
                         false,
-                        true,
+                        is_edit,
                         cx.listener(|this, _, _, cx| this.do_open(cx)),
                     ))
                     .child(toolbar_btn(
                         "file-save",
                         if is_dirty { "Save*" } else { "Save" },
                         is_dirty,
-                        true,
+                        is_edit,
                         cx.listener(|this, _, _, cx| this.do_save(cx)),
                     ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
@@ -177,15 +214,94 @@ impl Render for EditorWorkspace {
                         "edit-undo",
                         "Undo",
                         false,
-                        can_undo,
+                        is_edit && can_undo,
                         cx.listener(|this, _, _, cx| this.do_undo(cx)),
                     ))
                     .child(toolbar_btn(
                         "edit-redo",
                         "Redo",
                         false,
-                        can_redo,
+                        is_edit && can_redo,
                         cx.listener(|this, _, _, cx| this.do_redo(cx)),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
+                        "tool-select",
+                        "Q:Sel",
+                        gizmo_tool == GizmoTool::Select,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "tool-move",
+                        "W:Mov",
+                        gizmo_tool == GizmoTool::Move,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "tool-rotate",
+                        "E:Rot",
+                        gizmo_tool == GizmoTool::Rotate,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "tool-scale",
+                        "R:Scl",
+                        gizmo_tool == GizmoTool::Scale,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
+                        "pie-play",
+                        if is_edit { "Play" } else { "Stop" },
+                        !is_edit,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            let res = if this.host.borrow().editor_mode().is_edit() {
+                                this.host.borrow_mut().enter_play_mode()
+                            } else {
+                                this.host.borrow_mut().stop_play_mode()
+                            };
+                            if let Err(err) = res {
+                                log::error!("PIE transition failed: {err}");
+                            }
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "pie-pause",
+                        if is_paused { "Resume" } else { "Pause" },
+                        is_paused,
+                        !is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().toggle_pause_play_mode();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "pie-step",
+                        "Step",
+                        false,
+                        is_paused,
+                        cx.listener(|this, _, _, cx| {
+                            let _ = this.host.borrow_mut().step_play_frame();
+                            this.notify_all(cx);
+                        }),
                     ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_btn(
@@ -210,7 +326,7 @@ impl Render for EditorWorkspace {
                     ))
                     .child(toolbar_btn(
                         "grid-toggle-btn",
-                        if show_grid { "Grid: On" } else { "Grid: Off" },
+                        if show_grid { "Grid" } else { "NoGrid" },
                         show_grid,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -220,7 +336,7 @@ impl Render for EditorWorkspace {
                     ))
                     .child(toolbar_btn(
                         "reset-cam-btn",
-                        "Reset View",
+                        "Reset",
                         false,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -234,7 +350,7 @@ impl Render for EditorWorkspace {
                     .text_xs()
                     .text_color(rgb(0x9aa4b2))
                     .child(format!(
-                        "{} | {}x{} | Cam ({:.1}, {:.1}) {:.2}x | F{}",
+                        "{} | {}x{} | ({:.1}, {:.1}) {:.2}x | F{}",
                         stats.mode.label(),
                         stats.viewport_size.0,
                         stats.viewport_size.1,
@@ -258,7 +374,7 @@ impl Render for EditorWorkspace {
             .text_xs()
             .text_color(rgb(0x94a3b8))
             .child(
-                "RMB/MMB Drag: Pan 2D  |  Scroll: Zoom  |  Ctrl+Z/Y: Undo/Redo  |  Ctrl+S: Save  |  Del: Delete",
+                "LMB: Pick/Gizmo | RMB/MMB: Pan | Scroll: Zoom | Q/W/E/R: Tools | F: Focus | Ctrl+Z/Y/S",
             )
             .child(
                 div()
@@ -299,7 +415,7 @@ fn toolbar_btn(
 ) -> impl IntoElement {
     let mut el = div()
         .id(id)
-        .px(px(7.0))
+        .px(px(6.0))
         .py(px(3.0))
         .rounded(px(4.0))
         .text_xs()

@@ -2,11 +2,13 @@
 //! plus Undo/Redo command dispatch, selection, hierarchy/inspector snapshots,
 //! and `.rscene.ron` scene save/load.
 
+pub mod mode;
 pub mod viewport_sink;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
@@ -32,13 +34,15 @@ use replicant::{
 };
 
 use crate::commands::{
-    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SpawnEntityCommand,
-    UndoStack,
+    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetTransformCommand,
+    SpawnEntityCommand, UndoStack,
 };
 use crate::viewport::{
-    EditorCamera2d, EditorCamera2dTag, ViewportMode, draw_editor_2d_grid_system,
-    sync_editor_camera_2d_system,
+    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
+    apply_gizmo_drag_2d, draw_editor_2d_gizmos_system, draw_editor_2d_grid_system,
+    hit_test_gizmo_2d, pick_entity_2d, sync_editor_camera_2d_system,
 };
+pub use mode::{EditorMode, PlaySessionSnapshot};
 use viewport_sink::{ReadbackFrameSink, ViewportFrameSink};
 
 /// Configuration for launching an [`EngineHost`].
@@ -129,7 +133,9 @@ struct EditorHostPlugin {
 impl Plugin for EditorHostPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.initial_mode)
+            .init_resource::<EditorMode>()
             .init_resource::<EditorCamera2d>()
+            .init_resource::<EditorGizmoState>()
             .insert_non_send_resource(EditorViewportState {
                 sink: ReadbackFrameSink::new(self.target_format),
                 desired_size: self.initial_size,
@@ -137,7 +143,11 @@ impl Plugin for EditorHostPlugin {
             })
             .add_systems(
                 ScheduleLabel::Update,
-                (sync_editor_camera_2d_system, draw_editor_2d_grid_system),
+                (
+                    sync_editor_camera_2d_system,
+                    draw_editor_2d_grid_system,
+                    draw_editor_2d_gizmos_system,
+                ),
             )
             .add_systems(
                 ScheduleLabel::Render,
@@ -234,14 +244,26 @@ pub struct EditorStats {
     pub mode: ViewportMode,
 }
 
-/// Owns a compiled Replicant [`BuiltApp`], [`UndoStack`], selection, and active scene path
-/// on GPUI's main thread.
+/// Active 2D gizmo drag state committed as a single undoable [`SetTransformCommand`] on release.
+struct GizmoDragSession {
+    entity: Entity,
+    tool: GizmoTool,
+    axis: GizmoAxis,
+    initial_tf: Transform,
+    drag_start_world: Vec2,
+    latest_tf: Transform,
+}
+
+/// Owns a compiled Replicant [`BuiltApp`], [`UndoStack`], selection, active gizmo drag,
+/// Play-In-Editor snapshot, and active scene path on GPUI's main thread.
 pub struct EngineHost {
     app: Option<BuiltApp>,
     undo: UndoStack,
     selected: Option<Entity>,
     scene_path: Option<PathBuf>,
     last_status: Option<String>,
+    gizmo_drag: Option<GizmoDragSession>,
+    pie_snapshot: Option<PlaySessionSnapshot>,
 }
 
 impl EngineHost {
@@ -274,6 +296,13 @@ impl EngineHost {
             None
         };
         built.run_startup()?;
+        // Start with simulation Time paused in Edit mode.
+        if let Some(time) = built.world_mut().resource_mut::<replicant::Time>() {
+            time.pause();
+        }
+        if let Some(gizmo) = built.world_mut().resource_mut::<EditorGizmoState>() {
+            gizmo.selected = initial_selected;
+        }
 
         Ok(Self {
             app: Some(built),
@@ -281,6 +310,8 @@ impl EngineHost {
             selected: initial_selected,
             scene_path: None,
             last_status: None,
+            gizmo_drag: None,
+            pie_snapshot: None,
         })
     }
 
@@ -477,7 +508,262 @@ impl EngineHost {
 
     pub fn select_entity(&mut self, entity: Option<Entity>) {
         self.selected = entity;
+        self.sync_gizmo_selection();
         self.undo.break_merge();
+    }
+
+    fn sync_gizmo_selection(&mut self) {
+        let sel = self.selected_entity();
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.selected = sel;
+        }
+    }
+
+    #[must_use]
+    pub fn gizmo_tool(&self) -> GizmoTool {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorGizmoState>())
+            .map_or(GizmoTool::Move, |g| g.tool)
+    }
+
+    pub fn set_gizmo_tool(&mut self, tool: GizmoTool) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.tool = tool;
+        }
+    }
+
+    /// Centers the 2D editor camera on the currently selected entity.
+    pub fn focus_selected(&mut self) {
+        let Some(entity) = self.selected_entity() else {
+            return;
+        };
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let pos = app
+            .world()
+            .get::<replicant::GlobalTransform>(entity)
+            .map(|g| g.translation().truncate())
+            .or_else(|| {
+                app.world()
+                    .get::<Transform>(entity)
+                    .map(|t| t.translation.truncate())
+            });
+        if let Some(target) = pos
+            && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+        {
+            cam.center = target;
+        }
+    }
+
+    /// Handles a left-mouse-button press inside the 2D viewport:
+    /// starts a gizmo drag if a handle on the selected entity is hit, otherwise picks an entity.
+    pub fn begin_viewport_lmb_2d(&mut self, cursor_logical: Vec2, viewport_logical: Vec2) -> bool {
+        if self.viewport_mode() != ViewportMode::Mode2D || !self.editor_mode().is_edit() {
+            return false;
+        }
+        let tool = self.gizmo_tool();
+        let selected = self.selected_entity();
+        let Some(app) = self.app.as_mut() else {
+            return false;
+        };
+        let Some(editor_cam) = app.world().resource::<EditorCamera2d>().cloned() else {
+            return false;
+        };
+
+        // 1. Check gizmo handles on currently selected entity first.
+        if let Some(sel) = selected {
+            let axis = hit_test_gizmo_2d(
+                app.world(),
+                &editor_cam,
+                viewport_logical,
+                cursor_logical,
+                sel,
+                tool,
+            );
+            if axis != GizmoAxis::None
+                && let Some(initial_tf) = app.world().get::<Transform>(sel).copied()
+            {
+                let drag_start_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
+                if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
+                    gizmo.active_axis = axis;
+                }
+                self.gizmo_drag = Some(GizmoDragSession {
+                    entity: sel,
+                    tool,
+                    axis,
+                    initial_tf,
+                    drag_start_world,
+                    latest_tf: initial_tf,
+                });
+                return true;
+            }
+        }
+
+        // 2. Otherwise, pick topmost 2D entity under cursor.
+        let world_pos = editor_cam.screen_to_world(cursor_logical, viewport_logical);
+        let icon_radius = (14.0 / editor_cam.pixels_per_unit()).clamp(0.15, 2.0);
+        let picked = pick_entity_2d(app.world(), world_pos, icon_radius);
+        self.select_entity(picked);
+        true
+    }
+
+    /// Updates the active 2D gizmo drag in real time while the user moves the pointer.
+    pub fn update_viewport_lmb_drag_2d(
+        &mut self,
+        cursor_logical: Vec2,
+        viewport_logical: Vec2,
+    ) -> bool {
+        let Some(drag) = self.gizmo_drag.as_mut() else {
+            return false;
+        };
+        let Some(app) = self.app.as_mut() else {
+            return false;
+        };
+        let Some(editor_cam) = app.world().resource::<EditorCamera2d>().cloned() else {
+            return false;
+        };
+        let cursor_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
+        let next_tf = apply_gizmo_drag_2d(
+            drag.tool,
+            drag.axis,
+            drag.initial_tf,
+            drag.drag_start_world,
+            cursor_world,
+        );
+        drag.latest_tf = next_tf;
+        if let Some(tf) = app.world_mut().get_mut::<Transform>(drag.entity) {
+            *tf = next_tf;
+        }
+        true
+    }
+
+    /// Completes the active 2D gizmo drag, committing a single undoable [`SetTransformCommand`].
+    pub fn end_viewport_lmb_drag_2d(&mut self) -> bool {
+        let Some(drag) = self.gizmo_drag.take() else {
+            return false;
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.active_axis = GizmoAxis::None;
+        }
+        if drag.latest_tf != drag.initial_tf {
+            let _ = self.execute_command(Box::new(SetTransformCommand::new(
+                drag.entity,
+                drag.initial_tf,
+                drag.latest_tf,
+            )));
+            self.undo.break_merge();
+        }
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Play-In-Editor (PIE) Snapshot & Restore
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub fn editor_mode(&self) -> EditorMode {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorMode>().copied())
+            .unwrap_or(EditorMode::Edit)
+    }
+
+    /// Captures the edit-mode scene and enters live Play-In-Editor simulation.
+    pub fn enter_play_mode(&mut self) -> Result<(), String> {
+        if self.editor_mode().is_playing_or_paused() {
+            return Ok(());
+        }
+        let Some(app) = self.app.as_mut() else {
+            return Err("EngineHost is shut down".to_string());
+        };
+        let snapshot = PlaySessionSnapshot::capture(app.world())?;
+        self.pie_snapshot = Some(snapshot);
+        self.gizmo_drag = None;
+
+        if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
+            *mode = EditorMode::Play;
+        }
+        if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
+            time.unpause();
+            time.reset_clock();
+        }
+        self.last_status = Some("Entered Play mode".to_string());
+        Ok(())
+    }
+
+    /// Toggles between `EditorMode::Play` and `EditorMode::Paused`.
+    pub fn toggle_pause_play_mode(&mut self) {
+        let current = self.editor_mode();
+        let next = match current {
+            EditorMode::Play => EditorMode::Paused,
+            EditorMode::Paused => EditorMode::Play,
+            EditorMode::Edit => return,
+        };
+        if let Some(app) = self.app.as_mut() {
+            if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
+                *mode = next;
+            }
+            if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
+                if next == EditorMode::Paused {
+                    time.pause();
+                } else {
+                    time.unpause();
+                    time.reset_clock();
+                }
+            }
+        }
+        self.last_status = Some(format!("PIE: {}", next.label()));
+    }
+
+    /// Advances simulation by a single fixed 16ms frame while paused in Play-In-Editor mode.
+    pub fn step_play_frame(&mut self) -> Result<(), String> {
+        if self.editor_mode() != EditorMode::Paused {
+            return Ok(());
+        }
+        let Some(app) = self.app.as_mut() else {
+            return Ok(());
+        };
+        if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
+            time.unpause();
+        }
+        let res = app.update_with_delta(Duration::from_millis(16));
+        if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
+            time.pause();
+        }
+        res.map_err(|e| e.to_string())?;
+        self.last_status = Some("Stepped 1 frame (16ms)".to_string());
+        Ok(())
+    }
+
+    /// Exits Play-In-Editor mode and restores the captured edit-mode scene snapshot.
+    pub fn stop_play_mode(&mut self) -> Result<(), String> {
+        if self.editor_mode().is_edit() {
+            return Ok(());
+        }
+        let Some(app) = self.app.as_mut() else {
+            return Ok(());
+        };
+        if let Some(snapshot) = self.pie_snapshot.take() {
+            let roots = snapshot.restore(app.world_mut())?;
+            self.selected = roots.first().copied();
+        }
+        if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
+            *mode = EditorMode::Edit;
+        }
+        if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
+            time.pause();
+        }
+        self.sync_gizmo_selection();
+        self.last_status = Some("Stopped Play mode (scene restored)".to_string());
+        Ok(())
     }
 
     pub fn execute_command(&mut self, cmd: Box<dyn EditorCommand>) -> Result<(), String> {
@@ -502,6 +788,7 @@ impl EngineHost {
         self.undo.execute(cmd, app.world_mut())?;
         let newest = self.find_newest_non_transient_entity();
         self.selected = newest;
+        self.sync_gizmo_selection();
         self.last_status = Some(format!("Spawned {}", preset.default_name()));
         Ok(newest)
     }
@@ -532,6 +819,7 @@ impl EngineHost {
         };
         self.execute_command(Box::new(DeleteEntityCommand::new(entity)))?;
         self.selected = None;
+        self.sync_gizmo_selection();
         self.last_status = Some("Deleted entity".to_string());
         Ok(())
     }
@@ -560,6 +848,7 @@ impl EngineHost {
         if let Some(ref l) = label {
             self.last_status = Some(format!("Undo: {l}"));
         }
+        self.sync_gizmo_selection();
         Ok(label)
     }
 
@@ -571,6 +860,7 @@ impl EngineHost {
         if let Some(ref l) = label {
             self.last_status = Some(format!("Redo: {l}"));
         }
+        self.sync_gizmo_selection();
         Ok(label)
     }
 
@@ -635,6 +925,7 @@ impl EngineHost {
             }
         }
         self.selected = None;
+        self.sync_gizmo_selection();
         self.scene_path = None;
         self.undo.clear();
         self.last_status = Some("New scene created".to_string());
@@ -677,6 +968,7 @@ impl EngineHost {
         let opts = SpawnOptions::replace().with_unknown_policy(UnknownTypePolicy::Ignore);
         let spawned = spawn_scene_from_ron(world, &reg, &ron, &opts).map_err(|e| e.to_string())?;
         self.selected = spawned.roots.first().copied();
+        self.sync_gizmo_selection();
         self.scene_path = Some(path.to_path_buf());
         self.undo.clear();
         self.last_status = Some(format!(
@@ -950,6 +1242,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_path);
+        host.shutdown();
+    }
+
+    #[test]
+    fn picking_gizmo_drag_and_pie_snapshot_restore_work() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (400, 300),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let viewport = Vec2::new(400.0, 300.0);
+        let center_px = viewport * 0.5;
+
+        // Spawn a sprite at origin and step once so GlobalTransform propagates.
+        let sprite_entity = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        host.select_entity(None);
+        host.step_frame().unwrap();
+
+        // 1. Picking at viewport center selects the sprite at world (0, 0).
+        assert!(host.begin_viewport_lmb_2d(center_px, viewport));
+        host.end_viewport_lmb_drag_2d();
+        assert_eq!(host.selected_entity(), Some(sprite_entity));
+
+        // 2. Drag the Move gizmo's +X handle by +32 logical px (+1.0 world unit at ppu=32).
+        host.set_gizmo_tool(GizmoTool::Move);
+        let x_handle_px = center_px + Vec2::new(30.0, 0.0);
+        assert!(host.begin_viewport_lmb_2d(x_handle_px, viewport));
+        assert!(host.update_viewport_lmb_drag_2d(x_handle_px + Vec2::new(32.0, 0.0), viewport));
+        assert!(host.end_viewport_lmb_drag_2d());
+
+        let moved_x = host.inspect_selected().unwrap().transform.unwrap().translation.x;
+        assert!((moved_x - 1.0).abs() < 1e-3, "expected x ~= 1.0, got {moved_x}");
+
+        // Undo reverts the entire drag in one step.
+        host.undo().unwrap();
+        let undone_x = host.inspect_selected().unwrap().transform.unwrap().translation.x;
+        assert!(undone_x.abs() < 1e-3);
+        host.redo().unwrap();
+
+        // 3. Play-In-Editor: enter Play, mutate world, pause + step, then Stop restores original state.
+        host.enter_play_mode().unwrap();
+        assert_eq!(host.editor_mode(), EditorMode::Play);
+        host.step_frame().unwrap();
+
+        // Mutate transform during Play mode directly.
+        if let Some(app) = host.app.as_mut()
+            && let Some(tf) = app.world_mut().get_mut::<Transform>(sprite_entity)
+        {
+            tf.translation.x = 42.0;
+        }
+        host.toggle_pause_play_mode();
+        assert_eq!(host.editor_mode(), EditorMode::Paused);
+        host.step_play_frame().unwrap();
+
+        // Stop restores the pre-Play snapshot (x ~= 1.0, Sprite preserved).
+        host.stop_play_mode().unwrap();
+        assert_eq!(host.editor_mode(), EditorMode::Edit);
+        let restored = host.inspect_selected().unwrap();
+        assert!((restored.transform.unwrap().translation.x - 1.0).abs() < 1e-3);
+        assert!(restored.sprite.is_some());
+
         host.shutdown();
     }
 }

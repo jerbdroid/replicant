@@ -1,5 +1,5 @@
 //! GPUI viewport panel displaying the offscreen Replicant render target and
-//! forwarding pointer pan/zoom input to the editor camera.
+//! forwarding pointer pan/zoom, 2D entity picking, and 2D TRS gizmo drags to `EngineHost`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,20 +7,24 @@ use std::rc::Rc;
 use glam::Vec2;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollWheelEvent, Styled, Window, canvas, div, img, px, rgb,
+    AppContext, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, img, px, rgb,
 };
 
-use crate::host::EngineHost;
+use crate::host::{EditorMode, EngineHost};
+use crate::ui::EditorChanged;
 
 /// GPUI view that hosts the live Replicant offscreen viewport image.
 pub struct ViewportPanel {
     host: Rc<RefCell<EngineHost>>,
     last_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pan_last_pos: Option<Point<Pixels>>,
+    lmb_dragging: bool,
     last_error: Option<String>,
 }
+
+impl EventEmitter<EditorChanged> for ViewportPanel {}
 
 impl ViewportPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
@@ -28,7 +32,20 @@ impl ViewportPanel {
             host,
             last_bounds: Rc::new(RefCell::new(None)),
             pan_last_pos: None,
+            lmb_dragging: false,
             last_error: None,
+        }
+    }
+
+    fn cursor_and_size(&self, position: Point<Pixels>) -> (Vec2, Vec2) {
+        if let Some(bounds) = *self.last_bounds.borrow() {
+            let cx_px: f32 = (position.x - bounds.origin.x).into();
+            let cy_px: f32 = (position.y - bounds.origin.y).into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            (Vec2::new(cx_px, cy_px), Vec2::new(w.max(1.0), h.max(1.0)))
+        } else {
+            (Vec2::ZERO, Vec2::new(1.0, 1.0))
         }
     }
 
@@ -38,9 +55,20 @@ impl ViewportPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event.button, MouseButton::Middle | MouseButton::Right) {
-            self.pan_last_pos = Some(event.position);
-            cx.notify();
+        match event.button {
+            MouseButton::Left => {
+                let (cursor, size) = self.cursor_and_size(event.position);
+                if self.host.borrow_mut().begin_viewport_lmb_2d(cursor, size) {
+                    self.lmb_dragging = true;
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }
+            }
+            MouseButton::Middle | MouseButton::Right => {
+                self.pan_last_pos = Some(event.position);
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -50,9 +78,21 @@ impl ViewportPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event.button, MouseButton::Middle | MouseButton::Right) {
-            self.pan_last_pos = None;
-            cx.notify();
+        match event.button {
+            MouseButton::Left => {
+                if self.lmb_dragging {
+                    self.lmb_dragging = false;
+                    if self.host.borrow_mut().end_viewport_lmb_drag_2d() {
+                        cx.emit(EditorChanged);
+                    }
+                    cx.notify();
+                }
+            }
+            MouseButton::Middle | MouseButton::Right => {
+                self.pan_last_pos = None;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -62,6 +102,17 @@ impl ViewportPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.lmb_dragging {
+            let (cursor, size) = self.cursor_and_size(event.position);
+            if self
+                .host
+                .borrow_mut()
+                .update_viewport_lmb_drag_2d(cursor, size)
+            {
+                cx.emit(EditorChanged);
+                cx.notify();
+            }
+        }
         if let Some(prev) = self.pan_last_pos {
             let dx: f32 = (event.position.x - prev.x).into();
             let dy: f32 = (event.position.y - prev.y).into();
@@ -88,15 +139,7 @@ impl ViewportPanel {
             return;
         }
         let factor = 1.12_f32.powf(delta_y);
-        let (cursor_local, viewport_size) = if let Some(bounds) = *self.last_bounds.borrow() {
-            let cx_px: f32 = (event.position.x - bounds.origin.x).into();
-            let cy_px: f32 = (event.position.y - bounds.origin.y).into();
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            (Vec2::new(cx_px, cy_px), Vec2::new(w.max(1.0), h.max(1.0)))
-        } else {
-            (Vec2::ZERO, Vec2::new(1.0, 1.0))
-        };
+        let (cursor_local, viewport_size) = self.cursor_and_size(event.position);
 
         self.host
             .borrow_mut()
@@ -129,7 +172,10 @@ impl Render for ViewportPanel {
             cx.update_entity(&view_entity, |_view, cx| cx.notify());
         });
 
-        let latest_image = self.host.borrow().latest_image();
+        let (latest_image, editor_mode) = {
+            let h = self.host.borrow();
+            (h.latest_image(), h.editor_mode())
+        };
         let bounds_slot = Rc::clone(&self.last_bounds);
 
         let bounds_probe = canvas(
@@ -143,14 +189,16 @@ impl Render for ViewportPanel {
         .top(px(0.0))
         .left(px(0.0));
 
-        div()
+        let mut root = div()
             .relative()
             .flex_1()
             .size_full()
             .overflow_hidden()
             .bg(rgb(0x181a20))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -158,19 +206,45 @@ impl Render for ViewportPanel {
             .child(bounds_probe)
             .when_some(latest_image, |el, render_image| {
                 el.child(img(render_image).size_full())
-            })
-            .when_some(self.last_error.clone(), |el, err| {
-                el.child(
+            });
+
+        if editor_mode.is_playing_or_paused() {
+            let badge_bg = if editor_mode == EditorMode::Play {
+                rgb(0x15803d)
+            } else {
+                rgb(0xb45309)
+            };
+            root = root
+                .border_2()
+                .border_color(badge_bg)
+                .child(
                     div()
                         .absolute()
                         .top(px(8.0))
-                        .left(px(8.0))
+                        .right(px(8.0))
                         .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(rgb(0x6b1d24))
-                        .text_color(rgb(0xffd6d9))
-                        .child(format!("Viewport error: {err}")),
-                )
-            })
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(badge_bg)
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(format!("PIE: {}", editor_mode.label())),
+                );
+        }
+
+        root.when_some(self.last_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .bg(rgb(0x6b1d24))
+                    .text_color(rgb(0xffd6d9))
+                    .child(format!("Viewport error: {err}")),
+            )
+        })
     }
 }

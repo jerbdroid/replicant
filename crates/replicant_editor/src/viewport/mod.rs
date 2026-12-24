@@ -1,6 +1,15 @@
 pub mod camera;
+pub mod gizmos;
+pub mod picking;
 
-pub use camera::{EditorCamera2d, EditorCamera2dTag, draw_editor_2d_grid_system, sync_editor_camera_2d_system};
+pub use camera::{
+    EditorCamera2d, EditorCamera2dTag, draw_editor_2d_grid_system, sync_editor_camera_2d_system,
+};
+pub use gizmos::{
+    EditorGizmoState, GizmoAxis, GizmoTool, apply_gizmo_drag_2d, draw_editor_2d_gizmos_system,
+    hit_test_gizmo_2d,
+};
+pub use picking::pick_entity_2d;
 
 /// Active rendering and interaction mode for the editor viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

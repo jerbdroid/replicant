@@ -8,6 +8,7 @@ use replicant::{
 };
 
 use super::ViewportMode;
+use crate::host::mode::EditorMode;
 
 /// Zero-sized marker tag attached to the editor's transient `Camera2d` entity.
 #[derive(Debug, Clone, Copy, Default)]
@@ -105,15 +106,26 @@ impl EditorCamera2d {
 }
 
 /// Synchronizes [`EditorCamera2d`] state onto the transient editor [`Camera2d`] + [`Transform`].
+///
+/// In `EditorMode::Play` / `Paused`, yields control to any active game [`Camera2d`] if one exists.
 pub fn sync_editor_camera_2d_system(
     editor_cam: Res<EditorCamera2d>,
     mode: Res<ViewportMode>,
-    mut query: QueryView<(&EditorCamera2dTag, &mut Transform, &mut Camera2d)>,
+    editor_mode: Res<EditorMode>,
+    mut cams: QueryView<(&mut Camera2d, Option<&EditorCamera2dTag>, Option<&mut Transform>)>,
 ) {
-    let is_2d = *mode == ViewportMode::Mode2D;
-    for (_, tf, cam) in query.iter_mut() {
-        tf.translation = Vec3::new(editor_cam.center.x, editor_cam.center.y, 0.0);
-        cam.active = is_2d;
+    let has_game_cam = editor_mode.is_playing_or_paused()
+        && cams.iter_mut().any(|(cam, tag, _)| tag.is_none() && cam.active);
+    let editor_cam_active = *mode == ViewportMode::Mode2D && !has_game_cam;
+
+    for (cam, tag, tf) in cams.iter_mut() {
+        if tag.is_none() {
+            continue;
+        }
+        if let Some(tf) = tf {
+            tf.translation = Vec3::new(editor_cam.center.x, editor_cam.center.y, 0.0);
+        }
+        cam.active = editor_cam_active;
         cam.scaling = ScalingMode2d::PixelsPerUnit {
             ppu: editor_cam.ppu,
             zoom: editor_cam.zoom,
@@ -122,14 +134,15 @@ pub fn sync_editor_camera_2d_system(
     }
 }
 
-/// Draws an adaptive 2D world grid and X/Y origin axes via [`DebugDraw`] when in 2D mode.
+/// Draws an adaptive 2D world grid and X/Y origin axes via [`DebugDraw`] when in 2D edit mode.
 pub fn draw_editor_2d_grid_system(
     editor_cam: Res<EditorCamera2d>,
     mode: Res<ViewportMode>,
+    editor_mode: Res<EditorMode>,
     scale: Res<ViewportScale>,
     mut debug_draw: ResMut<DebugDraw>,
 ) {
-    if *mode != ViewportMode::Mode2D || !editor_cam.show_grid {
+    if *mode != ViewportMode::Mode2D || !editor_mode.is_edit() || !editor_cam.show_grid {
         return;
     }
 

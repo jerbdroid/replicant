@@ -15,9 +15,14 @@ pub use commands::{
     SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
     SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
-pub use host::{EditorConfig, EditorStats, EngineHost, EntityKind, HierarchyEntry, InspectedEntity};
+pub use host::{
+    EditorConfig, EditorMode, EditorStats, EngineHost, EntityKind, HierarchyEntry, InspectedEntity,
+    PlaySessionSnapshot,
+};
 pub use ui::{EditorChanged, EditorWorkspace, HierarchyPanel, InspectorPanel, ViewportPanel};
-pub use viewport::{EditorCamera2d, EditorCamera2dTag, ViewportMode};
+pub use viewport::{
+    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
+};
 
 /// Top-level builder for launching the GPUI-hosted Replicant Editor.
 pub struct EditorApp {
