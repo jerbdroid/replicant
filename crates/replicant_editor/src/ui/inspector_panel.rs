@@ -3,13 +3,14 @@
 //! for any other component registered in `SceneTypeRegistry`.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use glam::{Quat, Vec2};
 use gpui::{
-    AnyElement, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, Context, ElementId, EventEmitter, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use replicant::{
     Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, SortOrder2d, SortingLayer, Sprite,
@@ -27,6 +28,8 @@ use crate::ui::EditorChanged;
 pub struct InspectorPanel {
     host: Rc<RefCell<EngineHost>>,
     show_3d_transform: bool,
+    collapsed_components: HashSet<String>,
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -36,7 +39,16 @@ impl InspectorPanel {
         Self {
             host,
             show_3d_transform: false,
+            collapsed_components: HashSet::new(),
+            scroll_handle: ScrollHandle::new(),
         }
+    }
+
+    fn toggle_component_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_components.remove(key) {
+            self.collapsed_components.insert(key.to_string());
+        }
+        cx.notify();
     }
 
     fn run_cmd(&mut self, cmd: Box<dyn EditorCommand>, cx: &mut Context<Self>) {
@@ -55,9 +67,12 @@ impl InspectorPanel {
     ) -> AnyElement {
         let (_, _, rot_z_rad) = tf.rotation.to_euler(glam::EulerRot::XYZ);
         let rot_z_deg = rot_z_rad.to_degrees();
+        let collapsed = self.collapsed_components.contains("Transform");
 
         let mut card = section_card(
+            "tf-toggle",
             "Transform",
+            collapsed,
             Some(
                 div()
                     .flex()
@@ -85,7 +100,14 @@ impl InspectorPanel {
                     ))
                     .into_any_element(),
             ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Transform", cx);
+            }),
         );
+
+        if collapsed {
+            return card.into_any_element();
+        }
 
         card = card
             .child(float_stepper_row(
@@ -197,8 +219,37 @@ impl InspectorPanel {
         sprite: Sprite,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+        let collapsed = self.collapsed_components.contains("Sprite");
         let s_remove = sprite.clone();
+
+        let card = section_card(
+            "spr-toggle",
+            "Sprite (2D)",
+            collapsed,
+            Some(
+                small_chip(
+                    "spr-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_remove.clone()), None)),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Sprite", cx);
+            }),
+        );
+
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
         let s_vis = sprite.clone();
         let s_fx = sprite.clone();
         let s_fy = sprite.clone();
@@ -250,24 +301,7 @@ impl InspectorPanel {
             );
         }
 
-        section_card(
-            "Sprite (2D)",
-            Some(
-                small_chip(
-                    "spr-remove",
-                    "Remove",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        this.run_cmd(
-                            Box::new(SetSpriteCommand::new(entity, Some(s_remove.clone()), None)),
-                            cx,
-                        );
-                    }),
-                )
-                .into_any_element(),
-            ),
-        )
-        .child(
+        card.child(
             div()
                 .flex()
                 .items_center()
@@ -370,8 +404,11 @@ impl InspectorPanel {
         sort: SortOrder2d,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        section_card(
+        let collapsed = self.collapsed_components.contains("SortOrder2d");
+        let card = section_card(
+            "sort-toggle",
             "SortOrder2d",
+            collapsed,
             Some(
                 small_chip(
                     "sort-remove",
@@ -386,8 +423,14 @@ impl InspectorPanel {
                 )
                 .into_any_element(),
             ),
-        )
-        .child(int_stepper_row(
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("SortOrder2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+        card.child(int_stepper_row(
             "sort-layer",
             "Layer",
             i64::from(sort.layer.0),
@@ -451,8 +494,11 @@ impl InspectorPanel {
         light: PointLight2d,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        section_card(
+        let collapsed = self.collapsed_components.contains("PointLight2d");
+        let card = section_card(
+            "lgt-toggle",
             "PointLight2d",
+            collapsed,
             Some(
                 small_chip(
                     "lgt-remove",
@@ -467,8 +513,14 @@ impl InspectorPanel {
                 )
                 .into_any_element(),
             ),
-        )
-        .child(
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("PointLight2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+        card.child(
             div()
                 .flex()
                 .gap(px(4.0))
@@ -553,6 +605,7 @@ impl InspectorPanel {
         sprite_bounds: Option<(Vec2, Vec2)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("LightOccluder2d");
         let o_remove = occluder.clone();
         let o_toggle = occluder.clone();
         let o_rect = occluder.clone();
@@ -561,7 +614,9 @@ impl InspectorPanel {
         let o_add = occluder.clone();
 
         let mut card = section_card(
+            "occ-toggle",
             "LightOccluder2d",
+            collapsed,
             Some(
                 small_chip(
                     "occ-remove",
@@ -579,8 +634,14 @@ impl InspectorPanel {
                 )
                 .into_any_element(),
             ),
-        )
-        .child(
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("LightOccluder2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+        card = card.child(
             div()
                 .flex()
                 .flex_wrap()
@@ -903,10 +964,13 @@ impl InspectorPanel {
         cam: Camera2d,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("Camera2d");
         let c_remove = cam.clone();
         let c_toggle = cam.clone();
-        section_card(
+        let card = section_card(
+            "cam2d-toggle",
             "Camera2d",
+            collapsed,
             Some(
                 small_chip(
                     "cam2d-remove",
@@ -921,8 +985,14 @@ impl InspectorPanel {
                 )
                 .into_any_element(),
             ),
-        )
-        .child(small_chip(
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Camera2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+        card.child(small_chip(
             "cam2d-active",
             if cam.active { "Active" } else { "Inactive" },
             cam.active,
@@ -956,11 +1026,15 @@ impl InspectorPanel {
         root_val: SceneValue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains(&type_name);
         let remove_name = type_name.clone();
         let remove_before = root_val.clone();
+        let toggle_name = type_name.clone();
 
         let mut card = section_card(
+            ("gen-toggle", comp_idx),
             &type_name,
+            collapsed,
             Some(
                 div()
                     .id(("gen-rem", comp_idx))
@@ -985,7 +1059,14 @@ impl InspectorPanel {
                     .child("Remove")
                     .into_any_element(),
             ),
+            cx.listener(move |this, _, _, cx| {
+                this.toggle_component_collapsed(&toggle_name, cx);
+            }),
         );
+
+        if collapsed {
+            return card.into_any_element();
+        }
 
         if let SceneValue::Map(map) = &root_val {
             for (field_idx, (key, val)) in map.iter().enumerate() {
@@ -1349,14 +1430,42 @@ impl Render for InspectorPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inspected = self.host.borrow().inspect_selected();
 
-        let mut body = div().flex_1().flex().flex_col().gap(px(8.0)).overflow_hidden();
+        let mut panel = div()
+            .w(px(280.0))
+            .h_full()
+            .p(px(8.0))
+            .bg(rgb(0x1c1f26))
+            .border_l_1()
+            .border_color(rgb(0x2e3340))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xcbd5e1))
+                    .child("Inspector"),
+            );
+
+        let mut body = div()
+            .id("inspector-scroll")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pr(px(4.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle);
 
         if let Some(info) = inspected {
             let entity = info.entity;
 
-            // Entity header
-            body = body.child(
+            // Entity header pinned above the scroll area
+            panel = panel.child(
                 div()
+                    .flex_shrink_0()
                     .p(px(6.0))
                     .rounded(px(4.0))
                     .bg(rgb(0x232732))
@@ -1446,6 +1555,7 @@ impl Render for InspectorPanel {
 
             body = body.child(
                 div()
+                    .flex_shrink_0()
                     .pt(px(4.0))
                     .border_t_1()
                     .border_color(rgb(0x2e3340))
@@ -1470,46 +1580,53 @@ impl Render for InspectorPanel {
             );
         }
 
-        div()
-            .w(px(280.0))
-            .h_full()
-            .p(px(8.0))
-            .bg(rgb(0x1c1f26))
-            .border_l_1()
-            .border_color(rgb(0x2e3340))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xcbd5e1))
-                    .child("Inspector"),
-            )
-            .child(body)
+        panel.child(body)
     }
 }
 
-fn section_card(title: &str, right_action: Option<AnyElement>) -> gpui::Div {
-    let mut header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .pb(px(4.0))
-        .border_b_1()
-        .border_color(rgb(0x2e3340))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0xe2e8f0))
-                .child(title.to_string()),
-        );
+fn section_card(
+    toggle_id: impl Into<ElementId>,
+    title: &str,
+    collapsed: bool,
+    right_action: Option<AnyElement>,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let mut header = div().flex().items_center().justify_between().gap(px(4.0));
+    if !collapsed {
+        header = header
+            .pb(px(4.0))
+            .border_b_1()
+            .border_color(rgb(0x2e3340));
+    }
+    header = header.child(
+        div()
+            .id(toggle_id.into())
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .on_click(on_toggle)
+            .child(
+                div()
+                    .w(px(10.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe2e8f0))
+                    .child(title.to_string()),
+            ),
+    );
     if let Some(el) = right_action {
         header = header.child(el);
     }
     div()
+        .flex_shrink_0()
         .p(px(6.0))
         .rounded(px(4.0))
         .bg(rgb(0x222631))

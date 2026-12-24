@@ -8,7 +8,7 @@ use std::rc::Rc;
 use cerberus::ecs::Entity;
 use gpui::{
     AppContext, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::commands::EntityPreset;
@@ -71,6 +71,7 @@ fn badge_bg_for_kind(kind: EntityKind) -> gpui::Rgba {
 pub struct HierarchyPanel {
     host: Rc<RefCell<EngineHost>>,
     collapsed: HashSet<Entity>,
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<EditorChanged> for HierarchyPanel {}
@@ -80,6 +81,7 @@ impl HierarchyPanel {
         Self {
             host,
             collapsed: HashSet::new(),
+            scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -179,10 +181,13 @@ impl Render for HierarchyPanel {
         let mut list = div()
             .id("hierarchy-scroll")
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .overflow_hidden();
+            .pr(px(2.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle);
 
         if rows.is_empty() {
             list = list.child(
@@ -205,6 +210,7 @@ impl Render for HierarchyPanel {
 
                 let mut row = div()
                     .id(("hier-row", row_key))
+                    .flex_shrink_0()
                     .w_full()
                     .pl(px(4.0 + indent))
                     .pr(px(6.0))
