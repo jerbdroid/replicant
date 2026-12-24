@@ -387,27 +387,38 @@ impl EditorCommand for SetTransformCommand {
     }
 }
 
-/// Updates an entity's [`Sprite`] component, coalescing consecutive edits on the same entity.
-pub struct SetSpriteCommand {
+/// Generic undoable command that sets, adds, or removes any ECS component `T`.
+///
+/// Consecutive edits on the same entity (when both `after` values are `Some`) coalesce into
+/// a single undo entry.
+pub struct SetComponentCommand<T: cerberus::ecs::Component + Clone + Send + 'static> {
     entity: Entity,
-    before: Option<Sprite>,
-    after: Option<Sprite>,
+    label: &'static str,
+    before: Option<T>,
+    after: Option<T>,
 }
 
-impl SetSpriteCommand {
+impl<T: cerberus::ecs::Component + Clone + Send + 'static> SetComponentCommand<T> {
     #[must_use]
-    pub fn new(entity: Entity, before: Option<Sprite>, after: Option<Sprite>) -> Self {
+    pub fn new(entity: Entity, before: Option<T>, after: Option<T>) -> Self {
         Self {
             entity,
+            label: "Edit Component",
             before,
             after,
         }
     }
+
+    #[must_use]
+    pub const fn with_label(mut self, label: &'static str) -> Self {
+        self.label = label;
+        self
+    }
 }
 
-impl EditorCommand for SetSpriteCommand {
+impl<T: cerberus::ecs::Component + Clone + Send + 'static> EditorCommand for SetComponentCommand<T> {
     fn description(&self) -> &str {
-        "Edit Sprite"
+        self.label
     }
 
     fn apply(&mut self, world: &mut World) -> Result<(), String> {
@@ -434,150 +445,18 @@ impl EditorCommand for SetSpriteCommand {
         false
     }
 }
+
+/// Updates an entity's [`Sprite`] component, coalescing consecutive edits on the same entity.
+pub type SetSpriteCommand = SetComponentCommand<Sprite>;
 
 /// Updates an entity's [`SortOrder2d`] component.
-pub struct SetSortOrder2dCommand {
-    entity: Entity,
-    before: Option<SortOrder2d>,
-    after: Option<SortOrder2d>,
-}
-
-impl SetSortOrder2dCommand {
-    #[must_use]
-    pub fn new(entity: Entity, before: Option<SortOrder2d>, after: Option<SortOrder2d>) -> Self {
-        Self {
-            entity,
-            before,
-            after,
-        }
-    }
-}
-
-impl EditorCommand for SetSortOrder2dCommand {
-    fn description(&self) -> &str {
-        "Edit SortOrder2d"
-    }
-
-    fn apply(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.after)
-    }
-
-    fn undo(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.before)
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn try_merge(&mut self, newer: &mut dyn EditorCommand) -> bool {
-        if let Some(other) = newer.as_any_mut().downcast_mut::<Self>()
-            && other.entity == self.entity
-            && self.after.is_some()
-            && other.after.is_some()
-        {
-            self.after = other.after;
-            return true;
-        }
-        false
-    }
-}
+pub type SetSortOrder2dCommand = SetComponentCommand<SortOrder2d>;
 
 /// Updates an entity's [`PointLight2d`] component.
-pub struct SetPointLight2dCommand {
-    entity: Entity,
-    before: Option<PointLight2d>,
-    after: Option<PointLight2d>,
-}
-
-impl SetPointLight2dCommand {
-    #[must_use]
-    pub fn new(entity: Entity, before: Option<PointLight2d>, after: Option<PointLight2d>) -> Self {
-        Self {
-            entity,
-            before,
-            after,
-        }
-    }
-}
-
-impl EditorCommand for SetPointLight2dCommand {
-    fn description(&self) -> &str {
-        "Edit PointLight2d"
-    }
-
-    fn apply(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.after)
-    }
-
-    fn undo(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.before)
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn try_merge(&mut self, newer: &mut dyn EditorCommand) -> bool {
-        if let Some(other) = newer.as_any_mut().downcast_mut::<Self>()
-            && other.entity == self.entity
-            && self.after.is_some()
-            && other.after.is_some()
-        {
-            self.after = other.after;
-            return true;
-        }
-        false
-    }
-}
+pub type SetPointLight2dCommand = SetComponentCommand<PointLight2d>;
 
 /// Updates an entity's [`Camera2d`] component.
-pub struct SetCamera2dCommand {
-    entity: Entity,
-    before: Option<Camera2d>,
-    after: Option<Camera2d>,
-}
-
-impl SetCamera2dCommand {
-    #[must_use]
-    pub fn new(entity: Entity, before: Option<Camera2d>, after: Option<Camera2d>) -> Self {
-        Self {
-            entity,
-            before,
-            after,
-        }
-    }
-}
-
-impl EditorCommand for SetCamera2dCommand {
-    fn description(&self) -> &str {
-        "Edit Camera2d"
-    }
-
-    fn apply(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.after.clone())
-    }
-
-    fn undo(&mut self, world: &mut World) -> Result<(), String> {
-        apply_optional_component(world, self.entity, self.before.clone())
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn try_merge(&mut self, newer: &mut dyn EditorCommand) -> bool {
-        if let Some(other) = newer.as_any_mut().downcast_mut::<Self>()
-            && other.entity == self.entity
-            && self.after.is_some()
-            && other.after.is_some()
-        {
-            self.after = other.after.clone();
-            return true;
-        }
-        false
-    }
-}
+pub type SetCamera2dCommand = SetComponentCommand<Camera2d>;
 
 /// Generic [`SceneValue`]-backed component mutation using [`SceneTypeRegistry`].
 ///

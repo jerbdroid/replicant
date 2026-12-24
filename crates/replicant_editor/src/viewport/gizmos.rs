@@ -7,8 +7,8 @@ use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Quat, Vec2, Vec3};
 use replicant::{
-    Camera2d, Color, DebugDraw, GlobalTransform, PointLight2d, ScalingMode2d, Sprite, Transform,
-    ViewportScale,
+    Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d, ScalingMode2d,
+    Sprite, Transform, ViewportScale,
 };
 
 use super::{EditorCamera2d, ViewportMode};
@@ -185,9 +185,10 @@ pub fn draw_editor_2d_gizmos_system(
         Res<ViewportScale>,
     ),
     mut debug_draw: ResMut<DebugDraw>,
-    (world_cam_query, light_query, mut sprite_query, mut gtf_query): (
+    (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Camera2d)>,
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &PointLight2d)>,
+        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &LightOccluder2d)>,
         cerberus::ecs::QueryView<(&GlobalTransform, &Sprite)>,
         cerberus::ecs::QueryView<&GlobalTransform>,
     ),
@@ -222,6 +223,29 @@ pub fn draw_editor_2d_gizmos_system(
         let center_px = editor_cam.world_to_screen(gtf.translation().truncate(), logical);
         let radius_px = light.radius * editor_cam.pixels_per_unit();
         draw_screen_circle(&mut debug_draw, center_px, radius_px, 32, color);
+    }
+
+    // 2b. LightOccluder2d segment wireframes.
+    for (entity, gtf, occluder) in occluder_query.iter() {
+        if occluder.segments.is_empty() {
+            continue;
+        }
+        let is_sel = gizmo.selected == Some(entity);
+        let color = if !occluder.enabled {
+            Color::rgba(148, 163, 184, 90)
+        } else if is_sel {
+            Color::rgba(251, 146, 60, 240)
+        } else {
+            Color::rgba(56, 189, 248, 150)
+        };
+        let mat = gtf.to_mat4();
+        for &[la, lb] in &occluder.segments {
+            let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
+            let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+            let pa = editor_cam.world_to_screen(wa, logical);
+            let pb = editor_cam.world_to_screen(wb, logical);
+            debug_draw.line_2d(pa, pb, color);
+        }
     }
 
     // 3. Selected entity bounding box + TRS gizmo.

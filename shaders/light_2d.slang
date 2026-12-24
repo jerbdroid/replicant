@@ -50,42 +50,54 @@ float4x4 load_mat4(ByteAddressBuffer buf, uint byte_offset) {
 
 // Tests whether the 2D ray from `origin` to `target` intersects segment `(a, b)`.
 // Returns `0.0` if fully blocked, `1.0` if unoccluded, or a smooth soft-penumbra factor.
+// Uses exact perpendicular distance from segment endpoints to the ray so nearly-collinear
+// light/occluder configurations cannot divide by tiny `t` or cast shadows behind the light.
 float ray_segment_visibility(float2 origin, float2 target, float2 a, float2 b, float softness) {
     float2 r = target - origin;
     float2 s = b - a;
     float rxs = r.x * s.y - r.y * s.x;
-    if (abs(rxs) < 1e-6) {
-        return 1.0;
-    }
-    float2 q_minus_p = a - origin;
-    float t = (q_minus_p.x * s.y - q_minus_p.y * s.x) / rxs;
-    float u = (q_minus_p.x * r.y - q_minus_p.y * r.x) / rxs;
-
-    // Only occlude if the segment sits strictly between the light and the fragment.
-    if (t <= 0.001 || t >= 0.999) {
-        return 1.0;
+    if (abs(rxs) >= 1e-6) {
+        float2 q_minus_p = a - origin;
+        float t = (q_minus_p.x * s.y - q_minus_p.y * s.x) / rxs;
+        float u = (q_minus_p.x * r.y - q_minus_p.y * r.x) / rxs;
+        // Only occlude if the segment sits strictly between the light and the fragment.
+        if (t > 0.001 && t < 0.999 && u >= 0.0 && u <= 1.0) {
+            return 0.0;
+        }
     }
 
     if (softness <= 1e-4) {
-        return (u >= 0.0 && u <= 1.0) ? 0.0 : 1.0;
-    }
-
-    // Soft penumbra: distance outside [0, 1] along the segment scaled by segment length
-    // and proportional to how far behind the occluder the fragment is (`(1 - t) / t`).
-    float seg_len = max(length(s), 1e-4);
-    float penumbra_world = softness * (1.0 - t) / max(t, 0.05);
-    float penumbra_u = penumbra_world / seg_len;
-
-    // Treat the solid segment [0, 1] as fully occluded so soft penumbras never
-    // leak light into the interior of a wall/pillar.
-    if (u >= 0.0 && u <= 1.0) {
-        return 0.0;
-    }
-    float outside_dist = (u < 0.0) ? -u : (u - 1.0);
-    if (outside_dist >= penumbra_u) {
         return 1.0;
     }
-    return smoothstep(0.0, penumbra_u, outside_dist);
+
+    float dist_target = length(r);
+    if (dist_target <= 1e-4) {
+        return 1.0;
+    }
+    float2 ray_dir = r / dist_target;
+    float vis = 1.0;
+
+    // For a circular area light of radius `softness`, the penumbra half-width projected
+    // onto the occluder plane at fraction `tau = proj / dist_target` is `softness * (1 - tau)`.
+    // Only endpoints strictly between the light and the fragment can cast a shadow.
+    float2 endpoints[2] = { a, b };
+    for (int e = 0; e < 2; e++) {
+        float2 to_pt = endpoints[e] - origin;
+        float proj = dot(to_pt, ray_dir);
+        if (proj <= 0.001 || proj >= dist_target - 0.001) {
+            continue;
+        }
+        float tau = proj / dist_target;
+        float penumbra = softness * (1.0 - tau);
+        if (penumbra <= 1e-4) {
+            continue;
+        }
+        float perp = abs(ray_dir.x * to_pt.y - ray_dir.y * to_pt.x);
+        if (perp < penumbra) {
+            vis = min(vis, smoothstep(0.0, penumbra, perp));
+        }
+    }
+    return vis;
 }
 
 [shader("vertex")]

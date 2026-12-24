@@ -9,6 +9,7 @@ rust_library(
         "src/host/mode.rs",
         "src/host/viewport_sink.rs",
         "src/lib.rs",
+        "src/registry.rs",
         "src/ui/asset_browser.rs",
         "src/ui/console_panel.rs",
         "src/ui/hierarchy_panel.rs",

@@ -22,24 +22,25 @@ use replicant::gfx::{
 };
 use replicant::console::{CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line};
 use replicant::scene::{
-    TYPE_NAME_CAMERA_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SORT_ORDER_2D,
-    TYPE_NAME_TRANSFORM,
+    TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
+    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_TRANSFORM,
 };
 use replicant::{
     App, AppError, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
     DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
-    IntoSystemConfigs, Name, NativeFsBackend, Parent, Plugin, PluginGroup, PointLight2d, RenderSet,
-    SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel, SerializeContext, SortOrder2d,
-    SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform,
-    Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
-    is_descendant_or_self, record_2d_viewport_graph, save_world_to_ron, spawn_scene_from_ron,
-    spawn_spatial,
+    IntoSystemConfigs, LightOccluder2d, Name, NativeFsBackend, Parent, Plugin, PluginGroup,
+    PointLight2d, RenderSet, SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel,
+    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
+    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
+    ViewportScale, WindowPlugin, is_descendant_or_self, record_2d_viewport_graph,
+    save_world_to_ron, spawn_scene_from_ron, spawn_spatial,
 };
 
 use crate::commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetTransformCommand,
     SpawnEntityCommand, UndoStack,
 };
+use crate::registry::{AddableComponentEntry, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
     apply_gizmo_drag_2d, draw_editor_2d_gizmos_system, draw_editor_2d_grid_system,
@@ -195,8 +196,11 @@ pub struct InspectedEntity {
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
+    pub light_occluder_2d: Option<LightOccluder2d>,
     /// All other registered components on this entity serialized via [`SceneTypeRegistry`].
     pub generic_components: Vec<(String, SceneValue)>,
+    /// Components from [`EditorComponentRegistry`] not yet attached to this entity.
+    pub addable_components: Vec<AddableComponentEntry>,
 }
 
 /// Non-send ECS resource owning the offscreen [`ActiveViewportSink`] and desired physical size.
@@ -367,6 +371,7 @@ struct GizmoDragSession {
 pub struct EngineHost {
     app: Option<BuiltApp>,
     undo: UndoStack,
+    component_registry: EditorComponentRegistry,
     selected: Option<Entity>,
     scene_path: Option<PathBuf>,
     assets_root: PathBuf,
@@ -435,6 +440,7 @@ impl EngineHost {
         Ok(Self {
             app: Some(built),
             undo: UndoStack::default(),
+            component_registry: EditorComponentRegistry::with_builtins(),
             selected: initial_selected,
             scene_path: None,
             assets_root,
@@ -1261,6 +1267,7 @@ impl EngineHost {
         let sort_order = world.get::<SortOrder2d>(entity).copied();
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
+        let light_occluder_2d = world.get::<LightOccluder2d>(entity).cloned();
 
         let mut generic_components = Vec::new();
         if let Some(reg) = world.resource::<SceneTypeRegistry>() {
@@ -1275,6 +1282,7 @@ impl EngineHost {
                             | TYPE_NAME_CAMERA_2D
                             | TYPE_NAME_SORT_ORDER_2D
                             | TYPE_NAME_POINT_LIGHT_2D
+                            | TYPE_NAME_LIGHT_OCCLUDER_2D
                     ) {
                         continue;
                     }
@@ -1282,6 +1290,8 @@ impl EngineHost {
                 }
             }
         }
+
+        let addable_components = self.component_registry.available_for(world, entity);
 
         Some(InspectedEntity {
             entity,
@@ -1292,8 +1302,46 @@ impl EngineHost {
             sort_order,
             camera_2d,
             point_light_2d,
+            light_occluder_2d,
             generic_components,
+            addable_components,
         })
+    }
+
+    /// Returns a reference to the editor-local [`EditorComponentRegistry`].
+    #[must_use]
+    pub fn component_registry(&self) -> &EditorComponentRegistry {
+        &self.component_registry
+    }
+
+    /// Returns a mutable reference to the editor-local [`EditorComponentRegistry`].
+    pub fn component_registry_mut(&mut self) -> &mut EditorComponentRegistry {
+        &mut self.component_registry
+    }
+
+    /// Adds a registered component (by canonical `type_name`) to the currently selected entity
+    /// via an undoable command.
+    pub fn add_component_to_selected(&mut self, type_name: &str) -> Result<(), String> {
+        let entity = self
+            .selected_entity()
+            .ok_or_else(|| "No entity selected".to_string())?;
+        let desc = self
+            .component_registry
+            .get(type_name)
+            .copied()
+            .ok_or_else(|| format!("Unknown editor component `{type_name}`"))?;
+        let cmd = {
+            let world = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?
+                .world();
+            if (desc.is_present)(world, entity) {
+                return Ok(());
+            }
+            (desc.add_default_cmd)(entity, world)
+        };
+        self.execute_command(cmd)
     }
 
     // -------------------------------------------------------------------------

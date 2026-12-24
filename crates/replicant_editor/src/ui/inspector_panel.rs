@@ -12,12 +12,13 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use replicant::{
-    Camera2d, Color, PointLight2d, SceneValue, SortOrder2d, SortingLayer, Sprite, Transform,
+    Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, SortOrder2d, SortingLayer, Sprite,
+    Transform,
 };
 
 use crate::commands::{
-    EditorCommand, SetCamera2dCommand, SetComponentValueCommand, SetPointLight2dCommand,
-    SetSortOrder2dCommand, SetSpriteCommand, SetTransformCommand,
+    EditorCommand, SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand,
+    SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand, SetTransformCommand,
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
@@ -545,6 +546,357 @@ impl InspectorPanel {
         .into_any_element()
     }
 
+    fn render_light_occluder_2d_card(
+        &self,
+        entity: Entity,
+        occluder: LightOccluder2d,
+        sprite_bounds: Option<(Vec2, Vec2)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let o_remove = occluder.clone();
+        let o_toggle = occluder.clone();
+        let o_rect = occluder.clone();
+        let o_seg = occluder.clone();
+        let o_clear = occluder.clone();
+        let o_add = occluder.clone();
+
+        let mut card = section_card(
+            "LightOccluder2d",
+            Some(
+                small_chip(
+                    "occ-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(o_remove.clone()), None)
+                                    .with_label("Remove LightOccluder2d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "occ-enabled",
+                    if occluder.enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
+                    occluder.enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = o_toggle.clone();
+                        next.enabled = !next.enabled;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(o_toggle.clone()),
+                                    Some(next),
+                                )
+                                .with_label("Edit LightOccluder2d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "occ-preset-rect",
+                    "Rect",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = match sprite_bounds {
+                            Some((size, anchor)) => LightOccluder2d::rect_with_anchor(size, anchor),
+                            None => LightOccluder2d::rect(Vec2::ONE),
+                        };
+                        next.enabled = o_rect.enabled;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(o_rect.clone()),
+                                    Some(next),
+                                )
+                                .with_label("Set LightOccluder2d Rect"),
+                            ),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "occ-preset-seg",
+                    "Segment",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next =
+                            LightOccluder2d::segment(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0));
+                        next.enabled = o_seg.enabled;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(o_seg.clone()), Some(next))
+                                    .with_label("Set LightOccluder2d Segment"),
+                            ),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "occ-clear",
+                    "Clear",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = o_clear.clone();
+                        next.segments.clear();
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(o_clear.clone()),
+                                    Some(next),
+                                )
+                                .with_label("Clear LightOccluder2d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!("Segments ({})", occluder.segments.len())),
+                )
+                .child(small_chip(
+                    "occ-add-seg",
+                    "+ Seg",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = o_add.clone();
+                        next.segments.push([Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0)]);
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(o_add.clone()), Some(next))
+                                    .with_label("Add Occluder Segment"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )),
+        );
+
+        let max_shown = 8usize;
+        for (idx, &[a, b]) in occluder.segments.iter().take(max_shown).enumerate() {
+            let o_del = occluder.clone();
+            let o_ax_dec = occluder.clone();
+            let o_ax_inc = occluder.clone();
+            let o_ay_dec = occluder.clone();
+            let o_ay_inc = occluder.clone();
+            let o_bx_dec = occluder.clone();
+            let o_bx_inc = occluder.clone();
+            let o_by_dec = occluder.clone();
+            let o_by_inc = occluder.clone();
+
+            card = card.child(
+                div()
+                    .p(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(0x1b1f29))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("#{idx}")),
+                            )
+                            .child(
+                                div()
+                                    .id(("occ-del-seg", idx))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x3f2529))
+                                    .text_xs()
+                                    .text_color(rgb(0xfecdd3))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = o_del.clone();
+                                        if idx < next.segments.len() {
+                                            next.segments.remove(idx);
+                                            this.run_cmd(
+                                                Box::new(
+                                                    SetComponentCommand::new(
+                                                        entity,
+                                                        Some(o_del.clone()),
+                                                        Some(next),
+                                                    )
+                                                    .with_label("Remove Occluder Segment"),
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(mini_float_row(
+                        "occ-ax",
+                        idx,
+                        "A.x",
+                        a.x,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_ax_dec.clone();
+                            next.segments[idx][0].x -= 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ax_dec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_ax_inc.clone();
+                            next.segments[idx][0].x += 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ax_inc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(mini_float_row(
+                        "occ-ay",
+                        idx,
+                        "A.y",
+                        a.y,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_ay_dec.clone();
+                            next.segments[idx][0].y -= 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ay_dec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_ay_inc.clone();
+                            next.segments[idx][0].y += 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ay_inc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(mini_float_row(
+                        "occ-bx",
+                        idx,
+                        "B.x",
+                        b.x,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_bx_dec.clone();
+                            next.segments[idx][1].x -= 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_bx_dec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_bx_inc.clone();
+                            next.segments[idx][1].x += 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_bx_inc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(mini_float_row(
+                        "occ-by",
+                        idx,
+                        "B.y",
+                        b.y,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_by_dec.clone();
+                            next.segments[idx][1].y -= 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_by_dec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_by_inc.clone();
+                            next.segments[idx][1].y += 0.25;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_by_inc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    )),
+            );
+        }
+
+        if occluder.segments.len() > max_shown {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child(format!(
+                        "...and {} more segments",
+                        occluder.segments.len() - max_shown
+                    )),
+            );
+        }
+
+        card.into_any_element()
+    }
+
     fn render_camera_2d_card(
         &self,
         entity: Entity,
@@ -799,6 +1151,178 @@ impl InspectorPanel {
                     )
                     .into_any_element()
             }
+            SceneValue::I64(i) => {
+                let i_val = *i;
+                let tn1 = type_name.to_string();
+                let tn2 = type_name.to_string();
+                let before1 = root_val.clone();
+                let before2 = root_val.clone();
+                let k1 = key.to_string();
+                let k2 = key.to_string();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("sv-i-dec", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut after = before1.clone();
+                                        if let Some(m) = after.as_map_mut() {
+                                            m.insert(k1.clone(), SceneValue::I64(i_val - 1));
+                                        }
+                                        this.run_cmd(
+                                            Box::new(SetComponentValueCommand::new(
+                                                entity,
+                                                tn1.clone(),
+                                                Some(before1.clone()),
+                                                Some(after),
+                                            )),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .child(format!("{i_val}")),
+                            )
+                            .child(
+                                div()
+                                    .id(("sv-i-inc", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut after = before2.clone();
+                                        if let Some(m) = after.as_map_mut() {
+                                            m.insert(k2.clone(), SceneValue::I64(i_val + 1));
+                                        }
+                                        this.run_cmd(
+                                            Box::new(SetComponentValueCommand::new(
+                                                entity,
+                                                tn2.clone(),
+                                                Some(before2.clone()),
+                                                Some(after),
+                                            )),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            SceneValue::U64(u) => {
+                let u_val = *u;
+                let tn1 = type_name.to_string();
+                let tn2 = type_name.to_string();
+                let before1 = root_val.clone();
+                let before2 = root_val.clone();
+                let k1 = key.to_string();
+                let k2 = key.to_string();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("sv-u-dec", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut after = before1.clone();
+                                        if let Some(m) = after.as_map_mut() {
+                                            m.insert(
+                                                k1.clone(),
+                                                SceneValue::U64(u_val.saturating_sub(1)),
+                                            );
+                                        }
+                                        this.run_cmd(
+                                            Box::new(SetComponentValueCommand::new(
+                                                entity,
+                                                tn1.clone(),
+                                                Some(before1.clone()),
+                                                Some(after),
+                                            )),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .child(format!("{u_val}")),
+                            )
+                            .child(
+                                div()
+                                    .id(("sv-u-inc", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut after = before2.clone();
+                                        if let Some(m) = after.as_map_mut() {
+                                            m.insert(
+                                                k2.clone(),
+                                                SceneValue::U64(u_val.saturating_add(1)),
+                                            );
+                                        }
+                                        this.run_cmd(
+                                            Box::new(SetComponentValueCommand::new(
+                                                entity,
+                                                tn2.clone(),
+                                                Some(before2.clone()),
+                                                Some(after),
+                                            )),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .into_any_element()
+            }
             _ => div()
                 .flex()
                 .items_center()
@@ -871,6 +1395,18 @@ impl Render for InspectorPanel {
             if let Some(light) = info.point_light_2d {
                 body = body.child(self.render_light_2d_card(entity, light, cx));
             }
+            if let Some(occluder) = info.light_occluder_2d.clone() {
+                let sprite_bounds = info
+                    .sprite
+                    .as_ref()
+                    .map(|s| (s.custom_size.unwrap_or(Vec2::ONE), s.anchor));
+                body = body.child(self.render_light_occluder_2d_card(
+                    entity,
+                    occluder,
+                    sprite_bounds,
+                    cx,
+                ));
+            }
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
             }
@@ -881,73 +1417,31 @@ impl Render for InspectorPanel {
                 ));
             }
 
-            // Quick-add 2D components bar
+            // Registry-driven Add Component bar
             let mut add_row = div().flex().flex_wrap().gap(px(4.0));
-            if info.sprite.is_none() {
-                add_row = add_row.child(small_chip(
-                    "add-comp-sprite",
-                    "+ Sprite",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        this.run_cmd(
-                            Box::new(SetSpriteCommand::new(
-                                entity,
-                                None,
-                                Some(Sprite::solid(Vec2::ONE, Color::rgba(120, 190, 250, 255))),
-                            )),
-                            cx,
-                        );
-                    }),
-                ));
-            }
-            if info.sort_order.is_none() {
-                add_row = add_row.child(small_chip(
-                    "add-comp-sort",
-                    "+ SortOrder2d",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        this.run_cmd(
-                            Box::new(SetSortOrder2dCommand::new(
-                                entity,
-                                None,
-                                Some(SortOrder2d::default()),
-                            )),
-                            cx,
-                        );
-                    }),
-                ));
-            }
-            if info.point_light_2d.is_none() {
-                add_row = add_row.child(small_chip(
-                    "add-comp-light",
-                    "+ PointLight2d",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        this.run_cmd(
-                            Box::new(SetPointLight2dCommand::new(
-                                entity,
-                                None,
-                                Some(PointLight2d::default()),
-                            )),
-                            cx,
-                        );
-                    }),
-                ));
-            }
-            if info.camera_2d.is_none() {
-                add_row = add_row.child(small_chip(
-                    "add-comp-cam2d",
-                    "+ Camera2d",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut cam = Camera2d::default();
-                        cam.active = false;
-                        this.run_cmd(
-                            Box::new(SetCamera2dCommand::new(entity, None, Some(cam))),
-                            cx,
-                        );
-                    }),
-                ));
+            for (idx, entry) in info.addable_components.into_iter().enumerate() {
+                let type_name = entry.type_name;
+                add_row = add_row.child(
+                    div()
+                        .id(("add-comp", idx))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x2b303b))
+                        .text_xs()
+                        .text_color(rgb(0xcbd5e1))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) =
+                                this.host.borrow_mut().add_component_to_selected(type_name)
+                            {
+                                log::error!("Failed to add component {type_name}: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child(format!("+ {}", entry.display_name)),
+                );
             }
 
             body = body.child(
@@ -1042,6 +1536,58 @@ fn small_chip(
         .text_color(if active { rgb(0xffffff) } else { rgb(0xcbd5e1) })
         .on_click(on_click)
         .child(label)
+}
+
+fn mini_float_row(
+    id_prefix: &'static str,
+    row_idx: usize,
+    label: &'static str,
+    value: f32,
+    on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id((id_prefix, row_idx * 2))
+                        .px(px(5.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x2b303b))
+                        .text_xs()
+                        .text_color(rgb(0xe2e8f0))
+                        .on_click(on_dec)
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(50.0))
+                        .text_xs()
+                        .text_color(rgb(0xf1f5f9))
+                        .child(format!("{value:.2}")),
+                )
+                .child(
+                    div()
+                        .id((id_prefix, row_idx * 2 + 1))
+                        .px(px(5.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x2b303b))
+                        .text_xs()
+                        .text_color(rgb(0xe2e8f0))
+                        .on_click(on_inc)
+                        .child("+"),
+                ),
+        )
 }
 
 fn float_stepper_row(

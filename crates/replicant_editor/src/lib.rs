@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod host;
+pub mod registry;
 pub mod ui;
 pub mod viewport;
 
@@ -12,8 +13,8 @@ use gpui::{AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds,
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetCamera2dCommand,
-    SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
-    SetTransformCommand, SpawnEntityCommand, UndoStack,
+    SetComponentCommand, SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
+    SetSpriteCommand, SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
 pub use host::{
     ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorMode, EditorStats,
@@ -21,6 +22,7 @@ pub use host::{
     ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrameSink,
     ViewportSinkKind,
 };
+pub use registry::{AddableComponentEntry, EditorComponentDesc, EditorComponentRegistry};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
     InspectorPanel, ViewportPanel,
