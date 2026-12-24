@@ -1,10 +1,12 @@
 //! Offscreen viewport frame transport from Replicant's GPU device into GPUI.
 //!
-//! Phase 1 implements [`ReadbackFrameSink`], a portable ring-buffered CPU readback sink that
-//! renders into an offscreen `Rgba8Unorm` texture, copies to a `GpuToCpu` staging buffer via a
-//! `RenderGraph` transfer pass, and wraps completed frames in [`gpui::RenderImage`].
-//! Phase 4 can swap in a zero-copy `SharedSurfaceFrameSink` behind the same [`ViewportFrameSink`]
-//! trait without touching viewport controls or UI panels.
+//! Provides two implementations behind [`ViewportFrameSink`]:
+//! - [`ReadbackFrameSink`]: Portable 3-slot ring-buffered CPU readback (`Bgra8Unorm` ->
+//!   `GpuToCpu` transfer pass -> [`gpui::RenderImage`]). Works across Vulkan, DX12, and Metal.
+//! - [`SharedSurfaceFrameSink`]: Zero-copy GPU interop sink negotiation layer
+//!   (Windows DXGI shared handle -> DX11/DirectComposition, macOS `IOSurface` -> `CVPixelBuffer`,
+//!   Linux DMA-BUF -> Blade/Vulkan). Automatically falls back to [`ReadbackFrameSink`] when
+//!   external-memory interop is not yet active on the RHI backend.
 
 use std::sync::Arc;
 
@@ -12,12 +14,55 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use replicant::gfx::{GraphTexture, GraphicsEngine, RenderGraph, ResourceState, RhiResult};
 use replicant::rhi::{
-    BufferDesc, BufferId, BufferTextureCopy, BufferUsage, MemoryLocation, TextureDesc,
+    Backend, BufferDesc, BufferId, BufferTextureCopy, BufferUsage, MemoryLocation, TextureDesc,
     TextureDimension, TextureFormat, TextureId, TextureUsage,
 };
 
+/// Requested viewport presentation transport mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportSinkKind {
+    /// Portable ring-buffered GPU-to-CPU readback into `gpui::RenderImage`.
+    #[default]
+    Readback,
+    /// Attempt zero-copy native shared-surface interop, falling back to `Readback` if unavailable.
+    SharedSurface,
+}
+
+/// Platform capability report for zero-copy GPU surface sharing with GPUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedSurfaceCapabilities {
+    pub backend: Backend,
+    pub zero_copy_supported: bool,
+    pub mechanism: &'static str,
+}
+
+impl SharedSurfaceCapabilities {
+    /// Probes whether the active Replicant RHI backend + OS can share a zero-copy texture
+    /// directly with GPUI's native compositor.
+    #[must_use]
+    pub fn probe(backend: Backend) -> Self {
+        let mechanism = match (std::env::consts::OS, backend) {
+            ("windows", Backend::Vulkan) => "VK_KHR_external_memory_win32 -> DXGI/D3D11",
+            ("windows", Backend::Dx12) => "ID3D12Device::CreateSharedHandle -> D3D11",
+            ("macos", Backend::Metal) => "IOSurface -> CVPixelBuffer -> gpui::surface",
+            ("linux", Backend::Vulkan) => "VK_KHR_external_memory_fd (DMA-BUF) -> Blade",
+            _ => "Unsupported OS/Backend pair",
+        };
+        // External-memory handle export is not yet exposed on `replicant_rhi::Device`;
+        // once added, flip `zero_copy_supported` to `true` for supported OS/backend pairs.
+        Self {
+            backend,
+            zero_copy_supported: false,
+            mechanism,
+        }
+    }
+}
+
 /// Transport boundary between Replicant's offscreen `RenderGraph` and GPUI's viewport element.
 pub trait ViewportFrameSink {
+    /// Human-readable label shown in the editor status bar.
+    fn sink_name(&self) -> &'static str;
+
     /// Ensures the offscreen render target matches `(width, height)` in physical pixels.
     fn resize(&mut self, engine: &mut GraphicsEngine, width: u32, height: u32) -> RhiResult<()>;
 
@@ -31,11 +76,7 @@ pub trait ViewportFrameSink {
     fn target_texture(&self) -> Option<TextureId>;
 
     /// Appends any post-render copy/resolve pass needed to publish `color_target` into the sink.
-    fn record_publish_pass(
-        &mut self,
-        graph: &mut RenderGraph,
-        color_target: GraphTexture,
-    );
+    fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture);
 
     /// Records the timeline frame number returned by `GraphicsEngine::execute_frame`.
     fn on_frame_submitted(&mut self, frame_number: u64);
@@ -72,8 +113,8 @@ pub struct ReadbackFrameSink {
 }
 
 impl ReadbackFrameSink {
-    /// Creates a new `ReadbackFrameSink` using `Bgra8Unorm` (GPUI's native `RenderImage`
-    /// channel order on Windows/macOS/Linux).
+    /// Creates a new `ReadbackFrameSink` using `format` (typically `Bgra8Unorm` to match
+    /// GPUI's native `RenderImage` channel order).
     #[must_use]
     pub fn new(format: TextureFormat) -> Self {
         Self {
@@ -107,6 +148,10 @@ impl ReadbackFrameSink {
 }
 
 impl ViewportFrameSink for ReadbackFrameSink {
+    fn sink_name(&self) -> &'static str {
+        "Readback"
+    }
+
     fn resize(&mut self, engine: &mut GraphicsEngine, width: u32, height: u32) -> RhiResult<()> {
         let width = width.max(1);
         let height = height.max(1);
@@ -164,11 +209,7 @@ impl ViewportFrameSink for ReadbackFrameSink {
         self.color_target
     }
 
-    fn record_publish_pass(
-        &mut self,
-        graph: &mut RenderGraph,
-        color_target: GraphTexture,
-    ) {
+    fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture) {
         let Some(src_tex) = self.color_target else {
             return;
         };
@@ -234,9 +275,6 @@ impl ViewportFrameSink for ReadbackFrameSink {
             self.scratch_bytes.resize(expected_len, 0);
             engine.read_buffer(slot.buffer, 0, &mut self.scratch_bytes)?;
 
-            // GPUI's RenderImage expects BGRA8 pixel bytes packed in an `image::RgbaImage`
-            // buffer (each pixel is [B, G, R, A]). If our offscreen target is `Rgba8Unorm`,
-            // swizzle R <-> B in place; if `Bgra8Unorm`, copy directly.
             let mut pixels = self.scratch_bytes.clone();
             if self.format == TextureFormat::Rgba8Unorm {
                 for px in pixels.chunks_exact_mut(4) {
@@ -258,5 +296,165 @@ impl ViewportFrameSink for ReadbackFrameSink {
         self.release_resources(engine)?;
         self.latest_image = None;
         Ok(())
+    }
+}
+
+/// Zero-copy native shared-surface sink with automatic fallback to [`ReadbackFrameSink`].
+pub struct SharedSurfaceFrameSink {
+    caps: SharedSurfaceCapabilities,
+    fallback: ReadbackFrameSink,
+}
+
+impl SharedSurfaceFrameSink {
+    #[must_use]
+    pub fn new(format: TextureFormat, backend: Backend) -> Self {
+        let caps = SharedSurfaceCapabilities::probe(backend);
+        if !caps.zero_copy_supported {
+            log::info!(
+                "SharedSurfaceFrameSink ({}) unavailable on {:?}; using ReadbackFrameSink fallback",
+                caps.mechanism,
+                caps.backend
+            );
+        }
+        Self {
+            caps,
+            fallback: ReadbackFrameSink::new(format),
+        }
+    }
+
+    #[must_use]
+    pub const fn capabilities(&self) -> SharedSurfaceCapabilities {
+        self.caps
+    }
+}
+
+impl ViewportFrameSink for SharedSurfaceFrameSink {
+    fn sink_name(&self) -> &'static str {
+        if self.caps.zero_copy_supported {
+            "SharedSurface"
+        } else {
+            "SharedSurface(Fallback)"
+        }
+    }
+
+    fn resize(&mut self, engine: &mut GraphicsEngine, width: u32, height: u32) -> RhiResult<()> {
+        self.fallback.resize(engine, width, height)
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.fallback.dimensions()
+    }
+
+    fn target_format(&self) -> TextureFormat {
+        self.fallback.target_format()
+    }
+
+    fn target_texture(&self) -> Option<TextureId> {
+        self.fallback.target_texture()
+    }
+
+    fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture) {
+        self.fallback.record_publish_pass(graph, color_target);
+    }
+
+    fn on_frame_submitted(&mut self, frame_number: u64) {
+        self.fallback.on_frame_submitted(frame_number);
+    }
+
+    fn poll_latest_image(
+        &mut self,
+        engine: &GraphicsEngine,
+    ) -> RhiResult<Option<Arc<RenderImage>>> {
+        self.fallback.poll_latest_image(engine)
+    }
+
+    fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        self.fallback.retire(engine)
+    }
+}
+
+/// Runtime-selectable viewport sink wrapper stored inside `EditorViewportState`.
+pub enum ActiveViewportSink {
+    Readback(ReadbackFrameSink),
+    SharedSurface(SharedSurfaceFrameSink),
+}
+
+impl ActiveViewportSink {
+    #[must_use]
+    pub fn new(kind: ViewportSinkKind, format: TextureFormat, backend: Backend) -> Self {
+        match kind {
+            ViewportSinkKind::Readback => Self::Readback(ReadbackFrameSink::new(format)),
+            ViewportSinkKind::SharedSurface => {
+                Self::SharedSurface(SharedSurfaceFrameSink::new(format, backend))
+            }
+        }
+    }
+}
+
+impl ViewportFrameSink for ActiveViewportSink {
+    fn sink_name(&self) -> &'static str {
+        match self {
+            Self::Readback(s) => s.sink_name(),
+            Self::SharedSurface(s) => s.sink_name(),
+        }
+    }
+
+    fn resize(&mut self, engine: &mut GraphicsEngine, width: u32, height: u32) -> RhiResult<()> {
+        match self {
+            Self::Readback(s) => s.resize(engine, width, height),
+            Self::SharedSurface(s) => s.resize(engine, width, height),
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Readback(s) => s.dimensions(),
+            Self::SharedSurface(s) => s.dimensions(),
+        }
+    }
+
+    fn target_format(&self) -> TextureFormat {
+        match self {
+            Self::Readback(s) => s.target_format(),
+            Self::SharedSurface(s) => s.target_format(),
+        }
+    }
+
+    fn target_texture(&self) -> Option<TextureId> {
+        match self {
+            Self::Readback(s) => s.target_texture(),
+            Self::SharedSurface(s) => s.target_texture(),
+        }
+    }
+
+    fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture) {
+        match self {
+            Self::Readback(s) => s.record_publish_pass(graph, color_target),
+            Self::SharedSurface(s) => s.record_publish_pass(graph, color_target),
+        }
+    }
+
+    fn on_frame_submitted(&mut self, frame_number: u64) {
+        match self {
+            Self::Readback(s) => s.on_frame_submitted(frame_number),
+            Self::SharedSurface(s) => s.on_frame_submitted(frame_number),
+        }
+    }
+
+    fn poll_latest_image(
+        &mut self,
+        engine: &GraphicsEngine,
+    ) -> RhiResult<Option<Arc<RenderImage>>> {
+        match self {
+            Self::Readback(s) => s.poll_latest_image(engine),
+            Self::SharedSurface(s) => s.poll_latest_image(engine),
+        }
+    }
+
+    fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        match self {
+            Self::Readback(s) => s.retire(engine),
+            Self::SharedSurface(s) => s.retire(engine),
+        }
     }
 }

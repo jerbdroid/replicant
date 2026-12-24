@@ -20,15 +20,17 @@ use replicant::gfx::{
     ViewportDrawConfig, record_2d_pass, record_debug_draw_pass, record_overlay_pass,
     record_viewport_draw_lists_pass_with_depth,
 };
+use replicant::console::{CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line};
 use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SORT_ORDER_2D,
     TYPE_NAME_TRANSFORM,
 };
 use replicant::{
-    App, AppError, BuiltApp, Camera2d, Children, Color, DebugDrawPlugin, DefaultPlugins,
-    EntityMap, FrameControl, GraphicsPlugin, IntoSystemConfigs, Name, Parent, Plugin, PluginGroup,
-    PointLight2d, RenderSet, SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel,
-    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, Transform,
+    App, AppError, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
+    DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
+    IntoSystemConfigs, Name, NativeFsBackend, Parent, Plugin, PluginGroup, PointLight2d, RenderSet,
+    SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel, SerializeContext, SortOrder2d,
+    SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform,
     Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
     record_2d_viewport_graph, save_world_to_ron, spawn_scene_from_ron, spawn_spatial,
 };
@@ -43,7 +45,83 @@ use crate::viewport::{
     hit_test_gizmo_2d, pick_entity_2d, sync_editor_camera_2d_system,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
-use viewport_sink::{ReadbackFrameSink, ViewportFrameSink};
+pub use viewport_sink::{
+    ActiveViewportSink, ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink,
+    ViewportFrameSink, ViewportSinkKind,
+};
+
+/// File category displayed in the Asset Browser panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    Directory,
+    Scene,
+    Prefab,
+    Texture,
+    Gltf,
+    Shader,
+    Other,
+}
+
+impl AssetKind {
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Directory => "DIR",
+            Self::Scene => "SCN",
+            Self::Prefab => "PFB",
+            Self::Texture => "TEX",
+            Self::Gltf => "GLTF",
+            Self::Shader => "SLG",
+            Self::Other => "FILE",
+        }
+    }
+
+    #[must_use]
+    pub fn from_path(path: &Path, is_dir: bool) -> Self {
+        if is_dir {
+            return Self::Directory;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.ends_with(".rscene.ron") {
+            Self::Scene
+        } else if name.ends_with(".rprefab.ron") {
+            Self::Prefab
+        } else if name.ends_with(".png")
+            || name.ends_with(".jpg")
+            || name.ends_with(".jpeg")
+            || name.ends_with(".ktx2")
+        {
+            Self::Texture
+        } else if name.ends_with(".glb") || name.ends_with(".gltf") {
+            Self::Gltf
+        } else if name.ends_with(".slang") {
+            Self::Shader
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Entry displayed in the Asset Browser panel.
+#[derive(Debug, Clone)]
+pub struct AssetEntry {
+    pub name: String,
+    pub rel_path: PathBuf,
+    pub is_dir: bool,
+    pub kind: AssetKind,
+}
+
+/// Snapshot of a registered CVar for the Console/CVar panel.
+#[derive(Debug, Clone)]
+pub struct CVarSnapshot {
+    pub name: String,
+    pub value: String,
+    pub description: String,
+}
 
 /// Configuration for launching an [`EngineHost`].
 #[derive(Debug, Clone)]
@@ -52,6 +130,9 @@ pub struct EditorConfig {
     pub initial_viewport_size: (u32, u32),
     pub initial_mode: ViewportMode,
     pub graphics: GraphicsConfig,
+    pub sink_kind: ViewportSinkKind,
+    /// Optional root directory mounted at `StorageDomain::Assets` for the Asset Browser.
+    pub assets_root: Option<PathBuf>,
     /// When `true` (default), spawns a small demo 2D scene if the world has no `Sprite`s yet.
     pub spawn_demo_scene: bool,
 }
@@ -63,6 +144,8 @@ impl Default for EditorConfig {
             initial_viewport_size: (960, 600),
             initial_mode: ViewportMode::Mode2D,
             graphics: GraphicsConfig::default(),
+            sink_kind: ViewportSinkKind::Readback,
+            assets_root: None,
             spawn_demo_scene: true,
         }
     }
@@ -115,9 +198,9 @@ pub struct InspectedEntity {
     pub generic_components: Vec<(String, SceneValue)>,
 }
 
-/// Non-send ECS resource owning the offscreen [`ReadbackFrameSink`] and desired physical size.
+/// Non-send ECS resource owning the offscreen [`ActiveViewportSink`] and desired physical size.
 struct EditorViewportState {
-    sink: ReadbackFrameSink,
+    sink: ActiveViewportSink,
     desired_size: (u32, u32),
     latest_image: Option<Arc<RenderImage>>,
 }
@@ -128,6 +211,7 @@ struct EditorHostPlugin {
     initial_size: (u32, u32),
     initial_mode: ViewportMode,
     target_format: TextureFormat,
+    sink_kind: ViewportSinkKind,
 }
 
 impl Plugin for EditorHostPlugin {
@@ -136,11 +220,6 @@ impl Plugin for EditorHostPlugin {
             .init_resource::<EditorMode>()
             .init_resource::<EditorCamera2d>()
             .init_resource::<EditorGizmoState>()
-            .insert_non_send_resource(EditorViewportState {
-                sink: ReadbackFrameSink::new(self.target_format),
-                desired_size: self.initial_size,
-                latest_image: None,
-            })
             .add_systems(
                 ScheduleLabel::Update,
                 (
@@ -155,6 +234,20 @@ impl Plugin for EditorHostPlugin {
                     .in_set(RenderSet::Submit)
                     .weight(500),
             );
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), AppError> {
+        let backend = app
+            .world()
+            .non_send_resource::<GraphicsEngine>()
+            .map(|e| e.active_backend())
+            .unwrap_or(replicant::rhi::Backend::Vulkan);
+        app.insert_non_send_resource(EditorViewportState {
+            sink: ActiveViewportSink::new(self.sink_kind, self.target_format, backend),
+            desired_size: self.initial_size,
+            latest_image: None,
+        });
+        Ok(())
     }
 
     fn cleanup(&self, world: &mut World) -> Result<(), AppError> {
@@ -235,13 +328,27 @@ fn render_editor_offscreen_viewport_system(
 }
 
 /// Snapshot of lightweight editor stats displayed in the GPUI toolbar.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct EditorStats {
     pub frame_count: u64,
     pub viewport_size: (u32, u32),
     pub camera_center: Vec2,
     pub camera_zoom: f32,
     pub mode: ViewportMode,
+    pub sink_name: &'static str,
+}
+
+impl Default for EditorStats {
+    fn default() -> Self {
+        Self {
+            frame_count: 0,
+            viewport_size: (0, 0),
+            camera_center: Vec2::ZERO,
+            camera_zoom: 1.0,
+            mode: ViewportMode::Mode2D,
+            sink_name: "Readback",
+        }
+    }
 }
 
 /// Active 2D gizmo drag state committed as a single undoable [`SetTransformCommand`] on release.
@@ -255,12 +362,13 @@ struct GizmoDragSession {
 }
 
 /// Owns a compiled Replicant [`BuiltApp`], [`UndoStack`], selection, active gizmo drag,
-/// Play-In-Editor snapshot, and active scene path on GPUI's main thread.
+/// Play-In-Editor snapshot, mounted assets root, and active scene path on GPUI's main thread.
 pub struct EngineHost {
     app: Option<BuiltApp>,
     undo: UndoStack,
     selected: Option<Entity>,
     scene_path: Option<PathBuf>,
+    assets_root: PathBuf,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
     pie_snapshot: Option<PlaySessionSnapshot>,
@@ -270,6 +378,14 @@ impl EngineHost {
     /// Builds and starts a headless-GPU Replicant [`BuiltApp`] ready to be stepped by GPUI.
     pub fn new(config: EditorConfig) -> Result<Self, AppError> {
         let target_format = TextureFormat::Bgra8Unorm;
+        let assets_root = config.assets_root.clone().unwrap_or_else(|| {
+            let candidate = PathBuf::from("assets");
+            if candidate.is_dir() {
+                candidate
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            }
+        });
 
         let mut app = App::new();
         app.add_plugins(
@@ -281,14 +397,25 @@ impl EngineHost {
                     headless_target_format: target_format,
                 })
                 .add(DebugDrawPlugin::default())
+                .add(ConsolePlugin {
+                    install_logger: false,
+                    ..ConsolePlugin::default()
+                })
                 .add(EditorHostPlugin {
                     initial_size: config.initial_viewport_size,
                     initial_mode: config.initial_mode,
                     target_format,
+                    sink_kind: config.sink_kind,
                 }),
         );
 
         let mut built = app.build()?;
+        if let Some(fs) = built.world().resource::<FileSystem>()
+            && let Ok(backend) = NativeFsBackend::new_read_only(&assets_root)
+        {
+            fs.mount(StorageDomain::Assets, 0, Arc::new(backend));
+        }
+
         Self::spawn_editor_camera(&mut built);
         let initial_selected = if config.spawn_demo_scene {
             Self::spawn_demo_2d_scene(&mut built)
@@ -309,6 +436,7 @@ impl EngineHost {
             undo: UndoStack::default(),
             selected: initial_selected,
             scene_path: None,
+            assets_root,
             last_status: None,
             gizmo_drag: None,
             pie_snapshot: None,
@@ -476,9 +604,9 @@ impl EngineHost {
         let frame_count = world
             .resource::<FrameControl>()
             .map_or(0, |f| f.presented_frames);
-        let viewport_size = world
+        let (viewport_size, sink_name) = world
             .non_send_resource::<EditorViewportState>()
-            .map_or((0, 0), |s| s.desired_size);
+            .map_or(((0, 0), "Readback"), |s| (s.desired_size, s.sink.sink_name()));
         let (camera_center, camera_zoom) = world
             .resource::<EditorCamera2d>()
             .map_or((Vec2::ZERO, 1.0), |c| (c.center, c.zoom));
@@ -488,6 +616,7 @@ impl EngineHost {
             camera_center,
             camera_zoom,
             mode: self.viewport_mode(),
+            sink_name,
         }
     }
 
@@ -1127,6 +1256,150 @@ impl EngineHost {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Asset Browser & Console / CVar Accessors
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub fn assets_root(&self) -> &Path {
+        &self.assets_root
+    }
+
+    /// Lists entries inside `assets_root / rel_dir`, sorted with directories first.
+    #[must_use]
+    pub fn list_assets_dir(&self, rel_dir: &Path) -> Vec<AssetEntry> {
+        let abs = if rel_dir.as_os_str().is_empty() {
+            self.assets_root.clone()
+        } else {
+            self.assets_root.join(rel_dir)
+        };
+        let Ok(read_dir) = std::fs::read_dir(&abs) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+                continue;
+            }
+            let path = item.path();
+            let is_dir = path.is_dir();
+            let rel_path = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            let kind = AssetKind::from_path(&path, is_dir);
+            entries.push(AssetEntry {
+                name,
+                rel_path,
+                is_dir,
+                kind,
+            });
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        entries
+    }
+
+    /// Opens a `.rscene.ron` file located under `assets_root`.
+    pub fn open_asset_scene(&mut self, rel_path: &Path) -> Result<(), String> {
+        let abs = self.assets_root.join(rel_path);
+        self.open_scene_from_path(&abs)
+    }
+
+    /// Spawns a textured 2D [`Sprite`] entity backed by `AssetServer::load_str::<TextureAsset>`.
+    pub fn spawn_sprite_from_asset(&mut self, rel_path: &Path) -> Result<Option<Entity>, String> {
+        let Some(app) = self.app.as_mut() else {
+            return Err("EngineHost is shut down".to_string());
+        };
+        let vfs_str = rel_path.to_string_lossy().replace('\\', "/");
+        let handle = app
+            .world_mut()
+            .resource_mut::<AssetServer>()
+            .ok_or_else(|| "AssetServer missing".to_string())?
+            .load_str::<TextureAsset>(&vfs_str)
+            .map_err(|e| e.to_string())?;
+
+        let label = rel_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "TextureSprite".to_string());
+
+        let world = app.world_mut();
+        let entity = spawn_spatial(world, Transform::IDENTITY);
+        let _ = world.add_component(entity, Name::new(label));
+        let _ = world.add_component(entity, Sprite::from_texture(handle));
+        let _ = world.add_component(entity, SortOrder2d::new(SortingLayer::default(), 0));
+
+        self.selected = Some(entity);
+        self.sync_gizmo_selection();
+        self.last_status = Some(format!("Spawned sprite from {vfs_str}"));
+        Ok(Some(entity))
+    }
+
+    /// Returns the most recent `limit` console scrollback lines.
+    #[must_use]
+    pub fn console_lines(&self, limit: usize) -> Vec<ConsoleLine> {
+        let Some(app) = self.app.as_ref() else {
+            return Vec::new();
+        };
+        let Some(con) = app.world().resource::<Console>() else {
+            return Vec::new();
+        };
+        let sb = con.scrollback();
+        let skip = sb.len().saturating_sub(limit);
+        sb.iter().skip(skip).cloned().collect()
+    }
+
+    /// Clears the debug console scrollback buffer.
+    pub fn clear_console(&mut self) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(con) = app.world_mut().resource_mut::<Console>()
+        {
+            con.clear_scrollback();
+        }
+    }
+
+    /// Executes a debug console command line against the live ECS `World` and appends
+    /// the command + output into `Console`.
+    pub fn run_console_command(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let world = app.world_mut();
+        if let Some(con) = world.resource_mut::<Console>() {
+            con.push_line(ConsoleLevel::Command, format!("> {trimmed}"));
+            con.record_history(trimmed);
+        }
+        execute_command_line(world, trimmed);
+        self.last_status = Some(format!("Ran `{trimmed}`"));
+    }
+
+    /// Returns a sorted snapshot of all registered CVars from [`CVarRegistry`].
+    #[must_use]
+    pub fn cvars_snapshot(&self) -> Vec<CVarSnapshot> {
+        let Some(app) = self.app.as_ref() else {
+            return Vec::new();
+        };
+        let Some(reg) = app.world().resource::<CVarRegistry>() else {
+            return Vec::new();
+        };
+        let mut out: Vec<CVarSnapshot> = reg
+            .iter()
+            .map(|e| CVarSnapshot {
+                name: e.name.to_string(),
+                value: format!("{}", e.value),
+                description: e.help.to_string(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     /// Performs clean engine & GPU teardown. Safe to call multiple times.
     pub fn shutdown(&mut self) {
         if let Some(app) = self.app.take()
@@ -1309,5 +1582,48 @@ mod tests {
         assert!(restored.sprite.is_some());
 
         host.shutdown();
+    }
+
+    #[test]
+    fn console_cvars_asset_browser_and_shared_surface_fallback_work() {
+        let tmp_assets = std::env::temp_dir().join("replicant_editor_phase4_assets_test");
+        let _ = std::fs::create_dir_all(tmp_assets.join("levels"));
+        let _ = std::fs::write(tmp_assets.join("levels/demo.rscene.ron"), "()");
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (96, 64),
+            sink_kind: ViewportSinkKind::SharedSurface,
+            assets_root: Some(tmp_assets.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new with SharedSurface fallback should succeed");
+
+        assert_eq!(host.stats().sink_name, "SharedSurface(Fallback)");
+
+        // Console command execution & CVar snapshot
+        host.run_console_command("help");
+        let lines = host.console_lines(32);
+        assert!(lines.len() >= 2, "expected console output after running help");
+        assert!(!host.cvars_snapshot().is_empty(), "expected built-in CVars");
+
+        // Asset browser directory listing (root -> levels -> demo.rscene.ron)
+        let root_entries = host.list_assets_dir(Path::new(""));
+        assert!(root_entries.iter().any(|e| e.name == "levels" && e.is_dir));
+        let level_entries = host.list_assets_dir(Path::new("levels"));
+        assert!(
+            level_entries
+                .iter()
+                .any(|e| e.name == "demo.rscene.ron" && e.kind == AssetKind::Scene)
+        );
+
+        // Step offscreen frames through SharedSurfaceFrameSink fallback
+        for _ in 0..4 {
+            host.step_frame().unwrap();
+        }
+        assert!(host.latest_image().is_some());
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
     }
 }

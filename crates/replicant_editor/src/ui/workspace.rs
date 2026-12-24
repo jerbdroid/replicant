@@ -10,8 +10,18 @@ use gpui::{
 };
 
 use crate::host::{EditorMode, EngineHost};
-use crate::ui::{EditorChanged, HierarchyPanel, InspectorPanel, ViewportPanel};
+use crate::ui::{
+    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, ViewportPanel,
+};
 use crate::viewport::{GizmoTool, ViewportMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BottomTab {
+    #[default]
+    Assets,
+    Console,
+    Hidden,
+}
 
 /// Root GPUI view for the Replicant Editor window.
 pub struct EditorWorkspace {
@@ -20,6 +30,9 @@ pub struct EditorWorkspace {
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
     inspector: Entity<InspectorPanel>,
+    asset_browser: Entity<AssetBrowserPanel>,
+    console: Entity<ConsolePanel>,
+    bottom_tab: BottomTab,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -29,6 +42,8 @@ impl EditorWorkspace {
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
         let inspector = cx.new(|_cx| InspectorPanel::new(Rc::clone(&host)));
+        let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
+        let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
 
         let sub_h = cx.subscribe(&hierarchy, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
@@ -39,6 +54,12 @@ impl EditorWorkspace {
         let sub_v = cx.subscribe(&viewport, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
+        let sub_a = cx.subscribe(&asset_browser, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
+        let sub_c = cx.subscribe(&console, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
 
         Self {
             host,
@@ -46,13 +67,18 @@ impl EditorWorkspace {
             hierarchy,
             viewport,
             inspector,
-            _subscriptions: vec![sub_h, sub_i, sub_v],
+            asset_browser,
+            console,
+            bottom_tab: BottomTab::Assets,
+            _subscriptions: vec![sub_h, sub_i, sub_v, sub_a, sub_c],
         }
     }
 
     fn notify_all(&self, cx: &mut Context<Self>) {
         cx.update_entity(&self.hierarchy, |_, cx| cx.notify());
         cx.update_entity(&self.inspector, |_, cx| cx.notify());
+        cx.update_entity(&self.asset_browser, |_, cx| cx.notify());
+        cx.update_entity(&self.console, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -361,6 +387,96 @@ impl Render for EditorWorkspace {
                     )),
             );
 
+        let bottom_dock_header = div()
+            .h(px(26.0))
+            .w_full()
+            .px(px(8.0))
+            .bg(rgb(0x1e212a))
+            .border_t_1()
+            .border_color(rgb(0x2e3340))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(toolbar_btn(
+                        "dock-assets",
+                        "Assets",
+                        self.bottom_tab == BottomTab::Assets,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.bottom_tab = BottomTab::Assets;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "dock-console",
+                        "Console",
+                        self.bottom_tab == BottomTab::Console,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.bottom_tab = BottomTab::Console;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "dock-hide",
+                        if self.bottom_tab == BottomTab::Hidden {
+                            "Show"
+                        } else {
+                            "Hide"
+                        },
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.bottom_tab = if this.bottom_tab == BottomTab::Hidden {
+                                BottomTab::Assets
+                            } else {
+                                BottomTab::Hidden
+                            };
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child(format!("Sink: {}", stats.sink_name)),
+            );
+
+        let mut bottom_section = div()
+            .w_full()
+            .bg(rgb(0x191c23))
+            .flex()
+            .flex_col()
+            .child(bottom_dock_header);
+
+        match self.bottom_tab {
+            BottomTab::Assets => {
+                bottom_section = bottom_section.child(
+                    div()
+                        .h(px(190.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(self.asset_browser.clone()),
+                );
+            }
+            BottomTab::Console => {
+                bottom_section = bottom_section.child(
+                    div()
+                        .h(px(190.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(self.console.clone()),
+                );
+            }
+            BottomTab::Hidden => {}
+        }
+
         let status_bar = div()
             .h(px(24.0))
             .w_full()
@@ -402,6 +518,7 @@ impl Render for EditorWorkspace {
                     .child(self.viewport.clone())
                     .child(self.inspector.clone()),
             )
+            .child(bottom_section)
             .child(status_bar)
     }
 }

@@ -1,0 +1,186 @@
+//! Asset Browser GPUI panel over the mounted `StorageDomain::Assets` directory.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{
+    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+};
+
+use crate::host::{AssetKind, EngineHost};
+use crate::ui::EditorChanged;
+
+/// GPUI panel listing workspace assets with directory navigation, scene opening,
+/// and click-to-spawn 2D textured sprites.
+pub struct AssetBrowserPanel {
+    host: Rc<RefCell<EngineHost>>,
+    current_dir: PathBuf,
+}
+
+impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
+
+impl AssetBrowserPanel {
+    pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
+        Self {
+            host,
+            current_dir: PathBuf::new(),
+        }
+    }
+}
+
+impl Render for AssetBrowserPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (root_label, entries) = {
+            let h = self.host.borrow();
+            let root_name = h
+                .assets_root()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "assets".to_string());
+            (root_name, h.list_assets_dir(&self.current_dir))
+        };
+
+        let rel_display = if self.current_dir.as_os_str().is_empty() {
+            root_label
+        } else {
+            format!("{root_label}/{}", self.current_dir.to_string_lossy().replace('\\', "/"))
+        };
+        let can_go_up = !self.current_dir.as_os_str().is_empty();
+
+        let header = div()
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("assets-up-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .text_xs()
+                            .bg(if can_go_up { rgb(0x2b303b) } else { rgb(0x1e2129) })
+                            .text_color(if can_go_up { rgb(0xe2e8f0) } else { rgb(0x475569) })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.current_dir.pop() {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(".."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(rel_display),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("Click DIR to enter | SCN to open | TEX to spawn Sprite"),
+            );
+
+        let mut grid = div()
+            .flex_1()
+            .flex()
+            .flex_wrap()
+            .content_start()
+            .gap(px(6.0))
+            .overflow_hidden();
+
+        if entries.is_empty() {
+            grid = grid.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("Directory is empty."),
+            );
+        } else {
+            for (idx, entry) in entries.into_iter().take(64).enumerate() {
+                let badge_bg = match entry.kind {
+                    AssetKind::Directory => rgb(0x475569),
+                    AssetKind::Scene => rgb(0x2563eb),
+                    AssetKind::Prefab => rgb(0x7c3aed),
+                    AssetKind::Texture => rgb(0x059669),
+                    AssetKind::Gltf => rgb(0xd97706),
+                    AssetKind::Shader => rgb(0xdb2777),
+                    AssetKind::Other => rgb(0x334155),
+                };
+                let rel_path = entry.rel_path.clone();
+                let kind = entry.kind;
+
+                grid = grid.child(
+                    div()
+                        .id(("asset-item", idx))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x232732))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| match kind {
+                            AssetKind::Directory => {
+                                this.current_dir = rel_path.clone();
+                                cx.notify();
+                            }
+                            AssetKind::Scene => {
+                                if let Err(err) = this.host.borrow_mut().open_asset_scene(&rel_path)
+                                {
+                                    log::error!("Failed to open scene asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            AssetKind::Texture => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
+                                {
+                                    log::error!("Failed to spawn sprite from asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(badge_bg)
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child(entry.kind.badge()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xd8dee9))
+                                .child(entry.name),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .size_full()
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(header)
+            .child(grid)
+    }
+}

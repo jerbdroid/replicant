@@ -1,3 +1,5 @@
+pub mod asset_browser;
+pub mod console_panel;
 pub mod hierarchy_panel;
 pub mod inspector_panel;
 pub mod viewport_panel;
@@ -7,6 +9,8 @@ pub mod workspace;
 #[derive(Debug, Clone, Copy)]
 pub struct EditorChanged;
 
+pub use asset_browser::AssetBrowserPanel;
+pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::HierarchyPanel;
 pub use inspector_panel::InspectorPanel;
 pub use viewport_panel::ViewportPanel;

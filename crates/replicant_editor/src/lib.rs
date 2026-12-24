@@ -16,10 +16,15 @@ pub use commands::{
     SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
 pub use host::{
-    EditorConfig, EditorMode, EditorStats, EngineHost, EntityKind, HierarchyEntry, InspectedEntity,
-    PlaySessionSnapshot,
+    ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorMode, EditorStats,
+    EngineHost, EntityKind, HierarchyEntry, InspectedEntity, PlaySessionSnapshot,
+    ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrameSink,
+    ViewportSinkKind,
 };
-pub use ui::{EditorChanged, EditorWorkspace, HierarchyPanel, InspectorPanel, ViewportPanel};
+pub use ui::{
+    AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
+    InspectorPanel, ViewportPanel,
+};
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
 };
