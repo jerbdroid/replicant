@@ -121,9 +121,7 @@ impl ScriptApp {
             B: ScriptBehavior + Default + Serialize + DeserializeOwned,
         {
             let mut merged = to_script_value(&B::default())?;
-            if !matches!(value, ScriptValue::Unit) {
-                merged.merge_patch(value);
-            }
+            merged.reconcile_schema(value);
             let inner: B = from_script_value(&merged)?;
             Ok(Box::new(TypedBehaviorInstance { inner }))
         }

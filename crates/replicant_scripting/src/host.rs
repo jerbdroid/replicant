@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cerberus::ecs::Entity;
-use replicant_assets::{AssetId, Handle};
+use replicant_assets::{AssetId, AssetServer, Handle, LoadState};
 use replicant_script_sdk::{
     ScriptApp, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptModuleManifest, ScriptValue,
 };
@@ -51,6 +51,8 @@ pub struct ScriptHost {
     pending_wasm_assets: Vec<Handle<ScriptModuleAsset>>,
     /// Instantiated `.wasm` asset handles keyed by module name (for Phase 3 hot-reload tracking).
     loaded_wasm_assets: HashMap<String, Handle<ScriptModuleAsset>>,
+    /// Monotonic counter incremented whenever loaded script runtimes or manifests change.
+    revision: u64,
 }
 
 impl ScriptHost {
@@ -65,7 +67,30 @@ impl ScriptHost {
             incoming_events: Vec::new(),
             pending_wasm_assets: Vec::new(),
             loaded_wasm_assets: HashMap::new(),
+            revision: 0,
         }
+    }
+
+    /// Monotonic revision bumped whenever a runtime is added, reloaded, or removed.
+    #[inline]
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns `true` if any tracked `.wasm` script module is currently queued, loading,
+    /// or decoding on [`AssetServer`].
+    #[must_use]
+    pub fn has_in_flight_wasm(&self, server: &AssetServer) -> bool {
+        if !self.pending_wasm_assets.is_empty() {
+            return true;
+        }
+        self.loaded_wasm_assets.values().any(|handle| {
+            matches!(
+                server.state(handle.id()),
+                Some(LoadState::Queued | LoadState::LoadingIo | LoadState::Decoding)
+            )
+        })
     }
 
     /// Registers an arbitrary [`ScriptRuntime`] backend (e.g. `StaticRuntime` or `WasmRuntime`).
@@ -79,6 +104,7 @@ impl ScriptHost {
         } else {
             self.runtimes.push(runtime);
         }
+        self.revision = self.revision.wrapping_add(1);
         self
     }
 
@@ -141,6 +167,7 @@ impl ScriptHost {
         let removed = self.runtimes.len() < before || removed_asset;
         if removed {
             self.hydrated_entities.clear();
+            self.revision = self.revision.wrapping_add(1);
         }
         removed
     }
@@ -181,6 +208,7 @@ impl ScriptHost {
     ) -> Result<usize, ScriptError> {
         let Some(idx) = self.runtimes.iter().position(|r| r.name() == name) else {
             self.runtimes.push(new_runtime);
+            self.revision = self.revision.wrapping_add(1);
             return Ok(0);
         };
 
@@ -191,6 +219,7 @@ impl ScriptHost {
         }
         // Swap replaces and drops the old runtime (freeing the old wasmtime::Store completely).
         self.runtimes[idx] = new_runtime;
+        self.revision = self.revision.wrapping_add(1);
         Ok(count)
     }
 

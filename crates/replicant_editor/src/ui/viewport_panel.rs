@@ -164,12 +164,21 @@ impl Render for ViewportPanel {
         }
 
         // Step one Replicant frame on the main thread and schedule the next animation frame.
-        if let Err(err) = self.host.borrow_mut().step_frame() {
-            self.last_error = Some(err.to_string());
-        }
+        let ui_dirty = {
+            let mut host = self.host.borrow_mut();
+            if let Err(err) = host.step_frame() {
+                self.last_error = Some(err.to_string());
+            }
+            host.take_ui_dirty()
+        };
         let view_entity = cx.entity().clone();
         window.on_next_frame(move |_window, cx| {
-            cx.update_entity(&view_entity, |_view, cx| cx.notify());
+            cx.update_entity(&view_entity, |_view, cx| {
+                if ui_dirty {
+                    cx.emit(EditorChanged);
+                }
+                cx.notify();
+            });
         });
 
         let (latest_image, editor_mode) = {

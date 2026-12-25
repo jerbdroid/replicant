@@ -245,7 +245,7 @@ impl EditorWorkspace {
         let prefs = EditorLayoutPrefs::load();
 
         // Poll background script builds independently of ViewportPanel::render so
-        // Ctrl+S / Build Scripts always completes in Code-only mode too.
+        // Ctrl+S / Build Scripts always completes and hot-reloads in Code-only mode too.
         let build_poll_task = cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -253,7 +253,16 @@ impl EditorWorkspace {
                     .await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
-                        if this.host.borrow_mut().poll_script_build() {
+                        let mut changed = this.host.borrow_mut().poll_script_build();
+                        if this.center_mode == CenterViewMode::Code
+                            && this.host.borrow().has_pending_script_reload()
+                        {
+                            let _ = this.host.borrow_mut().step_frame();
+                        }
+                        if this.host.borrow_mut().take_ui_dirty() {
+                            changed = true;
+                        }
+                        if changed {
                             this.notify_all(cx);
                         }
                     })

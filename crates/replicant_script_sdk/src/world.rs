@@ -61,9 +61,7 @@ impl<C: ScriptComponent> DynComponentColumn for ComponentColumn<C> {
         value: &ScriptValue,
     ) -> Result<(), ScriptError> {
         let mut merged = to_script_value(&C::default())?;
-        if !matches!(value, ScriptValue::Unit) {
-            merged.merge_patch(value);
-        }
+        merged.reconcile_schema(value);
         let parsed: C = from_script_value(&merged)?;
         self.values.insert(entity, parsed);
         Ok(())

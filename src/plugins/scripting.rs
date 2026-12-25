@@ -11,7 +11,7 @@ use replicant_app::{
     App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
     UpdateSet,
 };
-use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer};
+use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
@@ -252,9 +252,9 @@ pub fn script_hot_reload_system(world: &mut World) {
     }
 }
 
-/// Backfills default manifest properties into existing [`ScriptData`] components and behaviors
-/// (e.g. when a newly created script finishes building after being attached as `Unit`, or when
-/// new fields are added during hot-reload) without overwriting already-edited field values.
+/// Reconciles existing [`ScriptData`] components and behaviors against the latest manifest
+/// defaults (adding newly introduced fields, removing deleted fields, and preserving
+/// already-edited field values with compatible types).
 fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
     let mut defaults: HashMap<String, ScriptValue> = HashMap::new();
     for (_, manifest) in host.manifests() {
@@ -282,23 +282,19 @@ fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
         };
         for beh in &mut data.behaviors {
             if let Some(default_val) = defaults.get(&beh.type_name) {
-                let mut merged = default_val.clone();
-                if !matches!(beh.properties, ScriptValue::Unit) {
-                    merged.merge_patch(&beh.properties);
-                }
-                if merged != beh.properties {
-                    beh.properties = merged;
+                let mut reconciled = default_val.clone();
+                reconciled.reconcile_schema(&beh.properties);
+                if reconciled != beh.properties {
+                    beh.properties = reconciled;
                 }
             }
         }
         for (type_name, val) in &mut data.components {
             if let Some(default_val) = defaults.get(type_name) {
-                let mut merged = default_val.clone();
-                if !matches!(val, ScriptValue::Unit) {
-                    merged.merge_patch(val);
-                }
-                if merged != *val {
-                    *val = merged;
+                let mut reconciled = default_val.clone();
+                reconciled.reconcile_schema(val);
+                if reconciled != *val {
+                    *val = reconciled;
                 }
             }
         }
@@ -313,7 +309,8 @@ pub fn load_wasm_script_asset(world: &mut World, path: impl Into<AssetPath>) -> 
         let server = world.resource_mut::<AssetServer>()?;
         let handle = server.load::<ScriptModuleAsset>(asset_path);
         let is_cached = server.get(handle.id()).is_some();
-        if is_cached {
+        let is_failed = matches!(server.state(handle.id()), Some(LoadState::Failed(_)));
+        if is_cached || is_failed {
             server.reload(handle.id());
         }
         (handle, is_cached)
@@ -1073,5 +1070,123 @@ mod tests {
         let reloads = built.world().resource::<RecordedReloads>().unwrap();
         assert_eq!(reloads.0.len(), 1);
         assert!(reloads.0[0].module.contains("live.wasm"));
+    }
+
+    #[test]
+    fn sync_script_data_defaults_adds_and_removes_fields_on_reload() {
+        use std::collections::BTreeMap;
+        use replicant_scripting::{
+            ScriptAttachment, ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind,
+            ScriptTypeManifest,
+        };
+
+        struct SchemaRuntime {
+            manifest: ScriptModuleManifest,
+        }
+
+        impl ScriptRuntime for SchemaRuntime {
+            fn name(&self) -> &str {
+                "game"
+            }
+            fn manifest(&self) -> &ScriptModuleManifest {
+                &self.manifest
+            }
+            fn sync_in(&mut self, _: &ScriptFrameInput) -> Result<(), replicant_scripting::ScriptError> {
+                Ok(())
+            }
+            fn step_fixed(&mut self, _: f32) -> Result<(), replicant_scripting::ScriptError> {
+                Ok(())
+            }
+            fn step_update(&mut self, _: f32) -> Result<(), replicant_scripting::ScriptError> {
+                Ok(())
+            }
+            fn sync_out(&mut self) -> ScriptFrameOutput {
+                ScriptFrameOutput::default()
+            }
+            fn snapshot_state(
+                &mut self,
+            ) -> Result<
+                BTreeMap<ScriptEntity, replicant_scripting::ScriptEntitySnapshot>,
+                replicant_scripting::ScriptError,
+            > {
+                Ok(BTreeMap::new())
+            }
+            fn restore_state(
+                &mut self,
+                _: &BTreeMap<ScriptEntity, replicant_scripting::ScriptEntitySnapshot>,
+            ) -> Result<(), replicant_scripting::ScriptError> {
+                Ok(())
+            }
+        }
+
+        let mut world = World::new();
+        let entity = world.spawn();
+
+        let mut initial_comp = BTreeMap::new();
+        initial_comp.insert("speed".to_string(), ScriptValue::F64(9.0));
+        initial_comp.insert("old_flag".to_string(), ScriptValue::Bool(true));
+
+        let mut initial_beh = BTreeMap::new();
+        initial_beh.insert("speed".to_string(), ScriptValue::F64(4.5));
+        initial_beh.insert("legacy".to_string(), ScriptValue::I64(7));
+
+        let mut sd = ScriptData::new();
+        sd.components
+            .insert("game::Stats".to_string(), ScriptValue::Map(initial_comp));
+        sd.behaviors.push(ScriptAttachment {
+            module: String::new(),
+            type_name: "game::HeroBehavior".to_string(),
+            enabled: true,
+            properties: ScriptValue::Map(initial_beh),
+        });
+        let _ = world.add_component(entity, sd);
+
+        // Updated schema: `old_flag` & `legacy` removed, `weight` & `armor` added, `speed` kept.
+        let mut new_comp_default = BTreeMap::new();
+        new_comp_default.insert("speed".to_string(), ScriptValue::F64(1.0));
+        new_comp_default.insert("armor".to_string(), ScriptValue::I64(10));
+
+        let mut new_beh_default = BTreeMap::new();
+        new_beh_default.insert("speed".to_string(), ScriptValue::F64(2.0));
+        new_beh_default.insert("weight".to_string(), ScriptValue::F64(0.5));
+
+        let manifest = ScriptModuleManifest {
+            types: vec![
+                ScriptTypeManifest {
+                    type_name: "game::Stats".to_string(),
+                    kind: ScriptTypeKind::Component,
+                    schema: Default::default(),
+                    default_value: ScriptValue::Map(new_comp_default),
+                    allow_multiple: false,
+                    domain: ScriptComponentDomain::Shared,
+                },
+                ScriptTypeManifest {
+                    type_name: "game::HeroBehavior".to_string(),
+                    kind: ScriptTypeKind::Behavior,
+                    schema: Default::default(),
+                    default_value: ScriptValue::Map(new_beh_default),
+                    allow_multiple: false,
+                    domain: ScriptComponentDomain::Shared,
+                },
+            ],
+        };
+
+        let mut host = ScriptHost::new();
+        assert_eq!(host.revision(), 0);
+        host.add_runtime(Box::new(SchemaRuntime { manifest }));
+        assert_eq!(host.revision(), 1);
+
+        sync_script_data_defaults(&mut world, &host);
+
+        let updated = world.get::<ScriptData>(entity).expect("ScriptData");
+        let comp_map = updated.components["game::Stats"].as_map().unwrap();
+        assert_eq!(comp_map.get("speed"), Some(&ScriptValue::F64(9.0)));
+        assert_eq!(comp_map.get("armor"), Some(&ScriptValue::I64(10)));
+        assert!(!comp_map.contains_key("old_flag"));
+
+        let beh_map = updated.behaviors[0].properties.as_map().unwrap();
+        assert_eq!(beh_map.get("speed"), Some(&ScriptValue::F64(4.5)));
+        assert_eq!(beh_map.get("weight"), Some(&ScriptValue::F64(0.5)));
+        assert!(!beh_map.contains_key("legacy"));
     }
 }

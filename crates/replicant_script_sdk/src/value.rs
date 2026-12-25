@@ -73,6 +73,58 @@ impl ScriptValue {
         }
     }
 
+    /// Reconciles `self` (the authoritative schema default value) with `existing` persisted
+    /// user values during script hot-reload:
+    /// - Preserves user values for fields that still exist with a compatible type.
+    /// - Keeps schema defaults for newly added fields or fields whose type changed.
+    /// - Drops fields that were removed from the schema.
+    pub fn reconcile_schema(&mut self, existing: &ScriptValue) {
+        match (self, existing) {
+            (ScriptValue::Map(schema_map), ScriptValue::Map(existing_map)) => {
+                for (k, schema_val) in schema_map.iter_mut() {
+                    if let Some(existing_val) = existing_map.get(k) {
+                        schema_val.reconcile_schema(existing_val);
+                    }
+                }
+            }
+            (
+                ScriptValue::Enum {
+                    variant: schema_var,
+                    value: schema_val,
+                },
+                ScriptValue::Enum {
+                    variant: existing_var,
+                    value: existing_val,
+                },
+            ) => {
+                if schema_var == existing_var {
+                    schema_val.reconcile_schema(existing_val);
+                } else {
+                    *schema_var = existing_var.clone();
+                    *schema_val = existing_val.clone();
+                }
+            }
+            (ScriptValue::Option(schema_opt), ScriptValue::Option(existing_opt)) => {
+                match (schema_opt.as_deref_mut(), existing_opt.as_deref()) {
+                    (Some(s_inner), Some(e_inner)) => s_inner.reconcile_schema(e_inner),
+                    _ => *schema_opt = existing_opt.clone(),
+                }
+            }
+            (ScriptValue::Unit, ScriptValue::Unit) => {}
+            (ScriptValue::Bool(s), ScriptValue::Bool(e)) => *s = *e,
+            (ScriptValue::I64(s), ScriptValue::I64(e)) => *s = *e,
+            (ScriptValue::U64(s), ScriptValue::U64(e)) => *s = *e,
+            (ScriptValue::F64(s), ScriptValue::F64(e)) => *s = *e,
+            (ScriptValue::Char(s), ScriptValue::Char(e)) => *s = *e,
+            (ScriptValue::String(s), ScriptValue::String(e)) => *s = e.clone(),
+            (ScriptValue::Bytes(s), ScriptValue::Bytes(e)) => *s = e.clone(),
+            (ScriptValue::Seq(s), ScriptValue::Seq(e)) => *s = e.clone(),
+            // Type mismatch (e.g. struct changed to unit, or f32 changed to bool):
+            // keep `self` (the new schema default).
+            _ => {}
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn is_unit(&self) -> bool {
@@ -852,5 +904,57 @@ impl de::Error for ScriptError {
 impl serde::ser::Error for ScriptError {
     fn custom<T: fmt::Display>(msg: T) -> Self {
         Self::Serialization(msg.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_schema_adds_removes_preserves_and_resets_type_changes() {
+        let mut existing = BTreeMap::new();
+        existing.insert("speed".to_string(), ScriptValue::F64(12.5));
+        existing.insert("removed_field".to_string(), ScriptValue::I64(99));
+        existing.insert("changed_type".to_string(), ScriptValue::F64(3.5));
+
+        let mut nested_existing = BTreeMap::new();
+        nested_existing.insert("x".to_string(), ScriptValue::F64(4.0));
+        nested_existing.insert("obsolete".to_string(), ScriptValue::Bool(true));
+        existing.insert("nested".to_string(), ScriptValue::Map(nested_existing));
+
+        let mut schema = BTreeMap::new();
+        schema.insert("speed".to_string(), ScriptValue::F64(1.0));
+        schema.insert("weight".to_string(), ScriptValue::F64(2.0));
+        schema.insert("changed_type".to_string(), ScriptValue::Bool(false));
+
+        let mut nested_schema = BTreeMap::new();
+        nested_schema.insert("x".to_string(), ScriptValue::F64(0.0));
+        nested_schema.insert("y".to_string(), ScriptValue::F64(1.0));
+        schema.insert("nested".to_string(), ScriptValue::Map(nested_schema));
+
+        let mut reconciled = ScriptValue::Map(schema);
+        reconciled.reconcile_schema(&ScriptValue::Map(existing));
+
+        let map = reconciled.as_map().expect("expected map");
+        assert_eq!(map.get("speed"), Some(&ScriptValue::F64(12.5)));
+        assert_eq!(map.get("weight"), Some(&ScriptValue::F64(2.0)));
+        assert_eq!(map.get("changed_type"), Some(&ScriptValue::Bool(false)));
+        assert!(!map.contains_key("removed_field"));
+
+        let nested = map.get("nested").and_then(ScriptValue::as_map).unwrap();
+        assert_eq!(nested.get("x"), Some(&ScriptValue::F64(4.0)));
+        assert_eq!(nested.get("y"), Some(&ScriptValue::F64(1.0)));
+        assert!(!nested.contains_key("obsolete"));
+    }
+
+    #[test]
+    fn reconcile_schema_clears_removed_fields_when_struct_becomes_unit() {
+        let mut existing = BTreeMap::new();
+        existing.insert("speed".to_string(), ScriptValue::F64(5.0));
+
+        let mut unit_schema = ScriptValue::Unit;
+        unit_schema.reconcile_schema(&ScriptValue::Map(existing));
+        assert_eq!(unit_schema, ScriptValue::Unit);
     }
 }

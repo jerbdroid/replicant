@@ -418,6 +418,9 @@ pub struct EngineHost {
     script_manifest_path: Option<PathBuf>,
     last_created_script_path: Option<PathBuf>,
     next_script_index: usize,
+    last_script_revision: u64,
+    pending_script_reload: bool,
+    ui_dirty: bool,
 }
 
 impl EngineHost {
@@ -516,6 +519,9 @@ impl EngineHost {
             script_manifest_path: None,
             last_created_script_path: None,
             next_script_index: 1,
+            last_script_revision: 0,
+            pending_script_reload: false,
+            ui_dirty: false,
         };
         let preloaded = host.preload_script_assets();
         if preloaded > 0 {
@@ -807,7 +813,35 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
-        app.update()
+        app.update()?;
+        let world = app.world();
+        if let Some(script_host) = world.resource::<ScriptHost>() {
+            let rev = script_host.revision();
+            if rev != self.last_script_revision {
+                self.last_script_revision = rev;
+                self.ui_dirty = true;
+            }
+            self.pending_script_reload = world
+                .resource::<AssetServer>()
+                .is_some_and(|server| script_host.has_in_flight_wasm(server));
+        } else {
+            self.pending_script_reload = false;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if background work (such as a script build or async `.wasm` hot-reload)
+    /// updated engine state and editor panels should refresh, clearing the flag.
+    pub fn take_ui_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.ui_dirty, false)
+    }
+
+    /// Returns `true` while a `.wasm` script module load or hot-reload is still in flight on
+    /// [`AssetServer`] (used to pump `step_frame` in Code-only view).
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_script_reload(&self) -> bool {
+        self.pending_script_reload
     }
 
     // -------------------------------------------------------------------------
@@ -1139,6 +1173,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 self.last_status = Some(msg);
             }
         }
+        self.ui_dirty = true;
         true
     }
 
@@ -1184,6 +1219,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .ok_or_else(|| "EngineHost is shut down".to_string())?;
         load_wasm_script_asset(app.world_mut(), asset_path)
             .ok_or_else(|| "AssetServer or ScriptHost missing".to_string())?;
+        self.pending_script_reload = true;
         self.last_status = Some(format!("Loaded script '{rel_str}'"));
         Ok(())
     }
