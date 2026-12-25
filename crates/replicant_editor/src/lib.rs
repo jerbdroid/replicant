@@ -27,7 +27,9 @@ pub use host::{
     ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrameSink,
     ViewportSinkKind,
 };
-pub use registry::{AddableComponentEntry, EditorComponentDesc, EditorComponentRegistry};
+pub use registry::{
+    AddableComponentEntry, ComponentDomain, EditorComponentDesc, EditorComponentRegistry,
+};
 pub use editor::{RustHighlighter, ScriptDocument};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,

@@ -20,6 +20,32 @@ use replicant::{
 };
 
 use crate::commands::{EditorCommand, SetComponentCommand};
+use crate::viewport::ViewportMode;
+
+/// Spatial mode(s) in which a component or entity preset is primarily relevant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ComponentDomain {
+    /// Relevant only in 2D workflows (e.g., `Sprite`, `Camera2d`, `PointLight2d`).
+    Only2D,
+    /// Relevant only in 3D workflows (e.g., `Camera`, `DirectionalLight`, `PointLight`).
+    Only3D,
+    /// Relevant in both 2D and 3D workflows (e.g., scripts, audio, tags).
+    #[default]
+    Shared,
+}
+
+impl ComponentDomain {
+    #[inline]
+    #[must_use]
+    pub const fn matches_viewport(self, mode: ViewportMode) -> bool {
+        match (self, mode) {
+            (Self::Shared, _) => true,
+            (Self::Only2D, ViewportMode::Mode2D) => true,
+            (Self::Only3D, ViewportMode::Mode3D) => true,
+            _ => false,
+        }
+    }
+}
 
 /// Editor metadata and default-construction hook for a single component type.
 #[derive(Clone, Copy)]
@@ -30,6 +56,8 @@ pub struct EditorComponentDesc {
     pub display_name: &'static str,
     /// Coarse grouping label (e.g., `"2D"`, `"2D Lighting"`, `"3D"`).
     pub category: &'static str,
+    /// Spatial mode(s) in which this component is primarily applicable.
+    pub domain: ComponentDomain,
     /// Returns `true` if `entity` already has this component.
     pub is_present: fn(&World, Entity) -> bool,
     /// Builds an undoable command that attaches a sensible default instance to `entity`.
@@ -42,6 +70,7 @@ impl std::fmt::Debug for EditorComponentDesc {
             .field("type_name", &self.type_name)
             .field("display_name", &self.display_name)
             .field("category", &self.category)
+            .field("domain", &self.domain)
             .finish()
     }
 }
@@ -52,6 +81,7 @@ pub struct AddableComponentEntry {
     pub type_name: Cow<'static, str>,
     pub display_name: Cow<'static, str>,
     pub category: Cow<'static, str>,
+    pub domain: ComponentDomain,
 }
 
 /// Editor-local registry mapping component type names to UI metadata and undoable add commands.
@@ -76,6 +106,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_SPRITE,
             display_name: "Sprite",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<Sprite>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -92,6 +123,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_SORT_ORDER_2D,
             display_name: "SortOrder2d",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<SortOrder2d>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -104,6 +136,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_SPRITE_SLICE,
             display_name: "SpriteSlice",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<SpriteSlice>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -116,6 +149,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_SPRITE_ANIMATION,
             display_name: "SpriteSheetAnimation",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<SpriteSheetAnimation>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -132,6 +166,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_CAMERA_2D,
             display_name: "Camera2d",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<Camera2d>(e),
             add_default_cmd: |e, w| {
                 let mut cam = Camera2d::pixels_per_unit(32.0, 1.0);
@@ -150,6 +185,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_PARTICLE_EMITTER_2D,
             display_name: "ParticleEmitter2d",
             category: "2D",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<ParticleEmitter2d>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -168,6 +204,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_POINT_LIGHT_2D,
             display_name: "PointLight2d",
             category: "2D Lighting",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<PointLight2d>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -180,6 +217,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_LIGHT_OCCLUDER_2D,
             display_name: "LightOccluder2d",
             category: "2D Lighting",
+            domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<LightOccluder2d>(e),
             add_default_cmd: |e, world| {
                 // Match sibling Sprite bounds when available so new occluders align immediately.
@@ -201,6 +239,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_CAMERA,
             display_name: "Camera (3D)",
             category: "3D",
+            domain: ComponentDomain::Only3D,
             is_present: |w, e| w.has::<Camera>(e),
             add_default_cmd: |e, w| {
                 let mut cam = Camera::default();
@@ -217,6 +256,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_DIRECTIONAL_LIGHT,
             display_name: "DirectionalLight",
             category: "3D Lighting",
+            domain: ComponentDomain::Only3D,
             is_present: |w, e| w.has::<DirectionalLight>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -229,6 +269,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_POINT_LIGHT,
             display_name: "PointLight",
             category: "3D Lighting",
+            domain: ComponentDomain::Only3D,
             is_present: |w, e| w.has::<PointLight>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -241,6 +282,7 @@ impl EditorComponentRegistry {
             type_name: TYPE_NAME_SPOT_LIGHT,
             display_name: "SpotLight",
             category: "3D Lighting",
+            domain: ComponentDomain::Only3D,
             is_present: |w, e| w.has::<SpotLight>(e),
             add_default_cmd: |e, _| {
                 Box::new(
@@ -287,6 +329,27 @@ impl EditorComponentRegistry {
                 type_name: Cow::Borrowed(desc.type_name),
                 display_name: Cow::Borrowed(desc.display_name),
                 category: Cow::Borrowed(desc.category),
+                domain: desc.domain,
+            })
+            .collect()
+    }
+
+    /// Lists components not currently attached to `entity` that match `mode` (including `Shared`).
+    #[must_use]
+    pub fn available_for_mode(
+        &self,
+        world: &World,
+        entity: Entity,
+        mode: ViewportMode,
+    ) -> Vec<AddableComponentEntry> {
+        self.entries
+            .iter()
+            .filter(|desc| desc.domain.matches_viewport(mode) && !(desc.is_present)(world, entity))
+            .map(|desc| AddableComponentEntry {
+                type_name: Cow::Borrowed(desc.type_name),
+                display_name: Cow::Borrowed(desc.display_name),
+                category: Cow::Borrowed(desc.category),
+                domain: desc.domain,
             })
             .collect()
     }
@@ -345,5 +408,50 @@ mod tests {
         // ScriptData is an internal storage container; individual ECS script components
         // are surfaced dynamically from ScriptHost instead of exposing raw ScriptData.
         assert!(reg.get(replicant::scene::TYPE_NAME_SCRIPT_DATA).is_none());
+    }
+
+    #[test]
+    fn component_domain_filters_2d_3d_and_shared() {
+        assert!(ComponentDomain::Only2D.matches_viewport(ViewportMode::Mode2D));
+        assert!(!ComponentDomain::Only2D.matches_viewport(ViewportMode::Mode3D));
+        assert!(!ComponentDomain::Only3D.matches_viewport(ViewportMode::Mode2D));
+        assert!(ComponentDomain::Only3D.matches_viewport(ViewportMode::Mode3D));
+        assert!(ComponentDomain::Shared.matches_viewport(ViewportMode::Mode2D));
+        assert!(ComponentDomain::Shared.matches_viewport(ViewportMode::Mode3D));
+
+        let mut reg = EditorComponentRegistry::with_builtins();
+        reg.register(EditorComponentDesc {
+            type_name: "test::SharedTag",
+            display_name: "SharedTag",
+            category: "General",
+            domain: ComponentDomain::Shared,
+            is_present: |_, _| false,
+            add_default_cmd: |e, _| {
+                Box::new(SetComponentCommand::new(e, None, Some(SortOrder2d::default())))
+            },
+        });
+
+        let mut world = World::new();
+        let entity = spawn_spatial(&mut world, Transform::IDENTITY);
+
+        let avail_2d = reg.available_for_mode(&world, entity, ViewportMode::Mode2D);
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SPRITE));
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA_2D));
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT_2D));
+        assert!(avail_2d.iter().any(|e| e.type_name == "test::SharedTag"));
+        assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA));
+        assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_DIRECTIONAL_LIGHT));
+        assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT));
+        assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SPOT_LIGHT));
+
+        let avail_3d = reg.available_for_mode(&world, entity, ViewportMode::Mode3D);
+        assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA));
+        assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_DIRECTIONAL_LIGHT));
+        assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT));
+        assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_SPOT_LIGHT));
+        assert!(avail_3d.iter().any(|e| e.type_name == "test::SharedTag"));
+        assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_SPRITE));
+        assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA_2D));
+        assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT_2D));
     }
 }

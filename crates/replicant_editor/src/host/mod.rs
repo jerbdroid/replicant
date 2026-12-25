@@ -44,7 +44,7 @@ use crate::commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetComponentCommand,
     SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
-use crate::registry::{AddableComponentEntry, EditorComponentRegistry};
+use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
     apply_gizmo_drag_2d, draw_editor_2d_gizmos_system, draw_editor_2d_grid_system,
@@ -212,6 +212,8 @@ pub struct InspectedEntity {
     pub generic_components: Vec<(String, SceneValue)>,
     /// Components from [`EditorComponentRegistry`] not yet attached to this entity.
     pub addable_components: Vec<AddableComponentEntry>,
+    /// Active editor viewport mode (2D or 3D) when this snapshot was taken.
+    pub viewport_mode: ViewportMode,
 }
 
 /// Non-send ECS resource owning the offscreen [`ActiveViewportSink`] and desired physical size.
@@ -2267,8 +2269,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 type_name: std::borrow::Cow::Owned(type_name.clone()),
                 display_name: std::borrow::Cow::Owned(display_name),
                 category: std::borrow::Cow::Borrowed("Script"),
+                domain: ComponentDomain::Shared,
             });
         }
+
+        let viewport_mode = self.viewport_mode();
 
         Some(InspectedEntity {
             entity,
@@ -2284,6 +2289,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             available_script_types,
             generic_components,
             addable_components,
+            viewport_mode,
         })
     }
 
@@ -3360,6 +3366,29 @@ mod tests {
             .find(|c| c.type_name == "game::TestVelocity")
             .expect("ECS script component should appear in addable_components");
         assert_eq!(vel_entry.display_name, "TestVelocity");
+        assert_eq!(vel_entry.domain, ComponentDomain::Shared);
+
+        // Built-in 2D/3D domains and viewport_mode snapshot stay in sync with mode switches.
+        assert_eq!(inspected.viewport_mode, ViewportMode::Mode2D);
+        let cam2d_entry = inspected
+            .addable_components
+            .iter()
+            .find(|c| c.type_name == TYPE_NAME_CAMERA_2D)
+            .expect("Camera2d should be addable");
+        assert_eq!(cam2d_entry.domain, ComponentDomain::Only2D);
+        let cam3d_entry = inspected
+            .addable_components
+            .iter()
+            .find(|c| c.type_name == replicant::scene::TYPE_NAME_CAMERA)
+            .expect("3D Camera should be addable");
+        assert_eq!(cam3d_entry.domain, ComponentDomain::Only3D);
+        assert!(vel_entry.domain.matches_viewport(ViewportMode::Mode2D));
+        assert!(vel_entry.domain.matches_viewport(ViewportMode::Mode3D));
+
+        host.set_viewport_mode(ViewportMode::Mode3D);
+        let inspected_3d = host.inspect_selected().unwrap();
+        assert_eq!(inspected_3d.viewport_mode, ViewportMode::Mode3D);
+        host.set_viewport_mode(ViewportMode::Mode2D);
 
         // Adding via add_component_to_selected works just like any built-in component and is undoable.
         host.add_component_to_selected("game::TestVelocity").unwrap();

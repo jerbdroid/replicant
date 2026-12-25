@@ -610,7 +610,7 @@ impl Render for EditorWorkspace {
                         true,
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
-                            cx.notify();
+                            this.notify_all(cx);
                         }),
                     ))
                     .child(toolbar_btn(
@@ -620,7 +620,7 @@ impl Render for EditorWorkspace {
                         true,
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
-                            cx.notify();
+                            this.notify_all(cx);
                         }),
                     ))
                     .child(toolbar_btn(

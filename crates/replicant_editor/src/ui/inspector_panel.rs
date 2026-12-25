@@ -193,6 +193,7 @@ pub struct InspectorPanel {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
     show_3d_transform: bool,
+    show_all_components: bool,
     collapsed_components: HashSet<String>,
     scroll_handle: ScrollHandle,
     active_edit: Option<ActiveEdit>,
@@ -206,6 +207,7 @@ impl InspectorPanel {
             host,
             focus_handle: cx.focus_handle(),
             show_3d_transform: false,
+            show_all_components: false,
             collapsed_components: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             active_edit: None,
@@ -4158,8 +4160,15 @@ impl Render for InspectorPanel {
             ));
 
             // Registry-driven Add Component bar (built-ins + ECS script components)
+            let viewport_mode = info.viewport_mode;
+            let show_all = self.show_all_components;
             let mut add_row = div().flex().flex_wrap().gap(px(4.0));
-            for (idx, entry) in info.addable_components.into_iter().enumerate() {
+            for (idx, entry) in info
+                .addable_components
+                .into_iter()
+                .filter(|entry| show_all || entry.domain.matches_viewport(viewport_mode))
+                .enumerate()
+            {
                 let type_name = entry.type_name.into_owned();
                 let display_name = entry.display_name;
                 add_row = add_row.child(
@@ -4185,6 +4194,12 @@ impl Render for InspectorPanel {
                 );
             }
 
+            let filter_label = if show_all {
+                "All"
+            } else {
+                viewport_mode.label()
+            };
+
             body = body.child(
                 div()
                     .flex_shrink_0()
@@ -4196,9 +4211,24 @@ impl Render for InspectorPanel {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .child("Add Component"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Add Component"),
+                            )
+                            .child(small_chip(
+                                "add-comp-domain-toggle",
+                                filter_label,
+                                show_all,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_all_components = !this.show_all_components;
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .child(add_row),
             );
