@@ -389,8 +389,7 @@ impl Render for HierarchyPanel {
         }
 
         div()
-            .w(px(230.0))
-            .h_full()
+            .size_full()
             .p(px(8.0))
             .bg(rgb(0x1c1f26))
             .border_r_1()

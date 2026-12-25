@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
+    AppContext, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 
 use crate::host::EngineHost;
@@ -15,6 +16,36 @@ use crate::ui::{
     ViewportPanel,
 };
 use crate::viewport::{GizmoTool, ViewportMode};
+
+const DEFAULT_HIERARCHY_WIDTH: f32 = 230.0;
+const MIN_HIERARCHY_WIDTH: f32 = 160.0;
+const MAX_HIERARCHY_WIDTH: f32 = 520.0;
+
+const DEFAULT_INSPECTOR_WIDTH: f32 = 280.0;
+const MIN_INSPECTOR_WIDTH: f32 = 220.0;
+const MAX_INSPECTOR_WIDTH: f32 = 640.0;
+
+const DEFAULT_BOTTOM_HEIGHT: f32 = 190.0;
+const MIN_BOTTOM_HEIGHT: f32 = 80.0;
+const MAX_BOTTOM_HEIGHT: f32 = 560.0;
+
+const MIN_VIEWPORT_WIDTH: f32 = 200.0;
+const MIN_VIEWPORT_HEIGHT: f32 = 160.0;
+const SPLITTER_THICKNESS: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeHandle {
+    Hierarchy,
+    Inspector,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    handle: ResizeHandle,
+    start_pos: f32,
+    start_size: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BottomTab {
@@ -35,6 +66,10 @@ pub struct EditorWorkspace {
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
     bottom_tab: BottomTab,
+    hierarchy_width: f32,
+    inspector_width: f32,
+    bottom_height: f32,
+    active_resize: Option<ResizeDrag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -77,7 +112,77 @@ impl EditorWorkspace {
             asset_browser,
             console,
             bottom_tab: BottomTab::Assets,
+            hierarchy_width: DEFAULT_HIERARCHY_WIDTH,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
+            bottom_height: DEFAULT_BOTTOM_HEIGHT,
+            active_resize: None,
             _subscriptions: vec![sub_t, sub_h, sub_i, sub_v, sub_a, sub_c],
+        }
+    }
+
+    fn begin_resize(
+        &mut self,
+        handle: ResizeHandle,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let (start_pos, start_size) = match handle {
+            ResizeHandle::Hierarchy => (f32::from(event.position.x), self.hierarchy_width),
+            ResizeHandle::Inspector => (f32::from(event.position.x), self.inspector_width),
+            ResizeHandle::Bottom => (f32::from(event.position.y), self.bottom_height),
+        };
+        self.active_resize = Some(ResizeDrag {
+            handle,
+            start_pos,
+            start_size,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_resize else {
+            return;
+        };
+        let win_size = window.viewport_size();
+        let win_w: f32 = win_size.width.into();
+        let win_h: f32 = win_size.height.into();
+
+        match drag.handle {
+            ResizeHandle::Hierarchy => {
+                let delta = f32::from(event.position.x) - drag.start_pos;
+                let max_w = (win_w - self.inspector_width - MIN_VIEWPORT_WIDTH - SPLITTER_THICKNESS * 2.0)
+                    .clamp(MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH);
+                self.hierarchy_width = (drag.start_size + delta).clamp(MIN_HIERARCHY_WIDTH, max_w);
+            }
+            ResizeHandle::Inspector => {
+                let delta = f32::from(event.position.x) - drag.start_pos;
+                let max_w = (win_w - self.hierarchy_width - MIN_VIEWPORT_WIDTH - SPLITTER_THICKNESS * 2.0)
+                    .clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
+                self.inspector_width = (drag.start_size - delta).clamp(MIN_INSPECTOR_WIDTH, max_w);
+            }
+            ResizeHandle::Bottom => {
+                let delta = f32::from(event.position.y) - drag.start_pos;
+                // Reserve space for title bar, toolbar, dock header, status bar, and minimum viewport.
+                let chrome_h = 34.0 + 26.0 + 24.0 + 32.0 + SPLITTER_THICKNESS;
+                let max_h = (win_h - chrome_h - MIN_VIEWPORT_HEIGHT)
+                    .clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
+                self.bottom_height = (drag.start_size - delta).clamp(MIN_BOTTOM_HEIGHT, max_h);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_resize_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_resize.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -400,16 +505,44 @@ impl Render for EditorWorkspace {
 
         let mut bottom_section = div()
             .w_full()
+            .flex_shrink_0()
             .bg(rgb(0x191c23))
             .flex()
-            .flex_col()
-            .child(bottom_dock_header);
+            .flex_col();
+
+        if self.bottom_tab != BottomTab::Hidden {
+            let active_bottom = self
+                .active_resize
+                .is_some_and(|d| d.handle == ResizeHandle::Bottom);
+            bottom_section = bottom_section.child(
+                div()
+                    .id("splitter-bottom")
+                    .w_full()
+                    .h(px(SPLITTER_THICKNESS))
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .bg(if active_bottom {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x15171c)
+                    })
+                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event, _, cx| {
+                            this.begin_resize(ResizeHandle::Bottom, event, cx);
+                        }),
+                    ),
+            );
+        }
+
+        bottom_section = bottom_section.child(bottom_dock_header);
 
         match self.bottom_tab {
             BottomTab::Assets => {
                 bottom_section = bottom_section.child(
                     div()
-                        .h(px(190.0))
+                        .h(px(self.bottom_height))
                         .w_full()
                         .overflow_hidden()
                         .child(self.asset_browser.clone()),
@@ -418,7 +551,7 @@ impl Render for EditorWorkspace {
             BottomTab::Console => {
                 bottom_section = bottom_section.child(
                     div()
-                        .h(px(190.0))
+                        .h(px(self.bottom_height))
                         .w_full()
                         .overflow_hidden()
                         .child(self.console.clone()),
@@ -448,38 +581,116 @@ impl Render for EditorWorkspace {
                     .child(status_text.unwrap_or_default()),
             );
 
-        div()
+        let active_hierarchy = self
+            .active_resize
+            .is_some_and(|d| d.handle == ResizeHandle::Hierarchy);
+        let active_inspector = self
+            .active_resize
+            .is_some_and(|d| d.handle == ResizeHandle::Inspector);
+
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0x15171c))
             .text_color(rgb(0xe5e9f0))
-            .child(self.title_bar.clone())
-            .child(
-                div()
-                    .track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(Self::on_key_down))
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(toolbar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .overflow_hidden()
-                            .child(self.hierarchy.clone())
-                            .child(self.viewport.clone())
-                            .child(self.inspector.clone()),
-                    )
-                    .child(bottom_section)
-                    .child(status_bar),
-            )
+            .on_mouse_move(cx.listener(Self::on_resize_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_up));
+
+        if let Some(drag) = self.active_resize {
+            root = root.cursor(match drag.handle {
+                ResizeHandle::Hierarchy | ResizeHandle::Inspector => CursorStyle::ResizeLeftRight,
+                ResizeHandle::Bottom => CursorStyle::ResizeUpDown,
+            });
+        }
+
+        root.child(self.title_bar.clone()).child(
+            div()
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(self.hierarchy_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(self.hierarchy.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("splitter-hierarchy")
+                                .w(px(SPLITTER_THICKNESS))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .bg(if active_hierarchy {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x15171c)
+                                })
+                                .hover(|s| s.bg(rgb(0x3b82f6)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event, _, cx| {
+                                        this.begin_resize(ResizeHandle::Hierarchy, event, cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(self.viewport.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("splitter-inspector")
+                                .w(px(SPLITTER_THICKNESS))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .bg(if active_inspector {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x15171c)
+                                })
+                                .hover(|s| s.bg(rgb(0x3b82f6)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event, _, cx| {
+                                        this.begin_resize(ResizeHandle::Inspector, event, cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(self.inspector_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(self.inspector.clone()),
+                        ),
+                )
+                .child(bottom_section)
+                .child(status_bar),
+        )
     }
 }
 

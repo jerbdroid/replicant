@@ -1566,8 +1566,7 @@ impl Render for InspectorPanel {
         let inspected = self.host.borrow().inspect_selected();
 
         let mut panel = div()
-            .w(px(280.0))
-            .h_full()
+            .size_full()
             .p(px(8.0))
             .bg(rgb(0x1c1f26))
             .border_l_1()
