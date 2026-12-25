@@ -54,6 +54,13 @@ rust_binary(
     name = "replicant_editor",
     srcs = ["src/main.rs"],
     edition = "2024",
+    rustc_flags = select({
+        "@platforms//os:windows": [
+            "-Clink-arg=/MANIFEST:EMBED",
+            "-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         ":replicant_editor_lib",
     ],

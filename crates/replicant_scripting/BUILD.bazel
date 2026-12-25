@@ -1,0 +1,26 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_scripting",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["wasm"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/replicant_assets",
+        "//crates/replicant_script_sdk",
+        "@cerberus//:cerberus",
+        "@crates//:log",
+        "@crates//:postcard",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:wasmtime",
+        "@crates//:wat",
+    ],
+)
+
+rust_test(
+    name = "replicant_scripting_test",
+    crate = ":replicant_scripting",
+    edition = "2024",
+)

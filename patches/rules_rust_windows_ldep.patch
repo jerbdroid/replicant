@@ -1,0 +1,121 @@
+diff --git a/rust/private/rustc.bzl b/rust/private/rustc.bzl
+index 2956a91..de0f9cb 100644
+--- a/rust/private/rustc.bzl
++++ b/rust/private/rustc.bzl
+@@ -1052,7 +1052,8 @@ def construct_arguments(
+         error_format = None,
+         allowed_unstable_rust_features = None,
+         link_std_dylib = False,
+-        bin_link_flags = None):
++        bin_link_flags = None,
++        consolidate_deps_dir = False):
+     """Builds an Args object containing common rustc flags
+ 
+     Args:
+@@ -1481,7 +1482,33 @@ def construct_arguments(
+     use_metadata = _depend_on_metadata(crate_info, force_depend_on_objects)
+ 
+     # These always need to be added, even if not linking this crate.
+-    add_crate_link_flags(rustc_flags, dep_info, force_all_deps_direct, use_metadata)
++    consolidated_dep_files = []
++    if consolidate_deps_dir and toolchain.rustc.basename.endswith(".exe"):
++        transitive_crates_list = dep_info.transitive_crates.to_list()
++        if len(transitive_crates_list) > 100:
++            deps_dir_name = crate_info.output.basename + (".rmeta.deps" if build_metadata else ".deps")
++            seen = {}
++            for dep_crate in transitive_crates_list:
++                for f in [dep_crate.output, dep_crate.metadata]:
++                    if f and f.basename not in seen:
++                        seen[f.basename] = f
++                        link = ctx.actions.declare_file(
++                            deps_dir_name + "/" + f.basename,
++                            sibling = crate_info.output,
++                        )
++                        ctx.actions.symlink(output = link, target_file = f)
++                        consolidated_dep_files.append(link)
++            add_crate_link_flags(
++                rustc_flags,
++                dep_info,
++                force_all_deps_direct,
++                use_metadata,
++                consolidated_deps_dir = consolidated_dep_files[0].dirname if consolidated_dep_files else None,
++            )
++        else:
++            add_crate_link_flags(rustc_flags, dep_info, force_all_deps_direct, use_metadata)
++    else:
++        add_crate_link_flags(rustc_flags, dep_info, force_all_deps_direct, use_metadata)
+ 
+     needs_extern_proc_macro_flag = _is_proc_macro(crate_info) and crate_info.edition != "2015"
+     if needs_extern_proc_macro_flag:
+@@ -1670,6 +1697,7 @@ def construct_arguments(
+         rustc_flags = rustc_flags,
+         extra_rustc_flags = rust_flags_args,
+         supports_path_mapping = not target_has_location_expansion,
++        extra_inputs = consolidated_dep_files,
+         all = all_args,
+     )
+ 
+@@ -1965,6 +1993,7 @@ def rustc_compile_action(
+         require_explicit_unstable_features = require_explicit_unstable_features,
+         allowed_unstable_rust_features = allowed_unstable_rust_features,
+         link_std_dylib = link_std_dylib,
++        consolidate_deps_dir = True,
+     )
+ 
+     args_metadata = None
+@@ -1994,8 +2023,15 @@ def rustc_compile_action(
+             require_explicit_unstable_features = require_explicit_unstable_features,
+             allowed_unstable_rust_features = allowed_unstable_rust_features,
+             link_std_dylib = link_std_dylib,
++            consolidate_deps_dir = True,
+         )
+ 
++    if args.extra_inputs:
++        compile_inputs = depset(args.extra_inputs, transitive = [compile_inputs])
++    metadata_compile_inputs = compile_inputs
++    if args_metadata and args_metadata.extra_inputs:
++        metadata_compile_inputs = depset(args_metadata.extra_inputs, transitive = [compile_inputs])
++
+     env = dict(ctx.configuration.default_shell_env)
+ 
+     # this is the final list of env vars
+@@ -2063,7 +2099,7 @@ def rustc_compile_action(
+         if args_metadata:
+             ctx.actions.run(
+                 executable = ctx.executable._process_wrapper,
+-                inputs = compile_inputs,
++                inputs = metadata_compile_inputs,
+                 outputs = [build_metadata] + [x for x in [rustc_rmeta_output] if x],
+                 env = env,
+                 arguments = args_metadata.all,
+@@ -2808,7 +2844,7 @@ def _get_dir_names(files):
+         dirs[f.dirname] = None
+     return dirs.keys()
+ 
+-def add_crate_link_flags(args, dep_info, force_all_deps_direct = False, use_metadata = False):
++def add_crate_link_flags(args, dep_info, force_all_deps_direct = False, use_metadata = False, consolidated_deps_dir = None):
+     """Adds link flags to an Args object reference
+ 
+     Args:
+@@ -2829,12 +2865,15 @@ def add_crate_link_flags(args, dep_info, force_all_deps_direct = False, use_meta
+     crate_to_link_flags = _crate_to_link_flag_metadata if use_metadata else _crate_to_link_flag
+     args.add_all(direct_crates, uniquify = True, map_each = crate_to_link_flags)
+ 
+-    args.add_all(
+-        dep_info.transitive_crates,
+-        map_each = _get_crate_dirname,
+-        uniquify = True,
+-        format_each = "-Ldependency=%s",
+-    )
++    if consolidated_deps_dir:
++        args.add("-Ldependency=" + consolidated_deps_dir)
++    else:
++        args.add_all(
++            dep_info.transitive_crates,
++            map_each = _get_crate_dirname,
++            uniquify = True,
++            format_each = "-Ldependency=%s",
++        )
+ 
+ def _crate_to_link_flag_metadata(crate):
+     """A helper macro used by `add_crate_link_flags` for adding crate link flags to a Arg object

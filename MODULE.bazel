@@ -11,6 +11,11 @@ git_override(
 )
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_rust", version = "0.75.0")
+single_version_override(
+    module_name = "rules_rust",
+    patch_strip = 1,
+    patches = ["//patches:rules_rust_windows_ldep.patch"],
+)
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
@@ -69,6 +74,19 @@ crate.spec(
     version = "0.97",
 )
 crate.spec(
+    package = "postcard",
+    version = "1",
+    features = ["use-std"],
+)
+crate.spec(
+    package = "proc-macro2",
+    version = "1",
+)
+crate.spec(
+    package = "quote",
+    version = "1",
+)
+crate.spec(
     package = "raw-window-handle",
     version = "0.6",
 )
@@ -94,8 +112,28 @@ crate.spec(
     version = "1",
 )
 crate.spec(
+    package = "syn",
+    version = "2",
+    features = ["full"],
+)
+crate.spec(
     package = "url",
     version = "2",
+)
+crate.spec(
+    package = "wasmtime",
+    version = "27",
+    default_features = False,
+    features = [
+        "cranelift",
+        "runtime",
+        "std",
+        "wat",
+    ],
+)
+crate.spec(
+    package = "wat",
+    version = "1",
 )
 crate.spec(
     package = "windows-link",
