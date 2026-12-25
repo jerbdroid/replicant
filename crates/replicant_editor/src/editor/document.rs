@@ -504,6 +504,16 @@ impl ScriptDocument {
         self.apply_edit(range, &normalized, kind);
     }
 
+    /// Replaces an explicit char-index range with `replacement` as a single undoable edit.
+    pub fn replace_char_range(&mut self, range: Range<usize>, replacement: &str) {
+        let normalized = if replacement.contains("\r\n") {
+            replacement.replace("\r\n", "\n")
+        } else {
+            replacement.to_owned()
+        };
+        self.apply_edit(range, &normalized, EditKind::Other);
+    }
+
     /// Inserts a newline and preserves (or increases after `{`/`(`/``[``) indentation.
     pub fn insert_newline_auto_indent(&mut self) {
         let (line, col) = self.cursor_line_col();

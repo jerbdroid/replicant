@@ -11,14 +11,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use lsp_types::{
-    ClientCapabilities, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, InitializeParams, InitializeResult,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, SemanticTokensClientCapabilities,
-    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams,
-    SemanticTokensResult, SemanticTokensServerCapabilities, TextDocumentClientCapabilities,
+    ClientCapabilities, CompletionClientCapabilities, CompletionContext, CompletionItem,
+    CompletionItemCapability, CompletionItemKind, CompletionParams, CompletionResponse,
+    CompletionTextEdit, CompletionTriggerKind, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverClientCapabilities,
+    HoverContents, HoverParams, InitializeParams, InitializeResult, InsertTextFormat, MarkupKind,
+    Position, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    SemanticTokensClientCapabilities, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    SemanticTokensServerCapabilities, TextDocumentClientCapabilities,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentSyncClientCapabilities, TokenFormat, Uri, VersionedTextDocumentIdentifier,
-    WindowClientCapabilities, WorkspaceFolder,
+    TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TokenFormat, Uri,
+    VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkspaceFolder,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -65,6 +70,76 @@ pub struct SemanticTokenSpan {
     pub kind: TokenKind,
 }
 
+/// Simplified completion item kind for editor badge rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Function,
+    Method,
+    Field,
+    Variable,
+    Struct,
+    Enum,
+    Trait,
+    Module,
+    Macro,
+    Keyword,
+    Constant,
+    TypeParam,
+    Snippet,
+    Other,
+}
+
+impl CompletionKind {
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Method => "mth",
+            Self::Field => "fld",
+            Self::Variable => "var",
+            Self::Struct => "str",
+            Self::Enum => "enm",
+            Self::Trait => "trt",
+            Self::Module => "mod",
+            Self::Macro => "mac",
+            Self::Keyword => "kw",
+            Self::Constant => "cst",
+            Self::TypeParam => "typ",
+            Self::Snippet => "snp",
+            Self::Other => "sym",
+        }
+    }
+}
+
+/// A UTF-16 text edit returned by LSP (for completion `textEdit` and `additionalTextEdits`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub range: TextRange,
+    pub new_text: String,
+}
+
+/// A single code completion candidate from `rust-analyzer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCompletionItem {
+    pub label: String,
+    pub filter_text: String,
+    pub sort_text: String,
+    pub detail: Option<String>,
+    pub documentation: Option<String>,
+    pub kind: CompletionKind,
+    pub insert_text: String,
+    pub is_snippet: bool,
+    pub text_edit: Option<LspTextEdit>,
+    pub additional_text_edits: Vec<LspTextEdit>,
+}
+
+/// A file path + UTF-16 range target returned by `textDocument/definition`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLocation {
+    pub path: PathBuf,
+    pub range: TextRange,
+}
+
 /// Events delivered asynchronously from `rust-analyzer` to the GPUI editor.
 #[derive(Debug, Clone)]
 pub enum LspEvent {
@@ -77,12 +152,27 @@ pub enum LspEvent {
         path: PathBuf,
         tokens: Vec<SemanticTokenSpan>,
     },
+    Completions {
+        request_id: u64,
+        items: Vec<LspCompletionItem>,
+    },
+    Hover {
+        request_id: u64,
+        text: Option<String>,
+    },
+    Definition {
+        request_id: u64,
+        location: Option<LspLocation>,
+    },
 }
 
 #[derive(Debug)]
 enum PendingRequest {
     Initialize,
     SemanticTokens(PathBuf),
+    Completion,
+    Hover,
+    Definition,
 }
 
 /// Manages a background `rust-analyzer` process and JSON-RPC 2.0 stdio session.
@@ -96,10 +186,22 @@ pub struct LspClient {
 }
 
 impl LspClient {
-    /// Attempts to locate the `rust-analyzer` executable via `rustup` or `PATH`.
+    /// Attempts to locate a working `rust-analyzer` executable via:
+    /// 1. `REPLICANT_RUST_ANALYZER` environment variable
+    /// 2. `rustup which rust-analyzer`
+    /// 3. `rust-analyzer` on `PATH`
+    /// 4. Standalone `rust-analyzer` installed by common IDEs (VS Code, Antigravity, Cursor, Zed)
     #[must_use]
     pub fn discover_rust_analyzer() -> Option<PathBuf> {
-        // 1. Try `rustup which rust-analyzer`
+        // 1. Explicit override via environment variable
+        if let Some(env_path) = std::env::var_os("REPLICANT_RUST_ANALYZER") {
+            let p = PathBuf::from(env_path);
+            if probe_rust_analyzer(&p) {
+                return Some(p);
+            }
+        }
+
+        // 2. Try `rustup which rust-analyzer`
         let mut cmd = Command::new("rustup");
         cmd.args(["which", "rust-analyzer"])
             .stdout(Stdio::piped())
@@ -113,24 +215,22 @@ impl LspClient {
             && out.status.success()
         {
             let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_file() {
+            if p.is_file() && probe_rust_analyzer(&p) {
                 return Some(p);
             }
         }
 
-        // 2. Fallback to `rust-analyzer` on PATH
-        let mut probe = Command::new("rust-analyzer");
-        probe
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            probe.creation_flags(CREATE_NO_WINDOW);
+        // 3. Fallback to `rust-analyzer` on PATH
+        let path_bin = PathBuf::from("rust-analyzer");
+        if probe_rust_analyzer(&path_bin) {
+            return Some(path_bin);
         }
-        if probe.status().is_ok_and(|s| s.success()) {
-            return Some(PathBuf::from("rust-analyzer"));
+
+        // 4. Fallback to standalone `rust-analyzer` bundled by common editors
+        for candidate in discover_editor_rust_analyzers() {
+            if probe_rust_analyzer(&candidate) {
+                return Some(candidate);
+            }
         }
 
         None
@@ -350,6 +450,78 @@ impl LspClient {
         );
     }
 
+    /// Requests code completions at `pos` (UTF-16) and returns the JSON-RPC request ID.
+    pub fn request_completion(
+        &self,
+        path: &Path,
+        pos: TextPosition,
+        trigger_character: Option<String>,
+    ) -> Option<u64> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let uri = path_to_lsp_uri(path)?;
+        let context = Some(CompletionContext {
+            trigger_kind: if trigger_character.is_some() {
+                CompletionTriggerKind::TRIGGER_CHARACTER
+            } else {
+                CompletionTriggerKind::INVOKED
+            },
+            trigger_character,
+        });
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(pos.line as u32, pos.col_utf16 as u32),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context,
+        };
+        Some(self.send_request("textDocument/completion", params, PendingRequest::Completion))
+    }
+
+    /// Requests hover type/documentation info at `pos` (UTF-16).
+    pub fn request_hover(&self, path: &Path, pos: TextPosition) -> Option<u64> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let uri = path_to_lsp_uri(path)?;
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(pos.line as u32, pos.col_utf16 as u32),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        Some(self.send_request("textDocument/hover", params, PendingRequest::Hover))
+    }
+
+    /// Requests go-to-definition at `pos` (UTF-16).
+    pub fn request_definition(&self, path: &Path, pos: TextPosition) -> Option<u64> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let uri = path_to_lsp_uri(path)?;
+        let params = GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(pos.line as u32, pos.col_utf16 as u32),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        Some(self.send_request("textDocument/definition", params, PendingRequest::Definition))
+    }
+
+    /// Cancels an in-flight LSP request by ID.
+    pub fn cancel_request(&self, id: u64) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&id);
+        }
+        self.send_notification("$/cancelRequest", json!({ "id": id }));
+    }
+
     fn send_initialize(&self, root_uri: Uri, workspace_root: &Path) {
         let folder_name = workspace_root
             .file_name()
@@ -364,6 +536,18 @@ impl LspClient {
                 }),
                 publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
                     related_information: Some(true),
+                    ..Default::default()
+                }),
+                completion: Some(CompletionClientCapabilities {
+                    completion_item: Some(CompletionItemCapability {
+                        snippet_support: Some(true),
+                        documentation_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                hover: Some(HoverClientCapabilities {
+                    content_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
                     ..Default::default()
                 }),
                 semantic_tokens: Some(SemanticTokensClientCapabilities {
@@ -446,7 +630,7 @@ impl LspClient {
         method: &str,
         params: P,
         pending_kind: PendingRequest,
-    ) {
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, pending_kind);
@@ -458,6 +642,7 @@ impl LspClient {
             "params": params,
         });
         let _ = self.tx_out.send(msg);
+        id
     }
 
     fn send_notification<P: serde::Serialize>(&self, method: &str, params: P) {
@@ -521,6 +706,31 @@ fn handle_server_message(
         let Some(req) = req else {
             return;
         };
+        if let Some(err) = msg.get("error") {
+            log::warn!("[lsp] request {id} ({req:?}) returned error: {err}");
+            match req {
+                PendingRequest::Completion => {
+                    let _ = tx_events.send(LspEvent::Completions {
+                        request_id: id,
+                        items: Vec::new(),
+                    });
+                }
+                PendingRequest::Hover => {
+                    let _ = tx_events.send(LspEvent::Hover {
+                        request_id: id,
+                        text: None,
+                    });
+                }
+                PendingRequest::Definition => {
+                    let _ = tx_events.send(LspEvent::Definition {
+                        request_id: id,
+                        location: None,
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(result) = msg.get("result").cloned() else {
             return;
         };
@@ -564,6 +774,38 @@ fn handle_server_message(
                         tokens: decoded,
                     });
                 }
+            }
+            PendingRequest::Completion => {
+                let items = match serde_json::from_value::<Option<CompletionResponse>>(result) {
+                    Ok(Some(CompletionResponse::Array(arr))) => arr,
+                    Ok(Some(CompletionResponse::List(list))) => list.items,
+                    _ => Vec::new(),
+                };
+                let converted = items.into_iter().map(convert_completion_item).collect();
+                let _ = tx_events.send(LspEvent::Completions {
+                    request_id: id,
+                    items: converted,
+                });
+            }
+            PendingRequest::Hover => {
+                let text = serde_json::from_value::<Option<Hover>>(result)
+                    .ok()
+                    .flatten()
+                    .and_then(|h| extract_hover_text(h.contents));
+                let _ = tx_events.send(LspEvent::Hover {
+                    request_id: id,
+                    text,
+                });
+            }
+            PendingRequest::Definition => {
+                let location = serde_json::from_value::<Option<GotoDefinitionResponse>>(result)
+                    .ok()
+                    .flatten()
+                    .and_then(extract_first_definition);
+                let _ = tx_events.send(LspEvent::Definition {
+                    request_id: id,
+                    location,
+                });
             }
         }
         return;
@@ -745,6 +987,202 @@ fn normalize_path(path: &Path) -> PathBuf {
     strip_windows_verbatim(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
 }
 
+fn probe_rust_analyzer(binary: &Path) -> bool {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn discover_editor_rust_analyzers() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let bin_name = if cfg!(target_os = "windows") {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    };
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+
+    if let Some(home) = home {
+        for ext_root in [
+            home.join(".vscode").join("extensions"),
+            home.join(".antigravity").join("extensions"),
+            home.join(".cursor").join("extensions"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(&ext_root) {
+                let mut matches: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("rust-lang.rust-analyzer-"))
+                    })
+                    .map(|p| p.join("server").join(bin_name))
+                    .filter(|p| p.is_file())
+                    .collect();
+                // Prefer newest version directory first.
+                matches.sort_by(|a, b| b.cmp(a));
+                candidates.extend(matches);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let zed_ra = local_app_data
+            .join("Zed")
+            .join("languages")
+            .join("rust-analyzer");
+        if let Ok(entries) = std::fs::read_dir(&zed_ra) {
+            let mut matches: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(bin_name))
+                .filter(|p| p.is_file())
+                .collect();
+            matches.sort_by(|a, b| b.cmp(a));
+            candidates.extend(matches);
+        }
+    }
+
+    candidates
+}
+
+fn convert_completion_item(item: CompletionItem) -> LspCompletionItem {
+    let kind = match item.kind {
+        Some(CompletionItemKind::FUNCTION) => CompletionKind::Function,
+        Some(CompletionItemKind::METHOD) => CompletionKind::Method,
+        Some(CompletionItemKind::FIELD | CompletionItemKind::PROPERTY) => CompletionKind::Field,
+        Some(CompletionItemKind::VARIABLE) => CompletionKind::Variable,
+        Some(CompletionItemKind::STRUCT | CompletionItemKind::CLASS) => CompletionKind::Struct,
+        Some(CompletionItemKind::ENUM | CompletionItemKind::ENUM_MEMBER) => CompletionKind::Enum,
+        Some(CompletionItemKind::INTERFACE) => CompletionKind::Trait,
+        Some(CompletionItemKind::MODULE) => CompletionKind::Module,
+        Some(CompletionItemKind::KEYWORD) => CompletionKind::Keyword,
+        Some(CompletionItemKind::CONSTANT) => CompletionKind::Constant,
+        Some(CompletionItemKind::TYPE_PARAMETER) => CompletionKind::TypeParam,
+        Some(CompletionItemKind::SNIPPET) => CompletionKind::Snippet,
+        Some(CompletionItemKind::EVENT | CompletionItemKind::OPERATOR) => CompletionKind::Macro,
+        _ => {
+            if item.label.ends_with('!') || item.label.contains("!(") {
+                CompletionKind::Macro
+            } else {
+                CompletionKind::Other
+            }
+        }
+    };
+
+    let is_snippet = item.insert_text_format == Some(InsertTextFormat::SNIPPET);
+    let insert_text = item.insert_text.unwrap_or_else(|| item.label.clone());
+    let filter_text = item.filter_text.unwrap_or_else(|| item.label.clone());
+    let sort_text = item.sort_text.unwrap_or_else(|| item.label.clone());
+
+    let text_edit = item.text_edit.map(|te| match te {
+        CompletionTextEdit::Edit(e) => LspTextEdit {
+            range: lsp_range_to_text_range(e.range),
+            new_text: e.new_text,
+        },
+        CompletionTextEdit::InsertAndReplace(ir) => LspTextEdit {
+            range: lsp_range_to_text_range(ir.replace),
+            new_text: ir.new_text,
+        },
+    });
+
+    let additional_text_edits = item
+        .additional_text_edits
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| LspTextEdit {
+            range: lsp_range_to_text_range(e.range),
+            new_text: e.new_text,
+        })
+        .collect();
+
+    let documentation = item.documentation.map(|doc| match doc {
+        Documentation::String(s) => s,
+        Documentation::MarkupContent(m) => m.value,
+    });
+
+    LspCompletionItem {
+        label: item.label,
+        filter_text,
+        sort_text,
+        detail: item.detail,
+        documentation,
+        kind,
+        insert_text,
+        is_snippet,
+        text_edit,
+        additional_text_edits,
+    }
+}
+
+fn extract_hover_text(contents: HoverContents) -> Option<String> {
+    let raw = match contents {
+        HoverContents::Scalar(ms) => marked_string_to_text(ms),
+        HoverContents::Array(arr) => arr
+            .into_iter()
+            .map(marked_string_to_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        HoverContents::Markup(m) => m.value,
+    };
+    let trimmed = raw.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn marked_string_to_text(ms: lsp_types::MarkedString) -> String {
+    match ms {
+        lsp_types::MarkedString::String(s) => s,
+        lsp_types::MarkedString::LanguageString(ls) => ls.value,
+    }
+}
+
+fn extract_first_definition(resp: GotoDefinitionResponse) -> Option<LspLocation> {
+    match resp {
+        GotoDefinitionResponse::Scalar(loc) => Some(LspLocation {
+            path: lsp_uri_to_path(&loc.uri)?,
+            range: lsp_range_to_text_range(loc.range),
+        }),
+        GotoDefinitionResponse::Array(locs) => {
+            let loc = locs.into_iter().next()?;
+            Some(LspLocation {
+                path: lsp_uri_to_path(&loc.uri)?,
+                range: lsp_range_to_text_range(loc.range),
+            })
+        }
+        GotoDefinitionResponse::Link(links) => {
+            let link = links.into_iter().next()?;
+            Some(LspLocation {
+                path: lsp_uri_to_path(&link.target_uri)?,
+                range: lsp_range_to_text_range(link.target_selection_range),
+            })
+        }
+    }
+}
+
+fn lsp_range_to_text_range(r: lsp_types::Range) -> TextRange {
+    TextRange {
+        start: TextPosition {
+            line: r.start.line as usize,
+            col_utf16: r.start.character as usize,
+        },
+        end: TextPosition {
+            line: r.end.line as usize,
+            col_utf16: r.end.character as usize,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,5 +1254,87 @@ mod tests {
         let uri = path_to_lsp_uri(&cwd).expect("cwd should convert to URI");
         let back = lsp_uri_to_path(&uri).expect("URI should convert back to path");
         assert_eq!(normalize_path(&cwd), normalize_path(&back));
+    }
+
+    #[test]
+    #[ignore = "spawns real rust-analyzer against scripts/ workspace"]
+    fn live_rust_analyzer_completes_script_world_dot() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let scripts_root = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("scripts");
+        let file = scripts_root.join("src").join("ecs_system.rs");
+        assert!(file.is_file(), "expected {}", file.display());
+
+        let client = LspClient::start(scripts_root).expect("rust-analyzer should start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        // Wait for initialize -> Ready
+        while !client.is_initialized() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for rust-analyzer initialize"
+            );
+            let _ = client.poll_events();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let original = std::fs::read_to_string(&file).unwrap();
+        client.did_open(&file, 0, original.clone());
+
+        // Wait until rust-analyzer finishes initial indexing and returns real completions for `world.`
+        let edited = original.replace(
+            "let dt = world.time().fixed_delta_seconds;",
+            "let dt = world.time().fixed_delta_seconds;\n    world.",
+        );
+        client.did_change(&file, 1, edited.clone());
+        let line_idx = edited
+            .lines()
+            .position(|l| l.trim() == "world.")
+            .expect("inserted world. line");
+        let col_utf16 = edited.lines().nth(line_idx).unwrap().encode_utf16().count();
+
+        let mut got_labels: Vec<String> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let req_id = client
+                .request_completion(
+                    &file,
+                    TextPosition {
+                        line: line_idx,
+                        col_utf16,
+                    },
+                    Some(".".to_string()),
+                )
+                .unwrap();
+
+            let wait_req = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < wait_req {
+                for ev in client.poll_events() {
+                    if let LspEvent::Completions { request_id, items } = ev
+                        && request_id == req_id
+                    {
+                        got_labels = items.into_iter().map(|i| i.label).collect();
+                        break;
+                    }
+                }
+                if !got_labels.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if got_labels.iter().any(|l| l.contains("time")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        eprintln!("Completions for `world.`: {:?}", &got_labels[..got_labels.len().min(15)]);
+        assert!(
+            got_labels.iter().any(|l| l.contains("time")),
+            "expected ScriptWorld::time in completions, got: {got_labels:?}"
+        );
     }
 }

@@ -4,5 +4,6 @@ pub mod client;
 pub mod transport;
 
 pub use client::{
-    DiagnosticSeverity, LspClient, LspDiagnostic, LspEvent, LspStatus, SemanticTokenSpan,
+    CompletionKind, DiagnosticSeverity, LspClient, LspCompletionItem, LspDiagnostic, LspEvent,
+    LspLocation, LspStatus, LspTextEdit, SemanticTokenSpan,
 };

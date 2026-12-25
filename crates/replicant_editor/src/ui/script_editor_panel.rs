@@ -11,15 +11,20 @@ use std::time::{Duration, Instant};
 use gpui::{
     ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    StyledText, Task, TextLayout, UnderlineStyle, UniformListScrollHandle, Window, div, px, rgb,
-    rgba, uniform_list,
+    MouseUpEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement,
+    Styled, StyledText, Task, TextLayout, UnderlineStyle, UniformListScrollHandle, Window, div, px,
+    rgb, rgba, uniform_list,
 };
 
 use crate::editor::highlight::utf16_col_to_byte;
-use crate::editor::{RustHighlighter, ScriptDocument};
+use crate::editor::{
+    RustHighlighter, ScriptDocument, apply_completion, filter_completions,
+};
 use crate::host::EngineHost;
-use crate::lsp::{DiagnosticSeverity, LspClient, LspDiagnostic, LspEvent, LspStatus};
+use crate::lsp::{
+    CompletionKind, DiagnosticSeverity, LspClient, LspCompletionItem, LspDiagnostic, LspEvent,
+    LspStatus,
+};
 use crate::ui::EditorChanged;
 
 #[cfg(target_os = "windows")]
@@ -30,6 +35,30 @@ const MONO_FONT: &str = "Menlo";
 const MONO_FONT: &str = "monospace";
 
 const LINE_HEIGHT_PX: f32 = 20.0;
+const MAX_VISIBLE_COMPLETIONS: usize = 8;
+const HOVER_DWELL_MS: u64 = 350;
+const HOVER_DISMISS_GRACE_MS: u64 = 180;
+
+struct CompletionState {
+    trigger_line: usize,
+    prefix_start_char: usize,
+    items: Vec<LspCompletionItem>,
+    filtered: Vec<usize>,
+    selected: usize,
+}
+
+struct HoverPopupState {
+    line: usize,
+    col: usize,
+    text: String,
+}
+
+struct PendingMouseHover {
+    line: usize,
+    col: usize,
+    moved_at: Instant,
+    requested: bool,
+}
 
 struct OpenScriptTab {
     doc: ScriptDocument,
@@ -57,9 +86,20 @@ pub struct ScriptEditorPanel {
     last_error: Option<String>,
     lsp: Option<LspClient>,
     lsp_attempted: bool,
+    lsp_synced_open_tabs: bool,
     lsp_status: LspStatus,
     diagnostics: HashMap<PathBuf, Vec<LspDiagnostic>>,
     pending_lsp_sync: Option<Instant>,
+    completion: Option<CompletionState>,
+    active_completion_req: Option<u64>,
+    active_hover_req: Option<u64>,
+    active_hover_target: Option<(usize, usize)>,
+    active_def_req: Option<u64>,
+    hover: Option<HoverPopupState>,
+    hover_scroll_handle: ScrollHandle,
+    hover_mouse_inside_popup: bool,
+    hover_dismiss_at: Option<Instant>,
+    pending_mouse_hover: Option<PendingMouseHover>,
     _lsp_poll_task: Option<Task<()>>,
 }
 
@@ -78,9 +118,20 @@ impl ScriptEditorPanel {
             last_error: None,
             lsp: None,
             lsp_attempted: false,
+            lsp_synced_open_tabs: false,
             lsp_status: LspStatus::Stopped,
             diagnostics: HashMap::new(),
             pending_lsp_sync: None,
+            completion: None,
+            active_completion_req: None,
+            active_hover_req: None,
+            active_hover_target: None,
+            active_def_req: None,
+            hover: None,
+            hover_scroll_handle: ScrollHandle::new(),
+            hover_mouse_inside_popup: false,
+            hover_dismiss_at: None,
+            pending_mouse_hover: None,
             _lsp_poll_task: None,
         }
     }
@@ -143,6 +194,30 @@ impl ScriptEditorPanel {
             self.flush_active_tab_to_lsp();
         }
 
+        // Dismiss hover after grace period once mouse leaves both the token and the popup.
+        if !self.hover_mouse_inside_popup
+            && let Some(since) = self.hover_dismiss_at
+            && since.elapsed() >= Duration::from_millis(HOVER_DISMISS_GRACE_MS)
+        {
+            self.hover_dismiss_at = None;
+            if self.hover.take().is_some() {
+                changed = true;
+            }
+        }
+
+        // Auto-trigger hover after mouse dwells over a token.
+        if self.completion.is_none()
+            && !self.hover_mouse_inside_popup
+            && self.lsp_status == LspStatus::Ready
+            && let Some(pending) = self.pending_mouse_hover.as_mut()
+            && !pending.requested
+            && pending.moved_at.elapsed() >= Duration::from_millis(HOVER_DWELL_MS)
+        {
+            pending.requested = true;
+            let (line, col) = (pending.line, pending.col);
+            self.trigger_hover_at(line, col);
+        }
+
         let events = match self.lsp.as_ref() {
             Some(client) => client.poll_events(),
             None => return,
@@ -151,11 +226,14 @@ impl ScriptEditorPanel {
         for ev in events {
             match ev {
                 LspEvent::StatusChanged(status) => {
-                    let became_ready = status == LspStatus::Ready
-                        && self.lsp_status != LspStatus::Ready;
-                    self.lsp_status = status;
-                    if became_ready && let Some(client) = self.lsp.as_ref() {
+                    self.lsp_status = status.clone();
+                    if status == LspStatus::Ready
+                        && !self.lsp_synced_open_tabs
+                        && let Some(client) = self.lsp.as_ref()
+                    {
+                        self.lsp_synced_open_tabs = true;
                         for tab in &self.tabs {
+                            client.did_open(tab.doc.path(), tab.doc.version(), tab.doc.text());
                             client.request_semantic_tokens(tab.doc.path());
                         }
                     }
@@ -174,11 +252,189 @@ impl ScriptEditorPanel {
                         }
                     }
                 }
+                LspEvent::Completions { request_id, items } => {
+                    if self.active_completion_req == Some(request_id) {
+                        self.active_completion_req = None;
+                        if items.is_empty() {
+                            self.completion = None;
+                        } else if let Some(tab) = self.tabs.get(self.active_tab) {
+                            let (line, _) = tab.doc.cursor_line_col();
+                            let prefix_start = identifier_prefix_start(&tab.doc);
+                            let prefix = slice_doc_chars(&tab.doc, prefix_start, tab.doc.cursor_char());
+                            let filtered = filter_completions(&items, &prefix);
+                            if filtered.is_empty() {
+                                self.completion = None;
+                            } else {
+                                self.completion = Some(CompletionState {
+                                    trigger_line: line,
+                                    prefix_start_char: prefix_start,
+                                    items,
+                                    filtered,
+                                    selected: 0,
+                                });
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                LspEvent::Hover { request_id, text } => {
+                    if self.active_hover_req == Some(request_id) {
+                        self.active_hover_req = None;
+                        let target = self.active_hover_target.take();
+                        self.hover_dismiss_at = None;
+                        self.hover_mouse_inside_popup = false;
+                        self.hover_scroll_handle = ScrollHandle::new();
+                        self.hover = match (text, target) {
+                            (Some(t), Some((line, col))) => Some(HoverPopupState {
+                                line,
+                                col,
+                                text: t,
+                            }),
+                            _ => None,
+                        };
+                        changed = true;
+                    }
+                }
+                LspEvent::Definition {
+                    request_id,
+                    location,
+                } => {
+                    if self.active_def_req == Some(request_id) {
+                        self.active_def_req = None;
+                        if let Some(loc) = location
+                            && self.open_file(loc.path, None, cx).is_ok()
+                            && let Some(tab) = self.active_tab_mut()
+                        {
+                            let target = tab.doc.lsp_position_to_char(loc.range.start);
+                            tab.doc.set_cursor(target, false);
+                            self.ensure_cursor_visible();
+                        }
+                        changed = true;
+                    }
+                }
             }
         }
 
         if changed {
             cx.notify();
+        }
+    }
+
+    fn trigger_completion(&mut self, trigger_char: Option<String>) {
+        if self.pending_lsp_sync.take().is_some() {
+            self.flush_active_tab_to_lsp();
+        }
+        let Some(client) = self.lsp.as_ref() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if let Some(prev) = self.active_completion_req.take() {
+            client.cancel_request(prev);
+        }
+        let pos = tab.doc.char_to_lsp_position(tab.doc.cursor_char());
+        self.active_completion_req = client.request_completion(tab.doc.path(), pos, trigger_char);
+    }
+
+    fn trigger_hover(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let (line, col) = tab.doc.cursor_line_col();
+        self.trigger_hover_at(line, col);
+    }
+
+    fn trigger_hover_at(&mut self, line: usize, col: usize) {
+        if self.pending_lsp_sync.take().is_some() {
+            self.flush_active_tab_to_lsp();
+        }
+        let Some(client) = self.lsp.as_ref() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if let Some(prev) = self.active_hover_req.take() {
+            client.cancel_request(prev);
+        }
+        let char_idx = tab.doc.line_col_to_char(line, col);
+        let pos = tab.doc.char_to_lsp_position(char_idx);
+        self.active_hover_target = Some((line, col));
+        self.active_hover_req = client.request_hover(tab.doc.path(), pos);
+    }
+
+    fn trigger_definition(&mut self) {
+        if self.pending_lsp_sync.take().is_some() {
+            self.flush_active_tab_to_lsp();
+        }
+        let Some(client) = self.lsp.as_ref() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if let Some(prev) = self.active_def_req.take() {
+            client.cancel_request(prev);
+        }
+        let pos = tab.doc.char_to_lsp_position(tab.doc.cursor_char());
+        self.active_def_req = client.request_definition(tab.doc.path(), pos);
+    }
+
+    fn dismiss_completion(&mut self) {
+        if let Some(prev) = self.active_completion_req.take()
+            && let Some(client) = self.lsp.as_ref()
+        {
+            client.cancel_request(prev);
+        }
+        self.completion = None;
+    }
+
+    fn accept_completion(&mut self, filtered_idx: usize, cx: &mut Context<Self>) -> bool {
+        let Some(comp) = self.completion.take() else {
+            return false;
+        };
+        let Some(&item_idx) = comp.filtered.get(filtered_idx) else {
+            return false;
+        };
+        let Some(item) = comp.items.get(item_idx) else {
+            return false;
+        };
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        apply_completion(&mut tab.doc, item, comp.prefix_start_char);
+        tab.highlighter.sync(&tab.doc);
+        self.pending_lsp_sync = Some(Instant::now());
+        self.ensure_cursor_visible();
+        cx.notify();
+        true
+    }
+
+    fn refresh_completion_filter(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.completion = None;
+            return;
+        };
+        let (line, _) = tab.doc.cursor_line_col();
+        let cursor = tab.doc.cursor_char();
+        let Some(comp) = self.completion.as_mut() else {
+            return;
+        };
+        if line != comp.trigger_line || cursor < comp.prefix_start_char {
+            self.completion = None;
+            return;
+        }
+        let prefix = slice_doc_chars(&tab.doc, comp.prefix_start_char, cursor);
+        if prefix.chars().any(|c| !c.is_alphanumeric() && c != '_') {
+            self.completion = None;
+            return;
+        }
+        comp.filtered = filter_completions(&comp.items, &prefix);
+        if comp.filtered.is_empty() {
+            self.completion = None;
+        } else {
+            comp.selected = comp.selected.min(comp.filtered.len() - 1);
         }
     }
 
@@ -225,7 +481,9 @@ impl ScriptEditorPanel {
 
         let doc = ScriptDocument::open(path.clone())?;
         self.ensure_lsp_started(&path, cx);
-        if let Some(client) = self.lsp.as_ref() {
+        if let Some(client) = self.lsp.as_ref()
+            && client.is_initialized()
+        {
             client.did_open(doc.path(), doc.version(), doc.text());
             client.request_semantic_tokens(doc.path());
         }
@@ -323,6 +581,82 @@ impl ScriptEditorPanel {
         }
     }
 
+    /// Returns `(clamped_left, anchor_y, viewport_height)` for a popup of width `popup_w`
+    /// anchored at `(anchor_line, anchor_col)` inside the editor viewport container.
+    fn compute_anchor_metrics(
+        &self,
+        tab: &OpenScriptTab,
+        anchor_line: usize,
+        anchor_col: usize,
+        popup_w: f32,
+    ) -> (f32, f32, f32) {
+        let base_scroll = self.scroll_handle.0.borrow().base_handle.clone();
+        let vp_bounds = base_scroll.bounds();
+        let scroll_offset = base_scroll.offset();
+        let vp_w: f32 = vp_bounds.size.width.into();
+        let vp_h: f32 = vp_bounds.size.height.into();
+
+        let fallback_x = 60.0 + (anchor_col as f32) * 8.4;
+        let fallback_y = (anchor_line as f32) * LINE_HEIGHT_PX + f32::from(scroll_offset.y);
+
+        let (caret_x, caret_y) = if vp_w > 0.0
+            && let Some(layout) = self.line_layouts.borrow().get(&anchor_line)
+        {
+            let line_str = tab.doc.line_str(anchor_line);
+            let cursor_byte = char_col_to_byte(&line_str, anchor_col);
+            if let Some(pos) = layout.position_for_index(cursor_byte) {
+                let rel_x = f32::from(pos.x) - f32::from(vp_bounds.origin.x);
+                let rel_y = f32::from(pos.y) - f32::from(vp_bounds.origin.y);
+                (rel_x, rel_y)
+            } else {
+                (fallback_x, fallback_y)
+            }
+        } else {
+            (fallback_x, fallback_y)
+        };
+
+        let left = if vp_w > popup_w + 16.0 {
+            caret_x.clamp(8.0, vp_w - popup_w - 8.0)
+        } else {
+            8.0
+        };
+        (left, caret_y, vp_h)
+    }
+
+    /// Computes `(left, top)` coordinates inside the editor viewport container anchored to
+    /// `(anchor_line, anchor_col)`.
+    fn compute_popup_pos(
+        &self,
+        tab: &OpenScriptTab,
+        anchor_line: usize,
+        anchor_col: usize,
+        popup_w: f32,
+        popup_h: f32,
+        prefer_above: bool,
+    ) -> (f32, f32) {
+        let (left, caret_y, vp_h) = self.compute_anchor_metrics(tab, anchor_line, anchor_col, popup_w);
+        let above_top = caret_y - popup_h - 4.0;
+        let below_top = caret_y + LINE_HEIGHT_PX + 2.0;
+
+        let top = if prefer_above {
+            if above_top >= 4.0 {
+                above_top
+            } else if vp_h > popup_h + 8.0 {
+                below_top.clamp(4.0, vp_h - popup_h - 4.0)
+            } else {
+                below_top.max(4.0)
+            }
+        } else if vp_h > 0.0 && below_top + popup_h > vp_h - 4.0 && above_top >= 4.0 {
+            above_top
+        } else if vp_h > popup_h + 8.0 {
+            below_top.clamp(4.0, vp_h - popup_h - 4.0)
+        } else {
+            below_top.max(4.0)
+        };
+
+        (left, top)
+    }
+
     fn char_index_for_line_mouse(
         &self,
         line_idx: usize,
@@ -348,10 +682,15 @@ impl ScriptEditorPanel {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        self.dismiss_completion();
+        self.hover = None;
+        self.hover_mouse_inside_popup = false;
+        self.hover_dismiss_at = None;
+        self.pending_mouse_hover = None;
         let Some(char_idx) = self.char_index_for_line_mouse(line_idx, event.position) else {
             return;
         };
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
         match event.click_count {
@@ -379,15 +718,59 @@ impl ScriptEditorPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_selecting {
-            return;
-        }
         let Some(char_idx) = self.char_index_for_line_mouse(line_idx, event.position) else {
             return;
         };
-        if let Some(tab) = self.active_tab_mut() {
-            tab.doc.set_cursor(char_idx, true);
-            cx.notify();
+        if self.is_selecting {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.doc.set_cursor(char_idx, true);
+                cx.notify();
+            }
+            return;
+        }
+
+        // Mouse is over a code line, not inside the hover popup.
+        self.hover_mouse_inside_popup = false;
+
+        // Track mouse hover dwell over non-whitespace characters for automatic LSP hover.
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let (line, col) = tab.doc.char_to_line_col(char_idx);
+        let line_str = tab.doc.line_str(line);
+        let on_token = line_str
+            .chars()
+            .nth(col)
+            .is_some_and(|c| !c.is_whitespace());
+
+        if !on_token {
+            self.pending_mouse_hover = None;
+            if self.hover.is_some() {
+                self.hover_dismiss_at.get_or_insert_with(Instant::now);
+            }
+            return;
+        }
+
+        // If mouse is still over the currently hovered token, cancel any pending dismiss.
+        if let Some(h) = &self.hover {
+            if h.line == line && h.col.abs_diff(col) <= 4 {
+                self.hover_dismiss_at = None;
+            } else {
+                self.hover_dismiss_at.get_or_insert_with(Instant::now);
+            }
+        }
+
+        let moved_significantly = self
+            .pending_mouse_hover
+            .as_ref()
+            .is_none_or(|p| p.line != line || p.col != col);
+        if moved_significantly {
+            self.pending_mouse_hover = Some(PendingMouseHover {
+                line,
+                col,
+                moved_at: Instant::now(),
+                requested: false,
+            });
         }
     }
 
@@ -413,7 +796,18 @@ impl ScriptEditorPanel {
 
         if ctrl_or_cmd && !ks.modifiers.alt {
             match ks.key.as_str() {
+                "space" => {
+                    self.trigger_completion(None);
+                    cx.notify();
+                    return;
+                }
+                "k" => {
+                    self.trigger_hover();
+                    cx.notify();
+                    return;
+                }
                 "s" => {
+                    self.dismiss_completion();
                     self.save_active_and_build(cx);
                     return;
                 }
@@ -519,12 +913,54 @@ impl ScriptEditorPanel {
             return;
         }
 
-        let Some(tab) = self.active_tab_mut() else {
+        // Go to Definition (F12)
+        if ks.key.as_str() == "f12" {
+            self.dismiss_completion();
+            self.trigger_definition();
+            cx.notify();
+            return;
+        }
+
+        // Intercept navigation / accept / dismiss when completion popup is open.
+        if let Some(comp) = self.completion.as_mut() {
+            match ks.key.as_str() {
+                "down" if !comp.filtered.is_empty() => {
+                    comp.selected = (comp.selected + 1) % comp.filtered.len();
+                    cx.notify();
+                    return;
+                }
+                "up" if !comp.filtered.is_empty() => {
+                    comp.selected = if comp.selected == 0 {
+                        comp.filtered.len() - 1
+                    } else {
+                        comp.selected - 1
+                    };
+                    cx.notify();
+                    return;
+                }
+                "enter" | "tab" => {
+                    let sel = comp.selected;
+                    self.accept_completion(sel, cx);
+                    return;
+                }
+                "escape" => {
+                    self.dismiss_completion();
+                    self.hover = None;
+                    self.pending_mouse_hover = None;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
 
         let mut edited = false;
         let mut moved = false;
+        let mut inserted_text: Option<String> = None;
 
         match ks.key.as_str() {
             "left" => {
@@ -586,16 +1022,20 @@ impl ScriptEditorPanel {
             "escape" => {
                 let pos = tab.doc.cursor_char();
                 tab.doc.set_cursor(pos, false);
+                self.hover = None;
+                self.pending_mouse_hover = None;
                 moved = true;
             }
             _ => {
                 if let Some(ch) = &ks.key_char {
                     if !ch.is_empty() && !ch.chars().all(char::is_control) {
                         tab.doc.insert_str(ch);
+                        inserted_text = Some(ch.clone());
                         edited = true;
                     }
                 } else if ks.key.len() == 1 {
                     tab.doc.insert_str(&ks.key);
+                    inserted_text = Some(ks.key.clone());
                     edited = true;
                 }
             }
@@ -603,10 +1043,38 @@ impl ScriptEditorPanel {
 
         if edited {
             tab.highlighter.sync(&tab.doc);
+            self.hover = None;
+            self.pending_mouse_hover = None;
+            let cursor_after = tab.doc.cursor_char();
+            let line_after = tab.doc.line_str(tab.doc.cursor_line_col().0);
+            let col_after = tab.doc.cursor_line_col().1;
             self.pending_lsp_sync = Some(Instant::now());
             self.ensure_cursor_visible();
+
+            if let Some(txt) = inserted_text {
+                if txt == "." {
+                    self.trigger_completion(Some(".".to_string()));
+                } else if txt == ":"
+                    && col_after >= 2
+                    && line_after.chars().nth(col_after - 2) == Some(':')
+                {
+                    self.trigger_completion(Some(":".to_string()));
+                } else if self.completion.is_some() {
+                    self.refresh_completion_filter();
+                } else if txt.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && self.lsp_status == LspStatus::Ready
+                    && cursor_after > 0
+                {
+                    self.trigger_completion(None);
+                } else {
+                    self.dismiss_completion();
+                }
+            } else if self.completion.is_some() {
+                self.refresh_completion_filter();
+            }
             cx.notify();
         } else if moved {
+            self.dismiss_completion();
             self.ensure_cursor_visible();
             cx.notify();
         }
@@ -693,6 +1161,38 @@ impl Render for ScriptEditorPanel {
                         .text_xs()
                         .text_color(rgb(0x94a3b8))
                         .child(format!("Ln {}, Col {}", line + 1, col + 1)),
+                )
+                .child(
+                    div()
+                        .id("script-hover-btn")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(rgb(0x2b303b))
+                        .text_color(rgb(0xcbd5e1))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_hover();
+                            cx.notify();
+                        }))
+                        .child("Hover"),
+                )
+                .child(
+                    div()
+                        .id("script-def-btn")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(rgb(0x2b303b))
+                        .text_color(rgb(0xcbd5e1))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_definition();
+                            cx.notify();
+                        }))
+                        .child("F12:Def"),
                 )
                 .child(
                     div()
@@ -909,15 +1409,268 @@ impl Render for ScriptEditorPanel {
             .flex_1()
             .size_full();
 
-            div()
+            let mut editor_container = div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex()
                 .flex_col()
                 .bg(rgb(0x14171f))
-                .child(list)
-                .into_any_element()
+                .child(list);
+
+            // Floating code completion popup overlay
+            if let Some(comp) = &self.completion
+                && !comp.filtered.is_empty()
+            {
+                let total = comp.filtered.len();
+                let start_idx = comp
+                    .selected
+                    .saturating_sub(MAX_VISIBLE_COMPLETIONS / 2)
+                    .min(total.saturating_sub(MAX_VISIBLE_COMPLETIONS));
+                let end_idx = (start_idx + MAX_VISIBLE_COMPLETIONS).min(total);
+
+                let mut rows = div().flex().flex_col();
+                for f_idx in start_idx..end_idx {
+                    let item = &comp.items[comp.filtered[f_idx]];
+                    let is_sel = f_idx == comp.selected;
+                    let badge_bg = completion_badge_color(item.kind);
+                    let detail = item.detail.clone().unwrap_or_default();
+
+                    rows = rows.child(
+                        div()
+                            .id(("comp-item", f_idx))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_sel {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0x1e222d)
+                            })
+                            .hover(|s| s.bg(rgb(0x2d3548)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.accept_completion(f_idx, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .rounded(px(2.0))
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .text_color(rgb(0xffffff))
+                                            .child(item.kind.badge()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(MONO_FONT)
+                                            .text_color(rgb(0xffffff))
+                                            .child(item.label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(if is_sel {
+                                        rgb(0xdbeafe)
+                                    } else {
+                                        rgb(0x94a3b8)
+                                    })
+                                    .overflow_hidden()
+                                    .child(truncate_str(&detail, 36)),
+                            ),
+                    );
+                }
+
+                let selected_doc = comp
+                    .filtered
+                    .get(comp.selected)
+                    .and_then(|&i| comp.items.get(i))
+                    .and_then(|it| it.documentation.as_deref())
+                    .map(|d| truncate_str(d.lines().next().unwrap_or(d), 72));
+
+                let popup_w: f32 = 420.0;
+                let visible_rows = end_idx.saturating_sub(start_idx);
+                let popup_h: f32 = 24.0
+                    + (visible_rows as f32) * 24.0
+                    + if selected_doc.is_some() { 24.0 } else { 0.0 };
+
+                let (popup_left, popup_top) = self.compute_popup_pos(
+                    tab,
+                    cursor_line,
+                    cursor_col,
+                    popup_w,
+                    popup_h,
+                    false,
+                );
+
+                let mut popup = div()
+                    .absolute()
+                    .left(px(popup_left))
+                    .top(px(popup_top))
+                    .w(px(popup_w))
+                    .bg(rgb(0x1e222d))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .bg(rgb(0x161922))
+                            .border_b_1()
+                            .border_color(rgb(0x2e3340))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!("Completions ({total})"))
+                            .child("Tab/Enter: accept | Esc: close"),
+                    )
+                    .child(rows);
+
+                if let Some(doc_line) = selected_doc {
+                    popup = popup.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .bg(rgb(0x161922))
+                            .border_t_1()
+                            .border_color(rgb(0x2e3340))
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(doc_line),
+                    );
+                }
+
+                editor_container = editor_container.child(popup);
+            }
+
+            // Floating hover documentation card anchored cleanly above (or below) the hovered line.
+            // Uses `bottom` when above so its bottom edge never overlaps the hovered line, and
+            // supports moving the mouse into the popup to vertically scroll long documentation.
+            if let Some(hover) = &self.hover {
+                let cleaned = format_hover_markdown(&hover.text);
+                let line_count = cleaned.lines().count().max(1);
+                let hover_w: f32 = 460.0;
+                let estimated_h: f32 = (40.0 + (line_count as f32) * 18.0).min(260.0);
+                let (hover_left, anchor_y, vp_h) = self.compute_anchor_metrics(
+                    tab,
+                    hover.line,
+                    hover.col,
+                    hover_w,
+                );
+                let place_above = anchor_y >= estimated_h + 6.0
+                    || (vp_h > 0.0 && anchor_y >= vp_h - anchor_y - LINE_HEIGHT_PX);
+
+                let mut card = div()
+                    .id("hover-popup-card")
+                    .absolute()
+                    .left(px(hover_left))
+                    .w(px(hover_w))
+                    .max_h(px(260.0))
+                    .p(px(8.0))
+                    .bg(rgb(0x1e222d))
+                    .border_1()
+                    .border_color(rgb(0x475569))
+                    .rounded(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        this.hover_mouse_inside_popup = true;
+                        this.hover_dismiss_at = None;
+                        this.pending_mouse_hover = None;
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.hover_mouse_inside_popup = true;
+                            this.hover_dismiss_at = None;
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.hover = None;
+                        this.hover_mouse_inside_popup = false;
+                        this.hover_dismiss_at = None;
+                        this.pending_mouse_hover = None;
+                        cx.notify();
+                    }));
+
+                if place_above && vp_h > 0.0 {
+                    let dist_from_bottom = (vp_h - anchor_y + 2.0).max(4.0);
+                    card = card.bottom(px(dist_from_bottom));
+                } else {
+                    let top = (anchor_y + LINE_HEIGHT_PX + 2.0).max(4.0);
+                    card = card.top(px(top));
+                }
+
+                editor_container = editor_container.child(
+                    card.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child("Type / Hover (Ctrl+K)")
+                            .child(
+                                div()
+                                    .id("hover-close-btn")
+                                    .px(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(rgb(0x94a3b8))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hover = None;
+                                        this.hover_mouse_inside_popup = false;
+                                        this.hover_dismiss_at = None;
+                                        this.pending_mouse_hover = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("hover-doc-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.hover_scroll_handle)
+                            .pr(px(4.0))
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(cleaned),
+                    ),
+                );
+            }
+
+            editor_container.into_any_element()
         } else {
             // Empty state when no scripts are open yet
             let host_clone = Rc::clone(&self.host);
@@ -982,7 +1735,10 @@ impl Render for ScriptEditorPanel {
             LspStatus::Starting => ("RA: Starting...".to_string(), rgb(0x60a5fa)),
             LspStatus::Indexing(msg) => (format!("RA: {msg}"), rgb(0xfbbf24)),
             LspStatus::Ready => ("RA: Ready".to_string(), rgb(0x4ade80)),
-            LspStatus::Unavailable(_) => ("RA: Unavailable".to_string(), rgb(0x94a3b8)),
+            LspStatus::Unavailable(reason) => (
+                format!("RA: Unavailable ({})", truncate_str(reason, 48)),
+                rgb(0xf87171),
+            ),
         };
 
         let (err_count, warn_count, cursor_diag_msg) = if let Some(tab) =
@@ -1063,6 +1819,45 @@ impl Render for ScriptEditorPanel {
             .id("script-editor-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, _, _, _cx| {
+                // Any mouse movement inside the panel that wasn't stopped by the hover card
+                // means the pointer is outside the hover popup -> arm quick dismiss.
+                if this.hover_mouse_inside_popup {
+                    this.hover_mouse_inside_popup = false;
+                    if this.hover.is_some() {
+                        this.hover_dismiss_at.get_or_insert_with(Instant::now);
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    // Clicking anywhere outside the hover/completion popups closes them immediately.
+                    let had_popup = this.hover.is_some() || this.completion.is_some();
+                    this.hover = None;
+                    this.hover_mouse_inside_popup = false;
+                    this.hover_dismiss_at = None;
+                    this.pending_mouse_hover = None;
+                    this.dismiss_completion();
+                    if had_popup {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    let had_popup = this.hover.is_some() || this.completion.is_some();
+                    this.hover = None;
+                    this.hover_mouse_inside_popup = false;
+                    this.hover_dismiss_at = None;
+                    this.pending_mouse_hover = None;
+                    this.dismiss_completion();
+                    if had_popup {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .size_full()
@@ -1239,4 +2034,81 @@ fn build_line_highlights(
     }
 
     out
+}
+
+fn identifier_prefix_start(doc: &ScriptDocument) -> usize {
+    let (line, col) = doc.cursor_line_col();
+    let line_str = doc.line_str(line);
+    let chars: Vec<char> = line_str.chars().collect();
+    let mut c = col.min(chars.len());
+    while c > 0 && (chars[c - 1].is_alphanumeric() || chars[c - 1] == '_') {
+        c -= 1;
+    }
+    doc.line_col_to_char(line, c)
+}
+
+fn slice_doc_chars(doc: &ScriptDocument, start_char: usize, end_char: usize) -> String {
+    if start_char >= end_char {
+        return String::new();
+    }
+    let (line, col_start) = doc.char_to_line_col(start_char);
+    let (line_end, col_end) = doc.char_to_line_col(end_char);
+    if line != line_end {
+        return String::new();
+    }
+    let line_str = doc.line_str(line);
+    line_str
+        .chars()
+        .skip(col_start)
+        .take(col_end.saturating_sub(col_start))
+        .collect()
+}
+
+fn completion_badge_color(kind: CompletionKind) -> gpui::Rgba {
+    match kind {
+        CompletionKind::Function | CompletionKind::Method => rgb(0x2563eb),
+        CompletionKind::Struct | CompletionKind::Enum | CompletionKind::Trait => rgb(0xd97706),
+        CompletionKind::Field | CompletionKind::Variable => rgb(0x059669),
+        CompletionKind::Macro => rgb(0x0d9488),
+        CompletionKind::Keyword => rgb(0x7c3aed),
+        CompletionKind::Module => rgb(0x475569),
+        CompletionKind::Constant | CompletionKind::TypeParam => rgb(0xdb2777),
+        CompletionKind::Snippet | CompletionKind::Other => rgb(0x334155),
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Strips markdown code fences (```` ```rust ```` / ```` ``` ````) and horizontal rules
+/// from `rust-analyzer` hover markdown and collapses redundant blank lines.
+fn format_hover_markdown(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut prev_blank = true;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed == "---" {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out.push("");
+                prev_blank = true;
+            }
+        } else {
+            out.push(line);
+            prev_blank = false;
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }

@@ -1074,12 +1074,14 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(())
     }
 
-    fn poll_script_build(&mut self) {
+    /// Polls any in-flight background Cargo script build and applies its diagnostics and
+    /// compiled `.wasm` outputs upon completion. Returns `true` when a build just finished.
+    pub fn poll_script_build(&mut self) -> bool {
         let Some(handle) = self.script_build_handle.as_mut() else {
-            return;
+            return false;
         };
         let Some(result) = handle.try_recv() else {
-            return;
+            return false;
         };
         self.script_build_handle = None;
 
@@ -1133,6 +1135,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 self.last_status = Some(msg);
             }
         }
+        true
     }
 
     /// Discovers and queues any pre-built `.wasm` script modules under `<assets_root>/scripts/`.

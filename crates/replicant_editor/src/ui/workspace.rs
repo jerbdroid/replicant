@@ -4,11 +4,12 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     AppContext, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, rgb,
 };
 
 use crate::host::EngineHost;
@@ -201,6 +202,7 @@ pub struct EditorWorkspace {
     split_ratio: f32,
     active_resize: Option<ResizeDrag>,
     _subscriptions: Vec<Subscription>,
+    _build_poll_task: Task<()>,
 }
 
 impl EditorWorkspace {
@@ -242,6 +244,26 @@ impl EditorWorkspace {
 
         let prefs = EditorLayoutPrefs::load();
 
+        // Poll background script builds independently of ViewportPanel::render so
+        // Ctrl+S / Build Scripts always completes in Code-only mode too.
+        let build_poll_task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.host.borrow_mut().poll_script_build() {
+                            this.notify_all(cx);
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
         Self {
             host,
             focus_handle,
@@ -262,6 +284,7 @@ impl EditorWorkspace {
             _subscriptions: vec![
                 sub_t, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
             ],
+            _build_poll_task: build_poll_task,
         }
     }
 

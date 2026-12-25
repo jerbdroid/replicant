@@ -5,6 +5,7 @@ rust_library(
     srcs = [
         "src/commands/mod.rs",
         "src/commands/scene_ops.rs",
+        "src/editor/completion.rs",
         "src/editor/document.rs",
         "src/editor/highlight.rs",
         "src/editor/mod.rs",
