@@ -33,8 +33,75 @@ pub const SPRITE_FLAG_FLIP_X: u32 = 1 << 1;
 /// Sprite flag: mirror texture vertically.
 pub const SPRITE_FLAG_FLIP_Y: u32 = 1 << 2;
 
+/// Sprite flag: use binary hard-edge cutoff (`d <= 0.0`) instead of `fwidth` anti-aliasing
+/// for analytical SDF primitive shapes (ideal for crisp pixel-art virtual canvases).
+pub const SPRITE_FLAG_SHAPE_HARD_EDGE: u32 = 1 << 3;
+
+/// Bit shift of the 4-bit [`SpriteShapeKind`] discriminator inside [`GpuSpriteInstance::flags`].
+pub const SPRITE_FLAG_SHAPE_SHIFT: u32 = 4;
+
+/// Bit mask of the 4-bit [`SpriteShapeKind`] discriminator inside [`GpuSpriteInstance::flags`].
+pub const SPRITE_FLAG_SHAPE_MASK: u32 = 0x0F << SPRITE_FLAG_SHAPE_SHIFT;
+
 /// Push-constant flag: convert sRGB tint color to linear for `*Srgb` render targets.
 const PC_FLAG_OUTPUT_LINEAR: u32 = 1 << 0;
+
+/// Push-constant flag: multiply RGB as well as alpha by analytical shape coverage
+/// (required for [`BlendMode2d::Premultiplied`] and [`BlendMode2d::Multiply`] batches).
+const PC_FLAG_PREMULTIPLY_COVERAGE: u32 = 1 << 1;
+
+/// Analytical 2D primitive shape kind encoded in bits `4..8` of [`GpuSpriteInstance::flags`].
+///
+/// Discriminant values match `SPRITE_SHAPE_*` constants in `shaders/sprite_2d.slang` verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum SpriteShapeKind {
+    /// Standard full-quad rectangle (fast path; zero SDF evaluation overhead).
+    #[default]
+    Rect = 0,
+    /// Inscribed circle (`radius = min(half_w, half_h)`).
+    Circle = 1,
+    /// Axis-aligned ellipse filling `(width, height)`.
+    Ellipse = 2,
+    /// Rectangle with circular corners (`shape_param0` = world-space corner radius).
+    RoundedRect = 3,
+    /// Hollow circle/annulus (`shape_param0` = world-space ring thickness).
+    Ring = 4,
+    /// Stadium / capsule oriented automatically along the longer axis of `(width, height)`.
+    Capsule = 5,
+    /// Isosceles/skewed triangle (`shape_param0` = normalized apex X offset in `[-0.5, 0.5]`).
+    Triangle = 6,
+    /// Regular convex N-gon (`shape_param0` = `rotation_rad`, `custom_data` = `sides | (corner_norm << 16)`).
+    RegularPolygon = 7,
+    /// Regular N-pointed star (`shape_param0` = `rotation_rad`, `custom_data` = `points | (inner_ratio << 16)`).
+    Star = 8,
+}
+
+impl SpriteShapeKind {
+    /// Encodes this shape kind into its [`GpuSpriteInstance::flags`] bitfield position.
+    #[inline]
+    #[must_use]
+    pub const fn to_flags(self) -> u32 {
+        (self as u32) << SPRITE_FLAG_SHAPE_SHIFT
+    }
+
+    /// Decodes a [`SpriteShapeKind`] from [`GpuSpriteInstance::flags`] (unknown values fall back to `Rect`).
+    #[inline]
+    #[must_use]
+    pub const fn from_flags(flags: u32) -> Self {
+        match (flags & SPRITE_FLAG_SHAPE_MASK) >> SPRITE_FLAG_SHAPE_SHIFT {
+            1 => Self::Circle,
+            2 => Self::Ellipse,
+            3 => Self::RoundedRect,
+            4 => Self::Ring,
+            5 => Self::Capsule,
+            6 => Self::Triangle,
+            7 => Self::RegularPolygon,
+            8 => Self::Star,
+            _ => Self::Rect,
+        }
+    }
+}
 
 /// Default initial sprite instance capacity per ring-buffered frame slot.
 const DEFAULT_INITIAL_SPRITE_CAPACITY: usize = 2048;
@@ -130,7 +197,7 @@ pub struct GpuSpriteInstance {
     /// 2D world basis vectors pre-scaled by sprite world size:
     /// `[col0.x, col0.y, col1.x, col1.y]`.
     pub basis_xy: [f32; 4],
-    /// Bottom-left world-space quad origin `(origin.x, origin.y)`, `world_z`, and reserved float.
+    /// Bottom-left world-space quad origin `(origin.x, origin.y)`, `world_z`, and `shape_param0`.
     pub origin_z: [f32; 4],
     /// Atlas UV top-left encoded as normalized `u16` (`0..=65535`).
     pub uv_min: [u16; 2],
@@ -138,15 +205,15 @@ pub struct GpuSpriteInstance {
     pub uv_max: [u16; 2],
     /// Packed RGBA8 sRGB-encoded tint (`r | (g << 8) | (b << 16) | (a << 24)`).
     pub color: u32,
-    /// Bitmask of `SPRITE_FLAG_*`.
+    /// Bitmask of `SPRITE_FLAG_*` plus 4-bit [`SpriteShapeKind`] in bits `4..8`.
     pub flags: u32,
     /// Global bindless texture index (or `BindlessTextureIndex::INVALID` for solid quads).
     pub texture_idx: u32,
     /// Global bindless sampler index.
     pub sampler_idx: u32,
-    /// Reserved for Phase 3 2D normal-map bindless texture index.
+    /// Optional 2D normal-map bindless texture index.
     pub normal_idx: u32,
-    /// Reserved for Phase 3 custom per-sprite payload.
+    /// Packed per-shape secondary payload (`shape_param1`, e.g., `sides | (unorm16 << 16)`).
     pub custom_data: u32,
 }
 
@@ -161,6 +228,155 @@ impl GpuSpriteInstance {
             (uv[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
             (uv[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
         ]
+    }
+
+    /// Packs a `u8` count (`sides` / `points`) and a normalized `[0.0, 1.0]` float parameter
+    /// into the 32-bit `custom_data` (`shape_param1`) field.
+    #[inline]
+    #[must_use]
+    pub fn pack_shape_param1(count: u8, norm_param: f32) -> u32 {
+        let hi = (norm_param.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        u32::from(count) | (hi << 16)
+    }
+
+    /// Configures the analytical SDF primitive shape fields in-place.
+    #[inline]
+    pub fn set_shape_raw(
+        &mut self,
+        kind: SpriteShapeKind,
+        param0: f32,
+        param1: u32,
+        hard_edges: bool,
+    ) {
+        self.flags &= !(SPRITE_FLAG_SHAPE_MASK | SPRITE_FLAG_SHAPE_HARD_EDGE);
+        self.flags |= kind.to_flags();
+        if hard_edges {
+            self.flags |= SPRITE_FLAG_SHAPE_HARD_EDGE;
+        }
+        self.origin_z[3] = param0;
+        self.custom_data = param1;
+    }
+
+    /// Builder variant of [`Self::set_shape_raw`].
+    #[inline]
+    #[must_use]
+    pub fn with_shape_raw(
+        mut self,
+        kind: SpriteShapeKind,
+        param0: f32,
+        param1: u32,
+        hard_edges: bool,
+    ) -> Self {
+        self.set_shape_raw(kind, param0, param1, hard_edges);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_circle(self, hard_edges: bool) -> Self {
+        self.with_shape_raw(SpriteShapeKind::Circle, 0.0, 0, hard_edges)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_ellipse(self, hard_edges: bool) -> Self {
+        self.with_shape_raw(SpriteShapeKind::Ellipse, 0.0, 0, hard_edges)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_rounded_rect(self, corner_radius: f32, hard_edges: bool) -> Self {
+        self.with_shape_raw(
+            SpriteShapeKind::RoundedRect,
+            corner_radius.max(0.0),
+            0,
+            hard_edges,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_ring(self, thickness: f32, hard_edges: bool) -> Self {
+        self.with_shape_raw(SpriteShapeKind::Ring, thickness.max(0.0), 0, hard_edges)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_capsule(self, hard_edges: bool) -> Self {
+        self.with_shape_raw(SpriteShapeKind::Capsule, 0.0, 0, hard_edges)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_triangle(self, apex_offset: f32, hard_edges: bool) -> Self {
+        self.with_shape_raw(
+            SpriteShapeKind::Triangle,
+            apex_offset.clamp(-0.5, 0.5),
+            0,
+            hard_edges,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_regular_polygon(
+        self,
+        sides: u8,
+        rotation_rad: f32,
+        corner_radius_norm: f32,
+        hard_edges: bool,
+    ) -> Self {
+        self.with_shape_raw(
+            SpriteShapeKind::RegularPolygon,
+            rotation_rad,
+            Self::pack_shape_param1(sides.max(3), corner_radius_norm),
+            hard_edges,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_star(
+        self,
+        points: u8,
+        inner_ratio: f32,
+        rotation_rad: f32,
+        hard_edges: bool,
+    ) -> Self {
+        self.with_shape_raw(
+            SpriteShapeKind::Star,
+            rotation_rad,
+            Self::pack_shape_param1(points.max(3), inner_ratio.clamp(0.05, 0.99)),
+            hard_edges,
+        )
+    }
+
+    /// Decodes the [`SpriteShapeKind`] stored in `self.flags`.
+    #[inline]
+    #[must_use]
+    pub const fn shape_kind(&self) -> SpriteShapeKind {
+        SpriteShapeKind::from_flags(self.flags)
+    }
+
+    /// Returns `true` when binary hard-edge SDF cutoff is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn shape_hard_edges(&self) -> bool {
+        (self.flags & SPRITE_FLAG_SHAPE_HARD_EDGE) != 0
+    }
+
+    /// Returns the primary float shape parameter (`origin_z[3]`).
+    #[inline]
+    #[must_use]
+    pub const fn shape_param0(&self) -> f32 {
+        self.origin_z[3]
+    }
+
+    /// Returns the packed secondary shape payload (`custom_data`).
+    #[inline]
+    #[must_use]
+    pub const fn shape_param1(&self) -> u32 {
+        self.custom_data
     }
 
     /// Builds a [`GpuSpriteInstance`] from a world 4×4 transform matrix, sprite size,
@@ -543,12 +759,16 @@ impl Sprite2dRenderer {
         let instance_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
 
         let build_packet = |batch: &Sprite2dBatch| {
+            let mut batch_pc_flags = pc_flags;
+            if matches!(batch.blend, BlendMode2d::Premultiplied | BlendMode2d::Multiply) {
+                batch_pc_flags |= PC_FLAG_PREMULTIPLY_COVERAGE;
+            }
             let mut pc = [0u8; 32];
             pc[0..4].copy_from_slice(&buf_bindless.raw().to_le_bytes());
             pc[4..8].copy_from_slice(&header_byte_offset.to_le_bytes());
             pc[8..12].copy_from_slice(&instance_base_byte_offset.to_le_bytes());
             pc[12..16].copy_from_slice(&batch.first_instance.to_le_bytes());
-            pc[16..20].copy_from_slice(&pc_flags.to_le_bytes());
+            pc[16..20].copy_from_slice(&batch_pc_flags.to_le_bytes());
 
             Sprite2dDrawPacket {
                 pipeline: self.pipelines[batch.blend.as_index()],
@@ -799,6 +1019,176 @@ mod tests {
         let mut bytes = Vec::new();
         inst.write_le_bytes(&mut bytes);
         assert_eq!(bytes.len(), 64);
+    }
+
+    #[test]
+    fn gpu_sprite_instance_shape_packing_preserves_flags_and_layout() {
+        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 64);
+
+        let all_kinds = [
+            SpriteShapeKind::Rect,
+            SpriteShapeKind::Circle,
+            SpriteShapeKind::Ellipse,
+            SpriteShapeKind::RoundedRect,
+            SpriteShapeKind::Ring,
+            SpriteShapeKind::Capsule,
+            SpriteShapeKind::Triangle,
+            SpriteShapeKind::RegularPolygon,
+            SpriteShapeKind::Star,
+        ];
+        for kind in all_kinds {
+            assert_eq!(SpriteShapeKind::from_flags(kind.to_flags()), kind);
+        }
+        // Unknown 4-bit discriminator falls back safely to Rect.
+        assert_eq!(
+            SpriteShapeKind::from_flags(0xF << SPRITE_FLAG_SHAPE_SHIFT),
+            SpriteShapeKind::Rect
+        );
+
+        let base = GpuSpriteInstance::from_world_matrix(
+            Mat4::IDENTITY,
+            Vec2::new(2.0, 2.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::CYAN,
+            SPRITE_FLAG_FLIP_X,
+            None,
+            BindlessSamplerIndex::new(1),
+        );
+        assert_eq!(base.shape_kind(), SpriteShapeKind::Rect);
+        assert!(!base.shape_hard_edges());
+
+        let hex = base.with_regular_polygon(6, std::f32::consts::FRAC_PI_6, 0.25, true);
+        assert_eq!(hex.shape_kind(), SpriteShapeKind::RegularPolygon);
+        assert!(hex.shape_hard_edges());
+        assert_ne!(hex.flags & SPRITE_FLAG_FLIP_X, 0);
+        assert_ne!(hex.flags & SPRITE_FLAG_SOLID, 0);
+        assert!((hex.shape_param0() - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        assert_eq!(hex.shape_param1() & 0xFF, 6);
+        let unpacked_corner = ((hex.shape_param1() >> 16) as f32) / 65535.0;
+        assert!((unpacked_corner - 0.25).abs() < 1e-4);
+
+        let mut bytes = Vec::new();
+        hex.write_le_bytes(&mut bytes);
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(
+            f32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            hex.shape_param0()
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[60..64].try_into().unwrap()),
+            hex.shape_param1()
+        );
+
+        // Clamping: sides < 3 clamps to 3, apex_offset clamps to [-0.5, 0.5], star inner_ratio clamps to [0.05, 0.99].
+        let tri_clamped = base.with_triangle(2.0, false);
+        assert_eq!(tri_clamped.shape_kind(), SpriteShapeKind::Triangle);
+        assert_eq!(tri_clamped.shape_param0(), 0.5);
+        assert!(!tri_clamped.shape_hard_edges());
+
+        let poly_clamped = base.with_regular_polygon(1, 0.0, 0.0, false);
+        assert_eq!(poly_clamped.shape_param1() & 0xFF, 3);
+
+        let star = base.with_star(5, 0.45, 0.0, false);
+        assert_eq!(star.shape_kind(), SpriteShapeKind::Star);
+        assert_eq!(star.shape_param1() & 0xFF, 5);
+    }
+
+    #[test]
+    fn sprite_2d_renderer_sets_premultiply_coverage_flag_and_encodes_all_shapes() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "sprite_2d_shapes_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut renderer = Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let sampler = renderer.nearest_sampler_bindless();
+        let make = |x: f32| {
+            GpuSpriteInstance::from_world_matrix(
+                Mat4::from_translation(glam::Vec3::new(x, 0.0, 0.0)),
+                Vec2::new(1.5, 1.0),
+                Vec2::splat(0.5),
+                [0.0, 0.0],
+                [1.0, 1.0],
+                Color::WHITE,
+                0,
+                None,
+                sampler,
+            )
+        };
+
+        let instances = vec![
+            make(0.0),
+            make(2.0).with_circle(false),
+            make(4.0).with_ellipse(false),
+            make(6.0).with_rounded_rect(0.2, false),
+            make(8.0).with_ring(0.15, false),
+            make(10.0).with_capsule(false),
+            make(12.0).with_triangle(0.0, false),
+            make(14.0).with_regular_polygon(6, 0.0, 0.1, true),
+            make(16.0).with_star(5, 0.45, 0.0, false),
+        ];
+
+        let batches = vec![
+            Sprite2dBatch {
+                blend: BlendMode2d::Alpha,
+                scissor: None,
+                first_instance: 0,
+                instance_count: 5,
+                sort_key: 0,
+            },
+            Sprite2dBatch {
+                blend: BlendMode2d::Premultiplied,
+                scissor: None,
+                first_instance: 5,
+                instance_count: 2,
+                sort_key: 1,
+            },
+            Sprite2dBatch {
+                blend: BlendMode2d::Multiply,
+                scissor: None,
+                first_instance: 7,
+                instance_count: 2,
+                sort_key: 2,
+            },
+        ];
+
+        let mut frame_2d = Frame2dDraw::new();
+        renderer
+            .upload_and_emit(&mut engine, Mat4::IDENTITY, &instances, &batches, &mut frame_2d)
+            .unwrap();
+        assert_eq!(frame_2d.packets().len(), 3);
+
+        let pc_flags = |idx: usize| {
+            u32::from_le_bytes(
+                frame_2d.packets()[idx].push_constants[16..20]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(pc_flags(0) & PC_FLAG_PREMULTIPLY_COVERAGE, 0);
+        assert_ne!(pc_flags(1) & PC_FLAG_PREMULTIPLY_COVERAGE, 0);
+        assert_ne!(pc_flags(2) & PC_FLAG_PREMULTIPLY_COVERAGE, 0);
+
+        let mut graph = RenderGraph::new();
+        let target = graph.create_color_target("target", 64, 64, TextureFormat::Rgba8Unorm);
+        record_2d_pass(
+            &mut graph,
+            target,
+            (64, 64),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+        let compiled = graph.compile();
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
     }
 
     #[test]
