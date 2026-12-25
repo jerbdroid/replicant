@@ -560,6 +560,14 @@ impl ActionMap {
         self
     }
 
+    pub fn action_names(&self) -> impl Iterator<Item = &str> {
+        self.actions.keys().map(String::as_str)
+    }
+
+    pub fn axis_2d_names(&self) -> impl Iterator<Item = &str> {
+        self.axes_2d.keys().map(String::as_str)
+    }
+
     pub fn is_action_down(&self, action: &str, input: &InputState) -> bool {
         self.actions
             .get(action)

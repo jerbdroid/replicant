@@ -1,0 +1,9 @@
+[package]
+name = "replicant_script_sdk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+replicant_script_macros = { path = "../replicant_script_macros" }
+serde.workspace = true

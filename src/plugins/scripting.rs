@@ -1,0 +1,656 @@
+//! Engine bridge plugin ([`ScriptPlugin`]) connecting [`ScriptHost`] to Replicant's
+//! Cerberus ECS, `SceneSimulating` isolation, `ActionMap`/`InputState`, `Time`/`FixedTime`,
+//! `Console`, and `ScheduleLabel::{FixedUpdate, Update}`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use cerberus::ecs::{Entity, World};
+use cerberus::events::Events;
+use replicant_app::{
+    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, ScheduleLabel, Time, UpdateSet,
+};
+use replicant_platform::{ActionMap, InputState};
+use replicant_scripting::{
+    ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
+    ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
+    ScriptLogLevel, ScriptRuntime, ScriptTime, ScriptTransform, StaticRuntime,
+};
+
+use crate::console::{Console, ConsoleLevel};
+use crate::scene::{
+    Name, SceneMember, SceneSimulating, SceneVisible, Transform, entity_is_simulating,
+    spawn_spatial,
+};
+
+type PendingModuleFactory = Box<dyn FnOnce(&mut ScriptHost) + Send>;
+
+/// Registers [`ScriptHost`], [`ScriptEvent`], and the fixed/update script dispatch systems
+/// into Replicant's schedules.
+#[derive(Default)]
+pub struct ScriptPlugin {
+    pending_modules: Mutex<Vec<PendingModuleFactory>>,
+}
+
+impl ScriptPlugin {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a Static Native script module to be installed when the plugin builds.
+    #[must_use]
+    pub fn with_static_module(
+        self,
+        name: impl Into<String>,
+        register: impl FnOnce(&mut ScriptApp) + Send + 'static,
+    ) -> Self {
+        let name = name.into();
+        if let Ok(mut list) = self.pending_modules.lock() {
+            list.push(Box::new(move |host| {
+                host.add_runtime(Box::new(StaticRuntime::new(name, register)));
+            }));
+        }
+        self
+    }
+
+    /// Registers a pre-built [`ScriptRuntime`] (e.g. `StaticRuntime` or `WasmRuntime`).
+    #[must_use]
+    pub fn with_runtime(self, runtime: Box<dyn ScriptRuntime>) -> Self {
+        if let Ok(mut list) = self.pending_modules.lock() {
+            list.push(Box::new(move |host| {
+                host.add_runtime(runtime);
+            }));
+        }
+        self
+    }
+}
+
+impl Plugin for ScriptPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_event::<ScriptEvent>().init_resource::<ScriptHost>();
+
+        if let Ok(mut pending) = self.pending_modules.lock()
+            && let Some(host) = app.world_mut().resource_mut::<ScriptHost>()
+        {
+            for install in pending.drain(..) {
+                install(host);
+            }
+        }
+
+        app.add_systems(
+            ScheduleLabel::FixedUpdate,
+            script_fixed_update_system.in_set(FixedUpdateSet::Simulation),
+        )
+        .add_systems(
+            ScheduleLabel::Update,
+            script_update_system.in_set(UpdateSet::Gameplay),
+        );
+    }
+}
+
+#[inline]
+fn to_script_transform(tf: Transform) -> ScriptTransform {
+    ScriptTransform {
+        translation: tf.translation,
+        rotation: tf.rotation,
+        scale: tf.scale,
+    }
+}
+
+#[inline]
+fn from_script_transform(tf: ScriptTransform) -> Transform {
+    Transform {
+        translation: tf.translation,
+        rotation: tf.rotation,
+        scale: tf.scale,
+    }
+}
+
+fn snapshot_time(world: &World) -> ScriptTime {
+    let time = world.resource::<Time>();
+    let fixed = world.resource::<FixedTime>();
+    ScriptTime {
+        delta_seconds: time.map_or(0.0, Time::delta_secs),
+        elapsed_seconds: time.map_or(0.0, Time::elapsed_secs_f64),
+        fixed_delta_seconds: fixed.map_or(1.0 / 60.0, |f| f.timestep().as_secs_f32()),
+        frame_count: time.map_or(0, Time::frame_count),
+        paused: time.is_some_and(Time::is_paused),
+    }
+}
+
+fn snapshot_input(world: &World) -> ScriptInputSnapshot {
+    let mut snap = ScriptInputSnapshot::default();
+    let Some(input) = world.resource::<InputState>() else {
+        return snap;
+    };
+    snap.cursor_logical = input.cursor_logical();
+    if let Some(actions) = world.resource::<ActionMap>() {
+        for name in actions.action_names() {
+            if actions.is_action_down(name, input) {
+                snap.actions_down.insert(name.to_owned());
+            }
+            if actions.is_action_just_pressed(name, input) {
+                snap.actions_just_pressed.insert(name.to_owned());
+            }
+        }
+        for axis in actions.axis_2d_names() {
+            let v = actions.axis_2d(axis, input);
+            if v != [0.0, 0.0] {
+                snap.axes_2d.insert(axis.to_owned(), v);
+            }
+        }
+    }
+    snap
+}
+
+fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
+    let time = snapshot_time(world);
+    let input = snapshot_input(world);
+    let incoming_events = host.take_incoming_events();
+
+    // Collect all currently simulating entities with `ScriptData`.
+    let mut active_entities = HashSet::new();
+    let mut entities_sync = Vec::new();
+
+    for (idx, rec) in world.entity_records().iter().enumerate() {
+        if !rec.alive {
+            continue;
+        }
+        let entity = Entity::new(idx as u32, rec.generation);
+        let Some(script_data) = world.get::<ScriptData>(entity) else {
+            continue;
+        };
+        if !entity_is_simulating(world.get::<SceneMember>(entity)) {
+            continue;
+        }
+        active_entities.insert(entity);
+
+        let script_entity = host.get_or_assign_entity(entity);
+        let needs_hydration = !host.is_hydrated(entity);
+        if needs_hydration {
+            host.mark_hydrated(entity);
+        }
+
+        let name = world.get::<Name>(entity).map(|n| n.as_str().to_owned());
+        let transform = world.get::<Transform>(entity).copied().map(to_script_transform);
+
+        let (initial_components, initial_behaviors) = if needs_hydration {
+            let comps = if script_data.components.is_empty() {
+                None
+            } else {
+                Some(script_data.components.clone())
+            };
+            let behaviors = if script_data.behaviors.is_empty() {
+                None
+            } else {
+                Some(
+                    script_data
+                        .behaviors
+                        .iter()
+                        .map(|b| ScriptBehaviorSync {
+                            type_name: b.type_name.clone(),
+                            enabled: b.enabled,
+                            properties: b.properties.clone(),
+                        })
+                        .collect(),
+                )
+            };
+            (comps, behaviors)
+        } else {
+            (None, None)
+        };
+
+        entities_sync.push(ScriptEntitySyncIn {
+            entity: script_entity,
+            name,
+            transform,
+            initial_components,
+            initial_behaviors,
+        });
+    }
+
+    let despawned_entities = host.prune_inactive(&active_entities);
+
+    ScriptFrameInput {
+        time,
+        input,
+        incoming_events,
+        entities: entities_sync,
+        despawned_entities,
+    }
+}
+
+fn log_script_message(world: &mut World, level: ScriptLogLevel, message: String) {
+    let log_lvl = match level {
+        ScriptLogLevel::Trace => log::Level::Trace,
+        ScriptLogLevel::Debug => log::Level::Debug,
+        ScriptLogLevel::Info => log::Level::Info,
+        ScriptLogLevel::Warn => log::Level::Warn,
+        ScriptLogLevel::Error => log::Level::Error,
+    };
+    log::log!(log_lvl, "[script] {message}");
+
+    if let Some(console) = world.resource_mut::<Console>() {
+        let console_lvl = match level {
+            ScriptLogLevel::Trace => ConsoleLevel::Trace,
+            ScriptLogLevel::Debug => ConsoleLevel::Debug,
+            ScriptLogLevel::Info => ConsoleLevel::Info,
+            ScriptLogLevel::Warn => ConsoleLevel::Warn,
+            ScriptLogLevel::Error => ConsoleLevel::Error,
+        };
+        console.push_line(console_lvl, format!("[script] {message}"));
+    }
+}
+
+fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFrameOutput) {
+    let mut temp_to_real: HashMap<ScriptEntity, Entity> = HashMap::new();
+
+    // 1. Apply dirty transforms first.
+    for (script_entity, script_tf) in output.dirty_transforms {
+        if let Some(entity) = host.resolve_entity(script_entity)
+            && let Some(tf) = world.get_mut::<Transform>(entity)
+        {
+            *tf = from_script_transform(script_tf);
+        }
+    }
+
+    // 2. Flush deferred commands.
+    for cmd in output.commands {
+        match cmd {
+            ScriptCommand::SetTransform { entity, transform } => {
+                let target = host
+                    .resolve_entity(entity)
+                    .or_else(|| temp_to_real.get(&entity).copied());
+                if let Some(e) = target
+                    && let Some(tf) = world.get_mut::<Transform>(e)
+                {
+                    *tf = from_script_transform(transform);
+                }
+            }
+            ScriptCommand::SpawnEmpty {
+                temp_id,
+                name,
+                transform,
+            } => {
+                let e = spawn_spatial(world, from_script_transform(transform));
+                if let Some(n) = name {
+                    let _ = world.add_component(e, Name::new(n));
+                }
+                let _ = world.add_component(e, SceneSimulating);
+                let _ = world.add_component(e, SceneVisible);
+                temp_to_real.insert(temp_id, e);
+            }
+            ScriptCommand::Despawn { entity } => {
+                let target = host
+                    .resolve_entity(entity)
+                    .or_else(|| temp_to_real.get(&entity).copied());
+                if let Some(e) = target {
+                    world.destroy(e);
+                }
+            }
+            ScriptCommand::EmitEvent { channel, payload } => {
+                host.send_event(channel.clone(), payload.clone());
+                if let Some(events) = world.resource_mut::<Events<ScriptEvent>>() {
+                    events.send(ScriptEvent { channel, payload });
+                }
+            }
+            ScriptCommand::Log { level, message } => {
+                log_script_message(world, level, message);
+            }
+        }
+    }
+}
+
+fn step_all_runtimes(world: &mut World, is_fixed: bool) {
+    let Some(mut host) = world.remove_resource::<ScriptHost>() else {
+        return;
+    };
+    if host.is_empty() {
+        world.insert_resource(host);
+        return;
+    }
+
+    let frame = build_frame_input(world, &mut host);
+    let dt = if is_fixed {
+        frame.time.fixed_delta_seconds
+    } else {
+        frame.time.delta_seconds
+    };
+
+    let mut outputs = Vec::with_capacity(host.runtimes().len());
+    let mut errors: Vec<(String, String)> = Vec::new();
+
+    for runtime in host.runtimes_mut() {
+        let mod_name = runtime.name().to_owned();
+        if let Err(err) = runtime.sync_in(&frame) {
+            errors.push((mod_name, err.to_string()));
+            continue;
+        }
+        let step_res = if is_fixed {
+            runtime.step_fixed(dt)
+        } else {
+            runtime.step_update(dt)
+        };
+        if let Err(err) = step_res {
+            errors.push((mod_name, err.to_string()));
+            continue;
+        }
+        outputs.push(runtime.sync_out());
+    }
+
+    for (mod_name, msg) in errors {
+        log_script_message(
+            world,
+            ScriptLogLevel::Error,
+            format!("module '{mod_name}' failed: {msg}"),
+        );
+    }
+
+    for output in outputs {
+        apply_frame_output(world, &mut host, output);
+    }
+
+    world.insert_resource(host);
+}
+
+/// Exclusive system registered in [`FixedUpdateSet::Simulation`] that steps all loaded
+/// script runtimes on each fixed simulation tick.
+pub fn script_fixed_update_system(world: &mut World) {
+    step_all_runtimes(world, true);
+}
+
+/// Exclusive system registered in [`UpdateSet::Gameplay`] that steps all loaded
+/// script runtimes once per frame.
+pub fn script_update_system(world: &mut World) {
+    step_all_runtimes(world, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use cerberus::events::EventReader;
+    use cerberus::scheduler::ResMut;
+    use replicant_app::App;
+    use replicant_platform::{ActionMap, Axis2DSource, InputEvent, InputState, KeyCode, WindowId};
+    use replicant_script_sdk::prelude::*;
+    use replicant_scripting::{ScriptData, ScriptEvent, ScriptHost};
+
+    use super::*;
+    use crate::plugins::MinimalPlugins;
+    use crate::scene::{
+        GlobalTransform, IsolationPolicy, SceneManager, SceneTypeRegistry, SaveOptions,
+        SpawnOptions, save_world_to_ron, spawn_scene_from_ron,
+    };
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptComponent)]
+    struct Velocity {
+        #[prop(min = -100.0, max = 100.0)]
+        x: f32,
+        #[prop(min = -100.0, max = 100.0)]
+        y: f32,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+    struct MoverBehavior {
+        #[prop(min = 0.0, max = 50.0, display = "Move Speed")]
+        speed: f32,
+        #[serde(skip)]
+        spawn_count: u32,
+    }
+
+    impl ScriptBehavior for MoverBehavior {
+        fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>) {
+            self.spawn_count += 1;
+            ctx.log_info(format!("spawned {}", ctx.name().unwrap_or("unnamed")));
+            ctx.emit_event("mover::spawned", &self.spawn_count);
+        }
+
+        fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+            let axis = ctx.input_axis_2d("move");
+            if let Some(vel) = ctx.get_mut::<Velocity>() {
+                vel.x = axis.x * self.speed;
+                vel.y = axis.y * self.speed;
+            }
+        }
+    }
+
+    fn integrate_velocity_system(world: &mut ScriptWorld) {
+        let dt = world.time().fixed_delta_seconds;
+        world.for_each_transform_mut_and::<Velocity>(|_entity, tf, vel| {
+            tf.translation.x += vel.x * dt;
+            tf.translation.y += vel.y * dt;
+        });
+    }
+
+    fn register_test_module(app: &mut ScriptApp) {
+        app.register_component::<Velocity>("test::Velocity")
+            .register_behavior::<MoverBehavior>("test::MoverBehavior")
+            .add_fixed_system_in(ScriptStage::PostBehavior, integrate_velocity_system);
+    }
+
+    #[test]
+    fn hybrid_behavior_and_ecs_system_integrate_velocity_and_propagate_transforms() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(ScriptPlugin::new().with_static_module("test", register_test_module));
+
+        let mut input = InputState::new();
+        input.apply_event(&InputEvent::Key {
+            window: WindowId::new(0, 0),
+            physical_key: KeyCode::KeyD,
+            pressed: true,
+            repeat: false,
+        });
+        let mut actions = ActionMap::new();
+        actions.bind_axis_2d(
+            "move",
+            Axis2DSource::WasdKeys {
+                up: KeyCode::KeyW,
+                down: KeyCode::KeyS,
+                left: KeyCode::KeyA,
+                right: KeyCode::KeyD,
+            },
+        );
+        app.insert_resource(input).insert_resource(actions);
+
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        // Spawn a simulating entity with both a custom ECS component and a behavior.
+        let hero = {
+            let world = built.world_mut();
+            let e = spawn_spatial(world, Transform::from_xyz(0.0, 0.0, 0.0));
+            world.add_component(e, Name::new("Hero")).unwrap();
+            world.add_component(e, SceneSimulating).unwrap();
+            let data = ScriptData::new()
+                .with_component("test::Velocity", &Velocity { x: 0.0, y: 0.0 })
+                .unwrap()
+                .with_behavior(
+                    "test::MoverBehavior",
+                    &MoverBehavior {
+                        speed: 10.0,
+                        spawn_count: 0,
+                    },
+                )
+                .unwrap();
+            world.add_component(e, data).unwrap();
+            e
+        };
+
+        // Step 3 fixed frames (3 * 1/60s = 0.05s at speed 10.0 -> x = 0.5).
+        for _ in 0..3 {
+            built
+                .update_with_delta(Duration::from_secs_f64(1.0 / 60.0))
+                .expect("update");
+        }
+
+        let tf = built.world().get::<Transform>(hero).unwrap();
+        assert!(
+            (tf.translation.x - 0.5).abs() < 1e-3,
+            "expected x ~= 0.5, got {}",
+            tf.translation.x
+        );
+        let gtf = built.world().get::<GlobalTransform>(hero).unwrap();
+        assert!((gtf.translation().x - 0.5).abs() < 1e-3);
+
+        // Verify manifest schema reflection was generated by proc-macros.
+        let host = built.world().resource::<ScriptHost>().unwrap();
+        let manifests = host.manifests();
+        assert_eq!(manifests.len(), 1);
+        let mover_manifest = manifests[0].1.find("test::MoverBehavior").unwrap();
+        assert_eq!(mover_manifest.schema.fields.len(), 1);
+        assert_eq!(mover_manifest.schema.fields[0].name, "speed");
+        assert_eq!(mover_manifest.schema.fields[0].display_name, "Move Speed");
+    }
+
+    #[test]
+    fn non_simulating_entities_are_frozen_for_pie_isolation() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(ScriptPlugin::new().with_static_module("test", register_test_module));
+
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        // Create a paused Edit scene (no SceneSimulating tag on its entities).
+        let frozen_entity = {
+            let world = built.world_mut();
+            let scene_id = world
+                .resource_mut::<SceneManager>()
+                .unwrap()
+                .create_empty("EditScene", IsolationPolicy::Dedicated)
+                .unwrap();
+            world.resource_mut::<SceneManager>().unwrap().deactivate(scene_id);
+            let e = spawn_spatial(world, Transform::from_xyz(1.0, 2.0, 0.0));
+            let data = ScriptData::new()
+                .with_component("test::Velocity", &Velocity { x: 50.0, y: 0.0 })
+                .unwrap();
+            world.add_component(e, data).unwrap();
+            // Register into deactivated scene and flush SceneManager lifecycle immediately
+            // (matching EngineHost::enter_play_mode).
+            let mut mgr = world.remove_resource::<SceneManager>().unwrap();
+            mgr.register_entity(world, e, scene_id).unwrap();
+            world.insert_resource(mgr);
+            crate::scene::scene_manager_lifecycle_system(world);
+            e
+        };
+
+        for _ in 0..5 {
+            built
+                .update_with_delta(Duration::from_secs_f64(1.0 / 60.0))
+                .expect("update");
+        }
+
+        let tf = built.world().get::<Transform>(frozen_entity).unwrap();
+        assert_eq!(tf.translation.x, 1.0, "non-simulating entity must not move");
+    }
+
+    #[test]
+    fn script_data_round_trips_through_scene_ron_serialization() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let mut built = app.build().expect("app build");
+
+        let world = built.world_mut();
+        let e = spawn_spatial(world, Transform::from_xyz(3.0, 4.0, 0.0));
+        world.add_component(e, Name::new("ScriptedHero")).unwrap();
+        let data = ScriptData::new()
+            .with_component("test::Velocity", &Velocity { x: 2.5, y: -1.0 })
+            .unwrap()
+            .with_behavior(
+                "test::MoverBehavior",
+                &MoverBehavior {
+                    speed: 12.5,
+                    spawn_count: 99, // #[serde(skip)] -> not persisted
+                },
+            )
+            .unwrap();
+        world.add_component(e, data.clone()).unwrap();
+
+        let reg = world.resource::<SceneTypeRegistry>().cloned().unwrap();
+        let ron = save_world_to_ron(world, &reg, &SaveOptions::default()).expect("save ron");
+
+        let mut world2 = World::new();
+        let spawned = spawn_scene_from_ron(&mut world2, &reg, &ron, &SpawnOptions::default())
+            .expect("spawn ron");
+        assert_eq!(spawned.roots.len(), 1);
+        let restored = world2
+            .get::<ScriptData>(spawned.roots[0])
+            .expect("ScriptData restored");
+        assert_eq!(restored, &data);
+    }
+
+    #[test]
+    fn script_panic_is_isolated_and_logged_without_crashing_app() {
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct PanickyBehavior;
+
+        impl ScriptBehavior for PanickyBehavior {
+            fn on_update(&mut self, _ctx: &mut ScriptContext<'_>, _dt: f32) {
+                panic!("boom inside script");
+            }
+        }
+
+        fn register_panicky(app: &mut ScriptApp) {
+            app.register_behavior::<PanickyBehavior>("test::Panicky");
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(ScriptPlugin::new().with_static_module("panicky", register_panicky));
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        let world = built.world_mut();
+        let e = spawn_spatial(world, Transform::IDENTITY);
+        world.add_component(e, SceneSimulating).unwrap();
+        let data = ScriptData::new()
+            .with_behavior("test::Panicky", &PanickyBehavior)
+            .unwrap();
+        world.add_component(e, data).unwrap();
+
+        // Must NOT panic the host frame loop!
+        built
+            .update_with_delta(Duration::from_millis(16))
+            .expect("frame succeeds despite script panic");
+    }
+
+    #[test]
+    fn script_events_propagate_to_cerberus_event_channel() {
+        #[derive(Default)]
+        struct RecordedScriptEvents(Vec<ScriptEvent>);
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(ScriptPlugin::new().with_static_module("test", register_test_module))
+            .init_resource::<RecordedScriptEvents>()
+            .add_systems(
+                ScheduleLabel::PostUpdate,
+                |mut reader: EventReader<ScriptEvent>, mut log: ResMut<RecordedScriptEvents>| {
+                    for ev in reader.read() {
+                        log.0.push(ev.clone());
+                    }
+                },
+            );
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        let world = built.world_mut();
+        let e = spawn_spatial(world, Transform::IDENTITY);
+        world.add_component(e, SceneSimulating).unwrap();
+        let data = ScriptData::new()
+            .with_behavior("test::MoverBehavior", &MoverBehavior::default())
+            .unwrap();
+        world.add_component(e, data).unwrap();
+
+        built
+            .update_with_delta(Duration::from_secs_f64(1.0 / 60.0))
+            .expect("update");
+
+        let recorded = built.world().resource::<RecordedScriptEvents>().unwrap();
+        assert_eq!(recorded.0.len(), 1);
+        assert_eq!(recorded.0[0].channel, "mover::spawned");
+    }
+}

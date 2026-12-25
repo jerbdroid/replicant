@@ -1,0 +1,425 @@
+//! Script module registration ([`ScriptApp`]) and executable [`ScriptModuleInstance`].
+//!
+//! `ScriptModuleInstance` is shared by both Static Native (`StaticRuntime`) and
+//! WASM (`WasmRuntime` in Phase 2), guaranteeing identical execution semantics.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::behavior::{ScriptBehavior, ScriptContext};
+use crate::schema::{
+    HasPropertySchema, ScriptComponent, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
+};
+use crate::types::{
+    ScriptBehaviorSync, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
+    ScriptFrameOutput,
+};
+use crate::value::{ScriptValue, from_script_value, to_script_value};
+use crate::world::ScriptWorld;
+
+/// Execution stage for ECS-style script systems relative to entity-attached behaviors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptStage {
+    /// Runs before entity-attached [`ScriptBehavior`] callbacks.
+    PreBehavior,
+    /// Runs after entity-attached [`ScriptBehavior`] callbacks (default).
+    #[default]
+    PostBehavior,
+}
+
+type ScriptSystemFn = Box<dyn FnMut(&mut ScriptWorld) + Send + Sync>;
+
+trait DynBehaviorInstance: Send + Sync {
+    fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>);
+    fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, dt: f32);
+    fn on_update(&mut self, ctx: &mut ScriptContext<'_>, dt: f32);
+    fn on_destroy(&mut self, ctx: &mut ScriptContext<'_>);
+    fn serialize_state(&self) -> Result<ScriptValue, ScriptError>;
+}
+
+struct TypedBehaviorInstance<B: ScriptBehavior + Serialize> {
+    inner: B,
+}
+
+impl<B: ScriptBehavior + Serialize> DynBehaviorInstance for TypedBehaviorInstance<B> {
+    fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>) {
+        self.inner.on_spawn(ctx);
+    }
+
+    fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, dt: f32) {
+        self.inner.on_fixed_update(ctx, dt);
+    }
+
+    fn on_update(&mut self, ctx: &mut ScriptContext<'_>, dt: f32) {
+        self.inner.on_update(ctx, dt);
+    }
+
+    fn on_destroy(&mut self, ctx: &mut ScriptContext<'_>) {
+        self.inner.on_destroy(ctx);
+    }
+
+    fn serialize_state(&self) -> Result<ScriptValue, ScriptError> {
+        to_script_value(&self.inner)
+    }
+}
+
+type BehaviorFactoryFn =
+    fn(&ScriptValue) -> Result<Box<dyn DynBehaviorInstance>, ScriptError>;
+
+struct LiveBehavior {
+    enabled: bool,
+    spawned: bool,
+    instance: Box<dyn DynBehaviorInstance>,
+}
+
+/// Builder passed to a script module's `register(app: &mut ScriptApp)` entry point.
+#[derive(Default)]
+pub struct ScriptApp {
+    world: ScriptWorld,
+    manifest: ScriptModuleManifest,
+    behavior_factories: HashMap<&'static str, BehaviorFactoryFn>,
+    fixed_pre_systems: Vec<ScriptSystemFn>,
+    fixed_post_systems: Vec<ScriptSystemFn>,
+    update_pre_systems: Vec<ScriptSystemFn>,
+    update_post_systems: Vec<ScriptSystemFn>,
+}
+
+impl ScriptApp {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a user-defined ECS [`ScriptComponent`] under a canonical `type_name`.
+    pub fn register_component<C: ScriptComponent>(
+        &mut self,
+        type_name: &'static str,
+    ) -> &mut Self {
+        self.world.register_component::<C>(type_name);
+        let default_value = to_script_value(&C::default()).unwrap_or(ScriptValue::Unit);
+        self.manifest.types.push(ScriptTypeManifest {
+            type_name: type_name.to_owned(),
+            kind: ScriptTypeKind::Component,
+            schema: C::property_schema(),
+            default_value,
+        });
+        self
+    }
+
+    /// Registers an entity-attached [`ScriptBehavior`] under a canonical `type_name`.
+    pub fn register_behavior<B>(&mut self, type_name: &'static str) -> &mut Self
+    where
+        B: ScriptBehavior + HasPropertySchema + Default + Serialize + DeserializeOwned,
+    {
+        fn factory<B>(value: &ScriptValue) -> Result<Box<dyn DynBehaviorInstance>, ScriptError>
+        where
+            B: ScriptBehavior + Default + Serialize + DeserializeOwned,
+        {
+            let mut merged = to_script_value(&B::default())?;
+            merged.merge_patch(value);
+            let inner: B = from_script_value(&merged)?;
+            Ok(Box::new(TypedBehaviorInstance { inner }))
+        }
+
+        // Wrapper that preserves the canonical registered `type_name` on the instance.
+        self.behavior_factories.insert(type_name, factory::<B>);
+        let default_value = to_script_value(&B::default()).unwrap_or(ScriptValue::Unit);
+        self.manifest.types.push(ScriptTypeManifest {
+            type_name: type_name.to_owned(),
+            kind: ScriptTypeKind::Behavior,
+            schema: B::property_schema(),
+            default_value,
+        });
+        self
+    }
+
+    /// Registers an ECS-style fixed-timestep system running in [`ScriptStage::PostBehavior`].
+    pub fn add_fixed_system(
+        &mut self,
+        system: impl FnMut(&mut ScriptWorld) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.add_fixed_system_in(ScriptStage::PostBehavior, system)
+    }
+
+    /// Registers an ECS-style fixed-timestep system in the specified [`ScriptStage`].
+    pub fn add_fixed_system_in(
+        &mut self,
+        stage: ScriptStage,
+        system: impl FnMut(&mut ScriptWorld) + Send + Sync + 'static,
+    ) -> &mut Self {
+        match stage {
+            ScriptStage::PreBehavior => self.fixed_pre_systems.push(Box::new(system)),
+            ScriptStage::PostBehavior => self.fixed_post_systems.push(Box::new(system)),
+        }
+        self
+    }
+
+    /// Registers an ECS-style variable-timestep update system running in [`ScriptStage::PostBehavior`].
+    pub fn add_update_system(
+        &mut self,
+        system: impl FnMut(&mut ScriptWorld) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.add_update_system_in(ScriptStage::PostBehavior, system)
+    }
+
+    /// Registers an ECS-style variable-timestep update system in the specified [`ScriptStage`].
+    pub fn add_update_system_in(
+        &mut self,
+        stage: ScriptStage,
+        system: impl FnMut(&mut ScriptWorld) + Send + Sync + 'static,
+    ) -> &mut Self {
+        match stage {
+            ScriptStage::PreBehavior => self.update_pre_systems.push(Box::new(system)),
+            ScriptStage::PostBehavior => self.update_post_systems.push(Box::new(system)),
+        }
+        self
+    }
+
+    /// Finalizes this builder into an executable [`ScriptModuleInstance`].
+    #[must_use]
+    pub fn build(self) -> ScriptModuleInstance {
+        ScriptModuleInstance {
+            world: self.world,
+            manifest: self.manifest,
+            behavior_factories: self.behavior_factories,
+            behaviors: BTreeMap::new(),
+            fixed_pre_systems: self.fixed_pre_systems,
+            fixed_post_systems: self.fixed_post_systems,
+            update_pre_systems: self.update_pre_systems,
+            update_post_systems: self.update_post_systems,
+        }
+    }
+}
+
+/// Live executable instance of a registered script module.
+pub struct ScriptModuleInstance {
+    world: ScriptWorld,
+    manifest: ScriptModuleManifest,
+    behavior_factories: HashMap<&'static str, BehaviorFactoryFn>,
+    behaviors: BTreeMap<ScriptEntity, Vec<(String, LiveBehavior)>>,
+    fixed_pre_systems: Vec<ScriptSystemFn>,
+    fixed_post_systems: Vec<ScriptSystemFn>,
+    update_pre_systems: Vec<ScriptSystemFn>,
+    update_post_systems: Vec<ScriptSystemFn>,
+}
+
+impl ScriptModuleInstance {
+    #[inline]
+    #[must_use]
+    pub fn manifest(&self) -> &ScriptModuleManifest {
+        &self.manifest
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn world(&self) -> &ScriptWorld {
+        &self.world
+    }
+
+    /// Applies batched host Sync-In: updates time/input/events, despawns removed entities,
+    /// syncs mirrored transforms/names, and hydrates new script components and behaviors.
+    pub fn sync_in(&mut self, frame: &ScriptFrameInput) -> Result<(), ScriptError> {
+        self.world.set_frame_header(
+            frame.time,
+            frame.input.clone(),
+            frame.incoming_events.clone(),
+        );
+
+        // 1. Destroy despawned entities (running on_destroy hooks first).
+        for &entity in &frame.despawned_entities {
+            self.despawn_entity(entity);
+        }
+
+        // 2. Sync entity headers and hydrate initial components / behaviors.
+        for ent in &frame.entities {
+            self.world
+                .sync_entity_header(ent.entity, ent.name.clone(), ent.transform);
+
+            if let Some(ref comps) = ent.initial_components {
+                for (type_name, value) in comps {
+                    let _ = self
+                        .world
+                        .insert_component_from_value(ent.entity, type_name, value)?;
+                }
+            }
+
+            if let Some(ref behavior_specs) = ent.initial_behaviors {
+                let mut live_list = Vec::new();
+                for spec in behavior_specs {
+                    if let Some(&factory) = self.behavior_factories.get(spec.type_name.as_str()) {
+                        let instance = factory(&spec.properties)?;
+                        live_list.push((
+                            spec.type_name.clone(),
+                            LiveBehavior {
+                                enabled: spec.enabled,
+                                spawned: false,
+                                instance,
+                            },
+                        ));
+                    }
+                }
+                if !live_list.is_empty() {
+                    self.behaviors.insert(ent.entity, live_list);
+                }
+            }
+        }
+
+        // 3. Fire `on_spawn` for any newly hydrated behaviors.
+        self.fire_pending_spawns();
+        Ok(())
+    }
+
+    fn fire_pending_spawns(&mut self) {
+        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
+        for entity in entities {
+            if let Some(mut list) = self.behaviors.remove(&entity) {
+                for (_, entry) in &mut list {
+                    if entry.enabled && !entry.spawned {
+                        entry.spawned = true;
+                        let mut ctx = ScriptContext::new(entity, &mut self.world);
+                        entry.instance.on_spawn(&mut ctx);
+                    }
+                }
+                self.behaviors.insert(entity, list);
+            }
+        }
+    }
+
+    fn despawn_entity(&mut self, entity: ScriptEntity) {
+        if let Some(mut list) = self.behaviors.remove(&entity) {
+            for (_, entry) in &mut list {
+                if entry.spawned {
+                    let mut ctx = ScriptContext::new(entity, &mut self.world);
+                    entry.instance.on_destroy(&mut ctx);
+                }
+            }
+        }
+        self.world.remove_entity(entity);
+    }
+
+    /// Executes one fixed-timestep tick: `PreBehavior` systems -> `on_fixed_update` -> `PostBehavior` systems.
+    pub fn step_fixed(&mut self, dt: f32) {
+        for sys in &mut self.fixed_pre_systems {
+            sys(&mut self.world);
+        }
+
+        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
+        for entity in entities {
+            if let Some(mut list) = self.behaviors.remove(&entity) {
+                for (_, entry) in &mut list {
+                    if entry.enabled {
+                        if !entry.spawned {
+                            entry.spawned = true;
+                            let mut ctx = ScriptContext::new(entity, &mut self.world);
+                            entry.instance.on_spawn(&mut ctx);
+                        }
+                        let mut ctx = ScriptContext::new(entity, &mut self.world);
+                        entry.instance.on_fixed_update(&mut ctx, dt);
+                    }
+                }
+                self.behaviors.insert(entity, list);
+            }
+        }
+
+        for sys in &mut self.fixed_post_systems {
+            sys(&mut self.world);
+        }
+    }
+
+    /// Executes one variable-timestep tick: `PreBehavior` systems -> `on_update` -> `PostBehavior` systems.
+    pub fn step_update(&mut self, dt: f32) {
+        for sys in &mut self.update_pre_systems {
+            sys(&mut self.world);
+        }
+
+        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
+        for entity in entities {
+            if let Some(mut list) = self.behaviors.remove(&entity) {
+                for (_, entry) in &mut list {
+                    if entry.enabled {
+                        if !entry.spawned {
+                            entry.spawned = true;
+                            let mut ctx = ScriptContext::new(entity, &mut self.world);
+                            entry.instance.on_spawn(&mut ctx);
+                        }
+                        let mut ctx = ScriptContext::new(entity, &mut self.world);
+                        entry.instance.on_update(&mut ctx, dt);
+                    }
+                }
+                self.behaviors.insert(entity, list);
+            }
+        }
+
+        for sys in &mut self.update_post_systems {
+            sys(&mut self.world);
+        }
+    }
+
+    /// Drains mutated transforms and deferred commands for host Sync-Out.
+    pub fn sync_out(&mut self) -> ScriptFrameOutput {
+        ScriptFrameOutput {
+            dirty_transforms: self.world.drain_dirty_transforms(),
+            commands: self.world.drain_commands(),
+        }
+    }
+
+    /// Captures all live user ECS components and behavior states for hot-reload migration.
+    #[must_use]
+    pub fn snapshot_state(&self) -> BTreeMap<ScriptEntity, ScriptEntitySnapshot> {
+        let mut out: BTreeMap<ScriptEntity, ScriptEntitySnapshot> = BTreeMap::new();
+
+        for (entity, comps) in self.world.snapshot_components() {
+            out.entry(entity).or_default().components = comps;
+        }
+
+        for (&entity, list) in &self.behaviors {
+            let entry = out.entry(entity).or_default();
+            for (type_name, live) in list {
+                if let Ok(props) = live.instance.serialize_state() {
+                    entry.behaviors.push(ScriptBehaviorSync {
+                        type_name: type_name.clone(),
+                        enabled: live.enabled,
+                        properties: props,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Restores serialized component and behavior state into this instance (merging defaults).
+    pub fn restore_state(
+        &mut self,
+        snapshot: &BTreeMap<ScriptEntity, ScriptEntitySnapshot>,
+    ) -> Result<(), ScriptError> {
+        for (&entity, snap) in snapshot {
+            for (type_name, val) in &snap.components {
+                let _ = self
+                    .world
+                    .insert_component_from_value(entity, type_name, val)?;
+            }
+            let mut live_list = Vec::new();
+            for spec in &snap.behaviors {
+                if let Some(&factory) = self.behavior_factories.get(spec.type_name.as_str()) {
+                    let instance = factory(&spec.properties)?;
+                    live_list.push((
+                        spec.type_name.clone(),
+                        LiveBehavior {
+                            enabled: spec.enabled,
+                            // Preserve spawned state across hot-reload so on_spawn does not re-fire.
+                            spawned: true,
+                            instance,
+                        },
+                    ));
+                }
+            }
+            if !live_list.is_empty() {
+                self.behaviors.insert(entity, live_list);
+            }
+        }
+        Ok(())
+    }
+}

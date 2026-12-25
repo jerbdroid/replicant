@@ -1,0 +1,10 @@
+[package]
+name = "replicant_scripting"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cerberus.workspace = true
+log.workspace = true
+replicant_script_sdk = { path = "../replicant_script_sdk" }
+serde.workspace = true

@@ -25,6 +25,8 @@ pub use replicant_gltf as gltf;
 pub use replicant_io as io;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
+pub use replicant_script_sdk as script_sdk;
+pub use replicant_scripting as scripting;
 pub use replicant_text as text;
 
 pub use app::{
@@ -105,10 +107,14 @@ pub use plugins::{
     DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle, DebugText, DefaultPlugins,
     FPS_HUD_OVERLAY_LAYER, GltfPlugin, GraphicsPlugin, HdrForwardPlugin, HdrProceduralSkyConfig,
     IoPlugin, MinimalPlugins, OwnedIblEnvironment, Render2dPlugin, RenderCorePlugin, ScenePlugin,
-    Sprite2dGpuState, Sprite2dPlugin, TaskPoolPlugin, TextPlugin, TextScale, TimePlugin,
-    ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin, record_2d_viewport_graph,
-    render_2d_viewport_system, render_hdr_viewport_system, sync_frame_control_to_app_control_system,
+    ScriptPlugin, Sprite2dGpuState, Sprite2dPlugin, TaskPoolPlugin, TextPlugin, TextScale,
+    TimePlugin, ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin,
+    record_2d_viewport_graph, render_2d_viewport_system, render_hdr_viewport_system,
+    script_fixed_update_system, script_update_system, sync_frame_control_to_app_control_system,
     track_viewport_scale_system, upload_sprites_2d_system,
+};
+pub use scripting::{
+    ScriptAttachment, ScriptData, ScriptEvent, ScriptHost, ScriptRuntime, StaticRuntime,
 };
 pub use runtime::{
     EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,

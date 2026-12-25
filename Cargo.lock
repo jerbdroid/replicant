@@ -4417,6 +4417,8 @@ dependencies = [
  "replicant_io",
  "replicant_platform",
  "replicant_rhi",
+ "replicant_script_sdk",
+ "replicant_scripting",
  "replicant_text",
  "ron",
  "serde",
@@ -4495,6 +4497,34 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "raw-window-handle",
+]
+
+[[package]]
+name = "replicant_script_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "replicant_script_sdk"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "replicant_script_macros",
+ "serde",
+]
+
+[[package]]
+name = "replicant_scripting"
+version = "0.1.0"
+dependencies = [
+ "cerberus",
+ "log",
+ "replicant_script_sdk",
+ "serde",
 ]
 
 [[package]]

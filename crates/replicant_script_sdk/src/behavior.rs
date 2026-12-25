@@ -1,0 +1,188 @@
+//! Entity-attached [`ScriptBehavior`] trait and per-entity [`ScriptContext`].
+
+use serde::Serialize;
+
+use crate::schema::ScriptComponent;
+use crate::types::{
+    ScriptEntity, ScriptInputSnapshot, ScriptLogLevel, ScriptTime, ScriptTransform,
+};
+use crate::value::ScriptValue;
+use crate::world::ScriptWorld;
+
+/// Execution context passed to [`ScriptBehavior`] lifecycle and tick callbacks.
+///
+/// Provides ergonomic access to the owning entity's mirrored engine components
+/// (`Transform`, `Name`), sibling user ECS [`ScriptComponent`]s, input, time,
+/// events, and deferred world commands.
+pub struct ScriptContext<'a> {
+    entity: ScriptEntity,
+    world: &'a mut ScriptWorld,
+}
+
+impl<'a> ScriptContext<'a> {
+    #[inline]
+    pub fn new(entity: ScriptEntity, world: &'a mut ScriptWorld) -> Self {
+        Self { entity, world }
+    }
+
+    /// Returns the owning [`ScriptEntity`].
+    #[inline]
+    #[must_use]
+    pub const fn entity(&self) -> ScriptEntity {
+        self.entity
+    }
+
+    /// Returns a shared reference to the guest [`ScriptWorld`].
+    #[inline]
+    #[must_use]
+    pub fn world(&self) -> &ScriptWorld {
+        self.world
+    }
+
+    /// Returns an exclusive reference to the guest [`ScriptWorld`].
+    #[inline]
+    #[must_use]
+    pub fn world_mut(&mut self) -> &mut ScriptWorld {
+        self.world
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn time(&self) -> &ScriptTime {
+        self.world.time()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn input(&self) -> &ScriptInputSnapshot {
+        self.world.input()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_action_down(&self, action: &str) -> bool {
+        self.world.input().is_action_down(action)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_action_just_pressed(&self, action: &str) -> bool {
+        self.world.input().is_action_just_pressed(action)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn input_axis_2d(&self, axis: &str) -> glam::Vec2 {
+        self.world.input().axis_2d(axis)
+    }
+
+    /// Returns the owning entity's current [`ScriptTransform`], or [`ScriptTransform::IDENTITY`].
+    #[inline]
+    #[must_use]
+    pub fn transform(&self) -> ScriptTransform {
+        self.world.transform(self.entity).unwrap_or_default()
+    }
+
+    /// Updates the owning entity's [`ScriptTransform`] (synced back to Cerberus on Sync-Out).
+    #[inline]
+    pub fn set_transform(&mut self, transform: ScriptTransform) {
+        self.world.set_transform(self.entity, transform);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.world.name(self.entity)
+    }
+
+    /// Reads a sibling user [`ScriptComponent`] on the owning entity.
+    #[inline]
+    #[must_use]
+    pub fn get<C: ScriptComponent>(&self) -> Option<&C> {
+        self.world.get::<C>(self.entity)
+    }
+
+    /// Mutably accesses a sibling user [`ScriptComponent`] on the owning entity.
+    #[inline]
+    #[must_use]
+    pub fn get_mut<C: ScriptComponent>(&mut self) -> Option<&mut C> {
+        self.world.get_mut::<C>(self.entity)
+    }
+
+    /// Inserts or replaces a user [`ScriptComponent`] on the owning entity.
+    #[inline]
+    pub fn insert_component<C: ScriptComponent>(&mut self, component: C) {
+        self.world.insert(self.entity, component);
+    }
+
+    /// Removes a user [`ScriptComponent`] from the owning entity.
+    #[inline]
+    pub fn remove_component<C: ScriptComponent>(&mut self) -> Option<C> {
+        self.world.remove::<C>(self.entity)
+    }
+
+    /// Iterates over incoming events matching `channel`.
+    pub fn events<'b>(&'b self, channel: &'b str) -> impl Iterator<Item = &'b ScriptValue> + 'b {
+        self.world.events(channel)
+    }
+
+    /// Emits a named event to the host and other scripts.
+    #[inline]
+    pub fn emit_event<T: Serialize>(&mut self, channel: impl Into<String>, payload: &T) {
+        self.world.emit_event(channel, payload);
+    }
+
+    /// Queues spawning an empty spatial entity on the host.
+    #[inline]
+    pub fn spawn_empty(
+        &mut self,
+        name: Option<String>,
+        transform: ScriptTransform,
+    ) -> ScriptEntity {
+        self.world.spawn_empty(name, transform)
+    }
+
+    /// Queues despawning `entity` on the host.
+    #[inline]
+    pub fn despawn(&mut self, entity: ScriptEntity) {
+        self.world.despawn(entity);
+    }
+
+    #[inline]
+    pub fn log(&mut self, level: ScriptLogLevel, message: impl Into<String>) {
+        self.world.log(level, message);
+    }
+
+    #[inline]
+    pub fn log_info(&mut self, message: impl Into<String>) {
+        self.world.log_info(message);
+    }
+
+    #[inline]
+    pub fn log_warn(&mut self, message: impl Into<String>) {
+        self.world.log_warn(message);
+    }
+
+    #[inline]
+    pub fn log_error(&mut self, message: impl Into<String>) {
+        self.world.log_error(message);
+    }
+}
+
+/// Entity-attached script behavior trait (Unity/Godot-style lifecycle callbacks).
+///
+/// Implement this on a `#[derive(Serialize, Deserialize, ScriptProperties)]` struct and
+/// register it via [`crate::ScriptApp::register_behavior`].
+pub trait ScriptBehavior: Send + Sync + 'static {
+    /// Invoked once when the entity enters active simulation (`SceneSimulating`).
+    fn on_spawn(&mut self, _ctx: &mut ScriptContext<'_>) {}
+
+    /// Invoked on each `FixedUpdateSet::Simulation` tick while enabled.
+    fn on_fixed_update(&mut self, _ctx: &mut ScriptContext<'_>, _dt: f32) {}
+
+    /// Invoked once per frame during `UpdateSet::Gameplay` while enabled.
+    fn on_update(&mut self, _ctx: &mut ScriptContext<'_>, _dt: f32) {}
+
+    /// Invoked once when the entity is despawned or its scene is unloaded.
+    fn on_destroy(&mut self, _ctx: &mut ScriptContext<'_>) {}
+}

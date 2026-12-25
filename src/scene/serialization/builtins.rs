@@ -45,6 +45,7 @@ pub const TYPE_NAME_POINT_LIGHT: &str = "replicant::PointLight";
 pub const TYPE_NAME_SPOT_LIGHT: &str = "replicant::SpotLight";
 pub const TYPE_NAME_POINT_LIGHT_2D: &str = "replicant::PointLight2d";
 pub const TYPE_NAME_LIGHT_OCCLUDER_2D: &str = "replicant::LightOccluder2d";
+pub const TYPE_NAME_SCRIPT_DATA: &str = "replicant::ScriptData";
 pub const TYPE_NAME_SCENE_ENVIRONMENT: &str = "replicant::SceneEnvironment";
 pub const TYPE_NAME_AMBIENT_LIGHT_2D: &str = "replicant::AmbientLight2d";
 
@@ -120,6 +121,7 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
     })?;
     registry.register::<PointLight2d>(TYPE_NAME_POINT_LIGHT_2D)?;
     registry.register::<LightOccluder2d>(TYPE_NAME_LIGHT_OCCLUDER_2D)?;
+    registry.register::<replicant_scripting::ScriptData>(TYPE_NAME_SCRIPT_DATA)?;
     register_asset_ref_types(registry)?;
 
     // SceneEnvironment uses a serde proxy that excludes runtime bindless GPU indices.
