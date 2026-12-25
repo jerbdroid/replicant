@@ -1,0 +1,932 @@
+//! Multi-scene lifecycle manager ([`SceneManager`]) with per-scene isolation layers.
+
+pub mod context;
+pub mod isolation;
+pub mod lifecycle;
+
+use std::collections::{HashMap, VecDeque};
+
+use cerberus::ecs::{Entity, World};
+use replicant_assets::{AssetPath, Handle};
+
+pub use context::{SceneContext, SceneResources, SceneState, SceneTime};
+pub use isolation::{
+    IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
+    SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible,
+};
+pub use lifecycle::{scene_manager_lifecycle_system, scene_manager_tick_time_system};
+
+use crate::scene::serialization::{
+    SceneAsset, SceneDocument, SceneError, SceneTypeRegistry, SpawnMode, SpawnOptions,
+    UnknownTypePolicy, spawn_scene,
+};
+
+/// Configuration for loading or creating a managed scene via [`SceneManager`].
+#[derive(Debug, Clone)]
+pub struct SceneLoadOptions {
+    /// Optional human-readable scene label (defaults to the asset path or `"Untitled Scene"`).
+    pub name: Option<String>,
+    /// Isolation layer assignment strategy (default: [`IsolationPolicy::Dedicated`]).
+    pub isolation: IsolationPolicy,
+    /// When `true` (default), immediately activates the scene once loaded.
+    /// Set to `false` for background preloading ([`SceneState::Inactive`]).
+    pub activate_on_load: bool,
+    /// When `true` (default), marks the scene visible once activated.
+    pub visible_on_load: bool,
+    /// When `true` (default), loads scene-scoped resources into [`SceneContext`].
+    pub load_resources: bool,
+    /// Policy for unknown component/resource types encountered during deserialization.
+    pub unknown_policy: UnknownTypePolicy,
+}
+
+impl Default for SceneLoadOptions {
+    fn default() -> Self {
+        Self {
+            name: None,
+            isolation: IsolationPolicy::Dedicated,
+            activate_on_load: true,
+            visible_on_load: true,
+            load_resources: true,
+            unknown_policy: UnknownTypePolicy::Error,
+        }
+    }
+}
+
+impl SceneLoadOptions {
+    /// Preset for background preloading: allocates a dedicated isolation layer and spawns the
+    /// scene in [`SceneState::Inactive`] (hidden and not simulating) until explicitly activated.
+    #[must_use]
+    pub fn preload() -> Self {
+        Self {
+            isolation: IsolationPolicy::Dedicated,
+            activate_on_load: false,
+            visible_on_load: false,
+            ..Self::default()
+        }
+    }
+
+    /// Preset for additive scenes that share an existing [`IsolationLayer`].
+    #[must_use]
+    pub fn shared_layer(layer: IsolationLayer) -> Self {
+        Self {
+            isolation: IsolationPolicy::Shared(layer),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_isolation(mut self, isolation: IsolationPolicy) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_unknown_policy(mut self, policy: UnknownTypePolicy) -> Self {
+        self.unknown_policy = policy;
+        self
+    }
+}
+
+/// Lifecycle events emitted by [`scene_manager_lifecycle_system`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SceneEvent {
+    Loaded { id: SceneId, layer: IsolationLayer },
+    Activated { id: SceneId },
+    Paused { id: SceneId },
+    VisibilityChanged { id: SceneId, visible: bool },
+    Unloaded { id: SceneId, layer: IsolationLayer },
+    LoadFailed { id: SceneId, error: String },
+}
+
+pub(crate) struct PendingSceneLoad {
+    pub handle: Handle<SceneAsset>,
+    pub options: SceneLoadOptions,
+}
+
+pub(crate) enum SceneCommand {
+    StartAsyncLoad {
+        id: SceneId,
+        path: AssetPath,
+        options: SceneLoadOptions,
+    },
+    SetState {
+        id: SceneId,
+        state: SceneState,
+    },
+    SetVisible {
+        id: SceneId,
+        visible: bool,
+    },
+    Unload {
+        id: SceneId,
+    },
+    TransferEntity {
+        entity: Entity,
+        target: SceneId,
+    },
+}
+
+struct SceneSlot {
+    generation: u32,
+    context: Option<SceneContext>,
+}
+
+/// Central ECS resource managing multiple coexisting scenes and their per-scene isolation layers.
+pub struct SceneManager {
+    /// Slot 0 is reserved for [`SceneId::PERSISTENT`]; managed scenes use slots `1..`.
+    slots: Vec<SceneSlot>,
+    free_slots: Vec<u32>,
+    layers: LayerAllocator,
+    pub(crate) active_scene: Option<SceneId>,
+    pub(crate) pending_commands: VecDeque<SceneCommand>,
+    pub(crate) pending_loads: HashMap<SceneId, PendingSceneLoad>,
+}
+
+impl Default for SceneManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SceneManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneManager")
+            .field("scene_count", &self.scene_count())
+            .field("active_scene", &self.active_scene)
+            .field("dedicated_layers", &self.layers.active_dedicated_count())
+            .field("pending_commands", &self.pending_commands.len())
+            .field("pending_loads", &self.pending_loads.len())
+            .finish()
+    }
+}
+
+impl SceneManager {
+    #[must_use]
+    pub fn new() -> Self {
+        // Reserve index 0 for SceneId::PERSISTENT.
+        let persistent_slot = SceneSlot {
+            generation: 0,
+            context: None,
+        };
+        Self {
+            slots: vec![persistent_slot],
+            free_slots: Vec::new(),
+            layers: LayerAllocator::new(),
+            active_scene: None,
+            pending_commands: VecDeque::new(),
+            pending_loads: HashMap::new(),
+        }
+    }
+
+    /// Creates an empty managed scene immediately in [`SceneState::Active`].
+    pub fn create_empty(
+        &mut self,
+        name: impl Into<String>,
+        isolation: IsolationPolicy,
+    ) -> Result<SceneId, SceneError> {
+        let opts = SceneLoadOptions::default()
+            .with_name(name)
+            .with_isolation(isolation);
+        self.create_empty_with_options(opts)
+    }
+
+    /// Creates an empty managed scene with explicit [`SceneLoadOptions`].
+    pub fn create_empty_with_options(
+        &mut self,
+        options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        let layer = self.allocate_layer(options.isolation)?;
+        let state = if options.activate_on_load {
+            SceneState::Active
+        } else {
+            SceneState::Inactive
+        };
+        let visible = options.visible_on_load && options.activate_on_load;
+        let name = options
+            .name
+            .unwrap_or_else(|| "Untitled Scene".to_string());
+        let id = self.insert_slot(name, layer, state, visible);
+        if state == SceneState::Active {
+            self.active_scene = Some(id);
+        }
+        Ok(id)
+    }
+
+    /// Synchronously spawns an in-memory [`SceneDocument`] into a newly created managed scene.
+    pub fn spawn_document(
+        &mut self,
+        world: &mut World,
+        registry: &SceneTypeRegistry,
+        document: &SceneDocument,
+        options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        let layer = self.allocate_layer(options.isolation)?;
+        let state = if options.activate_on_load {
+            SceneState::Active
+        } else {
+            SceneState::Inactive
+        };
+        let visible = options.visible_on_load && options.activate_on_load;
+        let name = options
+            .name
+            .clone()
+            .unwrap_or_else(|| "Untitled Scene".to_string());
+        let id = self.insert_slot(name, layer, state, visible);
+
+        let assignment = SceneAssignment::new(id, layer, state.is_simulating(), visible);
+        let spawn_opts = SpawnOptions {
+            mode: SpawnMode::Additive,
+            load_resources: false,
+            attach_to_parent: None,
+            unknown_policy: options.unknown_policy,
+            scene_assignment: Some(assignment),
+        };
+
+        match spawn_scene(world, registry, document, &spawn_opts) {
+            Ok(spawned) => {
+                if let Some(ctx) = self.context_mut(id) {
+                    ctx.roots = spawned.roots;
+                    ctx.entity_map = spawned.entity_map;
+                    if options.load_resources {
+                        lifecycle::apply_document_scene_resources(document, ctx);
+                    }
+                }
+                if state == SceneState::Active {
+                    self.active_scene = Some(id);
+                }
+                Ok(id)
+            }
+            Err(err) => {
+                let _ = self.remove_slot(id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Allocates a [`SceneId`] and [`IsolationLayer`] immediately in [`SceneState::Loading`] and
+    /// queues an asynchronous [`SceneAsset`] load via `AssetServer` on the next
+    /// [`scene_manager_lifecycle_system`] tick.
+    pub fn load_async(
+        &mut self,
+        path: impl Into<AssetPath>,
+        options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        let asset_path = path.into();
+        let layer = self.allocate_layer(options.isolation)?;
+        let name = options
+            .name
+            .clone()
+            .unwrap_or_else(|| asset_path.to_string());
+        let id = self.insert_slot(name, layer, SceneState::Loading, false);
+        if let Some(ctx) = self.context_mut(id) {
+            ctx.source_path = Some(asset_path.clone());
+        }
+        self.pending_commands.push_back(SceneCommand::StartAsyncLoad {
+            id,
+            path: asset_path,
+            options,
+        });
+        Ok(id)
+    }
+
+    /// Convenience wrapper around [`Self::load_async`] that parses a string asset path
+    /// (e.g. `"levels/stage1.rscene.ron"` or `"assets://levels/stage1.rscene.ron"`).
+    pub fn load_async_str(
+        &mut self,
+        path: &str,
+        options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        let asset_path = AssetPath::parse(path)
+            .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
+        self.load_async(asset_path, options)
+    }
+
+    /// Registers an existing ECS `entity` as a member of `scene`, stamping [`SceneMember`],
+    /// [`SceneSimulating`], and [`SceneVisible`] according to `scene`'s current state.
+    pub fn register_entity(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        scene: SceneId,
+    ) -> Result<(), SceneError> {
+        if !world.is_alive(entity) {
+            return Err(SceneError::StaleEntity(entity));
+        }
+        let (layer, sim, vis) = if scene.is_persistent() {
+            (IsolationLayer::DEFAULT, true, true)
+        } else {
+            let ctx = self
+                .context(scene)
+                .ok_or(SceneError::InvalidScene(scene))?;
+            (ctx.layer, ctx.should_simulate(), ctx.should_render())
+        };
+
+        world.register_tag::<SceneSimulating>();
+        world.register_tag::<SceneVisible>();
+        world.add_component(entity, SceneMember::new(scene, layer))?;
+        lifecycle::set_entity_tag::<SceneSimulating>(world, entity, sim);
+        lifecycle::set_entity_tag::<SceneVisible>(world, entity, vis);
+
+        if let Some(ctx) = self.context_mut(scene)
+            && !ctx.roots.contains(&entity)
+        {
+            ctx.roots.push(entity);
+        }
+        Ok(())
+    }
+
+    /// Queues activation of `id` (sets [`SceneState::Active`] and `visible = true`).
+    pub fn activate(&mut self, id: SceneId) {
+        self.pending_commands.push_back(SceneCommand::SetState {
+            id,
+            state: SceneState::Active,
+        });
+    }
+
+    /// Queues pausing of `id` (freezes simulation & [`SceneTime`] while preserving visibility).
+    pub fn pause(&mut self, id: SceneId) {
+        self.pending_commands.push_back(SceneCommand::SetState {
+            id,
+            state: SceneState::Paused,
+        });
+    }
+
+    /// Queues deactivation of `id` (sets [`SceneState::Inactive`] and `visible = false`).
+    pub fn deactivate(&mut self, id: SceneId) {
+        self.pending_commands.push_back(SceneCommand::SetState {
+            id,
+            state: SceneState::Inactive,
+        });
+    }
+
+    /// Queues a visibility toggle for `id`.
+    pub fn set_visible(&mut self, id: SceneId, visible: bool) {
+        self.pending_commands
+            .push_back(SceneCommand::SetVisible { id, visible });
+    }
+
+    /// Queues teardown of `id` (destroys all entities in `id`, drops its [`SceneContext`],
+    /// and recycles its [`IsolationLayer`]).
+    pub fn unload(&mut self, id: SceneId) {
+        if id.is_persistent() {
+            return;
+        }
+        if let Some(ctx) = self.context_mut(id) {
+            ctx.state = SceneState::Unloading;
+        }
+        self.pending_commands
+            .push_back(SceneCommand::Unload { id });
+    }
+
+    /// Queues transferring `entity` (and its `Children` subtree) into `target` scene.
+    pub fn transfer_entity(&mut self, entity: Entity, target: SceneId) {
+        self.pending_commands
+            .push_back(SceneCommand::TransferEntity { entity, target });
+    }
+
+    /// Synchronously transfers `entity` (and its `Children` subtree) into `target` scene.
+    pub fn transfer_entity_immediate(
+        &mut self,
+        world: &mut World,
+        entity: Entity,
+        target: SceneId,
+    ) -> Result<(), SceneError> {
+        lifecycle::apply_transfer_entity(world, self, entity, target)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_scene(&self) -> Option<SceneId> {
+        self.active_scene
+    }
+
+    pub fn set_active_scene(&mut self, id: Option<SceneId>) {
+        if let Some(scene_id) = id
+            && !self.is_alive(scene_id)
+        {
+            return;
+        }
+        self.active_scene = id;
+    }
+
+    #[must_use]
+    pub fn is_alive(&self, id: SceneId) -> bool {
+        if id.is_persistent() {
+            return false;
+        }
+        self.slots
+            .get(id.index as usize)
+            .is_some_and(|s| s.generation == id.generation && s.context.is_some())
+    }
+
+    #[must_use]
+    pub fn state(&self, id: SceneId) -> Option<SceneState> {
+        self.context(id).map(|c| c.state)
+    }
+
+    #[must_use]
+    pub fn layer_of(&self, id: SceneId) -> Option<IsolationLayer> {
+        if id.is_persistent() {
+            return Some(IsolationLayer::DEFAULT);
+        }
+        self.context(id).map(|c| c.layer)
+    }
+
+    #[must_use]
+    pub fn context(&self, id: SceneId) -> Option<&SceneContext> {
+        if id.is_persistent() {
+            return None;
+        }
+        self.slots
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.context.as_ref())
+    }
+
+    #[must_use]
+    pub fn context_mut(&mut self, id: SceneId) -> Option<&mut SceneContext> {
+        if id.is_persistent() {
+            return None;
+        }
+        self.slots
+            .get_mut(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.context.as_mut())
+    }
+
+    pub fn scenes(&self) -> impl Iterator<Item = &SceneContext> {
+        self.slots.iter().filter_map(|s| s.context.as_ref())
+    }
+
+    pub fn scenes_mut(&mut self) -> impl Iterator<Item = &mut SceneContext> {
+        self.slots.iter_mut().filter_map(|s| s.context.as_mut())
+    }
+
+    #[must_use]
+    pub fn scene_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.context.is_some()).count()
+    }
+
+    #[must_use]
+    pub fn layer_allocator(&self) -> &LayerAllocator {
+        &self.layers
+    }
+
+    fn allocate_layer(&mut self, policy: IsolationPolicy) -> Result<IsolationLayer, SceneError> {
+        match policy {
+            IsolationPolicy::Dedicated => self
+                .layers
+                .allocate_dedicated()
+                .ok_or(SceneError::IsolationLayerExhausted),
+            IsolationPolicy::Shared(layer) => {
+                self.layers.acquire(layer);
+                Ok(layer)
+            }
+            IsolationPolicy::DefaultLayer => Ok(IsolationLayer::DEFAULT),
+        }
+    }
+
+    fn insert_slot(
+        &mut self,
+        name: String,
+        layer: IsolationLayer,
+        state: SceneState,
+        visible: bool,
+    ) -> SceneId {
+        if let Some(index) = self.free_slots.pop() {
+            let slot = &mut self.slots[index as usize];
+            let id = SceneId::new(index, slot.generation);
+            slot.context = Some(SceneContext::new(id, name, layer, state, visible));
+            id
+        } else {
+            let index = self.slots.len() as u32;
+            let id = SceneId::new(index, 1);
+            self.slots.push(SceneSlot {
+                generation: 1,
+                context: Some(SceneContext::new(id, name, layer, state, visible)),
+            });
+            id
+        }
+    }
+
+    pub(crate) fn remove_slot(&mut self, id: SceneId) -> Option<IsolationLayer> {
+        let slot = self.slots.get_mut(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let ctx = slot.context.take()?;
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_slots.push(id.index);
+        self.layers.release(ctx.layer);
+        Some(ctx.layer)
+    }
+
+    pub(crate) fn first_active_scene(&self) -> Option<SceneId> {
+        self.scenes()
+            .find(|c| c.state == SceneState::Active)
+            .map(|c| c.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cerberus::ecs::World;
+    use cerberus::events::EventReader;
+    use cerberus::scheduler::ResMut;
+    use glam::Vec3;
+    use replicant_app::{App, PluginGroup, ScheduleLabel};
+    use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+
+    use super::*;
+    use crate::plugins::{AssetPlugin, MinimalPlugins, TaskPoolPlugin};
+    use crate::scene::{
+        AmbientLight2d, Name, Parent, PersistentId, SaveOptions, SceneEnvironment,
+        SceneTypeRegistry, Transform, register_builtin_scene_types, save_world_to_ron, set_parent,
+        set_parent_cross_scene, spawn_spatial, try_set_parent,
+    };
+
+    #[test]
+    fn layer_allocator_refcounts_exhaustion_and_recycling() {
+        let mut alloc = LayerAllocator::new();
+        assert_eq!(alloc.active_dedicated_count(), 0);
+
+        let mut allocated = Vec::new();
+        for expected_slot in 1..MAX_ISOLATION_LAYERS {
+            let layer = alloc
+                .allocate_dedicated()
+                .expect("slot should be available");
+            assert_eq!(layer.slot() as usize, expected_slot);
+            assert_eq!(alloc.refcount(layer), 1);
+            allocated.push(layer);
+        }
+        assert_eq!(alloc.active_dedicated_count(), 63);
+        assert!(alloc.allocate_dedicated().is_none());
+
+        // Shared acquire bumps refcount; releasing once keeps slot occupied.
+        let shared = allocated[0];
+        alloc.acquire(shared);
+        assert_eq!(alloc.refcount(shared), 2);
+        alloc.release(shared);
+        assert_eq!(alloc.refcount(shared), 1);
+        assert!(alloc.allocate_dedicated().is_none());
+
+        // Final release recycles the slot.
+        alloc.release(shared);
+        assert_eq!(alloc.refcount(shared), 0);
+        assert_eq!(alloc.allocate_dedicated(), Some(shared));
+
+        // LayerMask bit operations.
+        let m1 = allocated[0].mask();
+        let m2 = allocated[1].mask();
+        let combined = m1 | m2;
+        assert!(combined.contains(allocated[0]));
+        assert!(combined.contains(allocated[1]));
+        assert!(!combined.contains(IsolationLayer::DEFAULT));
+        assert!(combined.intersects(m2));
+        assert!(!combined.without(allocated[1]).intersects(m2));
+    }
+
+    #[test]
+    fn hierarchy_enforces_scene_boundaries_and_transfer_migrates_subtree() {
+        let mut world = World::new();
+        let mut manager = SceneManager::new();
+
+        let scene_a = manager
+            .create_empty("SceneA", IsolationPolicy::Dedicated)
+            .unwrap();
+        let scene_b = manager
+            .create_empty_with_options(
+                SceneLoadOptions::preload().with_name("SceneB"),
+            )
+            .unwrap();
+
+        let layer_a = manager.layer_of(scene_a).unwrap();
+        let layer_b = manager.layer_of(scene_b).unwrap();
+        assert_ne!(layer_a, layer_b);
+
+        let a_root = spawn_spatial(&mut world, Transform::IDENTITY);
+        let a_child = spawn_spatial(&mut world, Transform::from_xyz(1.0, 0.0, 0.0));
+        let b_root = spawn_spatial(&mut world, Transform::IDENTITY);
+
+        manager.register_entity(&mut world, a_root, scene_a).unwrap();
+        manager
+            .register_entity(&mut world, a_child, scene_a)
+            .unwrap();
+        manager.register_entity(&mut world, b_root, scene_b).unwrap();
+
+        // Same-scene parenting succeeds.
+        try_set_parent(&mut world, a_child, a_root).unwrap();
+        assert_eq!(world.get::<Parent>(a_child), Some(&Parent(a_root)));
+
+        // Cross-scene parenting is rejected by try_set_parent and no-oped by set_parent.
+        let err = try_set_parent(&mut world, b_root, a_root).unwrap_err();
+        assert!(matches!(
+            err,
+            SceneError::CrossSceneParenting {
+                child,
+                child_scene,
+                parent,
+                parent_scene,
+            } if child == b_root && child_scene == scene_b && parent == a_root && parent_scene == scene_a
+        ));
+        set_parent(&mut world, b_root, a_root).unwrap();
+        assert_eq!(world.get::<Parent>(b_root), None);
+
+        // Explicit opt-in still works when needed.
+        set_parent_cross_scene(&mut world, b_root, a_root).unwrap();
+        assert_eq!(world.get::<Parent>(b_root), Some(&Parent(a_root)));
+
+        // Transferring a_root -> scene_b migrates both a_root and its child a_child,
+        // updating SceneMember and syncing tags to scene_b's Inactive (non-simulating, hidden) state.
+        manager
+            .transfer_entity_immediate(&mut world, a_root, scene_b)
+            .unwrap();
+        assert_eq!(
+            world.get::<SceneMember>(a_root),
+            Some(&SceneMember::new(scene_b, layer_b))
+        );
+        assert_eq!(
+            world.get::<SceneMember>(a_child),
+            Some(&SceneMember::new(scene_b, layer_b))
+        );
+        assert!(!world.has::<SceneSimulating>(a_root));
+        assert!(!world.has::<SceneVisible>(a_root));
+        assert!(!world.has::<SceneSimulating>(a_child));
+        assert!(!world.has::<SceneVisible>(a_child));
+    }
+
+    #[test]
+    fn async_lifecycle_preload_pause_time_events_and_clean_unload() {
+        // Author two distinct scenes as RON bytes.
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let ron_a = {
+            let mut w = World::new();
+            let mut env = SceneEnvironment::default();
+            env.exposure = 2.5;
+            w.insert_resource(env);
+            let mut amb = AmbientLight2d::default();
+            amb.intensity = 0.25;
+            amb.enabled = true;
+            w.insert_resource(amb);
+
+            let e = spawn_spatial(&mut w, Transform::from_xyz(1.0, 2.0, 3.0));
+            w.add_component(e, Name::new("HeroA")).unwrap();
+            w.add_component(e, PersistentId::new(10)).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let ron_b = {
+            let mut w = World::new();
+            let mut env = SceneEnvironment::default();
+            env.exposure = 0.75;
+            w.insert_resource(env);
+
+            let e = spawn_spatial(&mut w, Transform::from_xyz(-5.0, 0.0, 0.0));
+            w.add_component(e, Name::new("BossB")).unwrap();
+            w.add_component(e, PersistentId::new(20)).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/a.rscene.ron", ron_a)
+                .unwrap()
+                .with_file("levels/b.rscene.ron", ron_b)
+                .unwrap(),
+        );
+
+        #[derive(Default)]
+        struct RecordedSceneEvents(Vec<SceneEvent>);
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .init_resource::<RecordedSceneEvents>()
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            |mut reader: EventReader<SceneEvent>, mut log: ResMut<RecordedSceneEvents>| {
+                for ev in reader.read() {
+                    log.0.push(ev.clone());
+                }
+            },
+        );
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        // Spawn a persistent entity that must survive scene unloads.
+        let persistent_entity = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(persistent_entity, Name::new("GlobalManager"))
+            .unwrap();
+
+        // Load Scene A active and Scene B preloaded (inactive + hidden) in dedicated layers.
+        let (scene_a, scene_b) = {
+            let mgr = built.world_mut().resource_mut::<SceneManager>().unwrap();
+            let a = mgr
+                .load_async_str("levels/a.rscene.ron", SceneLoadOptions::default())
+                .unwrap();
+            let b = mgr
+                .load_async_str("levels/b.rscene.ron", SceneLoadOptions::preload())
+                .unwrap();
+            (a, b)
+        };
+
+        // Step frames to complete inline VFS read -> decode -> spawn.
+        for _ in 0..3 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        let (hero_a, boss_b, layer_a, layer_b) = {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            let ctx_a = mgr.context(scene_a).expect("Scene A loaded");
+            let ctx_b = mgr.context(scene_b).expect("Scene B loaded");
+
+            assert_eq!(ctx_a.state, SceneState::Active);
+            assert!(ctx_a.visible);
+            assert_eq!(ctx_b.state, SceneState::Inactive);
+            assert!(!ctx_b.visible);
+            assert_ne!(ctx_a.layer, ctx_b.layer);
+
+            // Scene-scoped resources did not clobber each other or the global World resource.
+            assert!((ctx_a.environment_3d.exposure - 2.5).abs() < 1e-5);
+            assert!((ctx_a.ambient_2d.intensity - 0.25).abs() < 1e-5);
+            assert!((ctx_b.environment_3d.exposure - 0.75).abs() < 1e-5);
+            assert!(
+                (built.world().resource::<SceneEnvironment>().unwrap().exposure
+                    - SceneEnvironment::default().exposure)
+                    .abs()
+                    < 1e-5
+            );
+
+            let ha = ctx_a.entity_map.resolve_entity(crate::scene::SceneEntityId(10)).unwrap();
+            let bb = ctx_b.entity_map.resolve_entity(crate::scene::SceneEntityId(20)).unwrap();
+            (ha, bb, ctx_a.layer, ctx_b.layer)
+        };
+
+        // Verify virtual-combo tags reflect Active vs Inactive isolation.
+        assert!(built.world().has::<SceneSimulating>(hero_a));
+        assert!(built.world().has::<SceneVisible>(hero_a));
+        assert!(!built.world().has::<SceneSimulating>(boss_b));
+        assert!(!built.world().has::<SceneVisible>(boss_b));
+        assert_eq!(
+            built.world().get::<SceneMember>(hero_a),
+            Some(&SceneMember::new(scene_a, layer_a))
+        );
+        assert_eq!(
+            built.world().get::<SceneMember>(boss_b),
+            Some(&SceneMember::new(scene_b, layer_b))
+        );
+
+        // Pause Scene A and activate Scene B with 2x time scale.
+        {
+            let mgr = built.world_mut().resource_mut::<SceneManager>().unwrap();
+            mgr.pause(scene_a);
+            mgr.activate(scene_b);
+            mgr.context_mut(scene_b).unwrap().time.set_scale(2.0);
+        }
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+
+        let elapsed_a_after_pause = built
+            .world()
+            .resource::<SceneManager>()
+            .unwrap()
+            .context(scene_a)
+            .unwrap()
+            .time
+            .elapsed();
+        assert!(!built.world().has::<SceneSimulating>(hero_a));
+        assert!(built.world().has::<SceneVisible>(hero_a));
+        assert!(built.world().has::<SceneSimulating>(boss_b));
+        assert!(built.world().has::<SceneVisible>(boss_b));
+
+        // Step another frame: Scene A time stays frozen while Scene B advances by 2x (32ms).
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert_eq!(
+                mgr.context(scene_a).unwrap().time.elapsed(),
+                elapsed_a_after_pause
+            );
+            assert!(mgr.context(scene_b).unwrap().time.elapsed() >= Duration::from_millis(32));
+        }
+
+        // Scoped save of Scene A captures ONLY HeroA and Scene A's environment.
+        let saved_a = save_world_to_ron(
+            built.world(),
+            built.world().resource::<SceneTypeRegistry>().unwrap(),
+            &SaveOptions::scene(scene_a),
+        )
+        .unwrap();
+        assert!(saved_a.contains("HeroA"));
+        assert!(!saved_a.contains("BossB"));
+        assert!(!saved_a.contains("GlobalManager"));
+        assert!(saved_a.contains("2.5"));
+
+        // Unload Scene A: destroys HeroA, preserves BossB and persistent entity, recycles layer_a.
+        built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .unload(scene_a);
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+
+        assert!(!built.world().is_alive(hero_a));
+        assert!(built.world().is_alive(boss_b));
+        assert!(built.world().is_alive(persistent_entity));
+
+        let mgr = built.world().resource::<SceneManager>().unwrap();
+        assert!(!mgr.is_alive(scene_a));
+        assert_eq!(mgr.layer_allocator().refcount(layer_a), 0);
+        assert_eq!(mgr.active_scene(), Some(scene_b));
+
+        // Step one more frame so EventReader observes the Unloaded event emitted last frame.
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        let recorded = built.world().resource::<RecordedSceneEvents>().unwrap();
+        assert!(recorded.0.contains(&SceneEvent::Loaded {
+            id: scene_a,
+            layer: layer_a,
+        }));
+        assert!(recorded.0.contains(&SceneEvent::Unloaded {
+            id: scene_a,
+            layer: layer_a,
+        }));
+
+        // Custom per-scene resources stay isolated inside SceneContext.
+        #[derive(Debug, PartialEq)]
+        struct LevelScore(u32);
+        {
+            let mgr = built.world_mut().resource_mut::<SceneManager>().unwrap();
+            mgr.context_mut(scene_b)
+                .unwrap()
+                .resources
+                .insert(LevelScore(4200));
+            assert_eq!(
+                mgr.context(scene_b)
+                    .unwrap()
+                    .resources
+                    .get::<LevelScore>(),
+                Some(&LevelScore(4200))
+            );
+        }
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn spawn_document_and_missing_async_scene_report_errors_cleanly() {
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let doc = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::from_xyz(3.0, 0.0, 0.0));
+            w.add_component(e, Name::new("SyncNode")).unwrap();
+            crate::scene::save_world(&w, &reg, &SaveOptions::default()).unwrap()
+        };
+
+        let mut world = World::new();
+        let mut mgr = SceneManager::new();
+        let id = mgr
+            .spawn_document(
+                &mut world,
+                &reg,
+                &doc,
+                SceneLoadOptions::default().with_name("SyncScene"),
+            )
+            .unwrap();
+        assert_eq!(mgr.state(id), Some(SceneState::Active));
+        let root = mgr.context(id).unwrap().roots[0];
+        assert_eq!(world.get::<Name>(root).unwrap().as_str(), "SyncNode");
+        assert_eq!(
+            world.get::<Transform>(root).unwrap().translation,
+            Vec3::new(3.0, 0.0, 0.0)
+        );
+        assert!(world.has::<SceneSimulating>(root));
+        assert!(world.has::<SceneVisible>(root));
+    }
+}

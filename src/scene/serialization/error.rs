@@ -6,6 +6,7 @@ use std::fmt;
 use cerberus::ecs::{Entity, StaleEntityError};
 
 use super::entity_map::SceneEntityId;
+use crate::scene::manager::SceneId;
 
 /// Errors returned by scene serialization, deserialization, type registration, and entity remapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,17 @@ pub enum SceneError {
     PrefabCycle(String),
     /// Prefab document's designated `root` entity does not exist in `entities`.
     MissingPrefabRoot(SceneEntityId),
+    /// All 63 dedicated [`crate::scene::IsolationLayer`] slots are currently in use.
+    IsolationLayerExhausted,
+    /// Referenced [`SceneId`] does not exist or has already been unloaded.
+    InvalidScene(SceneId),
+    /// Attempted to parent an entity under a parent belonging to a different managed scene.
+    CrossSceneParenting {
+        child: Entity,
+        child_scene: SceneId,
+        parent: Entity,
+        parent_scene: SceneId,
+    },
 }
 
 impl fmt::Display for SceneError {
@@ -106,6 +118,21 @@ impl fmt::Display for SceneError {
             Self::MissingPrefabRoot(id) => {
                 write!(f, "prefab root entity id {} not found in prefab document", id.0)
             }
+            Self::IsolationLayerExhausted => {
+                write!(f, "all dedicated scene isolation layers (1..64) are exhausted")
+            }
+            Self::InvalidScene(id) => {
+                write!(f, "scene {id} is not loaded or has a stale generation")
+            }
+            Self::CrossSceneParenting {
+                child,
+                child_scene,
+                parent,
+                parent_scene,
+            } => write!(
+                f,
+                "cannot parent {child:?} (in {child_scene}) under {parent:?} (in {parent_scene})"
+            ),
         }
     }
 }

@@ -391,7 +391,18 @@ fn serialize_scene_environment(
     _ctx: &SerializeContext<'_>,
 ) -> Option<Result<SceneValue, SceneError>> {
     let env = world.resource::<SceneEnvironment>()?;
-    Some(to_scene_value(&SceneEnvironmentProxy::from(env)))
+    Some(scene_environment_to_value(env))
+}
+
+pub(crate) fn scene_environment_to_value(env: &SceneEnvironment) -> Result<SceneValue, SceneError> {
+    to_scene_value(&SceneEnvironmentProxy::from(env))
+}
+
+pub(crate) fn scene_environment_from_value(
+    value: &SceneValue,
+) -> Result<SceneEnvironment, SceneError> {
+    let proxy: SceneEnvironmentProxy = from_scene_value(value)?;
+    Ok(SceneEnvironment::from(proxy))
 }
 
 fn deserialize_scene_environment(

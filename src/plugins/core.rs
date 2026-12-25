@@ -24,10 +24,12 @@ use crate::plugins::graphics::GraphicsPlugin;
 use crate::plugins::window::WindowPlugin;
 use crate::runtime::{poll_file_changes_system, poll_io_completions_system};
 use crate::scene::{
-    PrefabAssetLoader, SceneAssetLoader, SceneEnvironment, SceneSpatialIndex, SceneTypeRegistry,
-    Transient, WorldBoundsSyncState, pending_prefab_spawn_system, pending_scene_spawn_system,
+    PrefabAssetLoader, SceneAssetLoader, SceneEnvironment, SceneEvent, SceneManager,
+    SceneSimulating, SceneSpatialIndex, SceneTypeRegistry, SceneVisible, Transient,
+    WorldBoundsSyncState, pending_prefab_spawn_system, pending_scene_spawn_system,
     prefab_hot_reload_system, propagate_transforms_system, register_builtin_scene_types,
-    sync_camera_aspect_system, sync_spatial_index_system, update_world_bounds_system,
+    scene_manager_lifecycle_system, scene_manager_tick_time_system, sync_camera_aspect_system,
+    sync_spatial_index_system, update_world_bounds_system,
 };
 use crate::time::{DEFAULT_FIXED_HZ, DEFAULT_MAX_DELTA, DEFAULT_MAX_FIXED_STEPS_PER_FRAME};
 use crate::trace::EngineTraceSink;
@@ -237,6 +239,8 @@ pub struct ScenePlugin;
 impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         app.world_mut().register_tag::<Transient>();
+        app.world_mut().register_tag::<SceneSimulating>();
+        app.world_mut().register_tag::<SceneVisible>();
 
         if !app.world().contains_resource::<SceneTypeRegistry>() {
             let mut reg = SceneTypeRegistry::new();
@@ -254,12 +258,16 @@ impl Plugin for ScenePlugin {
             server.register_loader(PrefabAssetLoader::new());
         }
 
-        app.init_resource::<WorldBoundsSyncState>()
+        app.add_event::<SceneEvent>()
+            .init_resource::<SceneManager>()
+            .init_resource::<WorldBoundsSyncState>()
             .init_resource::<SceneSpatialIndex>()
             .init_resource::<SceneEnvironment>()
             .add_systems(
                 ScheduleLabel::PostUpdate,
                 (
+                    scene_manager_tick_time_system,
+                    scene_manager_lifecycle_system,
                     pending_scene_spawn_system,
                     pending_prefab_spawn_system,
                     prefab_hot_reload_system,

@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use cerberus::ecs::{Entity, World};
 use replicant_assets::{AssetPath, AssetServer, UntypedHandle};
 
+use super::builtins::{
+    TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_SCENE_ENVIRONMENT, scene_environment_to_value,
+};
 use super::entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
 };
@@ -12,6 +15,10 @@ use super::error::SceneError;
 use super::format::{PrefabRef, SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
 use super::prefab::{PrefabInstance, instantiate_prefab_recursive};
 use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
+use super::value::to_scene_value;
+use crate::scene::manager::{
+    SceneAssignment, SceneId, SceneManager, SceneMember, SceneSimulating, SceneVisible,
+};
 use crate::scene::{Children, Parent, set_parent};
 
 /// Controls which entities are captured by [`save_world`].
@@ -22,6 +29,9 @@ pub enum SaveScope {
     WholeWorld,
     /// Save only the specified root entity and its `Children` subtree.
     Subtree(Entity),
+    /// Save only entities belonging to the specified managed [`SceneId`] (plus its scene-scoped
+    /// resources from [`SceneManager`] when `include_resources` is `true`).
+    Scene(SceneId),
 }
 
 /// Configuration for [`save_world`].
@@ -55,6 +65,16 @@ impl SaveOptions {
             include_resources: false,
         }
     }
+
+    /// Convenience preset for saving a single managed scene and its scene-scoped resources.
+    #[must_use]
+    pub const fn scene(scene_id: SceneId) -> Self {
+        Self {
+            scope: SaveScope::Scene(scene_id),
+            skip_transient: true,
+            include_resources: true,
+        }
+    }
 }
 
 /// Controls whether [`spawn_scene`] appends to or replaces existing world entities.
@@ -77,6 +97,8 @@ pub struct SpawnOptions {
     pub attach_to_parent: Option<Entity>,
     /// Policy for component/resource type names not found in [`SceneTypeRegistry`].
     pub unknown_policy: UnknownTypePolicy,
+    /// Optional managed scene assignment stamped onto every spawned entity (and its descendants).
+    pub scene_assignment: Option<SceneAssignment>,
 }
 
 impl Default for SpawnOptions {
@@ -86,6 +108,7 @@ impl Default for SpawnOptions {
             load_resources: true,
             attach_to_parent: None,
             unknown_policy: UnknownTypePolicy::Error,
+            scene_assignment: None,
         }
     }
 }
@@ -98,6 +121,7 @@ impl SpawnOptions {
             load_resources: true,
             attach_to_parent: None,
             unknown_policy: UnknownTypePolicy::Error,
+            scene_assignment: None,
         }
     }
 
@@ -110,6 +134,12 @@ impl SpawnOptions {
     #[must_use]
     pub const fn with_unknown_policy(mut self, policy: UnknownTypePolicy) -> Self {
         self.unknown_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_scene_assignment(mut self, assignment: SceneAssignment) -> Self {
+        self.scene_assignment = Some(assignment);
         self
     }
 }
@@ -196,7 +226,27 @@ pub fn save_world(
     }
 
     let resources = if options.include_resources {
-        registry.serialize_resources(world, &ser_ctx)?
+        match options.scope {
+            SaveScope::Scene(scene_id) => {
+                let mut map = BTreeMap::new();
+                if let Some(manager) = world.resource::<SceneManager>()
+                    && let Some(ctx) = manager.context(scene_id)
+                {
+                    map.insert(
+                        TYPE_NAME_SCENE_ENVIRONMENT.to_string(),
+                        scene_environment_to_value(&ctx.environment_3d)?,
+                    );
+                    map.insert(
+                        TYPE_NAME_AMBIENT_LIGHT_2D.to_string(),
+                        to_scene_value(&ctx.ambient_2d)?,
+                    );
+                }
+                map
+            }
+            SaveScope::WholeWorld | SaveScope::Subtree(_) => {
+                registry.serialize_resources(world, &ser_ctx)?
+            }
+        }
     } else {
         BTreeMap::new()
     };
@@ -361,6 +411,34 @@ fn spawn_scene_inner(
         registry.remap_entity_components(world, entity, &entity_map)?;
     }
 
+    if let Some(assign) = options.scene_assignment {
+        world.register_tag::<SceneSimulating>();
+        world.register_tag::<SceneVisible>();
+        let mut to_stamp = Vec::with_capacity(spawned_pairs.len());
+        let mut seen = HashSet::with_capacity(spawned_pairs.len());
+        let mut stack: Vec<Entity> = spawned_pairs.iter().map(|&(_, e, _)| e).collect();
+        while let Some(e) = stack.pop() {
+            if !world.is_alive(e) || !seen.insert(e) {
+                continue;
+            }
+            to_stamp.push(e);
+            if let Some(children) = world.get::<Children>(e) {
+                for &child in children.as_slice() {
+                    stack.push(child);
+                }
+            }
+        }
+        for e in to_stamp {
+            let _ = world.add_component(e, SceneMember::new(assign.scene, assign.layer));
+            if assign.simulating {
+                let _ = world.add_component(e, SceneSimulating);
+            }
+            if assign.visible {
+                let _ = world.add_component(e, SceneVisible);
+            }
+        }
+    }
+
     Ok(SpawnedScene { roots, entity_map })
 }
 
@@ -424,6 +502,71 @@ fn collect_ordered_entities(
                 &mut visited,
                 &mut ordered,
             );
+        }
+        SaveScope::Scene(scene_id) => {
+            let mut alive = Vec::new();
+            for (idx, rec) in world.entity_records().iter().enumerate() {
+                if !rec.alive {
+                    continue;
+                }
+                let entity = Entity::new(idx as u32, rec.generation);
+                if world
+                    .get::<SceneMember>(entity)
+                    .is_none_or(|m| m.scene != scene_id)
+                {
+                    continue;
+                }
+                if prefab_owned.contains(&entity) {
+                    continue;
+                }
+                if options.skip_transient && is_transient_or_descendant(world, entity) {
+                    continue;
+                }
+                alive.push(entity);
+            }
+            let allowed: HashSet<Entity> = alive.iter().copied().collect();
+
+            let mut roots: Vec<Entity> = alive
+                .iter()
+                .copied()
+                .filter(|&e| {
+                    world
+                        .get::<Parent>(e)
+                        .is_none_or(|p| !allowed.contains(&p.entity()))
+                })
+                .collect();
+            sort_entities_deterministically(world, &mut roots);
+
+            for root in roots {
+                dfs_collect(
+                    world,
+                    root,
+                    options.skip_transient,
+                    Some(&allowed),
+                    &prefab_owned,
+                    &mut visited,
+                    &mut ordered,
+                );
+            }
+
+            if ordered.len() < alive.len() {
+                let mut remaining: Vec<Entity> = alive
+                    .into_iter()
+                    .filter(|e| !visited.contains(e))
+                    .collect();
+                sort_entities_deterministically(world, &mut remaining);
+                for entity in remaining {
+                    dfs_collect(
+                        world,
+                        entity,
+                        options.skip_transient,
+                        Some(&allowed),
+                        &prefab_owned,
+                        &mut visited,
+                        &mut ordered,
+                    );
+                }
+            }
         }
         SaveScope::WholeWorld => {
             let mut alive = Vec::new();

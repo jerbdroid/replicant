@@ -15,6 +15,7 @@ pub mod extract;
 pub mod gltf_spawn;
 pub mod hierarchy;
 pub mod lighting;
+pub mod manager;
 pub mod mesh_renderer;
 pub mod scene_2d;
 pub mod serialization;
@@ -30,11 +31,18 @@ pub use extract::{
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
     Children, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, is_descendant_or_self,
-    propagate_transforms_system, remove_parent, set_parent, spawn_spatial,
+    propagate_transforms_system, remove_parent, set_parent, set_parent_cross_scene, spawn_spatial,
+    try_set_parent,
 };
 pub use lighting::{
     DirectionalLight, FrameLightingStaging, LightingExtractionStats, PointLight, SceneEnvironment,
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
+};
+pub use manager::{
+    IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
+    SceneAssignment, SceneContext, SceneEvent, SceneId, SceneLoadOptions, SceneManager,
+    SceneMember, SceneResources, SceneSimulating, SceneState, SceneTime, SceneVisible,
+    scene_manager_lifecycle_system, scene_manager_tick_time_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use scene_2d::{

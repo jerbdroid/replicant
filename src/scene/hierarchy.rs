@@ -5,6 +5,8 @@ use cerberus::ecs::{Entity, Has, QueryView, StaleEntityError, World};
 use cerberus::scheduler::Local;
 use glam::Mat4;
 
+use super::manager::{SceneId, SceneMember};
+use super::serialization::SceneError;
 use super::transform::{GlobalTransform, Transform, TransformCache};
 
 /// Entity slice chunk size used when fanning out Pass 1 of [`propagate_transforms_system`]
@@ -101,7 +103,38 @@ pub fn is_descendant_or_self(world: &World, ancestor: Entity, candidate: Entity)
 /// Detaches `child` from any previous parent first. Setting an entity as its own parent or
 /// under one of its own descendants (which would introduce a cycle) is a no-op that returns
 /// `Ok(())`.
+///
+/// If `child` and `parent` belong to different non-persistent managed scenes, this is also
+/// rejected as a no-op to preserve per-scene isolation (use [`try_set_parent`] for an explicit
+/// [`SceneError::CrossSceneParenting`] error, or [`set_parent_cross_scene`] to opt in).
 pub fn set_parent(world: &mut World, child: Entity, parent: Entity) -> Result<(), StaleEntityError> {
+    if has_cross_scene_conflict(world, child, parent).is_some() {
+        return Ok(());
+    }
+    set_parent_cross_scene(world, child, parent)
+}
+
+/// Like [`set_parent`], but returns [`SceneError::CrossSceneParenting`] if `child` and `parent`
+/// belong to different non-persistent managed scenes.
+pub fn try_set_parent(world: &mut World, child: Entity, parent: Entity) -> Result<(), SceneError> {
+    if let Some((child_scene, parent_scene)) = has_cross_scene_conflict(world, child, parent) {
+        return Err(SceneError::CrossSceneParenting {
+            child,
+            child_scene,
+            parent,
+            parent_scene,
+        });
+    }
+    set_parent_cross_scene(world, child, parent)?;
+    Ok(())
+}
+
+/// Attaches `child` under `parent` without enforcing per-scene [`SceneMember`] boundaries.
+pub fn set_parent_cross_scene(
+    world: &mut World,
+    child: Entity,
+    parent: Entity,
+) -> Result<(), StaleEntityError> {
     if is_descendant_or_self(world, child, parent) {
         return Ok(());
     }
@@ -130,6 +163,23 @@ pub fn set_parent(world: &mut World, child: Entity, parent: Entity) -> Result<()
     }
 
     Ok(())
+}
+
+fn has_cross_scene_conflict(
+    world: &World,
+    child: Entity,
+    parent: Entity,
+) -> Option<(SceneId, SceneId)> {
+    let child_scene = world.get::<SceneMember>(child)?.scene;
+    let parent_scene = world.get::<SceneMember>(parent)?.scene;
+    if !child_scene.is_persistent()
+        && !parent_scene.is_persistent()
+        && child_scene != parent_scene
+    {
+        Some((child_scene, parent_scene))
+    } else {
+        None
+    }
 }
 
 /// Detaches `child` from its current [`Parent`] (if any) and removes it from that parent's
