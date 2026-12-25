@@ -1,0 +1,2 @@
+// Application icon resource (ID 1 matches GPUI's LoadImageW lookup on Windows).
+1 ICON "replicant_editor.ico"
