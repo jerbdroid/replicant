@@ -9,12 +9,12 @@ use replicant::scene::{
     Camera, DirectionalLight, ParticleEffect2d, PointLight, SpotLight, TYPE_NAME_CAMERA,
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
     TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
-    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
-    TYPE_NAME_SPRITE_SLICE,
+    TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE,
+    TYPE_NAME_SPRITE_ANIMATION, TYPE_NAME_SPRITE_SLICE,
 };
 use replicant::{
-    Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, SortOrder2d, Sprite,
-    SpriteSheetAnimation, SpriteSlice,
+    Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, ScriptData, SortOrder2d,
+    Sprite, SpriteSheetAnimation, SpriteSlice,
 };
 
 use crate::commands::{EditorCommand, SetComponentCommand};
@@ -238,6 +238,20 @@ impl EditorComponentRegistry {
             },
         });
 
+        // Scripting
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SCRIPT_DATA,
+            display_name: "ScriptData",
+            category: "Scripting",
+            is_present: |w, e| w.has::<ScriptData>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(ScriptData::default()))
+                        .with_label("Add ScriptData"),
+                )
+            },
+        });
+
         reg
     }
 
@@ -329,5 +343,16 @@ mod tests {
         assert!(!world.has::<LightOccluder2d>(entity));
         undo.redo(&mut world).unwrap();
         assert!(world.has::<LightOccluder2d>(entity));
+
+        // Verify ScriptData is registered and undoable via the editor registry.
+        let script_desc = reg
+            .get(TYPE_NAME_SCRIPT_DATA)
+            .expect("ScriptData registered");
+        assert_eq!(script_desc.category, "Scripting");
+        let add_script = (script_desc.add_default_cmd)(entity, &world);
+        undo.execute(add_script, &mut world).unwrap();
+        assert!(world.has::<ScriptData>(entity));
+        undo.undo(&mut world).unwrap();
+        assert!(!world.has::<ScriptData>(entity));
     }
 }

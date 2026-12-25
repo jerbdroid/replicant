@@ -146,7 +146,7 @@ pub fn script_asset_instantiate_system(world: &mut World) {
         match maybe_asset {
             Some(asset) => {
                 let name = asset.path.to_string();
-                match WasmRuntime::from_bytes(&name, &asset.wasm_bytes) {
+                match WasmRuntime::from_module(&name, &asset.engine, &asset.compiled_module) {
                     Ok(rt) => {
                         host.add_runtime(Box::new(rt));
                         host.record_loaded_wasm_asset(name, handle);
@@ -207,7 +207,9 @@ pub fn script_hot_reload_system(world: &mut World) {
         let Some(asset) = server.get(id) else {
             continue;
         };
-        match host.reload_wasm_bytes(&name, &asset.wasm_bytes) {
+        let reload_res = WasmRuntime::from_module(&name, &asset.engine, &asset.compiled_module)
+            .and_then(|rt| host.reload_runtime(&name, Box::new(rt)));
+        match reload_res {
             Ok(restored_entities) => {
                 reloaded.push(ScriptReloadEvent {
                     module: name,

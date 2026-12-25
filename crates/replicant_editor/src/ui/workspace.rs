@@ -551,7 +551,37 @@ impl Render for EditorWorkspace {
                             this.host.borrow_mut().reset_camera();
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
+                        "new-ecs-script-btn",
+                        "+ ECS Script",
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.host.borrow_mut().create_ecs_system_script() {
+                                log::error!("Failed to create global ECS script: {err}");
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child({
+                        let building = self.host.borrow().is_building_scripts();
+                        toolbar_btn(
+                            "build-scripts-btn",
+                            if building {
+                                "Building..."
+                            } else {
+                                "Build Scripts"
+                            },
+                            building,
+                            !building,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.host.borrow_mut().build_scripts();
+                                cx.notify();
+                            }),
+                        )
+                    }),
             )
             .child(
                 div()

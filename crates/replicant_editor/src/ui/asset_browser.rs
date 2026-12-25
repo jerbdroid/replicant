@@ -89,7 +89,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | TEX to spawn Sprite"),
+                    .child("Click DIR to enter | SCN to open | TEX to spawn | SCR to load WASM"),
             );
 
         let mut grid = div()
@@ -120,6 +120,7 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Texture => rgb(0x059669),
                     AssetKind::Gltf => rgb(0xd97706),
                     AssetKind::Shader => rgb(0xdb2777),
+                    AssetKind::Script => rgb(0x0891b2),
                     AssetKind::Other => rgb(0x334155),
                 };
                 let rel_path = entry.rel_path.clone();
@@ -154,6 +155,15 @@ impl Render for AssetBrowserPanel {
                                     this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
                                 {
                                     log::error!("Failed to spawn sprite from asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            AssetKind::Script => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().load_script_asset(&rel_path)
+                                {
+                                    log::warn!("Script asset action: {err}");
                                 }
                                 cx.emit(EditorChanged);
                                 cx.notify();

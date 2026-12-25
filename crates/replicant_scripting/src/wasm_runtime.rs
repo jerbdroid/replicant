@@ -41,6 +41,30 @@ fn map_wasm_error(err: wasmtime::Error) -> ScriptError {
     }
 }
 
+/// Compiles a `wasmtime::Module` on a dedicated 8 MiB stack thread to avoid overflowing
+/// Windows' default 1 MiB main-thread stack in unoptimized debug builds.
+pub(crate) fn compile_module_large_stack(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+) -> Result<Module, ScriptError> {
+    let engine = engine.clone();
+    let bytes = wasm_bytes.to_vec();
+    let handle = std::thread::Builder::new()
+        .name("replicant-wasm-compile".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            Module::new(&engine, &bytes)
+                .map_err(|e| ScriptError::Runtime(format!("failed to compile wasm module: {e}")))
+        })
+        .map_err(|e| ScriptError::Runtime(format!("failed to spawn wasm compile thread: {e}")))?;
+
+    handle.join().unwrap_or_else(|_| {
+        Err(ScriptError::Panic(
+            "wasm compilation thread panicked".into(),
+        ))
+    })
+}
+
 impl WasmRuntime {
     /// Parses WebAssembly Text (`.wat`) into binary `.wasm` bytes (useful for tests).
     pub fn parse_wat(wat: &str) -> Result<Vec<u8>, ScriptError> {
@@ -58,13 +82,15 @@ impl WasmRuntime {
     }
 
     /// Compiles and instantiates a `.wasm` (or `.wat`) module using a shared `wasmtime::Engine`.
+    ///
+    /// Runs Cranelift compilation on a dedicated thread with an 8 MiB stack so large debug
+    /// `.wasm` binaries never overflow Windows' 1 MiB main-thread stack.
     pub fn from_engine_and_bytes(
         name: impl Into<String>,
         engine: &Engine,
         wasm_bytes: &[u8],
     ) -> Result<Self, ScriptError> {
-        let module = Module::new(engine, wasm_bytes)
-            .map_err(|e| ScriptError::Runtime(format!("failed to compile wasm module: {e}")))?;
+        let module = compile_module_large_stack(engine, wasm_bytes)?;
         Self::from_module(name, engine, &module)
     }
 

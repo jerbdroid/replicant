@@ -13,9 +13,10 @@ use gpui::{
     KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
     Styled, Window, div, px, rgb,
 };
+use replicant::script_sdk::ScriptTypeKind;
 use replicant::{
-    Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, SortOrder2d, SortingLayer, Sprite,
-    Transform,
+    Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, ScriptData, SortOrder2d,
+    SortingLayer, Sprite, Transform,
 };
 
 use crate::commands::{
@@ -2331,6 +2332,304 @@ impl InspectorPanel {
                 .into_any_element(),
         }
     }
+    fn render_script_data_card(
+        &self,
+        entity: Entity,
+        script_data: Option<ScriptData>,
+        available_types: &[(String, ScriptTypeKind)],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut header_actions = div().flex().items_center().gap(px(4.0)).child(
+            div()
+                .id("new-entity-script-btn")
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .bg(rgb(0x0e7490))
+                .text_xs()
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Err(err) = this.host.borrow_mut().create_entity_behavior_script() {
+                        log::error!("Failed to create entity script: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }))
+                .child("+ New Script"),
+        );
+
+        if let Some(prev_data) = script_data.clone() {
+            header_actions = header_actions.child(
+                div()
+                    .id("remove-script-data-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(rgb(0x7f1d1d))
+                    .text_xs()
+                    .text_color(rgb(0xfecaca))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cmd = SetComponentCommand::new(entity, Some(prev_data.clone()), None)
+                            .with_label("Remove ScriptData");
+                        let _ = this.host.borrow_mut().execute_command(Box::new(cmd));
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }))
+                    .child("Remove"),
+            );
+        }
+
+        let mut card = div()
+            .flex_shrink_0()
+            .p(px(8.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x232732))
+            .border_1()
+            .border_color(rgb(0x2e3340))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x38bdf8))
+                            .child("Scripting"),
+                    )
+                    .child(header_actions),
+            );
+
+        if let Some(ref data) = script_data {
+            if !data.behaviors.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Behaviors"),
+                );
+                for (b_idx, beh) in data.behaviors.iter().enumerate() {
+                    let prev_toggle = data.clone();
+                    let mut next_toggle = data.clone();
+                    next_toggle.behaviors[b_idx].enabled = !beh.enabled;
+
+                    let prev_remove = data.clone();
+                    let mut next_remove = data.clone();
+                    next_remove.behaviors.remove(b_idx);
+
+                    let props_summary = format!("{:?}", beh.properties);
+                    card = card.child(
+                        div()
+                            .p(px(5.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x1b1f29))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xe2e8f0))
+                                            .child(beh.type_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(("script-beh-toggle", b_idx))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(2.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if beh.enabled {
+                                                        rgb(0x059669)
+                                                    } else {
+                                                        rgb(0x475569)
+                                                    })
+                                                    .text_color(rgb(0xffffff))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let cmd = SetComponentCommand::new(
+                                                            entity,
+                                                            Some(prev_toggle.clone()),
+                                                            Some(next_toggle.clone()),
+                                                        )
+                                                        .with_label("Toggle Script Behavior");
+                                                        let _ = this
+                                                            .host
+                                                            .borrow_mut()
+                                                            .execute_command(Box::new(cmd));
+                                                        cx.emit(EditorChanged);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if beh.enabled { "On" } else { "Off" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("script-beh-rm", b_idx))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(2.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(rgb(0x7f1d1d))
+                                                    .text_color(rgb(0xfecaca))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let cmd = SetComponentCommand::new(
+                                                            entity,
+                                                            Some(prev_remove.clone()),
+                                                            Some(next_remove.clone()),
+                                                        )
+                                                        .with_label("Remove Script Behavior");
+                                                        let _ = this
+                                                            .host
+                                                            .borrow_mut()
+                                                            .execute_command(Box::new(cmd));
+                                                        cx.emit(EditorChanged);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("x"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(props_summary),
+                            ),
+                    );
+                }
+            }
+
+            if !data.components.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Script Components"),
+                );
+                for (c_idx, (cname, cval)) in data.components.iter().enumerate() {
+                    let prev_remove = data.clone();
+                    let mut next_remove = data.clone();
+                    next_remove.components.remove(cname);
+
+                    card = card.child(
+                        div()
+                            .p(px(5.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x1b1f29))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xe2e8f0))
+                                            .child(cname.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("script-comp-rm", c_idx))
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(2.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(rgb(0x7f1d1d))
+                                            .text_color(rgb(0xfecaca))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let cmd = SetComponentCommand::new(
+                                                    entity,
+                                                    Some(prev_remove.clone()),
+                                                    Some(next_remove.clone()),
+                                                )
+                                                .with_label("Remove Script Component");
+                                                let _ = this
+                                                    .host
+                                                    .borrow_mut()
+                                                    .execute_command(Box::new(cmd));
+                                                cx.emit(EditorChanged);
+                                                cx.notify();
+                                            }))
+                                            .child("x"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("{cval:?}")),
+                            ),
+                    );
+                }
+            }
+        }
+
+        if !available_types.is_empty() {
+            let mut attach_row = div().flex().flex_wrap().gap(px(4.0));
+            for (idx, (type_name, kind)) in available_types.iter().enumerate() {
+                let tn = type_name.clone();
+                let kind = *kind;
+                let prefix = match kind {
+                    ScriptTypeKind::Behavior => "+ Beh:",
+                    ScriptTypeKind::Component => "+ Comp:",
+                };
+                attach_row = attach_row.child(
+                    div()
+                        .id(("attach-script-type", idx))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x164e63))
+                        .text_xs()
+                        .text_color(rgb(0xe0f2fe))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let res = match kind {
+                                ScriptTypeKind::Behavior => this
+                                    .host
+                                    .borrow_mut()
+                                    .attach_script_behavior_to_selected(&tn),
+                                ScriptTypeKind::Component => this
+                                    .host
+                                    .borrow_mut()
+                                    .attach_script_component_to_selected(&tn),
+                            };
+                            if let Err(err) = res {
+                                log::error!("Failed to attach script type {tn}: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child(format!("{prefix} {type_name}")),
+                );
+            }
+            card = card.child(attach_row);
+        }
+
+        card.into_any_element()
+    }
 }
 
 impl Render for InspectorPanel {
@@ -2439,6 +2738,12 @@ impl Render for InspectorPanel {
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
             }
+            body = body.child(self.render_script_data_card(
+                entity,
+                info.script_data.clone(),
+                &info.available_script_types,
+                cx,
+            ));
 
             for (comp_idx, (type_name, val)) in info.generic_components.into_iter().enumerate() {
                 body = body.child(self.render_generic_component_card(

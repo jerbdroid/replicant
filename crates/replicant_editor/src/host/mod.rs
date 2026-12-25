@@ -23,24 +23,26 @@ use replicant::gfx::{
 use replicant::console::{CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line};
 use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
-    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
+    TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
 };
+use replicant::script_sdk::{ScriptLogLevel, ScriptTypeKind};
 use replicant::{
-    App, AppError, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
+    App, AppError, AssetPath, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
     DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
     IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, Name, NativeFsBackend, Parent,
     Plugin, PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment, SceneDocument,
     SceneId, SceneManager, SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel,
-    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
-    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
-    ViewportScale, WindowPlugin, is_descendant_or_self, record_2d_viewport_graph,
-    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
-    spawn_spatial,
+    ScriptAttachment, ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner, ScriptData,
+    ScriptHost, ScriptPlugin, SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
+    Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy,
+    ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
+    load_wasm_script_asset, record_2d_viewport_graph, save_world_to_ron,
+    scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
 use crate::commands::{
-    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetTransformCommand,
-    SpawnEntityCommand, UndoStack,
+    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetComponentCommand,
+    SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
 use crate::registry::{AddableComponentEntry, EditorComponentRegistry};
 use crate::viewport::{
@@ -63,6 +65,7 @@ pub enum AssetKind {
     Texture,
     Gltf,
     Shader,
+    Script,
     Other,
 }
 
@@ -76,6 +79,7 @@ impl AssetKind {
             Self::Texture => "TEX",
             Self::Gltf => "GLTF",
             Self::Shader => "SLG",
+            Self::Script => "SCR",
             Self::Other => "FILE",
         }
     }
@@ -104,6 +108,8 @@ impl AssetKind {
             Self::Gltf
         } else if name.ends_with(".slang") {
             Self::Shader
+        } else if name.ends_with(".wasm") || name.ends_with(".rs") {
+            Self::Script
         } else {
             Self::Other
         }
@@ -199,6 +205,9 @@ pub struct InspectedEntity {
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
     pub light_occluder_2d: Option<LightOccluder2d>,
+    pub script_data: Option<ScriptData>,
+    /// Exported script types (`(type_name, ScriptTypeKind)`) from currently loaded script modules.
+    pub available_script_types: Vec<(String, ScriptTypeKind)>,
     /// All other registered components on this entity serialized via [`SceneTypeRegistry`].
     pub generic_components: Vec<(String, SceneValue)>,
     /// Components from [`EditorComponentRegistry`] not yet attached to this entity.
@@ -401,6 +410,9 @@ pub struct EngineHost {
     assets_root: PathBuf,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
+    script_build_handle: Option<ScriptBuildHandle>,
+    script_manifest_path: Option<PathBuf>,
+    next_script_index: usize,
 }
 
 impl EngineHost {
@@ -430,6 +442,7 @@ impl EngineHost {
                     install_logger: false,
                     ..ConsolePlugin::default()
                 })
+                .add(ScriptPlugin::new())
                 .add(EditorHostPlugin {
                     initial_size: config.initial_viewport_size,
                     initial_mode: config.initial_mode,
@@ -494,6 +507,9 @@ impl EngineHost {
             assets_root,
             last_status: None,
             gizmo_drag: None,
+            script_build_handle: None,
+            script_manifest_path: None,
+            next_script_index: 1,
         })
     }
 
@@ -776,10 +792,411 @@ impl EngineHost {
 
     /// Advances Replicant by one frame and updates the cached viewport [`RenderImage`].
     pub fn step_frame(&mut self) -> Result<(), AppError> {
+        self.poll_script_build();
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
         app.update()
+    }
+
+    // -------------------------------------------------------------------------
+    // Scripting: Build Runner, WASM Loading, and Undoable Script Attachment
+    // -------------------------------------------------------------------------
+
+    /// Configures an explicit `Cargo.toml` path for user script builds.
+    pub fn set_script_manifest_path(&mut self, path: Option<PathBuf>) {
+        self.script_manifest_path = path;
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_building_scripts(&self) -> bool {
+        self.script_build_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    /// Finds an existing `scripts/Cargo.toml` or scaffolds a ready-to-build standalone
+    /// Cargo `wasm32-unknown-unknown` script project under `<assets_root>/scripts/`.
+    pub fn ensure_scripts_crate(&mut self) -> Result<PathBuf, String> {
+        if let Some(ref configured) = self.script_manifest_path
+            && configured.is_file()
+        {
+            return Ok(configured.clone());
+        }
+        let candidates = [
+            self.assets_root.join("scripts/Cargo.toml"),
+            self.assets_root
+                .parent()
+                .unwrap_or(&self.assets_root)
+                .join("scripts/Cargo.toml"),
+        ];
+        if let Some(existing) = candidates.into_iter().find(|p| p.is_file()) {
+            self.script_manifest_path = Some(existing.clone());
+            return Ok(existing);
+        }
+
+        let scripts_dir = self.assets_root.join("scripts");
+        let src_dir = scripts_dir.join("src");
+        std::fs::create_dir_all(&src_dir)
+            .map_err(|e| format!("Failed to create '{}': {e}", src_dir.display()))?;
+
+        // Resolve replicant_script_sdk relative to this editor crate's workspace location.
+        let sdk_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../replicant_script_sdk")
+            .canonicalize()
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replicant_script_sdk")
+            });
+        // Strip Windows verbatim prefix `\\?\` so Cargo parses the path cleanly.
+        let sdk_str = sdk_path
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+
+        let cargo_toml = format!(
+            "[package]\n\
+name = \"game_scripts\"\n\
+version = \"0.1.0\"\n\
+edition = \"2024\"\n\
+\n\
+[workspace]\n\
+\n\
+[lib]\n\
+crate-type = [\"cdylib\", \"rlib\"]\n\
+\n\
+[dependencies]\n\
+replicant_script_sdk = {{ path = \"{sdk_str}\" }}\n\
+serde = {{ version = \"1\", features = [\"derive\"] }}\n\
+\n\
+[profile.dev]\n\
+debug = false\n\
+opt-level = 1\n"
+        );
+        let manifest_path = scripts_dir.join("Cargo.toml");
+        std::fs::write(&manifest_path, cargo_toml)
+            .map_err(|e| format!("Failed to write '{}': {e}", manifest_path.display()))?;
+
+        let lib_rs = "\
+use replicant_script_sdk::prelude::*;
+
+// [replicant:mods]
+
+fn register(app: &mut ScriptApp) {
+    let _ = app;
+    // [replicant:register]
+}
+
+replicant_script_sdk::export_script_module!(register);
+";
+        let lib_path = src_dir.join("lib.rs");
+        if !lib_path.exists() {
+            std::fs::write(&lib_path, lib_rs)
+                .map_err(|e| format!("Failed to write '{}': {e}", lib_path.display()))?;
+        }
+
+        self.script_manifest_path = Some(manifest_path.clone());
+        let msg = format!(
+            "Initialized Cargo script project at '{}'",
+            scripts_dir.display()
+        );
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
+        }
+        self.last_status = Some(msg);
+        Ok(manifest_path)
+    }
+
+    /// Scaffolds a new entity-attached [`ScriptBehavior`] script in `scripts/src/`, wires it
+    /// into `scripts/src/lib.rs`, attaches it to the selected entity (undoable), and starts
+    /// a background `wasm32` build.
+    pub fn create_entity_behavior_script(&mut self) -> Result<String, String> {
+        let entity = self
+            .selected_entity()
+            .ok_or_else(|| "Select an entity first to create an entity script".to_string())?;
+        let base_label = self
+            .app
+            .as_ref()
+            .and_then(|a| a.world().get::<Name>(entity))
+            .map(|n| n.as_str().to_owned())
+            .unwrap_or_else(|| format!("Entity{}", self.next_script_index));
+
+        let manifest = self.ensure_scripts_crate()?;
+        let scripts_dir = manifest
+            .parent()
+            .ok_or_else(|| "Invalid script manifest path".to_string())?;
+        let src_dir = scripts_dir.join("src");
+
+        let (pascal, snake) = allocate_unique_script_names(
+            &src_dir,
+            &format!("{base_label}Behavior"),
+            &mut self.next_script_index,
+        );
+        let type_name = format!("game::{pascal}");
+        let file_path = src_dir.join(format!("{snake}.rs"));
+
+        let source = format!(
+            "use replicant_script_sdk::prelude::*;\n\
+\n\
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]\n\
+pub struct {pascal} {{\n\
+    #[prop(min = 0.0, max = 50.0, display = \"Speed\")]\n\
+    pub speed: f32,\n\
+}}\n\
+\n\
+impl ScriptBehavior for {pascal} {{\n\
+    fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>) {{\n\
+        ctx.log_info(format!(\"{pascal} spawned on {{}}\", ctx.name().unwrap_or(\"entity\")));\n\
+    }}\n\
+\n\
+    fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, dt: f32) {{\n\
+        let mut tf = ctx.transform();\n\
+        tf.translation.x += self.speed * dt;\n\
+        ctx.set_transform(tf);\n\
+    }}\n\
+}}\n"
+        );
+        std::fs::write(&file_path, source)
+            .map_err(|e| format!("Failed to write '{}': {e}", file_path.display()))?;
+
+        register_in_scripts_lib(
+            &src_dir.join("lib.rs"),
+            &format!("mod {snake};"),
+            &format!("    app.register_behavior::<{snake}::{pascal}>(\"{type_name}\");"),
+        )?;
+
+        self.attach_script_behavior_to_selected(&type_name)?;
+        let _ = self.build_scripts();
+        let msg = format!(
+            "Created behavior '{type_name}' ({})",
+            file_path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
+        }
+        self.last_status = Some(msg);
+        Ok(type_name)
+    }
+
+    /// Scaffolds a new global ECS-style script (`ScriptComponent` + fixed-update system) in
+    /// `scripts/src/`, wires it into `scripts/src/lib.rs`, and starts a background `wasm32` build.
+    pub fn create_ecs_system_script(&mut self) -> Result<String, String> {
+        let manifest = self.ensure_scripts_crate()?;
+        let scripts_dir = manifest
+            .parent()
+            .ok_or_else(|| "Invalid script manifest path".to_string())?;
+        let src_dir = scripts_dir.join("src");
+
+        let (pascal, snake) = allocate_unique_script_names(
+            &src_dir,
+            "EcsSystem",
+            &mut self.next_script_index,
+        );
+        let comp_name = format!("{pascal}Data");
+        let type_name = format!("game::{comp_name}");
+        let file_path = src_dir.join(format!("{snake}.rs"));
+
+        let source = format!(
+            "use replicant_script_sdk::prelude::*;\n\
+\n\
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptComponent)]\n\
+pub struct {comp_name} {{\n\
+    pub speed: f32,\n\
+}}\n\
+\n\
+pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
+    let dt = world.time().fixed_delta_seconds;\n\
+    world.for_each_transform_mut_and::<{comp_name}>(|_entity, tf, data| {{\n\
+        tf.translation.x += data.speed * dt;\n\
+    }});\n\
+}}\n"
+        );
+        std::fs::write(&file_path, source)
+            .map_err(|e| format!("Failed to write '{}': {e}", file_path.display()))?;
+
+        register_in_scripts_lib(
+            &src_dir.join("lib.rs"),
+            &format!("mod {snake};"),
+            &format!(
+                "    app.register_component::<{snake}::{comp_name}>(\"{type_name}\")\n\
+        .add_fixed_system({snake}::{snake}_system);"
+            ),
+        )?;
+
+        let _ = self.build_scripts();
+        let msg = format!(
+            "Created global ECS script '{snake}_system' + component '{type_name}'"
+        );
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
+        }
+        self.last_status = Some(msg);
+        Ok(type_name)
+    }
+
+    /// Locates (or scaffolds) `scripts/Cargo.toml` and starts a non-blocking `wasm32-unknown-unknown`
+    /// Cargo build, copying output `.wasm` modules into `<assets_root>/scripts/`.
+    pub fn build_scripts(&mut self) -> Result<(), String> {
+        if self.is_building_scripts() {
+            return Ok(());
+        }
+        let manifest = self.ensure_scripts_crate()?;
+        let output_dir = self.assets_root.join("scripts");
+        let cfg = ScriptBuildConfig::new(manifest, output_dir);
+        self.script_build_handle = Some(ScriptBuildRunner::start_background_build(cfg));
+        self.last_status = Some("Building scripts (wasm32)...".to_string());
+        Ok(())
+    }
+
+    fn poll_script_build(&mut self) {
+        let Some(handle) = self.script_build_handle.as_mut() else {
+            return;
+        };
+        let Some(result) = handle.try_recv() else {
+            return;
+        };
+        self.script_build_handle = None;
+
+        match result {
+            Ok(build) => {
+                if let Some(app) = self.app.as_mut()
+                    && let Some(console) = app.world_mut().resource_mut::<Console>()
+                {
+                    for diag in &build.diagnostics {
+                        let lvl = match diag.level {
+                            ScriptLogLevel::Error => ConsoleLevel::Error,
+                            ScriptLogLevel::Warn => ConsoleLevel::Warn,
+                            ScriptLogLevel::Info => ConsoleLevel::Info,
+                            ScriptLogLevel::Debug => ConsoleLevel::Debug,
+                            ScriptLogLevel::Trace => ConsoleLevel::Trace,
+                        };
+                        let loc = match (&diag.file, diag.line) {
+                            (Some(f), Some(l)) => format!("{f}:{l}: "),
+                            (Some(f), None) => format!("{f}: "),
+                            _ => String::new(),
+                        };
+                        console.push_line(lvl, format!("[script build] {loc}{}", diag.message));
+                    }
+                }
+
+                if build.success {
+                    for wasm_path in &build.wasm_outputs {
+                        if let Ok(rel) = wasm_path.strip_prefix(&self.assets_root) {
+                            let _ = self.load_script_asset(rel);
+                        }
+                    }
+                    self.last_status = Some(format!(
+                        "Scripts built ({} module(s), {:.2}s)",
+                        build.wasm_outputs.len(),
+                        build.duration.as_secs_f32()
+                    ));
+                } else {
+                    self.last_status = Some(format!(
+                        "Script build failed ({} diagnostic(s))",
+                        build.diagnostics.len()
+                    ));
+                }
+            }
+            Err(err) => {
+                let msg = format!("Script build error: {err}");
+                if let Some(app) = self.app.as_mut()
+                    && let Some(console) = app.world_mut().resource_mut::<Console>()
+                {
+                    console.push_line(ConsoleLevel::Error, format!("[script] {msg}"));
+                }
+                self.last_status = Some(msg);
+            }
+        }
+    }
+
+    /// Loads a `.wasm` script module from `StorageDomain::Assets` into [`ScriptHost`].
+    pub fn load_script_asset(&mut self, rel_path: &Path) -> Result<(), String> {
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        if !rel_str.to_ascii_lowercase().ends_with(".wasm") {
+            return Err(format!("'{rel_str}' is not a compiled .wasm script module"));
+        }
+        let asset_path = AssetPath::assets(&rel_str).map_err(|e| e.to_string())?;
+        let app = self
+            .app
+            .as_mut()
+            .ok_or_else(|| "EngineHost is shut down".to_string())?;
+        load_wasm_script_asset(app.world_mut(), asset_path)
+            .ok_or_else(|| "AssetServer or ScriptHost missing".to_string())?;
+        self.last_status = Some(format!("Loaded script '{rel_str}'"));
+        Ok(())
+    }
+
+    /// Attaches a registered script behavior (with its manifest default properties) to the
+    /// currently selected entity via an undoable command.
+    pub fn attach_script_behavior_to_selected(&mut self, type_name: &str) -> Result<(), String> {
+        let entity = self
+            .selected_entity()
+            .ok_or_else(|| "No entity selected".to_string())?;
+        let (prev, next) = {
+            let world = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?
+                .world();
+            let default_props = world
+                .resource::<ScriptHost>()
+                .and_then(|h| {
+                    h.manifests()
+                        .into_iter()
+                        .find_map(|(_, m)| m.find(type_name).map(|t| t.default_value.clone()))
+                })
+                .unwrap_or_default();
+            let prev = world.get::<ScriptData>(entity).cloned();
+            let mut next = prev.clone().unwrap_or_default();
+            next.behaviors.push(ScriptAttachment {
+                module: String::new(),
+                type_name: type_name.to_owned(),
+                enabled: true,
+                properties: default_props,
+            });
+            (prev, next)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::new(entity, prev, Some(next))
+                .with_label("Attach Script Behavior"),
+        ))
+    }
+
+    /// Attaches a registered user ECS script component (with its manifest default value) to
+    /// the currently selected entity via an undoable command.
+    pub fn attach_script_component_to_selected(&mut self, type_name: &str) -> Result<(), String> {
+        let entity = self
+            .selected_entity()
+            .ok_or_else(|| "No entity selected".to_string())?;
+        let (prev, next) = {
+            let world = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?
+                .world();
+            let default_val = world
+                .resource::<ScriptHost>()
+                .and_then(|h| {
+                    h.manifests()
+                        .into_iter()
+                        .find_map(|(_, m)| m.find(type_name).map(|t| t.default_value.clone()))
+                })
+                .unwrap_or_default();
+            let prev = world.get::<ScriptData>(entity).cloned();
+            let mut next = prev.clone().unwrap_or_default();
+            next.components.insert(type_name.to_owned(), default_val);
+            (prev, next)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::new(entity, prev, Some(next))
+                .with_label("Attach Script Component"),
+        ))
     }
 
     /// Returns the newest completed GPU viewport frame as a GPUI [`RenderImage`].
@@ -1642,6 +2059,16 @@ impl EngineHost {
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
         let light_occluder_2d = world.get::<LightOccluder2d>(entity).cloned();
+        let script_data = world.get::<ScriptData>(entity).cloned();
+
+        let mut available_script_types = Vec::new();
+        if let Some(script_host) = world.resource::<ScriptHost>() {
+            for (_, manifest) in script_host.manifests() {
+                for entry in &manifest.types {
+                    available_script_types.push((entry.type_name.clone(), entry.kind));
+                }
+            }
+        }
 
         let mut generic_components = Vec::new();
         if let Some(reg) = world.resource::<SceneTypeRegistry>() {
@@ -1658,6 +2085,7 @@ impl EngineHost {
                             | TYPE_NAME_SORT_ORDER_2D
                             | TYPE_NAME_POINT_LIGHT_2D
                             | TYPE_NAME_LIGHT_OCCLUDER_2D
+                            | TYPE_NAME_SCRIPT_DATA
                     ) {
                         continue;
                     }
@@ -1678,6 +2106,8 @@ impl EngineHost {
             camera_2d,
             point_light_2d,
             light_occluder_2d,
+            script_data,
+            available_script_types,
             generic_components,
             addable_components,
         })
@@ -1999,6 +2429,102 @@ fn collect_scene_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn sanitize_pascal_ident(raw: &str) -> String {
+    let mut out = String::new();
+    let mut upper_next = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if out.is_empty() && ch.is_ascii_digit() {
+                out.push('S');
+            }
+            if upper_next {
+                out.push(ch.to_ascii_uppercase());
+                upper_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            upper_next = true;
+        }
+    }
+    if out.is_empty() {
+        "Script".to_owned()
+    } else {
+        out
+    }
+}
+
+fn pascal_to_snake(pascal: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in pascal.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn allocate_unique_script_names(
+    src_dir: &Path,
+    base: &str,
+    counter: &mut usize,
+) -> (String, String) {
+    let base_pascal = sanitize_pascal_ident(base);
+    let mut suffix = 0usize;
+    loop {
+        let pascal = if suffix == 0 {
+            base_pascal.clone()
+        } else {
+            format!("{base_pascal}{suffix}")
+        };
+        let snake = pascal_to_snake(&pascal);
+        if !src_dir.join(format!("{snake}.rs")).exists() {
+            *counter = counter.saturating_add(1);
+            return (pascal, snake);
+        }
+        suffix += 1;
+    }
+}
+
+fn register_in_scripts_lib(
+    lib_path: &Path,
+    mod_line: &str,
+    reg_line: &str,
+) -> Result<(), String> {
+    let mut contents = std::fs::read_to_string(lib_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", lib_path.display()))?;
+
+    if !contents.contains(mod_line) {
+        if contents.contains("// [replicant:mods]") {
+            contents = contents.replace(
+                "// [replicant:mods]",
+                &format!("{mod_line}\n// [replicant:mods]"),
+            );
+        } else {
+            contents = format!("{mod_line}\n{contents}");
+        }
+    }
+
+    if !contents.contains(reg_line) {
+        if contents.contains("// [replicant:register]") {
+            contents = contents.replace(
+                "// [replicant:register]",
+                &format!("{reg_line}\n    // [replicant:register]"),
+            );
+        } else if let Some(pos) = contents.rfind('}') {
+            contents.insert_str(pos, &format!("\n{reg_line}\n"));
+        }
+    }
+
+    std::fs::write(lib_path, contents)
+        .map_err(|e| format!("Failed to update '{}': {e}", lib_path.display()))
 }
 
 #[cfg(test)]
@@ -2454,6 +2980,51 @@ mod tests {
         assert_eq!(fresh.hierarchy_snapshot(&HashSet::new()).len(), 2);
 
         fresh.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn script_scaffolding_creates_entity_behavior_and_global_ecs_scripts() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_editor_scripts_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            assets_root: Some(tmp_dir.clone()),
+            ..EditorConfig::default()
+        })
+        .unwrap();
+
+        // 1. Create an entity-attached behavior script on the selected Hero entity.
+        let beh_type = host.create_entity_behavior_script().unwrap();
+        assert_eq!(beh_type, "game::HeroBehavior");
+        assert!(tmp_dir.join("scripts/Cargo.toml").is_file());
+        assert!(tmp_dir.join("scripts/src/hero_behavior.rs").is_file());
+
+        let inspected = host.inspect_selected().unwrap();
+        let sd = inspected.script_data.expect("ScriptData attached");
+        assert_eq!(sd.behaviors.len(), 1);
+        assert_eq!(sd.behaviors[0].type_name, "game::HeroBehavior");
+
+        // 2. Create a global ECS script (component + fixed system).
+        let ecs_type = host.create_ecs_system_script().unwrap();
+        assert_eq!(ecs_type, "game::EcsSystemData");
+        assert!(tmp_dir.join("scripts/src/ecs_system.rs").is_file());
+
+        let lib_rs = std::fs::read_to_string(tmp_dir.join("scripts/src/lib.rs")).unwrap();
+        assert!(lib_rs.contains("mod hero_behavior;"));
+        assert!(lib_rs.contains("mod ecs_system;"));
+        assert!(lib_rs.contains("register_behavior::<hero_behavior::HeroBehavior>"));
+        assert!(lib_rs.contains("add_fixed_system(ecs_system::ecs_system_system)"));
+
+        // 3. Wait for background build handle if running, then clean up.
+        if let Some(handle) = host.script_build_handle.take() {
+            let _ = handle.wait();
+        }
+        host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
