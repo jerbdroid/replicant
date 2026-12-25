@@ -90,8 +90,8 @@ pub use gltf::{
 pub use io::{
     DesktopStoragePaths, FileChangeEvent, FileChangeEvents, FileChangeKind, FileMetadata,
     FileSystem, IoCompletion, IoError, IoEvents, IoHandle, IoPayload, IoPriority, IoRequest,
-    IoResult, MemoryBackend, MountBackend, MountId, NativeFsBackend, StorageDomain, VfsPath,
-    VfsUri,
+    IoResult, MemoryBackend, MountBackend, MountId, NativeFsBackend, PakBackend, PakCompression,
+    PakEntry, PakToc, PakWriter, StorageDomain, VfsPath, VfsUri,
 };
 pub use platform::{
     ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
@@ -111,15 +111,20 @@ pub use plugins::{
     ScriptPlugin, Sprite2dGpuState, Sprite2dPlugin, TaskPoolPlugin, TextPlugin, TextScale,
     TimePlugin, ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin,
     record_2d_viewport_graph, render_2d_viewport_system, render_hdr_viewport_system,
-    load_wasm_script_asset, script_asset_instantiate_system, script_fixed_update_system,
-    script_hot_reload_system, script_update_system, sync_frame_control_to_app_control_system,
+    script_fixed_update_system, script_update_system, sync_frame_control_to_app_control_system,
     track_viewport_scale_system, upload_sprites_2d_system,
+};
+#[cfg(feature = "wasm-scripting")]
+pub use plugins::{
+    load_wasm_script_asset, script_asset_instantiate_system, script_hot_reload_system,
 };
 pub use scripting::{
     ScriptAttachment, ScriptBuildConfig, ScriptBuildDiagnostic, ScriptBuildHandle,
     ScriptBuildResult, ScriptBuildRunner, ScriptData, ScriptEvent, ScriptHost, ScriptModuleAsset,
-    ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime, StaticRuntime, WasmRuntime,
+    ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime, StaticRuntime,
 };
+#[cfg(feature = "wasm-scripting")]
+pub use scripting::WasmRuntime;
 pub use runtime::{
     EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,
     clear_draw_lists_system, clear_frame_debug_draw_system, clear_frame_overlay_system,

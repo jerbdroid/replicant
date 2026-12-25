@@ -4791,6 +4791,9 @@ dependencies = [
 [[package]]
 name = "replicant_io"
 version = "0.1.0"
+dependencies = [
+ "ruzstd",
+]
 
 [[package]]
 name = "replicant_platform"

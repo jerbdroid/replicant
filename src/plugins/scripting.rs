@@ -7,18 +7,23 @@ use std::sync::Mutex;
 
 use cerberus::ecs::{Entity, World};
 use cerberus::events::Events;
+#[cfg(feature = "wasm-scripting")]
+use replicant_app::PostUpdateSet;
 use replicant_app::{
-    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
-    UpdateSet,
+    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, ScheduleLabel, Time, UpdateSet,
 };
+#[cfg(feature = "wasm-scripting")]
 use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
-    ScriptLogLevel, ScriptModuleAsset, ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime,
-    ScriptTime, ScriptTransform, ScriptValue, StaticRuntime, WasmRuntime,
+    ScriptLogLevel, ScriptReloadEvent, ScriptRuntime, ScriptTime, ScriptTransform, StaticRuntime,
 };
+#[cfg(any(feature = "wasm-scripting", test))]
+use replicant_scripting::ScriptValue;
+#[cfg(feature = "wasm-scripting")]
+use replicant_scripting::{ScriptModuleAsset, ScriptModuleAssetLoader, WasmRuntime};
 
 use crate::console::{Console, ConsoleLevel};
 use crate::scene::{
@@ -69,6 +74,7 @@ impl ScriptPlugin {
     }
 
     /// Registers a `.wasm` (or `.wat`) script module directly from raw bytes.
+    #[cfg(feature = "wasm-scripting")]
     #[must_use]
     pub fn with_wasm_bytes(
         self,
@@ -94,6 +100,7 @@ impl Plugin for ScriptPlugin {
             .add_event::<ScriptReloadEvent>()
             .init_resource::<ScriptHost>();
 
+        #[cfg(feature = "wasm-scripting")]
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(ScriptModuleAssetLoader::new());
         }
@@ -113,8 +120,10 @@ impl Plugin for ScriptPlugin {
         .add_systems(
             ScheduleLabel::Update,
             script_update_system.in_set(UpdateSet::Gameplay),
-        )
-        .add_systems(
+        );
+
+        #[cfg(feature = "wasm-scripting")]
+        app.add_systems(
             ScheduleLabel::PostUpdate,
             (script_asset_instantiate_system, script_hot_reload_system)
                 .chain()
@@ -125,6 +134,7 @@ impl Plugin for ScriptPlugin {
 
 /// Polls [`ScriptHost::pending_wasm_assets_mut`] after [`PostUpdateSet::AssetCommit`] and
 /// instantiates any newly loaded [`ScriptModuleAsset`] into a [`WasmRuntime`].
+#[cfg(feature = "wasm-scripting")]
 pub fn script_asset_instantiate_system(world: &mut World) {
     let Some(mut host) = world.remove_resource::<ScriptHost>() else {
         return;
@@ -178,6 +188,7 @@ pub fn script_asset_instantiate_system(world: &mut World) {
 /// Polls [`AssetEvent::Modified`] for [`ScriptModuleAsset`] after [`PostUpdateSet::AssetCommit`],
 /// hot-reloading matching [`WasmRuntime`] modules in [`ScriptHost`] while preserving live guest
 /// entity state and emitting [`ScriptReloadEvent`].
+#[cfg(feature = "wasm-scripting")]
 pub fn script_hot_reload_system(world: &mut World) {
     let Some(mut server) = world.remove_resource::<AssetServer>() else {
         return;
@@ -255,6 +266,7 @@ pub fn script_hot_reload_system(world: &mut World) {
 /// Reconciles existing [`ScriptData`] components and behaviors against the latest manifest
 /// defaults (adding newly introduced fields, removing deleted fields, and preserving
 /// already-edited field values with compatible types).
+#[cfg(any(feature = "wasm-scripting", test))]
 fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
     let mut defaults: HashMap<String, ScriptValue> = HashMap::new();
     for (_, manifest) in host.manifests() {
@@ -303,6 +315,7 @@ fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
 
 /// Helper to load (or force-reload if already cached) a `.wasm` script module via [`AssetServer`]
 /// and queue it on [`ScriptHost`].
+#[cfg(feature = "wasm-scripting")]
 pub fn load_wasm_script_asset(world: &mut World, path: impl Into<AssetPath>) -> Option<()> {
     let asset_path = path.into();
     let (handle, is_cached) = {
@@ -890,6 +903,7 @@ mod tests {
         assert_eq!(recorded.0[0].channel, "mover::spawned");
     }
 
+    #[cfg(feature = "wasm-scripting")]
     #[test]
     fn script_module_asset_loader_rejects_invalid_bytes_and_loads_valid_wasm() {
         use std::sync::Arc;
@@ -966,6 +980,7 @@ mod tests {
         assert!(host.runtimes()[0].name().contains("demo.wasm"));
     }
 
+    #[cfg(feature = "wasm-scripting")]
     #[test]
     fn wasm_hot_reload_swaps_module_and_emits_reload_event() {
         use std::sync::Arc;

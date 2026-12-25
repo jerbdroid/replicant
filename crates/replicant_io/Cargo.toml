@@ -8,3 +8,4 @@ default = []
 hot-reload = []
 
 [dependencies]
+ruzstd.workspace = true

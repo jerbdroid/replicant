@@ -59,7 +59,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
+default = ["wasm-scripting"]
+wasm-scripting = ["replicant_scripting/wasm"]
 hot-reload = ["replicant_io/hot-reload", "replicant_assets/hot-reload"]
 basis-transcode = ["replicant_assets/basis-transcode"]
 
@@ -77,5 +78,5 @@ replicant_io.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true
 replicant_script_sdk.workspace = true
-replicant_scripting.workspace = true
+replicant_scripting = { path = "crates/replicant_scripting", default-features = false }
 replicant_text.workspace = true

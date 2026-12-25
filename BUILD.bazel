@@ -58,6 +58,7 @@ rust_library(
         "src/trace.rs",
     ],
     crate_name = "replicant",
+    crate_features = ["wasm-scripting"],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [

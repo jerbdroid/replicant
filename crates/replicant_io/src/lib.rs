@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub use backends::memory::{MemoryBackend, MemoryExecutionMode};
 pub use backends::native_fs::NativeFsBackend;
+pub use backends::pak::{
+    PakBackend, PakCompression, PakEntry, PakToc, PakWriter, RPAK_FOOTER_LEN, RPAK_MAGIC,
+    RPAK_VERSION, crc32,
+};
 pub use backends::{BackendCaps, BackendRequest, MountBackend};
 pub use error::{IoError, IoResult};
 pub use event::{FileChangeEvent, FileChangeEvents, FileChangeKind, IoCompletion, IoEvents};
@@ -34,6 +38,7 @@ pub use request::{FileMetadata, IoHandle, IoPayload, IoPriority, IoRequest};
 pub enum IoBackendKind {
     Memory,
     NativeFs,
+    Pak,
 }
 
 impl fmt::Display for IoBackendKind {
@@ -41,6 +46,7 @@ impl fmt::Display for IoBackendKind {
         match self {
             Self::Memory => f.write_str("Memory"),
             Self::NativeFs => f.write_str("NativeFs"),
+            Self::Pak => f.write_str("Pak"),
         }
     }
 }
