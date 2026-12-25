@@ -12,7 +12,8 @@ use replicant_assets::{AssetPath, Handle};
 pub use context::{SceneContext, SceneResources, SceneState, SceneTime};
 pub use isolation::{
     IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
-    SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible,
+    SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible, camera_is_visible,
+    entity_visible_to_layers,
 };
 pub use lifecycle::{scene_manager_lifecycle_system, scene_manager_tick_time_system};
 
@@ -329,7 +330,7 @@ impl SceneManager {
 
         world.register_tag::<SceneSimulating>();
         world.register_tag::<SceneVisible>();
-        world.add_component(entity, SceneMember::new(scene, layer))?;
+        world.add_component(entity, SceneMember::with_flags(scene, layer, sim, vis))?;
         lifecycle::set_entity_tag::<SceneSimulating>(world, entity, sim);
         lifecycle::set_entity_tag::<SceneVisible>(world, entity, vis);
 
@@ -652,11 +653,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             world.get::<SceneMember>(a_root),
-            Some(&SceneMember::new(scene_b, layer_b))
+            Some(&SceneMember::with_flags(scene_b, layer_b, false, false))
         );
         assert_eq!(
             world.get::<SceneMember>(a_child),
-            Some(&SceneMember::new(scene_b, layer_b))
+            Some(&SceneMember::with_flags(scene_b, layer_b, false, false))
         );
         assert!(!world.has::<SceneSimulating>(a_root));
         assert!(!world.has::<SceneVisible>(a_root));
@@ -799,7 +800,7 @@ mod tests {
         );
         assert_eq!(
             built.world().get::<SceneMember>(boss_b),
-            Some(&SceneMember::new(scene_b, layer_b))
+            Some(&SceneMember::with_flags(scene_b, layer_b, false, false))
         );
 
         // Pause Scene A and activate Scene B with 2x time scale.
@@ -928,5 +929,368 @@ mod tests {
         );
         assert!(world.has::<SceneSimulating>(root));
         assert!(world.has::<SceneVisible>(root));
+    }
+
+    #[test]
+    fn phase2_3d_render_lighting_and_bvh_isolation_with_compositing() {
+        use replicant_gfx::{
+            Aabb, BufferId, DrawPhase, FrameDrawLists, MaterialId, MeshRegistry, SubmeshRange,
+            ViewId,
+        };
+
+        use crate::runtime::{EngineRuntime, clear_draw_lists_system};
+        use crate::scene::{
+            Camera, DirectionalLight, FrameLightingStaging, LightingExtractionStats, MeshRenderer,
+            PointLight, SceneExtractionStats, SceneSpatialIndex, WorldBounds,
+            extract_lighting_system, extract_scene_system, propagate_transforms_system,
+            sync_spatial_index_system, update_world_bounds_system,
+        };
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        let mut meshes = MeshRegistry::new();
+        let unit_cube = meshes.register_external(
+            BufferId::new(1, 1),
+            None,
+            vec![SubmeshRange::new(0, 36, 0)],
+            Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            1,
+        );
+        runtime.world_mut().insert_resource(meshes);
+
+        let mat_a = MaterialId::new(1, 1);
+        let mat_b = MaterialId::new(2, 1);
+
+        let (scene_a, scene_b, layer_a, layer_b) = {
+            let mgr = runtime.world_mut().resource_mut::<SceneManager>().unwrap();
+            let a = mgr
+                .create_empty("SceneA", IsolationPolicy::Dedicated)
+                .unwrap();
+            let b = mgr
+                .create_empty("SceneB", IsolationPolicy::Dedicated)
+                .unwrap();
+            mgr.context_mut(a).unwrap().environment_3d.exposure = 3.0;
+            mgr.context_mut(b).unwrap().environment_3d.exposure = 0.5;
+            (a, b, mgr.layer_of(a).unwrap(), mgr.layer_of(b).unwrap())
+        };
+
+        // Populate Scene A: Camera (ViewId 0), 1 mesh, 1 directional light, 1 point light.
+        let (cam_a, mesh_a, dir_a, pt_a) = {
+            let w = runtime.world_mut();
+            let cam = spawn_spatial(
+                w,
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            w.add_component(
+                cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0)
+                    .with_view_id(ViewId(0))
+                    .with_render_layers(layer_a.mask()),
+            )
+            .unwrap();
+
+            let mesh = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(mesh, MeshRenderer::new(unit_cube, mat_a))
+                .unwrap();
+            w.add_component(mesh, WorldBounds::new()).unwrap();
+
+            let dir = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(dir, DirectionalLight::new([1.0, 0.9, 0.8], 4.0))
+                .unwrap();
+
+            let pt = spawn_spatial(w, Transform::from_xyz(1.0, 0.0, 0.0));
+            w.add_component(pt, PointLight::new([1.0, 0.0, 0.0], 10.0, 10.0))
+                .unwrap();
+            (cam, mesh, dir, pt)
+        };
+
+        // Populate Scene B: Camera (ViewId 1), 2 meshes, 2 point lights.
+        let (cam_b, mesh_b1, mesh_b2, pt_b1, pt_b2) = {
+            let w = runtime.world_mut();
+            let cam = spawn_spatial(
+                w,
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            w.add_component(
+                cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0)
+                    .with_view_id(ViewId(1))
+                    .with_render_layers(layer_b.mask()),
+            )
+            .unwrap();
+
+            let m1 = spawn_spatial(w, Transform::from_xyz(-1.0, 0.0, 0.0));
+            w.add_component(m1, MeshRenderer::new(unit_cube, mat_b))
+                .unwrap();
+            w.add_component(m1, WorldBounds::new()).unwrap();
+
+            let m2 = spawn_spatial(w, Transform::from_xyz(1.0, 0.0, 0.0));
+            w.add_component(m2, MeshRenderer::new(unit_cube, mat_b))
+                .unwrap();
+            w.add_component(m2, WorldBounds::new()).unwrap();
+
+            let p1 = spawn_spatial(w, Transform::from_xyz(-1.0, 1.0, 0.0));
+            w.add_component(p1, PointLight::new([0.0, 1.0, 0.0], 8.0, 10.0))
+                .unwrap();
+            let p2 = spawn_spatial(w, Transform::from_xyz(1.0, 1.0, 0.0));
+            w.add_component(p2, PointLight::new([0.0, 0.0, 1.0], 8.0, 10.0))
+                .unwrap();
+            (cam, m1, m2, p1, p2)
+        };
+
+        // Compositing Camera (ViewId 2, persistent) observing BOTH layer_a and layer_b.
+        {
+            let w = runtime.world_mut();
+            let comp_cam = spawn_spatial(
+                w,
+                Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+            );
+            w.add_component(
+                comp_cam,
+                Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0)
+                    .with_view_id(ViewId(2))
+                    .with_render_layers(layer_a.mask() | layer_b.mask()),
+            )
+            .unwrap();
+        }
+
+        // Register entities into their respective scenes.
+        {
+            let mut mgr = runtime
+                .world_mut()
+                .remove_resource::<SceneManager>()
+                .unwrap();
+            for e in [cam_a, mesh_a, dir_a, pt_a] {
+                mgr.register_entity(runtime.world_mut(), e, scene_a)
+                    .unwrap();
+            }
+            for e in [cam_b, mesh_b1, mesh_b2, pt_b1, pt_b2] {
+                mgr.register_entity(runtime.world_mut(), e, scene_b)
+                    .unwrap();
+            }
+            runtime.world_mut().insert_resource(mgr);
+        }
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase2_3d_iso");
+            let life = b.add_system(scene_manager_lifecycle_system);
+            let clear = b.add_system(clear_draw_lists_system);
+            let prop = b.add_system(propagate_transforms_system);
+            let wb = b.add_system(update_world_bounds_system);
+            let spatial = b.add_system(sync_spatial_index_system);
+            let ext = b.add_system(extract_scene_system);
+            let lit = b.add_system(extract_lighting_system);
+            b.before(life, prop)
+                .before(prop, wb)
+                .before(wb, spatial)
+                .before(spatial, ext)
+                .before(clear, ext)
+                .before(prop, lit);
+            b.build().unwrap()
+        };
+
+        runtime.step(&mut sched).unwrap();
+
+        // 1. Hierarchical BVH4 extraction isolated ViewId(0) -> 1, ViewId(1) -> 2, ViewId(2) -> 3.
+        let stats = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert!(stats.used_hierarchical_culling);
+        assert_eq!(stats.active_views, 3);
+        let draw_lists = runtime.world().resource::<FrameDrawLists>().unwrap();
+        assert_eq!(draw_lists.list(ViewId(0), DrawPhase::Opaque).unwrap().len(), 1);
+        assert_eq!(draw_lists.list(ViewId(1), DrawPhase::Opaque).unwrap().len(), 2);
+        assert_eq!(draw_lists.list(ViewId(2), DrawPhase::Opaque).unwrap().len(), 3);
+
+        // 2. Lighting extraction saw ONLY Scene A's directional light, point light, and exposure=3.0.
+        let lit_stats = *runtime
+            .world()
+            .resource::<LightingExtractionStats>()
+            .unwrap();
+        assert_eq!(lit_stats.directional_lights, 1);
+        assert_eq!(lit_stats.punctual_submitted, 1);
+        let lit_staging = runtime.world().resource::<FrameLightingStaging>().unwrap();
+        assert!((lit_staging.header.camera_position_exposure[3] - 3.0).abs() < 1e-5);
+
+        // 3. Deactivating Scene B removes its meshes from SceneSpatialIndex and hides ViewId(1).
+        runtime
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .deactivate(scene_b);
+        runtime.step(&mut sched).unwrap();
+
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<SceneSpatialIndex>()
+                .unwrap()
+                .total_items(),
+            1
+        );
+        let stats2 = *runtime.world().resource::<SceneExtractionStats>().unwrap();
+        assert_eq!(stats2.active_views, 2); // ViewId(0) + compositing ViewId(2); ViewId(1) hidden
+        let draw_lists2 = runtime.world().resource::<FrameDrawLists>().unwrap();
+        assert_eq!(
+            draw_lists2.list(ViewId(2), DrawPhase::Opaque).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn phase2_2d_sprites_and_lighting_respect_isolation_layers_and_per_scene_ambient() {
+        use glam::Vec2;
+        use replicant_gfx::Color;
+
+        use crate::runtime::EngineRuntime;
+        use crate::scene::{
+            Camera2d, Frame2dStaging, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d,
+            PointLight2d, Sprite, SpriteExtractionStats, clear_frame_2d_system,
+            extract_lighting_2d_system, extract_sprites_2d_system, propagate_transforms_system,
+        };
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(crate::scene::FrameTilemap2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime.world_mut().insert_resource(AmbientLight2d::default());
+        runtime
+            .world_mut()
+            .insert_resource(SpriteExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+
+        let (scene_a, scene_b, layer_a, layer_b) = {
+            let mgr = runtime.world_mut().resource_mut::<SceneManager>().unwrap();
+            let a = mgr
+                .create_empty("Scene2dA", IsolationPolicy::Dedicated)
+                .unwrap();
+            let b = mgr
+                .create_empty("Scene2dB", IsolationPolicy::Dedicated)
+                .unwrap();
+            let ctx_a = mgr.context_mut(a).unwrap();
+            ctx_a.ambient_2d = AmbientLight2d::new([0.2, 0.3, 0.4], 0.8).with_exposure(2.25);
+            let ctx_b = mgr.context_mut(b).unwrap();
+            ctx_b.ambient_2d = AmbientLight2d::new([0.9, 0.1, 0.1], 0.5).with_exposure(0.5);
+            (a, b, mgr.layer_of(a).unwrap(), mgr.layer_of(b).unwrap())
+        };
+
+        let (cam_a, spr_a, light_a, occ_a) = {
+            let w = runtime.world_mut();
+            let cam = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(
+                cam,
+                Camera2d::fixed_height(10.0).with_render_layers(layer_a.mask()),
+            )
+            .unwrap();
+            let spr = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(spr, Sprite::solid(Vec2::ONE, Color::RED))
+                .unwrap();
+            let light = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(light, PointLight2d::new([1.0, 1.0, 1.0], 2.0, 5.0))
+                .unwrap();
+            let occ = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(
+                occ,
+                LightOccluder2d::segment(Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0)),
+            )
+            .unwrap();
+            (cam, spr, light, occ)
+        };
+
+        let (spr_b1, spr_b2, light_b, occ_b) = {
+            let w = runtime.world_mut();
+            let s1 = spawn_spatial(w, Transform::from_xyz(1.0, 0.0, 0.0));
+            w.add_component(s1, Sprite::solid(Vec2::ONE, Color::BLUE))
+                .unwrap();
+            let s2 = spawn_spatial(w, Transform::from_xyz(-1.0, 0.0, 0.0));
+            w.add_component(s2, Sprite::solid(Vec2::ONE, Color::GREEN))
+                .unwrap();
+            let light = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(light, PointLight2d::new([0.0, 1.0, 0.0], 3.0, 6.0))
+                .unwrap();
+            let occ = spawn_spatial(w, Transform::IDENTITY);
+            w.add_component(
+                occ,
+                LightOccluder2d::segment(Vec2::new(0.0, -1.0), Vec2::new(0.0, 1.0)),
+            )
+            .unwrap();
+            (s1, s2, light, occ)
+        };
+
+        {
+            let mut mgr = runtime
+                .world_mut()
+                .remove_resource::<SceneManager>()
+                .unwrap();
+            for e in [cam_a, spr_a, light_a, occ_a] {
+                mgr.register_entity(runtime.world_mut(), e, scene_a)
+                    .unwrap();
+            }
+            for e in [spr_b1, spr_b2, light_b, occ_b] {
+                mgr.register_entity(runtime.world_mut(), e, scene_b)
+                    .unwrap();
+            }
+            runtime.world_mut().insert_resource(mgr);
+        }
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase2_2d_iso");
+            let clear = b.add_system(clear_frame_2d_system);
+            let prop = b.add_system(propagate_transforms_system);
+            let ext_spr = b.add_system(extract_sprites_2d_system);
+            let ext_lit = b.add_system(extract_lighting_2d_system);
+            b.before(clear, ext_spr)
+                .before(prop, ext_spr)
+                .before(clear, ext_lit)
+                .before(prop, ext_lit);
+            b.build().unwrap()
+        };
+
+        runtime.step(&mut sched).unwrap();
+
+        // Scene A's camera sees ONLY Scene A's 1 sprite, 1 light, 1 occluder, and exposure=2.25.
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<SpriteExtractionStats>()
+                .unwrap()
+                .submitted_sprites,
+            1
+        );
+        let l2d_stats = *runtime
+            .world()
+            .resource::<Light2dExtractionStats>()
+            .unwrap();
+        assert_eq!(l2d_stats.submitted_lights, 1);
+        assert_eq!(l2d_stats.submitted_occluder_segments, 1);
+        let l2d_staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert!(l2d_staging.active);
+        assert!((l2d_staging.exposure - 2.25).abs() < 1e-5);
+
+        // Expanding Camera2d.render_layers to include layer_b composites both scenes cleanly.
+        runtime
+            .world_mut()
+            .get_mut::<Camera2d>(cam_a)
+            .unwrap()
+            .render_layers = layer_a.mask() | layer_b.mask();
+        runtime.step(&mut sched).unwrap();
+
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<SpriteExtractionStats>()
+                .unwrap()
+                .submitted_sprites,
+            3
+        );
+        let l2d_stats2 = *runtime
+            .world()
+            .resource::<Light2dExtractionStats>()
+            .unwrap();
+        assert_eq!(l2d_stats2.submitted_lights, 2);
+        assert_eq!(l2d_stats2.submitted_occluder_segments, 2);
     }
 }

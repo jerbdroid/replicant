@@ -22,6 +22,7 @@ use super::atlas::{AtlasRegionId, TextureAtlas};
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
+use crate::scene::manager::{SceneMember, camera_is_visible, entity_visible_to_layers};
 use crate::scene::transform::GlobalTransform;
 use crate::time::Time;
 
@@ -1409,8 +1410,13 @@ pub fn simulate_particles_2d_system(
 /// active primary [`Camera2d`] and appends particle [`ExtractedSprite`]s into
 /// [`Frame2dStaging::extracted`] so they sort and mega-batch alongside sprites and tilemaps.
 pub fn extract_particles_2d_system(
-    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
-    mut emitters: QueryView<(&GlobalTransform, &ParticleEmitter2d, Option<&SortOrder2d>)>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
+    mut emitters: QueryView<(
+        &GlobalTransform,
+        &ParticleEmitter2d,
+        Option<&SortOrder2d>,
+        Option<&SceneMember>,
+    )>,
     assets: Res<AssetServer>,
     mut staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<Particle2dStats>,
@@ -1420,9 +1426,10 @@ pub fn extract_particles_2d_system(
 
     // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
     let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams)| {
-        for (tf, cam) in tfs.iter().zip(cams.iter()) {
-            if !cam.active {
+    cameras.for_each_slices(|_, (tfs, cams, members)| {
+        for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !cam.active || !camera_is_visible(member) {
                 continue;
             }
             if cam.view_id == ViewId(0) || active_cam.is_none() {
@@ -1442,10 +1449,11 @@ pub fn extract_particles_2d_system(
     );
     let assets_ref: Option<&AssetServer> = Some(&*assets);
 
-    emitters.for_each_slices(|entities, (transforms, emitter_slice, sort_slice)| {
+    emitters.for_each_slices(|entities, (transforms, emitter_slice, sort_slice, members)| {
         for (idx, (&entity, emitter)) in entities.iter().zip(emitter_slice.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
             let alive = emitter.runtime.alive;
-            if alive == 0 {
+            if alive == 0 || !entity_visible_to_layers(member, cam.render_layers) {
                 continue;
             }
 

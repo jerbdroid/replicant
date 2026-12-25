@@ -19,6 +19,7 @@ use replicant_gfx::{
 };
 
 use super::extract::WorldBoundsSyncState;
+use super::manager::{IsolationLayer, SceneMember};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::transform::GlobalTransform;
 
@@ -35,6 +36,7 @@ pub const DEFAULT_STATIC_REBUILD_SA_RATIO: f32 = 1.5;
 pub struct SpatialEntry {
     pub entity: Entity,
     pub archetype_slot: u16,
+    pub layer: IsolationLayer,
     pub row_index: u32,
 }
 
@@ -60,6 +62,7 @@ struct ArchetypeSnapshot {
     gt_tick: u64,
     mr_tick: u64,
     wb_tick: u64,
+    sm_tick: u64,
     has_static: bool,
     has_dynamic: bool,
     has_always_visible: bool,
@@ -79,6 +82,7 @@ impl ArchetypeSnapshot {
         self.gt_tick == other.gt_tick
             && self.mr_tick == other.mr_tick
             && self.wb_tick == other.wb_tick
+            && self.sm_tick == other.sm_tick
     }
 
     #[inline]
@@ -209,13 +213,13 @@ impl SceneSpatialIndex {
         self.stats
     }
 
-    /// Returns `true` if the provided `(combo_id, len, gt_tick, mr_tick, wb_tick)` sequence
-    /// matches this index's synced archetype layout and ticks, verifying that `SpatialEntry`
+    /// Returns `true` if the provided `(combo_id, len, gt_tick, mr_tick, wb_tick, sm_tick)`
+    /// sequence matches this index's synced archetype layout and ticks, verifying that `SpatialEntry`
     /// `(archetype_slot, row_index)` handles are safe to index directly during extraction.
     #[must_use]
     pub fn matches_archetype_layout(
         &self,
-        combos: &[(ComboId, usize, u64, u64, u64)],
+        combos: &[(ComboId, usize, u64, u64, u64, u64)],
         bounds_epoch: AssetEpoch,
     ) -> bool {
         if !self.synced
@@ -227,12 +231,13 @@ impl SceneSpatialIndex {
         self.archetypes
             .iter()
             .zip(combos.iter())
-            .all(|(snap, &(cid, len, gt, mr, wb))| {
+            .all(|(snap, &(cid, len, gt, mr, wb, sm))| {
                 snap.combo_id == cid
                     && snap.len == len
                     && snap.gt_tick == gt
                     && snap.mr_tick == mr
                     && snap.wb_tick == wb
+                    && snap.sm_tick == sm
             })
     }
 
@@ -249,6 +254,7 @@ struct CapturedArchetype<'a> {
     transforms: &'a [GlobalTransform],
     renderers: &'a [MeshRenderer],
     bounds_slice: Option<&'a [WorldBounds]>,
+    members: Option<&'a [SceneMember]>,
     bounds_synced: bool,
 }
 
@@ -292,7 +298,12 @@ fn is_cullable_renderer(mr: &MeshRenderer) -> bool {
 /// - **Structural / material-phase / static changes**: rebuilds only the affected partition(s)
 ///   using parallel Morton LBVH construction on [`TaskPool`].
 pub fn sync_spatial_index_system(
-    renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
+    renderers: QueryView<(
+        &GlobalTransform,
+        &MeshRenderer,
+        Option<&WorldBounds>,
+        Option<&SceneMember>,
+    )>,
     meshes: Res<MeshRegistry>,
     bounds_sync: Res<WorldBoundsSyncState>,
     pool: Res<TaskPool>,
@@ -304,10 +315,11 @@ pub fn sync_spatial_index_system(
         && bounds_sync.last_bounds_epoch == current_bounds_epoch;
 
     let mut snapshots: Vec<(ArchetypeSnapshot, bool)> = Vec::new();
-    renderers.for_each_slices_with_combo(|combo, entities, (_, _, bounds_slice)| {
+    renderers.for_each_slices_with_combo(|combo, entities, (_, _, bounds_slice, _)| {
         let gt_tick = combo.change_tick::<GlobalTransform>().unwrap_or(0);
         let mr_tick = combo.change_tick::<MeshRenderer>().unwrap_or(0);
         let wb_tick = combo.change_tick::<WorldBounds>().unwrap_or(0);
+        let sm_tick = combo.change_tick::<SceneMember>().unwrap_or(0);
         let bounds_synced = global_bounds_ready
             && bounds_slice.is_some()
             && gt_tick <= bounds_sync.last_sync_tick
@@ -323,6 +335,7 @@ pub fn sync_spatial_index_system(
                 gt_tick,
                 mr_tick,
                 wb_tick,
+                sm_tick,
                 has_static: false,
                 has_dynamic: false,
                 has_always_visible: false,
@@ -352,7 +365,10 @@ pub fn sync_spatial_index_system(
         .into_iter()
         .zip(renderers.iter_slices())
         .map(
-            |((snapshot, bounds_synced), (entities, (transforms, renderer_slice, bounds_slice)))| {
+            |(
+                (snapshot, bounds_synced),
+                (entities, (transforms, renderer_slice, bounds_slice, members)),
+            )| {
                 debug_assert_eq!(snapshot.len, entities.len());
                 CapturedArchetype {
                     snapshot,
@@ -360,6 +376,7 @@ pub fn sync_spatial_index_system(
                     transforms,
                     renderers: renderer_slice,
                     bounds_slice,
+                    members,
                     bounds_synced,
                 }
             },
@@ -388,7 +405,8 @@ pub fn sync_spatial_index_system(
             cur.snapshot.has_dynamic = prev.has_dynamic;
             cur.snapshot.has_always_visible = prev.has_always_visible;
 
-            let mr_changed = cur.snapshot.mr_tick != prev.mr_tick;
+            let mr_changed =
+                cur.snapshot.mr_tick != prev.mr_tick || cur.snapshot.sm_tick != prev.sm_tick;
             let bounds_changed = cur.snapshot.bounds_or_transform_dirty(prev);
 
             if mr_changed {
@@ -559,10 +577,19 @@ pub fn sync_spatial_index_system(
             if !mr.visible || mr.phases.is_empty() {
                 continue;
             }
-
+            let layer = if let Some(members) = arch.members {
+                let m = members[row_idx];
+                if !m.visible {
+                    continue;
+                }
+                m.layer
+            } else {
+                IsolationLayer::DEFAULT
+            };
             let entry = SpatialEntry {
                 entity,
                 archetype_slot: slot,
+                layer,
                 row_index: row_idx as u32,
             };
 
@@ -624,11 +651,21 @@ pub fn sync_spatial_index_system(
                 {
                     continue;
                 }
+                let layer = if let Some(members) = arch.members {
+                    let m = members[row_idx];
+                    if !m.visible {
+                        continue;
+                    }
+                    m.layer
+                } else {
+                    IsolationLayer::DEFAULT
+                };
                 if let Some(world_aabb) = resolve_entity_world_aabb(arch, row_idx, &meshes) {
                     let item_index = new_static_entries.len() as u32;
                     new_static_entries.push(SpatialEntry {
                         entity,
                         archetype_slot: slot,
+                        layer,
                         row_index: row_idx as u32,
                     });
                     new_static_inputs.push(Bvh4Input {

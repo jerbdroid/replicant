@@ -291,6 +291,9 @@ impl Default for Sprite2dPlugin {
 
 impl Plugin for Sprite2dPlugin {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<crate::scene::SceneManager>() {
+            app.init_resource::<crate::scene::SceneManager>();
+        }
         if !app.world().contains_resource::<ViewportScale>() {
             app.init_resource::<ViewportScale>();
         }

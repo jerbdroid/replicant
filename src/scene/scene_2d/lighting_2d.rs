@@ -10,6 +10,9 @@ use replicant_gfx::{
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d};
+use crate::scene::manager::{
+    SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
+};
 use crate::scene::transform::GlobalTransform;
 
 /// Scene-wide 2D ambient light and lighting toggle stored as a resource in [`cerberus::ecs::World`].
@@ -333,42 +336,50 @@ pub fn cone_bounds_2d(pos: Vec2, dir: Vec2, radius: f32, outer_angle_rad: f32) -
 /// Worker-eligible system that extracts visible [`PointLight2d`]s and [`LightOccluder2d`]
 /// segments for the active primary [`Camera2d`].
 pub fn extract_lighting_2d_system(
-    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
-    mut lights: QueryView<(&GlobalTransform, &PointLight2d)>,
-    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d)>,
-    ambient: Res<AmbientLight2d>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
+    mut lights: QueryView<(&GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
+    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d, Option<&SceneMember>)>,
+    (global_ambient, scene_manager): (Res<AmbientLight2d>, Res<SceneManager>),
     mut staging: ResMut<FrameLight2dStaging>,
     mut stats: ResMut<Light2dExtractionStats>,
 ) {
     staging.clear();
     *stats = Light2dExtractionStats::default();
 
-    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams)| {
-        for (tf, cam) in tfs.iter().zip(cams.iter()) {
-            if !cam.active {
+    let mut active_cam: Option<(GlobalTransform, Camera2d, Option<SceneId>)> = None;
+    cameras.for_each_slices(|_, (tfs, cams, members)| {
+        for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !cam.active || !camera_is_visible(member) {
                 continue;
             }
             if cam.view_id == ViewId(0) || active_cam.is_none() {
-                active_cam = Some((*tf, *cam));
+                active_cam = Some((*tf, *cam, member.map(|m| m.scene)));
             }
         }
     });
 
-    let Some((cam_tf, cam)) = active_cam else {
+    let Some((cam_tf, cam, cam_scene)) = active_cam else {
         return;
     };
+
+    let ambient: &AmbientLight2d = cam_scene
+        .and_then(|sid| scene_manager.context(sid))
+        .map(|ctx| &ctx.ambient_2d)
+        .unwrap_or(&*global_ambient);
 
     let view_rect = cam.world_rect(&cam_tf);
     let mut max_light_radius: f32 = 0.0;
     let mut any_shadow_caster = false;
 
-    lights.for_each_slices(|_, (tfs, light_slice)| {
-        for (tf, light) in tfs.iter().zip(light_slice.iter()) {
+    lights.for_each_slices(|_, (tfs, light_slice, members)| {
+        for (idx, (tf, light)) in tfs.iter().zip(light_slice.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
             if !light.enabled
                 || light.intensity <= 0.0
                 || light.radius <= 0.0
                 || light.outer_angle_rad <= 1e-4
+                || !entity_visible_to_layers(member, cam.render_layers)
             {
                 continue;
             }
@@ -429,9 +440,13 @@ pub fn extract_lighting_2d_system(
             view_rect.min - Vec2::splat(max_light_radius),
             view_rect.max + Vec2::splat(max_light_radius),
         );
-        occluders.for_each_slices(|_, (tfs, occ_slice)| {
-            for (tf, occ) in tfs.iter().zip(occ_slice.iter()) {
-                if !occ.enabled || occ.segments.is_empty() {
+        occluders.for_each_slices(|_, (tfs, occ_slice, members)| {
+            for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
+                let member = members.map(|m| &m[idx]);
+                if !occ.enabled
+                    || occ.segments.is_empty()
+                    || !entity_visible_to_layers(member, cam.render_layers)
+                {
                     continue;
                 }
                 let mat = tf.to_mat4();

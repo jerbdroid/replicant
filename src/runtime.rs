@@ -156,8 +156,11 @@ impl EngineRuntime {
         events.register::<IoCompletion>(&mut world);
         events.register::<FileChangeEvent>(&mut world);
         events.register::<GltfLoadEvent>(&mut world);
+        events.register::<crate::scene::SceneEvent>(&mut world);
 
         world.register_tag::<Transient>();
+        world.register_tag::<crate::scene::SceneSimulating>();
+        world.register_tag::<crate::scene::SceneVisible>();
 
         let mut scene_registry = SceneTypeRegistry::new();
         register_builtin_scene_types(&mut scene_registry)
@@ -184,6 +187,7 @@ impl EngineRuntime {
         world.insert_resource(SceneExtractionStats::default());
         world.insert_resource(WorldBoundsSyncState::default());
         world.insert_resource(SceneSpatialIndex::new());
+        world.insert_resource(crate::scene::SceneManager::new());
         world.insert_resource(SceneEnvironment::default());
         world.insert_resource(FrameLightingStaging::new());
         world.insert_resource(LightingExtractionStats::default());

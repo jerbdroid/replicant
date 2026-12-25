@@ -16,6 +16,9 @@ use replicant_platform::WindowEvent;
 use crate::runtime::FrameControl;
 
 use super::camera::{Camera, Projection};
+use super::manager::{
+    LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
+};
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::spatial_index::{SceneSpatialIndex, SpatialEntry};
 use super::transform::{GlobalTransform, TransformCache};
@@ -468,11 +471,16 @@ fn extract_slice_into_shard(
     transforms: &[GlobalTransform],
     renderers: &[MeshRenderer],
     bounds_slice: Option<&[WorldBounds]>,
+    members: Option<&[SceneMember]>,
     bounds_synced: bool,
     meshes: &MeshRegistry,
     view: &ActiveView,
     out: &mut ExtractionShard,
 ) {
+    if members.is_none() && !view.cam.render_layers.intersects(LayerMask::DEFAULT) {
+        return;
+    }
+
     let mut batch: [Option<CullCandidate>; 4] = [None; 4];
     let mut batch_len = 0usize;
     let mut batch_plane_mask = Frustum::ALL_PLANES;
@@ -480,6 +488,10 @@ fn extract_slice_into_shard(
 
     for (slice_idx, (&entity, mr)) in entities.iter().zip(renderers.iter()).enumerate() {
         if !mr.visible {
+            continue;
+        }
+        let member = members.map(|m| &m[slice_idx]);
+        if !entity_visible_to_layers(member, view.cam.render_layers) {
             continue;
         }
 
@@ -644,6 +656,9 @@ fn extract_bvh_cluster_into_shard(
         if !mixed_ortho_shadow {
             for &item_idx in items {
                 let entry = entries[item_idx as usize];
+                if !view.cam.render_layers.intersects(entry.layer.mask()) {
+                    continue;
+                }
                 let arch = &archetypes[entry.archetype_slot as usize];
                 let row = entry.row_index as usize;
                 let mr = &arch.renderers[row];
@@ -677,6 +692,9 @@ fn extract_bvh_cluster_into_shard(
             );
             for lane in 0..count {
                 let entry = entries[items[base + lane] as usize];
+                if !view.cam.render_layers.intersects(entry.layer.mask()) {
+                    continue;
+                }
                 let arch = &archetypes[entry.archetype_slot as usize];
                 let row = entry.row_index as usize;
                 let mr = &arch.renderers[row];
@@ -753,6 +771,9 @@ fn extract_bvh_cluster_into_shard(
 
         for lane in 0..count {
             let entry = entries[items[base + lane] as usize];
+            if !view.cam.render_layers.intersects(entry.layer.mask()) {
+                continue;
+            }
             let arch = &archetypes[entry.archetype_slot as usize];
             let row = entry.row_index as usize;
             let mr = &arch.renderers[row];
@@ -929,6 +950,9 @@ fn extract_always_visible_for_view(
     }
     let mut shard = ExtractionShard::default();
     for &entry in always_visible {
+        if !view.cam.render_layers.intersects(entry.layer.mask()) {
+            continue;
+        }
         let arch = &archetypes[entry.archetype_slot as usize];
         let row = entry.row_index as usize;
         let mr = &arch.renderers[row];
@@ -959,8 +983,13 @@ fn extract_always_visible_for_view(
 /// [`update_world_bounds_system`] / [`super::sync_spatial_index_system`] when used).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_scene_system(
-    mut cameras: QueryView<(&GlobalTransform, &Camera)>,
-    renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera, Option<&SceneMember>)>,
+    renderers: QueryView<(
+        &GlobalTransform,
+        &MeshRenderer,
+        Option<&WorldBounds>,
+        Option<&SceneMember>,
+    )>,
     meshes: Res<MeshRegistry>,
     (sync_state, spatial_index): (Res<WorldBoundsSyncState>, Res<SceneSpatialIndex>),
     pool: Res<TaskPool>,
@@ -972,9 +1001,10 @@ pub fn extract_scene_system(
     *stats = SceneExtractionStats::default();
 
     let mut active_views = Vec::new();
-    cameras.for_each_slices(|_, (transforms, cams)| {
-        for (tf, cam) in transforms.iter().zip(cams.iter()) {
-            if cam.active {
+    cameras.for_each_slices(|_, (transforms, cams, members)| {
+        for (idx, (tf, cam)) in transforms.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if cam.active && camera_is_visible(member) {
                 let view_proj = cam.view_projection(tf);
                 let frustum = Frustum::from_view_projection(view_proj);
                 let frustum_soa = FrustumSoa::from_frustum(&frustum);
@@ -1004,7 +1034,7 @@ pub fn extract_scene_system(
     let mut spatial_ready = false;
     let mut archetype_slices: Vec<ExtractArchetypeSlices<'_>> = Vec::new();
     if spatial_index.is_synced() && active_views.iter().any(|v| v.cam.frustum_culling) {
-        let mut layout: Vec<(ComboId, usize, u64, u64, u64)> = Vec::new();
+        let mut layout: Vec<(ComboId, usize, u64, u64, u64, u64)> = Vec::new();
         renderers.for_each_slices_with_combo(|combo, entities, _| {
             layout.push((
                 combo.combo_id(),
@@ -1012,13 +1042,14 @@ pub fn extract_scene_system(
                 combo.change_tick::<GlobalTransform>().unwrap_or(0),
                 combo.change_tick::<MeshRenderer>().unwrap_or(0),
                 combo.change_tick::<WorldBounds>().unwrap_or(0),
+                combo.change_tick::<SceneMember>().unwrap_or(0),
             ));
         });
         if spatial_index.matches_archetype_layout(&layout, current_bounds_epoch) {
             spatial_ready = true;
             archetype_slices = renderers
                 .iter_slices()
-                .map(|(_, (transforms, renderer_slice, _))| ExtractArchetypeSlices {
+                .map(|(_, (transforms, renderer_slice, _, _))| ExtractArchetypeSlices {
                     transforms,
                     renderers: renderer_slice,
                 })
@@ -1077,7 +1108,7 @@ pub fn extract_scene_system(
         }
 
         renderers.for_each_slices_with_combo(
-            |combo, entities, (transforms, renderer_slice, bounds_slice)| {
+            |combo, entities, (transforms, renderer_slice, bounds_slice, members)| {
                 let bounds_synced = global_bounds_ready
                     && bounds_slice.is_some()
                     && combo
@@ -1103,11 +1134,13 @@ pub fn extract_scene_system(
                         // SAFETY: `parallel_for` invokes each `chunk_idx` in `0..chunk_count` once.
                         let shard = unsafe { &mut *slots[chunk_idx].0.get() };
                         let sub_bounds = bounds_slice.map(|s| &s[start..end]);
+                        let sub_members = members.map(|m| &m[start..end]);
                         extract_slice_into_shard(
                             &entities[start..end],
                             &transforms[start..end],
                             &renderer_slice[start..end],
                             sub_bounds,
+                            sub_members,
                             bounds_synced,
                             meshes_ref,
                             view,
@@ -1133,6 +1166,7 @@ pub fn extract_scene_system(
                         transforms,
                         renderer_slice,
                         bounds_slice,
+                        members,
                         bounds_synced,
                         meshes_ref,
                         view,

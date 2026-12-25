@@ -258,7 +258,12 @@ fn toggle_culling_system(
 /// hierarchical BVH4 vs flat SIMD live via `H`.
 fn conditional_sync_spatial_index_system(
     hier: Res<HierarchicalModeState>,
-    renderers: QueryView<(&GlobalTransform, &MeshRenderer, Option<&WorldBounds>)>,
+    renderers: QueryView<(
+        &GlobalTransform,
+        &MeshRenderer,
+        Option<&WorldBounds>,
+        Option<&replicant::SceneMember>,
+    )>,
     meshes: Res<MeshRegistry>,
     bounds_sync: Res<WorldBoundsSyncState>,
     pool: Res<TaskPool>,

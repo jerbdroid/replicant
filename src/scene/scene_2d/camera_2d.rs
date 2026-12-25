@@ -7,6 +7,7 @@ use replicant_gfx::{UpscaleFilter, ViewId};
 use serde::{Deserialize, Serialize};
 
 use crate::plugins::render::ViewportScale;
+use crate::scene::manager::LayerMask;
 use crate::scene::transform::GlobalTransform;
 
 /// Axis-aligned 2D rectangle in world space.
@@ -169,6 +170,8 @@ pub struct Camera2d {
     pub flip_y: bool,
     /// Enables 2D AABB culling of sprites against the camera's visible world rect.
     pub culling: bool,
+    /// Bitmask of [`crate::scene::IsolationLayer`]s visible to this camera (defaults to [`LayerMask::DEFAULT`]).
+    pub render_layers: LayerMask,
     pub active: bool,
     /// Synchronized physical viewport size in pixels (updated by [`sync_camera_2d_viewport_system`]).
     pub viewport_physical: (u32, u32),
@@ -187,6 +190,7 @@ impl Default for Camera2d {
             clear_color: [0.06, 0.08, 0.14, 1.0],
             flip_y: true,
             culling: true,
+            render_layers: LayerMask::DEFAULT,
             active: true,
             viewport_physical: (1280, 720),
             scale_factor: 1.0,
@@ -300,6 +304,13 @@ impl Camera2d {
     #[must_use]
     pub const fn with_culling(mut self, enabled: bool) -> Self {
         self.culling = enabled;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_render_layers(mut self, render_layers: LayerMask) -> Self {
+        self.render_layers = render_layers;
         self
     }
 

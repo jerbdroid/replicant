@@ -17,9 +17,10 @@ use super::prefab::{PrefabInstance, instantiate_prefab_recursive};
 use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
 use super::value::to_scene_value;
 use crate::scene::manager::{
-    SceneAssignment, SceneId, SceneManager, SceneMember, SceneSimulating, SceneVisible,
+    IsolationLayer, LayerMask, SceneAssignment, SceneId, SceneManager, SceneMember,
+    SceneSimulating, SceneVisible,
 };
-use crate::scene::{Children, Parent, set_parent};
+use crate::scene::{Camera, Camera2d, Children, Parent, set_parent};
 
 /// Controls which entities are captured by [`save_world`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -429,12 +430,27 @@ fn spawn_scene_inner(
             }
         }
         for e in to_stamp {
-            let _ = world.add_component(e, SceneMember::new(assign.scene, assign.layer));
+            let _ = world.add_component(
+                e,
+                SceneMember::with_flags(assign.scene, assign.layer, assign.simulating, assign.visible),
+            );
             if assign.simulating {
                 let _ = world.add_component(e, SceneSimulating);
             }
             if assign.visible {
                 let _ = world.add_component(e, SceneVisible);
+            }
+            if assign.layer != IsolationLayer::DEFAULT {
+                if let Some(cam) = world.get_mut::<Camera>(e)
+                    && cam.render_layers == LayerMask::DEFAULT
+                {
+                    cam.render_layers = assign.layer.mask();
+                }
+                if let Some(cam2d) = world.get_mut::<Camera2d>(e)
+                    && cam2d.render_layers == LayerMask::DEFAULT
+                {
+                    cam2d.render_layers = assign.layer.mask();
+                }
             }
         }
     }

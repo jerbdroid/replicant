@@ -232,6 +232,8 @@ struct CameraProxy {
     phases: Vec<SerializedDrawPhase>,
     flip_y: bool,
     frustum_culling: bool,
+    #[serde(default)]
+    render_layers: crate::scene::LayerMask,
     active: bool,
 }
 
@@ -245,6 +247,7 @@ impl From<&Camera> for CameraProxy {
             phases: encode_phase_mask(cam.phases),
             flip_y: cam.flip_y,
             frustum_culling: cam.frustum_culling,
+            render_layers: cam.render_layers,
             active: cam.active,
         }
     }
@@ -260,6 +263,7 @@ impl From<CameraProxy> for Camera {
             phases: decode_phase_mask(&proxy.phases),
             flip_y: proxy.flip_y,
             frustum_culling: proxy.frustum_culling,
+            render_layers: proxy.render_layers,
             active: proxy.active,
         }
     }
@@ -429,6 +433,8 @@ struct Camera2dProxy {
     clear_color: [f32; 4],
     flip_y: bool,
     culling: bool,
+    #[serde(default)]
+    render_layers: crate::scene::LayerMask,
     active: bool,
 }
 
@@ -447,6 +453,7 @@ fn serialize_camera_2d(
         clear_color: cam.clear_color,
         flip_y: cam.flip_y,
         culling: cam.culling,
+        render_layers: cam.render_layers,
         active: cam.active,
     };
     Some(to_scene_value(&proxy))
@@ -468,6 +475,7 @@ fn deserialize_camera_2d(
         clear_color: proxy.clear_color,
         flip_y: proxy.flip_y,
         culling: proxy.culling,
+        render_layers: proxy.render_layers,
         active: proxy.active,
         ..Camera2d::default()
     };

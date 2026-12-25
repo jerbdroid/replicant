@@ -15,6 +15,9 @@ use super::atlas::TextureAtlas;
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
 use super::helpers::SpriteSlice;
 use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
+use crate::scene::manager::{
+    LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
+};
 use crate::scene::transform::GlobalTransform;
 
 /// Entity slice chunk size for parallel 2D sprite extraction on [`TaskPool`].
@@ -138,14 +141,22 @@ fn extract_sprite_slice(
     sprites: &[Sprite],
     sort_orders: Option<&[SortOrder2d]>,
     slices: Option<&[SpriteSlice]>,
+    members: Option<&[SceneMember]>,
     cam: &Camera2d,
     view_rect: Rect2d,
     sprite_ppu: f32,
     assets: Option<&AssetServer>,
     out: &mut SpriteExtractShard,
 ) {
+    if members.is_none() && !cam.render_layers.intersects(LayerMask::DEFAULT) {
+        return;
+    }
     for (idx, (&entity, sprite)) in entities.iter().zip(sprites.iter()).enumerate() {
         if !sprite.visible {
+            continue;
+        }
+        let member = members.map(|m| &m[idx]);
+        if !entity_visible_to_layers(member, cam.render_layers) {
             continue;
         }
 
@@ -290,12 +301,13 @@ fn extract_sprite_slice(
 /// [`Camera2d`] (`ViewId(0)`), performs 2D AABB culling in parallel across [`TaskPool`],
 /// sorts by [`SpriteSortKey`], and coalesces adjacent sprites into minimal [`Sprite2dBatch`]es.
 pub fn extract_sprites_2d_system(
-    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
     mut sprites: QueryView<(
         &GlobalTransform,
         &Sprite,
         Option<&SortOrder2d>,
         Option<&SpriteSlice>,
+        Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
     pool: Res<TaskPool>,
@@ -311,9 +323,10 @@ pub fn extract_sprites_2d_system(
 
     // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
     let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams)| {
-        for (tf, cam) in tfs.iter().zip(cams.iter()) {
-            if !cam.active {
+    cameras.for_each_slices(|_, (tfs, cams, members)| {
+        for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !cam.active || !camera_is_visible(member) {
                 continue;
             }
             stats.active_cameras += 1;
@@ -345,7 +358,7 @@ pub fn extract_sprites_2d_system(
     let assets_ref: Option<&AssetServer> = Some(&*assets);
 
     sprites.for_each_slices(
-        |entities, (transforms, sprite_slice, sort_slice, nine_slices)| {
+        |entities, (transforms, sprite_slice, sort_slice, nine_slices, members)| {
             let len = entities.len();
             if len >= PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
                 let chunk_count = len.div_ceil(PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE);
@@ -364,6 +377,7 @@ pub fn extract_sprites_2d_system(
                         &sprite_slice[start..end],
                         sort_slice.map(|s| &s[start..end]),
                         nine_slices.map(|s| &s[start..end]),
+                        members.map(|m| &m[start..end]),
                         &cam,
                         view_rect,
                         sprite_ppu,
@@ -386,6 +400,7 @@ pub fn extract_sprites_2d_system(
                     sprite_slice,
                     sort_slice,
                     nine_slices,
+                    members,
                     &cam,
                     view_rect,
                     sprite_ppu,

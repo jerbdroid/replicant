@@ -287,13 +287,38 @@ impl LayerAllocator {
 pub struct SceneMember {
     pub scene: SceneId,
     pub layer: IsolationLayer,
+    /// `true` while the owning scene is actively simulating (`SceneState::Active`).
+    pub simulating: bool,
+    /// `true` while the owning scene is visible (`visible == true` and loaded).
+    pub visible: bool,
 }
 
 impl SceneMember {
     #[inline]
     #[must_use]
     pub const fn new(scene: SceneId, layer: IsolationLayer) -> Self {
-        Self { scene, layer }
+        Self {
+            scene,
+            layer,
+            simulating: true,
+            visible: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_flags(
+        scene: SceneId,
+        layer: IsolationLayer,
+        simulating: bool,
+        visible: bool,
+    ) -> Self {
+        Self {
+            scene,
+            layer,
+            simulating,
+            visible,
+        }
     }
 
     #[inline]
@@ -302,6 +327,8 @@ impl SceneMember {
         Self {
             scene: SceneId::PERSISTENT,
             layer: IsolationLayer::DEFAULT,
+            simulating: true,
+            visible: true,
         }
     }
 }
@@ -341,5 +368,35 @@ impl SceneAssignment {
             simulating,
             visible,
         }
+    }
+}
+
+/// Returns `true` if a camera entity is eligible to render.
+///
+/// Cameras belonging to a managed scene (`member.is_some()`) require `member.visible == true`.
+/// Legacy/untagged cameras (`member.is_none()`) are always eligible when `active == true`.
+#[inline]
+#[must_use]
+pub const fn camera_is_visible(member: Option<&SceneMember>) -> bool {
+    match member {
+        Some(m) => m.visible,
+        None => true,
+    }
+}
+
+/// Returns `true` if a renderable or light entity is visible to a camera with `camera_layers`.
+///
+/// - Entities with [`SceneMember`] must have `member.visible == true` and their `layer` bit
+///   enabled in `camera_layers`.
+/// - Legacy/untagged entities (`member.is_none()`) default to [`IsolationLayer::DEFAULT`].
+#[inline]
+#[must_use]
+pub const fn entity_visible_to_layers(
+    member: Option<&SceneMember>,
+    camera_layers: LayerMask,
+) -> bool {
+    match member {
+        Some(m) => m.visible && camera_layers.intersects(m.layer.mask()),
+        None => camera_layers.intersects(LayerMask::DEFAULT),
     }
 }

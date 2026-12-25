@@ -443,7 +443,10 @@ pub(crate) fn apply_transfer_entity(
     world.register_tag::<SceneVisible>();
 
     for &entity in &subtree {
-        let _ = world.add_component(entity, SceneMember::new(target, target_layer));
+        let _ = world.add_component(
+            entity,
+            SceneMember::with_flags(target, target_layer, target_sim, target_vis),
+        );
         set_entity_tag::<SceneSimulating>(world, entity, target_sim);
         set_entity_tag::<SceneVisible>(world, entity, target_vis);
     }
@@ -486,6 +489,10 @@ pub(crate) fn sync_scene_entity_tags(
         .collect();
 
     for entity in entities {
+        if let Some(member) = world.get_mut::<SceneMember>(entity) {
+            member.simulating = simulating;
+            member.visible = visible;
+        }
         set_entity_tag::<SceneSimulating>(world, entity, simulating);
         set_entity_tag::<SceneVisible>(world, entity, visible);
     }

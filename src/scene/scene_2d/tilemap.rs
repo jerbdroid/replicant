@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::camera_2d::{Camera2d, Rect2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
+use crate::scene::manager::{SceneMember, camera_is_visible, entity_visible_to_layers};
 use crate::scene::transform::GlobalTransform;
 
 /// Compact 32-bit tile cell entry matching `shaders/tilemap_chunk_2d.slang`.
@@ -484,8 +485,13 @@ impl FrameTilemap2dStaging {
 ///   [`Frame2dStaging::extracted`] (must run BEFORE sprite sorting/batching, or after
 ///   `clear_frame_2d_system` and before `extract_sprites_2d_system`).
 pub fn extract_tilemaps_2d_system(
-    mut cameras: QueryView<(&GlobalTransform, &Camera2d)>,
-    mut tilemaps: QueryView<(&GlobalTransform, &Tilemap, Option<&SortOrder2d>)>,
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
+    mut tilemaps: QueryView<(
+        &GlobalTransform,
+        &Tilemap,
+        Option<&SortOrder2d>,
+        Option<&SceneMember>,
+    )>,
     assets: Res<AssetServer>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
     mut sprite_staging: ResMut<Frame2dStaging>,
@@ -495,9 +501,10 @@ pub fn extract_tilemaps_2d_system(
     *stats = TilemapExtractionStats::default();
 
     let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams)| {
-        for (tf, cam) in tfs.iter().zip(cams.iter()) {
-            if !cam.active {
+    cameras.for_each_slices(|_, (tfs, cams, members)| {
+        for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !cam.active || !camera_is_visible(member) {
                 continue;
             }
             if cam.view_id == ViewId(0) || active_cam.is_none() {
@@ -513,9 +520,13 @@ pub fn extract_tilemaps_2d_system(
     let cam_pos = cam_tf.translation().truncate();
     let view_rect = cam.world_rect(&cam_tf);
 
-    tilemaps.for_each_slices(|entities, (transforms, maps, sort_orders)| {
+    tilemaps.for_each_slices(|entities, (transforms, maps, sort_orders, members)| {
         for (idx, (&entity, map)) in entities.iter().zip(maps.iter()).enumerate() {
-            if !map.visible || map.chunks.is_empty() {
+            let member = members.map(|m| &m[idx]);
+            if !map.visible
+                || map.chunks.is_empty()
+                || !entity_visible_to_layers(member, cam.render_layers)
+            {
                 continue;
             }
 

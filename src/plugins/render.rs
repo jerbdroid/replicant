@@ -127,6 +127,9 @@ impl Plugin for RenderCorePlugin {
         if !app.world().contains_resource::<ViewportScale>() {
             app.init_resource::<ViewportScale>();
         }
+        if !app.world().contains_resource::<crate::scene::SceneManager>() {
+            app.init_resource::<crate::scene::SceneManager>();
+        }
         app.init_resource::<FrameDrawLists>()
             .init_resource::<Frame2dDraw>()
             .init_resource::<FrameOverlay>()

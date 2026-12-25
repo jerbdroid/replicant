@@ -2,6 +2,7 @@ use glam::{Mat4, Vec3};
 use replicant_gfx::{DrawPhaseMask, Frustum, ViewId};
 use serde::{Deserialize, Serialize};
 
+use super::manager::LayerMask;
 use super::transform::GlobalTransform;
 
 /// Projection model for a [`Camera`] ECS component (right-handed, `[0, 1]` NDC depth).
@@ -89,6 +90,8 @@ pub struct Camera {
     pub flip_y: bool,
     /// Enables CPU frustum culling against mesh AABBs during scene extraction (enabled by default).
     pub frustum_culling: bool,
+    /// Bitmask of [`super::IsolationLayer`]s visible to this camera (defaults to [`LayerMask::DEFAULT`]).
+    pub render_layers: LayerMask,
     pub active: bool,
 }
 
@@ -105,6 +108,7 @@ impl Default for Camera {
                 | DrawPhaseMask::OVERLAY,
             flip_y: true,
             frustum_culling: true,
+            render_layers: LayerMask::DEFAULT,
             active: true,
         }
     }
@@ -169,6 +173,13 @@ impl Camera {
     #[must_use]
     pub const fn with_frustum_culling(mut self, enabled: bool) -> Self {
         self.frustum_culling = enabled;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_render_layers(mut self, render_layers: LayerMask) -> Self {
+        self.render_layers = render_layers;
         self
     }
 
