@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::host::{AssetKind, EngineHost};
-use crate::ui::EditorChanged;
+use crate::ui::{EditorChanged, OpenScriptFile};
 
 /// GPUI panel listing workspace assets with directory navigation, scene opening,
 /// and click-to-spawn 2D textured sprites.
@@ -21,6 +21,7 @@ pub struct AssetBrowserPanel {
 }
 
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
+impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
 
 impl AssetBrowserPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
@@ -89,7 +90,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | TEX to spawn | SCR to load WASM | x to remove SCR"),
+                    .child("Click DIR to enter | SCN to open | TEX to spawn | .rs to edit | .wasm to load | x to remove SCR"),
             );
 
         let mut grid = div()
@@ -175,12 +176,22 @@ impl Render for AssetBrowserPanel {
                                     cx.notify();
                                 }
                                 AssetKind::Script => {
-                                    if let Err(err) =
-                                        this.host.borrow_mut().load_script_asset(&rel_path)
-                                    {
-                                        log::warn!("Script asset action: {err}");
+                                    let is_rust_source = rel_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+                                    if is_rust_source {
+                                        let full_path =
+                                            this.host.borrow().resolve_asset_path(&rel_path);
+                                        cx.emit(OpenScriptFile(full_path));
+                                    } else {
+                                        if let Err(err) =
+                                            this.host.borrow_mut().load_script_asset(&rel_path)
+                                        {
+                                            log::warn!("Script asset action: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
                                     }
-                                    cx.emit(EditorChanged);
                                     cx.notify();
                                 }
                                 _ => {}

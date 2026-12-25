@@ -2,19 +2,27 @@ pub mod asset_browser;
 pub mod console_panel;
 pub mod hierarchy_panel;
 pub mod inspector_panel;
+pub mod script_editor_panel;
 pub mod title_bar;
 pub mod viewport_panel;
 pub mod window_controls;
 pub mod workspace;
 
+use std::path::PathBuf;
+
 /// Lightweight GPUI event emitted by child panels when scene state or selection changes.
 #[derive(Debug, Clone, Copy)]
 pub struct EditorChanged;
+
+/// GPUI event emitted when a panel requests opening a `.rs` script file in the code editor.
+#[derive(Debug, Clone)]
+pub struct OpenScriptFile(pub PathBuf);
 
 pub use asset_browser::AssetBrowserPanel;
 pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::HierarchyPanel;
 pub use inspector_panel::InspectorPanel;
+pub use script_editor_panel::ScriptEditorPanel;
 pub use title_bar::TitleBar;
 pub use viewport_panel::ViewportPanel;
 pub use workspace::EditorWorkspace;

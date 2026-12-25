@@ -1,6 +1,7 @@
 //! GPUI-based Editor workspace crate for the Replicant engine.
 
 pub mod commands;
+pub mod editor;
 pub mod host;
 pub mod registry;
 pub mod ui;
@@ -26,9 +27,10 @@ pub use host::{
     ViewportSinkKind,
 };
 pub use registry::{AddableComponentEntry, EditorComponentDesc, EditorComponentRegistry};
+pub use editor::{RustHighlighter, ScriptDocument};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
-    InspectorPanel, TitleBar, ViewportPanel,
+    InspectorPanel, OpenScriptFile, ScriptEditorPanel, TitleBar, ViewportPanel,
 };
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,

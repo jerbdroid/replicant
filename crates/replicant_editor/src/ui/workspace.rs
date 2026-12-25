@@ -13,8 +13,8 @@ use gpui::{
 
 use crate::host::EngineHost;
 use crate::ui::{
-    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, TitleBar,
-    ViewportPanel,
+    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
+    ScriptEditorPanel, TitleBar, ViewportPanel,
 };
 use crate::viewport::{GizmoTool, ViewportMode};
 
@@ -33,12 +33,16 @@ const MAX_BOTTOM_HEIGHT: f32 = 560.0;
 const MIN_VIEWPORT_WIDTH: f32 = 200.0;
 const MIN_VIEWPORT_HEIGHT: f32 = 160.0;
 const SPLITTER_THICKNESS: f32 = 5.0;
+const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+const MIN_SPLIT_RATIO: f32 = 0.2;
+const MAX_SPLIT_RATIO: f32 = 0.8;
 
 #[derive(Debug, Clone, Copy)]
 struct EditorLayoutPrefs {
     hierarchy_width: f32,
     inspector_width: f32,
     bottom_height: f32,
+    split_ratio: f32,
 }
 
 impl Default for EditorLayoutPrefs {
@@ -47,6 +51,7 @@ impl Default for EditorLayoutPrefs {
             hierarchy_width: DEFAULT_HIERARCHY_WIDTH,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,
             bottom_height: DEFAULT_BOTTOM_HEIGHT,
+            split_ratio: DEFAULT_SPLIT_RATIO,
         }
     }
 }
@@ -98,6 +103,9 @@ impl EditorLayoutPrefs {
                 "bottom_height" => {
                     prefs.bottom_height = num.clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
                 }
+                "split_ratio" => {
+                    prefs.split_ratio = num.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                }
                 _ => {}
             }
         }
@@ -106,8 +114,8 @@ impl EditorLayoutPrefs {
 
     fn serialize(&self) -> String {
         format!(
-            "hierarchy_width={:.1}\ninspector_width={:.1}\nbottom_height={:.1}\n",
-            self.hierarchy_width, self.inspector_width, self.bottom_height
+            "hierarchy_width={:.1}\ninspector_width={:.1}\nbottom_height={:.1}\nsplit_ratio={:.3}\n",
+            self.hierarchy_width, self.inspector_width, self.bottom_height, self.split_ratio
         )
     }
 
@@ -148,6 +156,7 @@ enum ResizeHandle {
     Hierarchy,
     Inspector,
     Bottom,
+    CenterSplit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,6 +164,14 @@ struct ResizeDrag {
     handle: ResizeHandle,
     start_pos: f32,
     start_size: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CenterViewMode {
+    #[default]
+    Scene,
+    Code,
+    Split,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -172,13 +189,16 @@ pub struct EditorWorkspace {
     title_bar: Entity<TitleBar>,
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
+    script_editor: Entity<ScriptEditorPanel>,
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
+    center_mode: CenterViewMode,
     bottom_tab: BottomTab,
     hierarchy_width: f32,
     inspector_width: f32,
     bottom_height: f32,
+    split_ratio: f32,
     active_resize: Option<ResizeDrag>,
     _subscriptions: Vec<Subscription>,
 }
@@ -189,6 +209,7 @@ impl EditorWorkspace {
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
+        let script_editor = cx.new(|cx| ScriptEditorPanel::new(Rc::clone(&host), cx));
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
@@ -200,13 +221,20 @@ impl EditorWorkspace {
             this.notify_all(cx);
         });
         let sub_i = cx.subscribe(&inspector, |this, _, _: &EditorChanged, cx| {
+            this.open_pending_created_script(cx);
             this.notify_all(cx);
         });
         let sub_v = cx.subscribe(&viewport, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
+        let sub_s = cx.subscribe(&script_editor, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
         let sub_a = cx.subscribe(&asset_browser, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
+        });
+        let sub_open = cx.subscribe(&asset_browser, |this, _, event: &OpenScriptFile, cx| {
+            this.open_script_in_editor(event.0.clone(), cx);
         });
         let sub_c = cx.subscribe(&console, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
@@ -220,15 +248,43 @@ impl EditorWorkspace {
             title_bar,
             hierarchy,
             viewport,
+            script_editor,
             inspector,
             asset_browser,
             console,
+            center_mode: CenterViewMode::Scene,
             bottom_tab: BottomTab::Assets,
             hierarchy_width: prefs.hierarchy_width,
             inspector_width: prefs.inspector_width,
             bottom_height: prefs.bottom_height,
+            split_ratio: prefs.split_ratio,
             active_resize: None,
-            _subscriptions: vec![sub_t, sub_h, sub_i, sub_v, sub_a, sub_c],
+            _subscriptions: vec![
+                sub_t, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
+            ],
+        }
+    }
+
+    fn open_script_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(err) = cx.update_entity(&self.script_editor, |editor, cx| {
+            editor.open_file(path.clone(), None, cx)
+        }) {
+            log::error!("Failed to open script '{}': {err}", path.display());
+            return;
+        }
+        if self.center_mode == CenterViewMode::Scene {
+            self.center_mode = CenterViewMode::Code;
+        }
+        cx.notify();
+    }
+
+    fn open_pending_created_script(&mut self, cx: &mut Context<Self>) {
+        let created = self.host.borrow_mut().take_last_created_script_path();
+        if let Some(path) = created {
+            cx.update_entity(&self.script_editor, |editor, cx| {
+                editor.reload_clean_tabs(cx);
+            });
+            self.open_script_in_editor(path, cx);
         }
     }
 
@@ -242,6 +298,7 @@ impl EditorWorkspace {
             ResizeHandle::Hierarchy => (f32::from(event.position.x), self.hierarchy_width),
             ResizeHandle::Inspector => (f32::from(event.position.x), self.inspector_width),
             ResizeHandle::Bottom => (f32::from(event.position.y), self.bottom_height),
+            ResizeHandle::CenterSplit => (f32::from(event.position.x), self.split_ratio),
         };
         self.active_resize = Some(ResizeDrag {
             handle,
@@ -286,6 +343,16 @@ impl EditorWorkspace {
                     .clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
                 self.bottom_height = (drag.start_size - delta).clamp(MIN_BOTTOM_HEIGHT, max_h);
             }
+            ResizeHandle::CenterSplit => {
+                let center_w = (win_w
+                    - self.hierarchy_width
+                    - self.inspector_width
+                    - SPLITTER_THICKNESS * 3.0)
+                    .max(100.0);
+                let delta = f32::from(event.position.x) - drag.start_pos;
+                self.split_ratio = (drag.start_size + delta / center_w)
+                    .clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -297,6 +364,7 @@ impl EditorWorkspace {
                 hierarchy_width: self.hierarchy_width,
                 inspector_width: self.inspector_width,
                 bottom_height: self.bottom_height,
+                split_ratio: self.split_ratio,
             }
             .save();
             cx.stop_propagation();
@@ -554,6 +622,37 @@ impl Render for EditorWorkspace {
                     ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_btn(
+                        "view-scene-btn",
+                        "Scene",
+                        self.center_mode == CenterViewMode::Scene,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.center_mode = CenterViewMode::Scene;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "view-code-btn",
+                        "Code",
+                        self.center_mode == CenterViewMode::Code,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.center_mode = CenterViewMode::Code;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "view-split-btn",
+                        "Split",
+                        self.center_mode == CenterViewMode::Split,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.center_mode = CenterViewMode::Split;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    .child(toolbar_btn(
                         "new-ecs-script-btn",
                         "+ ECS Script",
                         false,
@@ -561,6 +660,8 @@ impl Render for EditorWorkspace {
                         cx.listener(|this, _, _, cx| {
                             if let Err(err) = this.host.borrow_mut().create_ecs_system_script() {
                                 log::error!("Failed to create global ECS script: {err}");
+                            } else {
+                                this.open_pending_created_script(cx);
                             }
                             cx.notify();
                         }),
@@ -757,7 +858,9 @@ impl Render for EditorWorkspace {
 
         if let Some(drag) = self.active_resize {
             root = root.cursor(match drag.handle {
-                ResizeHandle::Hierarchy | ResizeHandle::Inspector => CursorStyle::ResizeLeftRight,
+                ResizeHandle::Hierarchy
+                | ResizeHandle::Inspector
+                | ResizeHandle::CenterSplit => CursorStyle::ResizeLeftRight,
                 ResizeHandle::Bottom => CursorStyle::ResizeUpDown,
             });
         }
@@ -916,14 +1019,80 @@ impl Render for EditorWorkspace {
                                     }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .overflow_hidden()
-                                .child(self.viewport.clone()),
-                        )
+                        .child({
+                            let active_split = self
+                                .active_resize
+                                .is_some_and(|d| d.handle == ResizeHandle::CenterSplit);
+                            match self.center_mode {
+                                CenterViewMode::Scene => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(self.viewport.clone()),
+                                CenterViewMode::Code => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(self.script_editor.clone()),
+                                CenterViewMode::Split => {
+                                    let left_pct = self.split_ratio;
+                                    let right_pct = 1.0 - self.split_ratio;
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .flex()
+                                        .flex_row()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex_grow()
+                                                .flex_shrink()
+                                                .flex_basis(gpui::relative(left_pct))
+                                                .min_w_0()
+                                                .h_full()
+                                                .overflow_hidden()
+                                                .child(self.viewport.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("splitter-center-split")
+                                                .w(px(SPLITTER_THICKNESS))
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .cursor(CursorStyle::ResizeLeftRight)
+                                                .bg(if active_split {
+                                                    rgb(0x3b82f6)
+                                                } else {
+                                                    rgb(0x15171c)
+                                                })
+                                                .hover(|s| s.bg(rgb(0x3b82f6)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, event, _, cx| {
+                                                        this.begin_resize(
+                                                            ResizeHandle::CenterSplit,
+                                                            event,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_grow()
+                                                .flex_shrink()
+                                                .flex_basis(gpui::relative(right_pct))
+                                                .min_w_0()
+                                                .h_full()
+                                                .overflow_hidden()
+                                                .child(self.script_editor.clone()),
+                                        )
+                                }
+                            }
+                        })
                         .child(
                             div()
                                 .id("splitter-inspector")

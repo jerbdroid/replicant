@@ -10,3 +10,4 @@ gpui.workspace = true
 image.workspace = true
 log.workspace = true
 replicant.workspace = true
+ropey.workspace = true

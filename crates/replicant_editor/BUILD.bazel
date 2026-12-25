@@ -5,6 +5,9 @@ rust_library(
     srcs = [
         "src/commands/mod.rs",
         "src/commands/scene_ops.rs",
+        "src/editor/document.rs",
+        "src/editor/highlight.rs",
+        "src/editor/mod.rs",
         "src/host/mod.rs",
         "src/host/mode.rs",
         "src/host/viewport_sink.rs",
@@ -15,6 +18,7 @@ rust_library(
         "src/ui/hierarchy_panel.rs",
         "src/ui/inspector_panel.rs",
         "src/ui/mod.rs",
+        "src/ui/script_editor_panel.rs",
         "src/ui/title_bar.rs",
         "src/ui/viewport_panel.rs",
         "src/ui/window_controls.rs",
@@ -34,6 +38,7 @@ rust_library(
         "@crates//:gpui",
         "@crates//:image",
         "@crates//:log",
+        "@crates//:ropey",
     ],
 )
 

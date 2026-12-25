@@ -73,6 +73,10 @@ crate.spec(
     version = "0.8",
 )
 crate.spec(
+    package = "ropey",
+    version = "1.6",
+)
+crate.spec(
     package = "ruzstd",
     version = "0.7",
 )

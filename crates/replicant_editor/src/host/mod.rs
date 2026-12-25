@@ -412,6 +412,7 @@ pub struct EngineHost {
     gizmo_drag: Option<GizmoDragSession>,
     script_build_handle: Option<ScriptBuildHandle>,
     script_manifest_path: Option<PathBuf>,
+    last_created_script_path: Option<PathBuf>,
     next_script_index: usize,
 }
 
@@ -509,6 +510,7 @@ impl EngineHost {
             gizmo_drag: None,
             script_build_handle: None,
             script_manifest_path: None,
+            last_created_script_path: None,
             next_script_index: 1,
         };
         let preloaded = host.preload_script_assets();
@@ -813,6 +815,17 @@ impl EngineHost {
         self.script_manifest_path = path;
     }
 
+    /// Resolves a path relative to `assets_root` into an absolute filesystem path.
+    #[must_use]
+    pub fn resolve_asset_path(&self, rel_path: &Path) -> PathBuf {
+        self.assets_root.join(rel_path)
+    }
+
+    /// Returns and clears the path of the most recently scaffolded `.rs` script file.
+    pub fn take_last_created_script_path(&mut self) -> Option<PathBuf> {
+        self.last_created_script_path.take()
+    }
+
     #[inline]
     #[must_use]
     pub fn is_building_scripts(&self) -> bool {
@@ -973,6 +986,7 @@ impl ScriptBehavior for {pascal} {{\n\
         )?;
 
         self.attach_script_behavior_to_selected(&type_name)?;
+        self.last_created_script_path = Some(file_path.clone());
         let _ = self.build_scripts();
         let msg = format!(
             "Created behavior '{type_name}' ({})",
@@ -1032,6 +1046,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             ),
         )?;
 
+        self.last_created_script_path = Some(file_path.clone());
         let _ = self.build_scripts();
         let msg = format!(
             "Created global ECS script '{snake}_system' + component '{type_name}'"
