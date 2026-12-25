@@ -9,8 +9,9 @@ use std::rc::Rc;
 use cerberus::ecs::Entity;
 use glam::{Quat, Vec2};
 use gpui::{
-    AnyElement, Context, ElementId, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
+    Styled, Window, div, px, rgb,
 };
 use replicant::{
     Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, SortOrder2d, SortingLayer, Sprite,
@@ -24,23 +25,148 @@ use crate::commands::{
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
 
+type CommitFn = Rc<dyn Fn(&mut InspectorPanel, &str, &mut Context<InspectorPanel>)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FieldKey {
+    Static(&'static str),
+    OccluderSegment { idx: usize, component: &'static str },
+    SceneField { type_name: String, key: String },
+}
+
+struct ActiveEdit {
+    entity: Entity,
+    field: FieldKey,
+    buffer: String,
+    cursor: usize,
+    select_all: bool,
+    is_integer: bool,
+    commit: CommitFn,
+}
+
+impl ActiveEdit {
+    fn is_for(&self, entity: Entity, field: &FieldKey) -> bool {
+        self.entity == entity && &self.field == field
+    }
+
+    fn clear_selection_if_all(&mut self) {
+        if self.select_all {
+            self.buffer.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clear_selection_if_all();
+        let idx = self.cursor.min(self.buffer.len());
+        self.buffer.insert_str(idx, text);
+        self.cursor = idx + text.len();
+    }
+
+    fn backspace(&mut self) {
+        if self.select_all {
+            self.clear_selection_if_all();
+            return;
+        }
+        if self.cursor == 0 || self.buffer.is_empty() {
+            return;
+        }
+        let prev = self.buffer[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.buffer.drain(prev..self.cursor);
+        self.cursor = prev;
+    }
+
+    fn delete(&mut self) {
+        if self.select_all {
+            self.clear_selection_if_all();
+            return;
+        }
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let next = self.buffer[self.cursor..]
+            .char_indices()
+            .nth(1)
+            .map(|(i, _)| self.cursor + i)
+            .unwrap_or(self.buffer.len());
+        self.buffer.drain(self.cursor..next);
+    }
+
+    fn move_left(&mut self) {
+        if self.select_all {
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        if self.cursor > 0 {
+            self.cursor = self.buffer[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.select_all {
+            self.cursor = self.buffer.len();
+            self.select_all = false;
+            return;
+        }
+        if self.cursor < self.buffer.len() {
+            self.cursor = self.buffer[self.cursor..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| self.cursor + i)
+                .unwrap_or(self.buffer.len());
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+        self.select_all = false;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.buffer.len();
+        self.select_all = false;
+    }
+
+    fn select_all(&mut self) {
+        self.select_all = true;
+        self.cursor = self.buffer.len();
+    }
+}
+
 /// GPUI view inspecting and editing the currently selected entity.
 pub struct InspectorPanel {
     host: Rc<RefCell<EngineHost>>,
+    focus_handle: FocusHandle,
     show_3d_transform: bool,
     collapsed_components: HashSet<String>,
     scroll_handle: ScrollHandle,
+    active_edit: Option<ActiveEdit>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
 
 impl InspectorPanel {
-    pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
+    pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
         Self {
             host,
+            focus_handle: cx.focus_handle(),
             show_3d_transform: false,
             collapsed_components: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
+            active_edit: None,
         }
     }
 
@@ -52,11 +178,373 @@ impl InspectorPanel {
     }
 
     fn run_cmd(&mut self, cmd: Box<dyn EditorCommand>, cx: &mut Context<Self>) {
+        self.active_edit = None;
         if let Err(err) = self.host.borrow_mut().execute_command(cmd) {
             log::error!("Inspector command failed: {err}");
         }
         cx.emit(EditorChanged);
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_edit(
+        &mut self,
+        entity: Entity,
+        field: FieldKey,
+        initial_text: String,
+        is_integer: bool,
+        commit: CommitFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.active_edit
+            && existing.is_for(entity, &field)
+        {
+            self.focus_handle.focus(window);
+            return;
+        }
+        self.commit_active_edit(cx);
+        let len = initial_text.len();
+        self.active_edit = Some(ActiveEdit {
+            entity,
+            field,
+            buffer: initial_text,
+            cursor: len,
+            select_all: true,
+            is_integer,
+            commit,
+        });
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn commit_active_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.active_edit.take() {
+            let trimmed = edit.buffer.trim();
+            if !trimmed.is_empty() {
+                (edit.commit)(self, trimmed, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn cancel_active_edit(&mut self, cx: &mut Context<Self>) {
+        if self.active_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref mut edit) = self.active_edit else {
+            return;
+        };
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        let is_integer = edit.is_integer;
+
+        match ks.key.as_str() {
+            "enter" => {
+                self.commit_active_edit(cx);
+            }
+            "escape" => {
+                self.cancel_active_edit(cx);
+            }
+            "backspace" => {
+                edit.backspace();
+                cx.notify();
+            }
+            "delete" => {
+                edit.delete();
+                cx.notify();
+            }
+            "left" => {
+                edit.move_left();
+                cx.notify();
+            }
+            "right" => {
+                edit.move_right();
+                cx.notify();
+            }
+            "home" => {
+                edit.move_home();
+                cx.notify();
+            }
+            "end" => {
+                edit.move_end();
+                cx.notify();
+            }
+            "a" if ctrl_or_cmd => {
+                edit.select_all();
+                cx.notify();
+            }
+            _ if !ctrl_or_cmd && !ks.modifiers.alt => {
+                let raw = ks
+                    .key_char
+                    .as_deref()
+                    .or_else(|| (ks.key.len() == 1).then_some(ks.key.as_str()));
+                if let Some(text) = raw {
+                    let filtered: String = text
+                        .chars()
+                        .filter(|c| is_allowed_numeric_char(*c, is_integer))
+                        .collect();
+                    if !filtered.is_empty() {
+                        edit.insert_str(&filtered);
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Prevent workspace shortcuts (delete/backspace/q/w/e/r/f) while typing in a field.
+        cx.stop_propagation();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_value_box(
+        &self,
+        id: impl Into<ElementId>,
+        width: f32,
+        entity: Entity,
+        field: FieldKey,
+        display_text: String,
+        edit_text: String,
+        is_integer: bool,
+        commit: CommitFn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_editing = self
+            .active_edit
+            .as_ref()
+            .is_some_and(|e| e.is_for(entity, &field));
+
+        if is_editing {
+            let edit = self.active_edit.as_ref().expect("checked above");
+            let content = if edit.select_all {
+                div()
+                    .px(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(0x2563eb))
+                    .text_color(rgb(0xffffff))
+                    .child(edit.buffer.clone())
+                    .into_any_element()
+            } else {
+                let cursor = edit.cursor.min(edit.buffer.len());
+                let before = edit.buffer[..cursor].to_string();
+                let after = edit.buffer[cursor..].to_string();
+                div()
+                    .flex()
+                    .items_center()
+                    .child(before)
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x60a5fa)))
+                    .child(after)
+                    .into_any_element()
+            };
+
+            div()
+                .id(id.into())
+                .w(px(width))
+                .h(px(18.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x14161b))
+                .border_1()
+                .border_color(rgb(0x3b82f6))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(rgb(0xf8fafc))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window);
+                        if let Some(ref mut e) = this.active_edit
+                            && e.select_all
+                        {
+                            e.select_all = false;
+                            e.cursor = e.buffer.len();
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(content)
+                .into_any_element()
+        } else {
+            div()
+                .id(id.into())
+                .w(px(width))
+                .h(px(18.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x181b22))
+                .border_1()
+                .border_color(rgb(0x2e3340))
+                .hover(|s| s.border_color(rgb(0x475569)))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(rgb(0xf1f5f9))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.begin_edit(
+                            entity,
+                            field.clone(),
+                            edit_text.clone(),
+                            is_integer,
+                            Rc::clone(&commit),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(display_text)
+                .into_any_element()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn float_stepper_row(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        entity: Entity,
+        value: f32,
+        on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_commit: impl Fn(&mut InspectorPanel, f32, &mut Context<InspectorPanel>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let commit: CommitFn = Rc::new(move |this, text, cx| {
+            if let Ok(parsed) = text.parse::<f32>()
+                && parsed.is_finite()
+            {
+                on_commit(this, parsed, cx);
+            }
+        });
+        let value_box = self.render_value_box(
+            (id_prefix, 2usize),
+            58.0,
+            entity,
+            FieldKey::Static(id_prefix),
+            format!("{value:.2}"),
+            format_float_edit(f64::from(value)),
+            false,
+            commit,
+            cx,
+        );
+        stepper_row_shell(id_prefix, label, value_box, on_dec, on_inc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn int_stepper_row(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        entity: Entity,
+        value: i64,
+        on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_commit: impl Fn(&mut InspectorPanel, i64, &mut Context<InspectorPanel>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let commit: CommitFn = Rc::new(move |this, text, cx| {
+            if let Ok(parsed) = text.parse::<i64>() {
+                on_commit(this, parsed, cx);
+            }
+        });
+        let value_box = self.render_value_box(
+            (id_prefix, 2usize),
+            58.0,
+            entity,
+            FieldKey::Static(id_prefix),
+            format!("{value}"),
+            format!("{value}"),
+            true,
+            commit,
+            cx,
+        );
+        stepper_row_shell(id_prefix, label, value_box, on_dec, on_inc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mini_float_row(
+        &self,
+        id_prefix: &'static str,
+        row_idx: usize,
+        label: &'static str,
+        entity: Entity,
+        component: &'static str,
+        value: f32,
+        on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        on_commit: impl Fn(&mut InspectorPanel, f32, &mut Context<InspectorPanel>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let commit: CommitFn = Rc::new(move |this, text, cx| {
+            if let Ok(parsed) = text.parse::<f32>()
+                && parsed.is_finite()
+            {
+                on_commit(this, parsed, cx);
+            }
+        });
+        let value_box = self.render_value_box(
+            (id_prefix, row_idx * 3 + 2),
+            50.0,
+            entity,
+            FieldKey::OccluderSegment {
+                idx: row_idx,
+                component,
+            },
+            format!("{value:.2}"),
+            format_float_edit(f64::from(value)),
+            false,
+            commit,
+            cx,
+        );
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_xs().text_color(rgb(0x94a3b8)).child(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id((id_prefix, row_idx * 3))
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x2b303b))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .on_click(on_dec)
+                            .child("−"),
+                    )
+                    .child(value_box)
+                    .child(
+                        div()
+                            .id((id_prefix, row_idx * 3 + 1))
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x2b303b))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .on_click(on_inc)
+                            .child("+"),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_transform_card(
@@ -110,11 +598,11 @@ impl InspectorPanel {
         }
 
         card = card
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "tf-pos-x",
                 "Pos X",
+                entity,
                 tf.translation.x,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.translation.x -= 0.25;
@@ -125,12 +613,18 @@ impl InspectorPanel {
                     next.translation.x += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.translation.x = val;
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "tf-pos-y",
                 "Pos Y",
+                entity,
                 tf.translation.y,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.translation.y -= 0.25;
@@ -141,12 +635,18 @@ impl InspectorPanel {
                     next.translation.y += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.translation.y = val;
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "tf-rot-z",
                 "Rot Z°",
+                entity,
                 rot_z_deg,
-                15.0,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.rotation = Quat::from_rotation_z((rot_z_deg - 15.0).to_radians());
@@ -157,12 +657,18 @@ impl InspectorPanel {
                     next.rotation = Quat::from_rotation_z((rot_z_deg + 15.0).to_radians());
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.rotation = Quat::from_rotation_z(val.to_radians());
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "tf-scl-x",
                 "Scale X",
+                entity,
                 tf.scale.x,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.scale.x = (next.scale.x - 0.25).max(0.05);
@@ -173,12 +679,18 @@ impl InspectorPanel {
                     next.scale.x += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.scale.x = val.max(0.05);
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "tf-scl-y",
                 "Scale Y",
+                entity,
                 tf.scale.y,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.scale.y = (next.scale.y - 0.25).max(0.05);
@@ -189,14 +701,20 @@ impl InspectorPanel {
                     next.scale.y += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.scale.y = val.max(0.05);
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ));
 
         if self.show_3d_transform {
-            card = card.child(float_stepper_row(
+            card = card.child(self.float_stepper_row(
                 "tf-pos-z",
                 "Pos Z",
+                entity,
                 tf.translation.z,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
                     next.translation.z -= 0.25;
@@ -207,6 +725,12 @@ impl InspectorPanel {
                     next.translation.z += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
+                move |this, val, cx| {
+                    let mut next = tf;
+                    next.translation.z = val;
+                    this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                },
+                cx,
             ));
         }
 
@@ -255,8 +779,10 @@ impl InspectorPanel {
         let s_fy = sprite.clone();
         let s_w_dec = sprite.clone();
         let s_w_inc = sprite.clone();
+        let s_w_set = sprite.clone();
         let s_h_dec = sprite.clone();
         let s_h_inc = sprite.clone();
+        let s_h_set = sprite.clone();
 
         let palette: [(&'static str, Color, u32); 6] = [
             ("sw-sky", Color::rgba(82, 184, 245, 255), 0x52b8f5),
@@ -346,11 +872,11 @@ impl InspectorPanel {
                     }),
                 )),
         )
-        .child(float_stepper_row(
+        .child(self.float_stepper_row(
             "spr-size-w",
             "Width",
+            entity,
             size.x,
-            0.25,
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_w_dec.clone();
                 let cur = next.custom_size.unwrap_or(Vec2::ONE);
@@ -369,12 +895,22 @@ impl InspectorPanel {
                     cx,
                 );
             }),
+            move |this, val, cx| {
+                let mut next = s_w_set.clone();
+                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                next.custom_size = Some(Vec2::new(val.max(0.1), cur.y));
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(entity, Some(s_w_set.clone()), Some(next))),
+                    cx,
+                );
+            },
+            cx,
         ))
-        .child(float_stepper_row(
+        .child(self.float_stepper_row(
             "spr-size-h",
             "Height",
+            entity,
             size.y,
-            0.25,
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_h_dec.clone();
                 let cur = next.custom_size.unwrap_or(Vec2::ONE);
@@ -393,6 +929,16 @@ impl InspectorPanel {
                     cx,
                 );
             }),
+            move |this, val, cx| {
+                let mut next = s_h_set.clone();
+                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                next.custom_size = Some(Vec2::new(cur.x, val.max(0.1)));
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(entity, Some(s_h_set.clone()), Some(next))),
+                    cx,
+                );
+            },
+            cx,
         ))
         .child(swatch_row)
         .into_any_element()
@@ -430,9 +976,10 @@ impl InspectorPanel {
         if collapsed {
             return card.into_any_element();
         }
-        card.child(int_stepper_row(
+        card.child(self.int_stepper_row(
             "sort-layer",
             "Layer",
+            entity,
             i64::from(sort.layer.0),
             cx.listener(move |this, _, _, cx| {
                 let mut next = sort;
@@ -450,10 +997,20 @@ impl InspectorPanel {
                     cx,
                 );
             }),
+            move |this, val, cx| {
+                let mut next = sort;
+                next.layer = SortingLayer(val.clamp(i64::from(u8::MIN), i64::from(u8::MAX)) as u8);
+                this.run_cmd(
+                    Box::new(SetSortOrder2dCommand::new(entity, Some(sort), Some(next))),
+                    cx,
+                );
+            },
+            cx,
         ))
-        .child(int_stepper_row(
+        .child(self.int_stepper_row(
             "sort-order",
             "Order",
+            entity,
             i64::from(sort.order_in_layer),
             cx.listener(move |this, _, _, cx| {
                 let mut next = sort;
@@ -471,6 +1028,15 @@ impl InspectorPanel {
                     cx,
                 );
             }),
+            move |this, val, cx| {
+                let mut next = sort;
+                next.order_in_layer = val.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+                this.run_cmd(
+                    Box::new(SetSortOrder2dCommand::new(entity, Some(sort), Some(next))),
+                    cx,
+                );
+            },
+            cx,
         ))
         .child(small_chip(
             "sort-ysort",
@@ -585,11 +1151,11 @@ impl InspectorPanel {
                         }),
                     )),
             )
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "lgt-intensity",
                 "Intensity",
+                entity,
                 light.intensity,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = light;
                     next.intensity = (next.intensity - 0.25).max(0.0);
@@ -606,12 +1172,21 @@ impl InspectorPanel {
                         cx,
                     );
                 }),
+                move |this, val, cx| {
+                    let mut next = light;
+                    next.intensity = val.max(0.0);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "lgt-radius",
                 "Radius",
+                entity,
                 light.radius,
-                0.5,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = light;
                     next.radius = (next.radius - 0.5).max(0.25);
@@ -628,12 +1203,21 @@ impl InspectorPanel {
                         cx,
                     );
                 }),
+                move |this, val, cx| {
+                    let mut next = light;
+                    next.radius = val.max(0.25);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "lgt-falloff",
                 "Falloff",
+                entity,
                 light.falloff,
-                0.25,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = light;
                     next.falloff = (next.falloff - 0.25).max(0.1);
@@ -650,12 +1234,21 @@ impl InspectorPanel {
                         cx,
                     );
                 }),
+                move |this, val, cx| {
+                    let mut next = light;
+                    next.falloff = val.max(0.1);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                },
+                cx,
             ))
-            .child(float_stepper_row(
+            .child(self.float_stepper_row(
                 "lgt-softness",
                 "Softness",
+                entity,
                 light.shadow_softness,
-                0.05,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = light;
                     next.shadow_softness = (next.shadow_softness - 0.05).max(0.0);
@@ -672,17 +1265,26 @@ impl InspectorPanel {
                         cx,
                     );
                 }),
+                move |this, val, cx| {
+                    let mut next = light;
+                    next.shadow_softness = val.max(0.0);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                },
+                cx,
             ));
 
         if is_spot {
             let outer_deg = light.outer_angle_rad.to_degrees();
             let inner_deg = light.inner_angle_rad.to_degrees().min(outer_deg);
             card = card
-                .child(float_stepper_row(
+                .child(self.float_stepper_row(
                     "lgt-inner-deg",
                     "Inner (°)",
+                    entity,
                     inner_deg,
-                    5.0,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
                         let deg = (next.inner_angle_rad.to_degrees() - 5.0).max(0.0);
@@ -702,12 +1304,22 @@ impl InspectorPanel {
                             cx,
                         );
                     }),
+                    move |this, val, cx| {
+                        let mut next = light;
+                        let max_deg = next.outer_angle_rad.to_degrees();
+                        next.inner_angle_rad = val.clamp(0.0, max_deg).to_radians();
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
                 ))
-                .child(float_stepper_row(
+                .child(self.float_stepper_row(
                     "lgt-outer-deg",
                     "Outer (°)",
+                    entity,
                     outer_deg,
-                    5.0,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
                         let deg = (next.outer_angle_rad.to_degrees() - 5.0).max(2.0);
@@ -727,6 +1339,16 @@ impl InspectorPanel {
                             cx,
                         );
                     }),
+                    move |this, val, cx| {
+                        let mut next = light;
+                        next.outer_angle_rad = val.clamp(2.0, 179.0).to_radians();
+                        next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
                 ));
         }
 
@@ -900,12 +1522,16 @@ impl InspectorPanel {
             let o_del = occluder.clone();
             let o_ax_dec = occluder.clone();
             let o_ax_inc = occluder.clone();
+            let o_ax_set = occluder.clone();
             let o_ay_dec = occluder.clone();
             let o_ay_inc = occluder.clone();
+            let o_ay_set = occluder.clone();
             let o_bx_dec = occluder.clone();
             let o_bx_inc = occluder.clone();
+            let o_bx_set = occluder.clone();
             let o_by_dec = occluder.clone();
             let o_by_inc = occluder.clone();
+            let o_by_set = occluder.clone();
 
             card = card.child(
                 div()
@@ -955,10 +1581,12 @@ impl InspectorPanel {
                                     .child("×"),
                             ),
                     )
-                    .child(mini_float_row(
+                    .child(self.mini_float_row(
                         "occ-ax",
                         idx,
                         "A.x",
+                        entity,
+                        "ax",
                         a.x,
                         cx.listener(move |this, _, _, cx| {
                             let mut next = o_ax_dec.clone();
@@ -984,11 +1612,26 @@ impl InspectorPanel {
                                 cx,
                             );
                         }),
+                        move |this, val, cx| {
+                            let mut next = o_ax_set.clone();
+                            next.segments[idx][0].x = val;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ax_set.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
                     ))
-                    .child(mini_float_row(
+                    .child(self.mini_float_row(
                         "occ-ay",
                         idx,
                         "A.y",
+                        entity,
+                        "ay",
                         a.y,
                         cx.listener(move |this, _, _, cx| {
                             let mut next = o_ay_dec.clone();
@@ -1014,11 +1657,26 @@ impl InspectorPanel {
                                 cx,
                             );
                         }),
+                        move |this, val, cx| {
+                            let mut next = o_ay_set.clone();
+                            next.segments[idx][0].y = val;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_ay_set.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
                     ))
-                    .child(mini_float_row(
+                    .child(self.mini_float_row(
                         "occ-bx",
                         idx,
                         "B.x",
+                        entity,
+                        "bx",
                         b.x,
                         cx.listener(move |this, _, _, cx| {
                             let mut next = o_bx_dec.clone();
@@ -1044,11 +1702,26 @@ impl InspectorPanel {
                                 cx,
                             );
                         }),
+                        move |this, val, cx| {
+                            let mut next = o_bx_set.clone();
+                            next.segments[idx][1].x = val;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_bx_set.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
                     ))
-                    .child(mini_float_row(
+                    .child(self.mini_float_row(
                         "occ-by",
                         idx,
                         "B.y",
+                        entity,
+                        "by",
                         b.y,
                         cx.listener(move |this, _, _, cx| {
                             let mut next = o_by_dec.clone();
@@ -1074,6 +1747,19 @@ impl InspectorPanel {
                                 cx,
                             );
                         }),
+                        move |this, val, cx| {
+                            let mut next = o_by_set.clone();
+                            next.segments[idx][1].y = val;
+                            this.run_cmd(
+                                Box::new(SetComponentCommand::new(
+                                    entity,
+                                    Some(o_by_set.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
                     )),
             );
         }
@@ -1288,10 +1974,46 @@ impl InspectorPanel {
                 let f_val = *f;
                 let tn1 = type_name.to_string();
                 let tn2 = type_name.to_string();
+                let tn3 = type_name.to_string();
                 let before1 = root_val.clone();
                 let before2 = root_val.clone();
+                let before3 = root_val.clone();
                 let k1 = key.to_string();
                 let k2 = key.to_string();
+                let k3 = key.to_string();
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<f64>()
+                        && parsed.is_finite()
+                    {
+                        let mut after = before3.clone();
+                        if let Some(m) = after.as_map_mut() {
+                            m.insert(k3.clone(), SceneValue::F64(parsed));
+                        }
+                        this.run_cmd(
+                            Box::new(SetComponentValueCommand::new(
+                                entity,
+                                tn3.clone(),
+                                Some(before3.clone()),
+                                Some(after),
+                            )),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("sv-f-val", id_hash),
+                    52.0,
+                    entity,
+                    FieldKey::SceneField {
+                        type_name: type_name.to_string(),
+                        key: key.to_string(),
+                    },
+                    format!("{f_val:.2}"),
+                    format_float_edit(f_val),
+                    false,
+                    commit,
+                    cx,
+                );
                 div()
                     .flex()
                     .items_center()
@@ -1332,13 +2054,7 @@ impl InspectorPanel {
                                     }))
                                     .child("-"),
                             )
-                            .child(
-                                div()
-                                    .w(px(52.0))
-                                    .text_xs()
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child(format!("{f_val:.2}")),
-                            )
+                            .child(value_box)
                             .child(
                                 div()
                                     .id(("sv-f-inc", id_hash))
@@ -1371,10 +2087,44 @@ impl InspectorPanel {
                 let i_val = *i;
                 let tn1 = type_name.to_string();
                 let tn2 = type_name.to_string();
+                let tn3 = type_name.to_string();
                 let before1 = root_val.clone();
                 let before2 = root_val.clone();
+                let before3 = root_val.clone();
                 let k1 = key.to_string();
                 let k2 = key.to_string();
+                let k3 = key.to_string();
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<i64>() {
+                        let mut after = before3.clone();
+                        if let Some(m) = after.as_map_mut() {
+                            m.insert(k3.clone(), SceneValue::I64(parsed));
+                        }
+                        this.run_cmd(
+                            Box::new(SetComponentValueCommand::new(
+                                entity,
+                                tn3.clone(),
+                                Some(before3.clone()),
+                                Some(after),
+                            )),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("sv-i-val", id_hash),
+                    52.0,
+                    entity,
+                    FieldKey::SceneField {
+                        type_name: type_name.to_string(),
+                        key: key.to_string(),
+                    },
+                    format!("{i_val}"),
+                    format!("{i_val}"),
+                    true,
+                    commit,
+                    cx,
+                );
                 div()
                     .flex()
                     .items_center()
@@ -1415,13 +2165,7 @@ impl InspectorPanel {
                                     }))
                                     .child("-"),
                             )
-                            .child(
-                                div()
-                                    .w(px(52.0))
-                                    .text_xs()
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child(format!("{i_val}")),
-                            )
+                            .child(value_box)
                             .child(
                                 div()
                                     .id(("sv-i-inc", id_hash))
@@ -1454,10 +2198,44 @@ impl InspectorPanel {
                 let u_val = *u;
                 let tn1 = type_name.to_string();
                 let tn2 = type_name.to_string();
+                let tn3 = type_name.to_string();
                 let before1 = root_val.clone();
                 let before2 = root_val.clone();
+                let before3 = root_val.clone();
                 let k1 = key.to_string();
                 let k2 = key.to_string();
+                let k3 = key.to_string();
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<u64>() {
+                        let mut after = before3.clone();
+                        if let Some(m) = after.as_map_mut() {
+                            m.insert(k3.clone(), SceneValue::U64(parsed));
+                        }
+                        this.run_cmd(
+                            Box::new(SetComponentValueCommand::new(
+                                entity,
+                                tn3.clone(),
+                                Some(before3.clone()),
+                                Some(after),
+                            )),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("sv-u-val", id_hash),
+                    52.0,
+                    entity,
+                    FieldKey::SceneField {
+                        type_name: type_name.to_string(),
+                        key: key.to_string(),
+                    },
+                    format!("{u_val}"),
+                    format!("{u_val}"),
+                    true,
+                    commit,
+                    cx,
+                );
                 div()
                     .flex()
                     .items_center()
@@ -1501,13 +2279,7 @@ impl InspectorPanel {
                                     }))
                                     .child("-"),
                             )
-                            .child(
-                                div()
-                                    .w(px(52.0))
-                                    .text_xs()
-                                    .text_color(rgb(0xe2e8f0))
-                                    .child(format!("{u_val}")),
-                            )
+                            .child(value_box)
                             .child(
                                 div()
                                     .id(("sv-u-inc", id_hash))
@@ -1564,8 +2336,22 @@ impl InspectorPanel {
 impl Render for InspectorPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inspected = self.host.borrow().inspect_selected();
+        if let Some(ref edit) = self.active_edit {
+            let selected = inspected.as_ref().map(|i| i.entity);
+            if selected != Some(edit.entity) {
+                self.active_edit = None;
+            }
+        }
 
         let mut panel = div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_active_edit(cx);
+                }),
+            )
             .size_full()
             .p(px(8.0))
             .bg(rgb(0x1c1f26))
@@ -1789,66 +2575,30 @@ fn small_chip(
         .child(label)
 }
 
-fn mini_float_row(
-    id_prefix: &'static str,
-    row_idx: usize,
-    label: &'static str,
-    value: f32,
-    on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(label))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .id((id_prefix, row_idx * 2))
-                        .px(px(5.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(rgb(0x2b303b))
-                        .text_xs()
-                        .text_color(rgb(0xe2e8f0))
-                        .on_click(on_dec)
-                        .child("−"),
-                )
-                .child(
-                    div()
-                        .w(px(50.0))
-                        .text_xs()
-                        .text_color(rgb(0xf1f5f9))
-                        .child(format!("{value:.2}")),
-                )
-                .child(
-                    div()
-                        .id((id_prefix, row_idx * 2 + 1))
-                        .px(px(5.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(rgb(0x2b303b))
-                        .text_xs()
-                        .text_color(rgb(0xe2e8f0))
-                        .on_click(on_inc)
-                        .child("+"),
-                ),
-        )
+fn is_allowed_numeric_char(c: char, is_integer: bool) -> bool {
+    c.is_ascii_digit() || c == '-' || c == '+' || (!is_integer && c == '.')
 }
 
-fn float_stepper_row(
+fn format_float_edit(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn stepper_row_shell(
     id_prefix: &'static str,
     label: &'static str,
-    value: f32,
-    _step: f32,
+    value_box: AnyElement,
     on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1872,13 +2622,7 @@ fn float_stepper_row(
                         .on_click(on_dec)
                         .child("−"),
                 )
-                .child(
-                    div()
-                        .w(px(58.0))
-                        .text_xs()
-                        .text_color(rgb(0xf1f5f9))
-                        .child(format!("{value:.2}")),
-                )
+                .child(value_box)
                 .child(
                     div()
                         .id((id_prefix, 1usize))
@@ -1893,59 +2637,7 @@ fn float_stepper_row(
                         .child("+"),
                 ),
         )
-}
-
-fn int_stepper_row(
-    id_prefix: &'static str,
-    label: &'static str,
-    value: i64,
-    on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(div().text_xs().text_color(rgb(0x94a3b8)).child(label))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .id((id_prefix, 0usize))
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(rgb(0x2b303b))
-                        .text_xs()
-                        .text_color(rgb(0xe2e8f0))
-                        .on_click(on_dec)
-                        .child("−"),
-                )
-                .child(
-                    div()
-                        .w(px(58.0))
-                        .text_xs()
-                        .text_color(rgb(0xf1f5f9))
-                        .child(format!("{value}")),
-                )
-                .child(
-                    div()
-                        .id((id_prefix, 1usize))
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(rgb(0x2b303b))
-                        .text_xs()
-                        .text_color(rgb(0xe2e8f0))
-                        .on_click(on_inc)
-                        .child("+"),
-                ),
-        )
+        .into_any_element()
 }
 
 fn format_scene_value_summary(val: &SceneValue) -> String {
@@ -1969,5 +2661,84 @@ fn format_scene_value_summary(val: &SceneValue) -> String {
                 format!("{variant}({})", format_scene_value_summary(value))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_edit(text: &str, is_integer: bool) -> ActiveEdit {
+        let len = text.len();
+        ActiveEdit {
+            entity: Entity::new(0, 0),
+            field: FieldKey::Static("test"),
+            buffer: text.to_string(),
+            cursor: len,
+            select_all: true,
+            is_integer,
+            commit: Rc::new(|_, _, _| {}),
+        }
+    }
+
+    #[test]
+    fn active_edit_replaces_when_selected_all() {
+        let mut edit = make_edit("12.5", false);
+        edit.insert_str("3");
+        assert_eq!(edit.buffer, "3");
+        assert_eq!(edit.cursor, 1);
+        assert!(!edit.select_all);
+
+        edit.insert_str(".75");
+        assert_eq!(edit.buffer, "3.75");
+        assert_eq!(edit.cursor, 4);
+    }
+
+    #[test]
+    fn active_edit_cursor_and_deletions() {
+        let mut edit = make_edit("1234", true);
+        edit.move_right();
+        assert!(!edit.select_all);
+        assert_eq!(edit.cursor, 4);
+
+        edit.move_left();
+        assert_eq!(edit.cursor, 3);
+        edit.backspace();
+        assert_eq!(edit.buffer, "124");
+        assert_eq!(edit.cursor, 2);
+
+        edit.move_home();
+        edit.delete();
+        assert_eq!(edit.buffer, "24");
+        assert_eq!(edit.cursor, 0);
+
+        edit.move_end();
+        edit.insert_str("9");
+        assert_eq!(edit.buffer, "249");
+
+        edit.select_all();
+        edit.backspace();
+        assert_eq!(edit.buffer, "");
+        assert_eq!(edit.cursor, 0);
+    }
+
+    #[test]
+    fn format_float_edit_trims_trailing_zeros() {
+        assert_eq!(format_float_edit(0.0), "0");
+        assert_eq!(format_float_edit(-0.0), "0");
+        assert_eq!(format_float_edit(1.0), "1");
+        assert_eq!(format_float_edit(0.25), "0.25");
+        assert_eq!(format_float_edit(-12.345), "-12.345");
+        assert_eq!(format_float_edit(f64::NAN), "0");
+    }
+
+    #[test]
+    fn allowed_numeric_chars() {
+        assert!(is_allowed_numeric_char('0', true));
+        assert!(is_allowed_numeric_char('-', true));
+        assert!(is_allowed_numeric_char('+', false));
+        assert!(!is_allowed_numeric_char('.', true));
+        assert!(is_allowed_numeric_char('.', false));
+        assert!(!is_allowed_numeric_char('a', false));
     }
 }

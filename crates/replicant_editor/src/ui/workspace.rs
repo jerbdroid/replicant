@@ -189,7 +189,7 @@ impl EditorWorkspace {
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
-        let inspector = cx.new(|_cx| InspectorPanel::new(Rc::clone(&host)));
+        let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
 
