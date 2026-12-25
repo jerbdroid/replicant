@@ -368,18 +368,36 @@ struct GizmoDragSession {
     latest_tf: Transform,
 }
 
-/// Owns a compiled Replicant [`BuiltApp`], [`UndoStack`], selection, active gizmo drag,
-/// managed Edit & Play-In-Editor [`SceneId`] isolation layers, mounted assets root, and
-/// active scene path on GPUI's main thread.
+/// Snapshot of an open editor scene tab for rendering the scene tab bar.
+#[derive(Debug, Clone)]
+pub struct SceneTabSnapshot {
+    pub scene_id: SceneId,
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub is_active: bool,
+    pub is_dirty: bool,
+    pub layer_slot: u8,
+}
+
+struct EditorSceneTab {
+    scene_id: SceneId,
+    name: String,
+    path: Option<PathBuf>,
+    undo: UndoStack,
+    selected: Option<Entity>,
+}
+
+/// Owns a compiled Replicant [`BuiltApp`], per-scene [`EditorSceneTab`]s (each with its own
+/// [`SceneId`], [`UndoStack`], selection, and path), isolated Play-In-Editor session,
+/// mounted assets root, and active gizmo drag on GPUI's main thread.
 pub struct EngineHost {
     app: Option<BuiltApp>,
-    undo: UndoStack,
     component_registry: EditorComponentRegistry,
-    edit_scene: SceneId,
+    tabs: Vec<EditorSceneTab>,
+    active_tab: usize,
+    next_untitled_index: usize,
     pie_scene: Option<SceneId>,
-    selected: Option<Entity>,
-    pre_play_selected: Option<Entity>,
-    scene_path: Option<PathBuf>,
+    pie_selected: Option<Entity>,
     assets_root: PathBuf,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
@@ -431,7 +449,7 @@ impl EngineHost {
             .world_mut()
             .resource_mut::<SceneManager>()
             .ok_or_else(|| AppError::custom("SceneManager missing"))?
-            .create_empty("EditScene", IsolationPolicy::Dedicated)
+            .create_empty("Scene 1", IsolationPolicy::Dedicated)
             .map_err(|e| AppError::custom(e.to_string()))?;
         let edit_layer = built
             .world()
@@ -457,15 +475,22 @@ impl EngineHost {
             gizmo.selected = initial_selected;
         }
 
+        let initial_tab = EditorSceneTab {
+            scene_id: edit_scene,
+            name: "Scene 1".to_string(),
+            path: None,
+            undo: UndoStack::default(),
+            selected: initial_selected,
+        };
+
         Ok(Self {
             app: Some(built),
-            undo: UndoStack::default(),
             component_registry: EditorComponentRegistry::with_builtins(),
-            edit_scene,
+            tabs: vec![initial_tab],
+            active_tab: 0,
+            next_untitled_index: 2,
             pie_scene: None,
-            selected: initial_selected,
-            pre_play_selected: None,
-            scene_path: None,
+            pie_selected: None,
             assets_root,
             last_status: None,
             gizmo_drag: None,
@@ -536,11 +561,19 @@ impl EngineHost {
         first
     }
 
-    /// Returns the managed [`SceneId`] currently authored in Edit mode.
+    fn active_tab(&self) -> &EditorSceneTab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut EditorSceneTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    /// Returns the managed [`SceneId`] currently authored in the active Edit tab.
     #[inline]
     #[must_use]
-    pub const fn edit_scene_id(&self) -> SceneId {
-        self.edit_scene
+    pub fn edit_scene_id(&self) -> SceneId {
+        self.active_tab().scene_id
     }
 
     /// Returns the active isolated PIE [`SceneId`] while in Play / Paused mode, if any.
@@ -554,7 +587,155 @@ impl EngineHost {
     #[inline]
     #[must_use]
     pub fn viewed_scene_id(&self) -> SceneId {
-        self.pie_scene.unwrap_or(self.edit_scene)
+        self.pie_scene.unwrap_or_else(|| self.edit_scene_id())
+    }
+
+    /// Returns snapshots of all open editor scene tabs in display order.
+    #[must_use]
+    pub fn scene_tabs(&self) -> Vec<SceneTabSnapshot> {
+        let mgr = self
+            .app
+            .as_ref()
+            .and_then(|a| a.world().resource::<SceneManager>());
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let title = tab
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tab.name.clone());
+                let layer_slot = mgr
+                    .and_then(|m| m.layer_of(tab.scene_id))
+                    .map_or(0, |l| l.slot());
+                SceneTabSnapshot {
+                    scene_id: tab.scene_id,
+                    title,
+                    path: tab.path.clone(),
+                    is_active: idx == self.active_tab,
+                    is_dirty: tab.undo.is_dirty(),
+                    layer_slot,
+                }
+            })
+            .collect()
+    }
+
+    /// Adds a brand-new empty scene in its own dedicated [`IsolationLayer`] and switches to it.
+    pub fn add_new_scene(&mut self) -> Result<SceneId, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot add a scene while in Play mode".to_string());
+        }
+        let prev_scene = self.edit_scene_id();
+        let name = format!("Scene {}", self.next_untitled_index);
+        self.next_untitled_index += 1;
+
+        let new_scene = {
+            let Some(app) = self.app.as_mut() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            let world = app.world_mut();
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                mgr.deactivate(prev_scene);
+            }
+            let id = world
+                .resource_mut::<SceneManager>()
+                .ok_or_else(|| "SceneManager missing".to_string())?
+                .create_empty(name.clone(), IsolationPolicy::Dedicated)
+                .map_err(|e| e.to_string())?;
+            scene_manager_lifecycle_system(world);
+            id
+        };
+
+        self.tabs.push(EditorSceneTab {
+            scene_id: new_scene,
+            name: name.clone(),
+            path: None,
+            undo: UndoStack::default(),
+            selected: None,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.gizmo_drag = None;
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+        self.last_status = Some(format!("Added {name}"));
+        Ok(new_scene)
+    }
+
+    /// Switches the active Edit tab to `scene_id`, deactivating the previous scene and
+    /// activating the target scene's [`IsolationLayer`].
+    pub fn switch_to_scene(&mut self, scene_id: SceneId) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot switch scenes while in Play mode".to_string());
+        }
+        let Some(target_idx) = self.tabs.iter().position(|t| t.scene_id == scene_id) else {
+            return Err(format!("Scene {scene_id} is not open in editor tabs"));
+        };
+        if target_idx == self.active_tab {
+            return Ok(());
+        }
+        let prev_scene = self.edit_scene_id();
+        if let Some(app) = self.app.as_mut() {
+            let world = app.world_mut();
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                mgr.deactivate(prev_scene);
+                mgr.activate(scene_id);
+            }
+            scene_manager_lifecycle_system(world);
+        }
+        self.active_tab = target_idx;
+        self.gizmo_drag = None;
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+        let label = self.tabs[target_idx].name.clone();
+        self.last_status = Some(format!("Switched to {label}"));
+        Ok(())
+    }
+
+    /// Closes and unloads the tab for `scene_id`. If it is the last open tab, resets it to a
+    /// fresh empty scene instead.
+    pub fn close_scene(&mut self, scene_id: SceneId) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot close scenes while in Play mode".to_string());
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.scene_id == scene_id) else {
+            return Ok(());
+        };
+        if self.tabs.len() == 1 {
+            self.new_scene();
+            return Ok(());
+        }
+
+        let closing_active = idx == self.active_tab;
+        if let Some(app) = self.app.as_mut() {
+            let world = app.world_mut();
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                mgr.unload(scene_id);
+            }
+            scene_manager_lifecycle_system(world);
+        }
+
+        let removed = self.tabs.remove(idx);
+        if closing_active {
+            self.active_tab = idx.min(self.tabs.len() - 1);
+            let next_scene = self.edit_scene_id();
+            if let Some(app) = self.app.as_mut() {
+                let world = app.world_mut();
+                if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                    mgr.activate(next_scene);
+                }
+                scene_manager_lifecycle_system(world);
+            }
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+
+        self.gizmo_drag = None;
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+        self.last_status = Some(format!("Closed {}", removed.name));
+        Ok(())
     }
 
     fn sync_editor_camera_layers(&mut self) {
@@ -698,7 +879,11 @@ impl EngineHost {
 
     #[must_use]
     pub fn selected_entity(&self) -> Option<Entity> {
-        let entity = self.selected?;
+        let entity = if self.pie_scene.is_some() {
+            self.pie_selected?
+        } else {
+            self.active_tab().selected?
+        };
         let world = self.app.as_ref()?.world();
         if world.is_alive(entity) && !world.has::<Transient>(entity) {
             Some(entity)
@@ -708,9 +893,13 @@ impl EngineHost {
     }
 
     pub fn select_entity(&mut self, entity: Option<Entity>) {
-        self.selected = entity;
+        if self.pie_scene.is_some() {
+            self.pie_selected = entity;
+        } else {
+            self.active_tab_mut().selected = entity;
+            self.active_tab_mut().undo.break_merge();
+        }
         self.sync_gizmo_selection();
-        self.undo.break_merge();
     }
 
     fn sync_gizmo_selection(&mut self) {
@@ -770,6 +959,7 @@ impl EngineHost {
         }
         let tool = self.gizmo_tool();
         let selected = self.selected_entity();
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return false;
         };
@@ -812,7 +1002,7 @@ impl EngineHost {
         let edit_layers = app
             .world()
             .resource::<SceneManager>()
-            .and_then(|m| m.layer_of(self.edit_scene))
+            .and_then(|m| m.layer_of(edit_scene))
             .map_or(LayerMask::ALL, |l| l.mask());
         let picked = pick_entity_2d_in_layers(app.world(), world_pos, icon_radius, edit_layers);
         self.select_entity(picked);
@@ -865,7 +1055,7 @@ impl EngineHost {
                 drag.initial_tf,
                 drag.latest_tf,
             )));
-            self.undo.break_merge();
+            self.active_tab_mut().undo.break_merge();
         }
         true
     }
@@ -888,22 +1078,22 @@ impl EngineHost {
         if self.editor_mode().is_playing_or_paused() {
             return Ok(());
         }
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
-        let snapshot = PlaySessionSnapshot::capture_scene(app.world(), self.edit_scene)?;
+        let snapshot = PlaySessionSnapshot::capture_scene(app.world(), edit_scene)?;
 
         // Deactivate (pause + hide) the Edit scene non-destructively.
         if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
-            mgr.deactivate(self.edit_scene);
+            mgr.deactivate(edit_scene);
         }
         scene_manager_lifecycle_system(app.world_mut());
 
         // Spawn the live PIE session into its own dedicated IsolationLayer.
-        let (pie_scene, pie_roots) = snapshot.spawn_isolated_pie(app.world_mut(), self.edit_scene)?;
+        let (pie_scene, pie_roots) = snapshot.spawn_isolated_pie(app.world_mut(), edit_scene)?;
         self.pie_scene = Some(pie_scene);
-        self.pre_play_selected = self.selected;
-        self.selected = pie_roots.first().copied();
+        self.pie_selected = pie_roots.first().copied();
         self.gizmo_drag = None;
 
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
@@ -969,6 +1159,7 @@ impl EngineHost {
         if self.editor_mode().is_edit() {
             return Ok(());
         }
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
@@ -978,11 +1169,11 @@ impl EngineHost {
             mgr.unload(pie_id);
         }
         if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
-            mgr.activate(self.edit_scene);
+            mgr.activate(edit_scene);
         }
         scene_manager_lifecycle_system(app.world_mut());
 
-        self.selected = self.pre_play_selected.take();
+        self.pie_selected = None;
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Edit;
         }
@@ -996,11 +1187,13 @@ impl EngineHost {
     }
 
     pub fn execute_command(&mut self, cmd: Box<dyn EditorCommand>) -> Result<(), String> {
+        let desc = cmd.description().to_string();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
-        let desc = cmd.description().to_string();
-        self.undo.execute(cmd, app.world_mut())?;
+        self.tabs[self.active_tab]
+            .undo
+            .execute(cmd, app.world_mut())?;
         self.last_status = Some(desc);
         Ok(())
     }
@@ -1010,16 +1203,18 @@ impl EngineHost {
         preset: EntityPreset,
         parent: Option<Entity>,
     ) -> Result<Option<Entity>, String> {
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
         let cmd = Box::new(
-            SpawnEntityCommand::new(preset, preset.default_name(), parent)
-                .with_scene(self.edit_scene),
+            SpawnEntityCommand::new(preset, preset.default_name(), parent).with_scene(edit_scene),
         );
-        self.undo.execute(cmd, app.world_mut())?;
-        let newest = self.find_newest_scene_entity(self.edit_scene);
-        self.selected = newest;
+        self.tabs[self.active_tab]
+            .undo
+            .execute(cmd, app.world_mut())?;
+        let newest = self.find_newest_scene_entity(edit_scene);
+        self.active_tab_mut().selected = newest;
         self.sync_gizmo_selection();
         self.last_status = Some(format!("Spawned {}", preset.default_name()));
         Ok(newest)
@@ -1052,7 +1247,7 @@ impl EngineHost {
             return Ok(());
         };
         self.execute_command(Box::new(DeleteEntityCommand::new(entity)))?;
-        self.selected = None;
+        self.active_tab_mut().selected = None;
         self.sync_gizmo_selection();
         self.last_status = Some("Deleted entity".to_string());
         Ok(())
@@ -1117,7 +1312,7 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Ok(None);
         };
-        let label = self.undo.undo(app.world_mut())?;
+        let label = self.tabs[self.active_tab].undo.undo(app.world_mut())?;
         if let Some(ref l) = label {
             self.last_status = Some(format!("Undo: {l}"));
         }
@@ -1129,7 +1324,7 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Ok(None);
         };
-        let label = self.undo.redo(app.world_mut())?;
+        let label = self.tabs[self.active_tab].undo.redo(app.world_mut())?;
         if let Some(ref l) = label {
             self.last_status = Some(format!("Redo: {l}"));
         }
@@ -1139,29 +1334,47 @@ impl EngineHost {
 
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
+        self.active_tab().undo.can_undo()
     }
 
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
+        self.active_tab().undo.can_redo()
     }
 
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.undo.is_dirty()
+        self.active_tab().undo.is_dirty()
     }
 
     #[must_use]
     pub fn scene_path(&self) -> Option<&Path> {
-        self.scene_path.as_deref()
+        self.active_tab().path.as_deref()
     }
 
     #[must_use]
     pub fn default_scene_path(&self) -> PathBuf {
-        self.scene_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("scene.rscene.ron"))
+        if let Some(path) = &self.active_tab().path {
+            return path.clone();
+        }
+        let slug: String = self
+            .active_tab()
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let filename = if slug.ends_with(".rscene.ron") {
+            slug
+        } else {
+            format!("{slug}.rscene.ron")
+        };
+        self.assets_root.join(filename)
     }
 
     #[must_use]
@@ -1173,32 +1386,38 @@ impl EngineHost {
     // Scene Save / Load (.rscene.ron)
     // -------------------------------------------------------------------------
 
-    /// Unloads the current Edit scene, creates a fresh isolated Edit scene, and resets undo
-    /// history & active scene path.
+    /// Clears the active Edit tab's scene, creates a fresh isolated scene for it, and resets
+    /// its undo history & path.
     pub fn new_scene(&mut self) {
+        let old_scene = self.edit_scene_id();
+        let tab_name = self.active_tab().name.clone();
         if let Some(app) = self.app.as_mut() {
             let world = app.world_mut();
             if let Some(mgr) = world.resource_mut::<SceneManager>() {
-                mgr.unload(self.edit_scene);
+                mgr.unload(old_scene);
             }
             scene_manager_lifecycle_system(world);
 
             if let Some(mgr) = world.resource_mut::<SceneManager>()
-                && let Ok(fresh) = mgr.create_empty("EditScene", IsolationPolicy::Dedicated)
+                && let Ok(fresh) = mgr.create_empty(tab_name, IsolationPolicy::Dedicated)
             {
-                self.edit_scene = fresh;
+                self.tabs[self.active_tab].scene_id = fresh;
             }
         }
-        self.selected = None;
+        {
+            let tab = self.active_tab_mut();
+            tab.selected = None;
+            tab.path = None;
+            tab.undo.clear();
+        }
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
-        self.scene_path = None;
-        self.undo.clear();
         self.last_status = Some("New scene created".to_string());
     }
 
     /// Saves all entities and scene-scoped resources in the active Edit scene to a `.rscene.ron` file.
     pub fn save_scene_to_path(&mut self, path: &Path) -> Result<(), String> {
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_ref() else {
             return Err("EngineHost is shut down".to_string());
         };
@@ -1206,7 +1425,7 @@ impl EngineHost {
         let reg = world
             .resource::<SceneTypeRegistry>()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
-        let ron = save_world_to_ron(world, reg, &SaveOptions::scene(self.edit_scene))
+        let ron = save_world_to_ron(world, reg, &SaveOptions::scene(edit_scene))
             .map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1214,22 +1433,29 @@ impl EngineHost {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(path, ron).map_err(|e| e.to_string())?;
-        self.scene_path = Some(path.to_path_buf());
-        self.undo.mark_saved();
+        {
+            let tab = self.active_tab_mut();
+            tab.path = Some(path.to_path_buf());
+            if let Some(name) = path.file_name() {
+                tab.name = name.to_string_lossy().into_owned();
+            }
+            tab.undo.mark_saved();
+        }
         self.last_status = Some(format!("Saved {}", path.display()));
         Ok(())
     }
 
-    /// Loads a `.rscene.ron` file into a fresh isolated Edit scene, unloading the previous one.
+    /// Loads a `.rscene.ron` file into the active Edit tab (replacing its previous scene).
     pub fn open_scene_from_path(&mut self, path: &Path) -> Result<(), String> {
         let ron = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let doc = SceneDocument::from_ron(&ron).map_err(|e| e.to_string())?;
+        let old_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
         let world = app.world_mut();
         if let Some(mgr) = world.resource_mut::<SceneManager>() {
-            mgr.unload(self.edit_scene);
+            mgr.unload(old_scene);
         }
         scene_manager_lifecycle_system(world);
 
@@ -1242,14 +1468,13 @@ impl EngineHost {
                 .resource_mut::<SceneManager>()
                 .ok_or_else(|| "SceneManager missing".to_string())?;
             let id = mgr
-                .create_empty(scene_name, IsolationPolicy::Dedicated)
+                .create_empty(scene_name.clone(), IsolationPolicy::Dedicated)
                 .map_err(|e| e.to_string())?;
             let layer = mgr
                 .layer_of(id)
                 .ok_or_else(|| "IsolationLayer missing".to_string())?;
             (id, layer)
         };
-        self.edit_scene = new_scene;
 
         let reg = world
             .resource::<SceneTypeRegistry>()
@@ -1273,11 +1498,16 @@ impl EngineHost {
             ctx.entity_map = spawned.entity_map.clone();
         }
 
-        self.selected = spawned.roots.first().copied();
+        {
+            let tab = self.active_tab_mut();
+            tab.scene_id = new_scene;
+            tab.name = scene_name;
+            tab.path = Some(path.to_path_buf());
+            tab.selected = spawned.roots.first().copied();
+            tab.undo.clear();
+        }
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
-        self.scene_path = Some(path.to_path_buf());
-        self.undo.clear();
         self.last_status = Some(format!(
             "Opened {} ({} entities)",
             path.display(),
@@ -1534,14 +1764,110 @@ impl EngineHost {
         entries
     }
 
+    /// Opens a `.rscene.ron` file non-destructively:
+    /// - If already open in an editor tab, switches to that tab without discarding edits.
+    /// - Otherwise reuses the active tab only if it is untitled, clean, and empty, or opens a
+    ///   new dedicated [`IsolationLayer`] tab.
+    pub fn open_scene_in_tab(&mut self, path: &Path) -> Result<SceneId, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot open scenes while in Play mode".to_string());
+        }
+        let target_canon = canonical_or_owned(path);
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|p| canonical_or_owned(p) == target_canon)
+            })
+            .map(|t| t.scene_id)
+        {
+            self.switch_to_scene(existing)?;
+            return Ok(existing);
+        }
+
+        let reuse_current = self.active_tab().path.is_none()
+            && !self.active_tab().undo.is_dirty()
+            && self.hierarchy_snapshot(&HashSet::new()).is_empty();
+        if !reuse_current {
+            self.add_new_scene()?;
+        }
+        self.open_scene_from_path(path)?;
+        Ok(self.edit_scene_id())
+    }
+
+    /// Discovers all `.rscene.ron` scene files under `assets_root` and loads every scene not
+    /// already open into its own dedicated [`IsolationLayer`] tab, preserving all currently
+    /// open scenes. Returns the number of newly opened scenes.
+    pub fn open_all_scenes(&mut self) -> Result<usize, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot open scenes while in Play mode".to_string());
+        }
+        let mut scene_files = Vec::new();
+        collect_scene_files(&self.assets_root, &mut scene_files);
+        scene_files.sort();
+
+        if scene_files.is_empty() {
+            self.last_status = Some(format!(
+                "No .rscene.ron scenes found in {}",
+                self.assets_root.display()
+            ));
+            return Ok(0);
+        }
+
+        let mut opened = 0usize;
+        let mut first_err: Option<String> = None;
+        for file in scene_files {
+            let canon = canonical_or_owned(&file);
+            let already_open = self.tabs.iter().any(|t| {
+                t.path
+                    .as_deref()
+                    .is_some_and(|p| canonical_or_owned(p) == canon)
+            });
+            if already_open {
+                continue;
+            }
+            match self.open_scene_in_tab(&file) {
+                Ok(_) => opened += 1,
+                Err(err) => {
+                    log::error!("Failed to open scene {}: {err}", file.display());
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if opened > 0 {
+            self.last_status = Some(format!(
+                "Loaded {opened} scene(s) ({} total open)",
+                self.tabs.len()
+            ));
+            Ok(opened)
+        } else if let Some(err) = first_err {
+            Err(err)
+        } else {
+            self.last_status = Some(format!(
+                "All {} scene(s) already open",
+                self.tabs.len()
+            ));
+            Ok(0)
+        }
+    }
+
     /// Opens a `.rscene.ron` file located under `assets_root`.
+    ///
+    /// If already open in an editor tab, focuses that tab; otherwise opens it in a new
+    /// isolated scene tab (or reuses the active tab if it is untitled, clean, and empty).
     pub fn open_asset_scene(&mut self, rel_path: &Path) -> Result<(), String> {
         let abs = self.assets_root.join(rel_path);
-        self.open_scene_from_path(&abs)
+        self.open_scene_in_tab(&abs).map(|_| ())
     }
 
     /// Spawns a textured 2D [`Sprite`] entity backed by `AssetServer::load_str::<TextureAsset>`.
     pub fn spawn_sprite_from_asset(&mut self, rel_path: &Path) -> Result<Option<Entity>, String> {
+        let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
@@ -1564,11 +1890,11 @@ impl EngineHost {
         let _ = world.add_component(entity, Sprite::from_texture(handle));
         let _ = world.add_component(entity, SortOrder2d::new(SortingLayer::default(), 0));
         if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
-            let _ = mgr.register_entity(world, entity, self.edit_scene);
+            let _ = mgr.register_entity(world, entity, edit_scene);
             world.insert_resource(mgr);
         }
 
-        self.selected = Some(entity);
+        self.active_tab_mut().selected = Some(entity);
         self.sync_gizmo_selection();
         self.last_status = Some(format!("Spawned sprite from {vfs_str}"));
         Ok(Some(entity))
@@ -1650,6 +1976,28 @@ impl EngineHost {
 impl Drop for EngineHost {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_scene_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_scene_files(&path, out);
+        } else if AssetKind::from_path(&path, false) == AssetKind::Scene {
+            out.push(path);
+        }
     }
 }
 
@@ -1990,5 +2338,122 @@ mod tests {
         assert!((local_root - glam::Vec3::new(13.0, 4.0, 0.0)).length() < 1e-3);
 
         host.shutdown();
+    }
+
+    #[test]
+    fn multi_scene_tabs_isolate_entities_layers_undo_and_close_cleanly() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        assert_eq!(host.scene_tabs().len(), 1);
+        let scene_1 = host.edit_scene_id();
+        let spr_1 = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 1);
+
+        // Add Scene 2 in its own dedicated IsolationLayer.
+        let scene_2 = host.add_new_scene().expect("add_new_scene should succeed");
+        assert_ne!(scene_2, scene_1);
+        let tabs = host.scene_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert!(!tabs[0].is_active && tabs[1].is_active);
+        assert_ne!(tabs[0].layer_slot, tabs[1].layer_slot);
+        assert!(host.hierarchy_snapshot(&HashSet::new()).is_empty());
+
+        // Spawn 2 entities in Scene 2; Scene 1 remains isolated and untouched.
+        let _s2_a = host.spawn_preset(EntityPreset::Empty, None).unwrap().unwrap();
+        let _s2_b = host.spawn_preset(EntityPreset::PointLight2d, None).unwrap().unwrap();
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 2);
+
+        // Switch back to Scene 1: sees only spr_1, with its own independent selection & undo stack.
+        host.switch_to_scene(scene_1).unwrap();
+        let rows_1 = host.hierarchy_snapshot(&HashSet::new());
+        assert_eq!(rows_1.len(), 1);
+        assert_eq!(rows_1[0].entity, spr_1);
+        assert_eq!(host.selected_entity(), Some(spr_1));
+        assert!(host.can_undo());
+
+        // Close Scene 2: unloads its entities and leaves Scene 1 active.
+        host.close_scene(scene_2).unwrap();
+        assert_eq!(host.scene_tabs().len(), 1);
+        assert_eq!(host.edit_scene_id(), scene_1);
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 1);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn open_all_scenes_preserves_existing_tabs_and_loads_all_saved_levels() {
+        let tmp_dir = std::env::temp_dir().join("replicant_editor_open_all_scenes_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            assets_root: Some(tmp_dir.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Scene 1 has 1 entity; Scene 2 has 2 entities.
+        let scene_1 = host.edit_scene_id();
+        let _s1_e = host.spawn_preset(EntityPreset::Sprite2d, None).unwrap().unwrap();
+
+        let _scene_2 = host.add_new_scene().unwrap();
+        let _s2_a = host.spawn_preset(EntityPreset::Empty, None).unwrap().unwrap();
+        let _s2_b = host.spawn_preset(EntityPreset::PointLight2d, None).unwrap().unwrap();
+
+        // Save Scene 2 using its default path -> scene_2.rscene.ron.
+        let path_2 = host.default_scene_path();
+        assert!(path_2.ends_with("scene_2.rscene.ron"));
+        host.save_scene_to_path(&path_2).unwrap();
+
+        // Switch back to Scene 1 and click Open (open_all_scenes):
+        // Scene 1 must NOT be lost, and Scene 2 must NOT be duplicated.
+        host.switch_to_scene(scene_1).unwrap();
+        let opened = host.open_all_scenes().unwrap();
+        assert_eq!(opened, 0);
+        assert_eq!(host.scene_tabs().len(), 2);
+        assert_eq!(host.edit_scene_id(), scene_1);
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 1);
+
+        // Save Scene 1 -> scene_1.rscene.ron (distinct from scene_2.rscene.ron).
+        let path_1 = host.default_scene_path();
+        assert!(path_1.ends_with("scene_1.rscene.ron"));
+        assert_ne!(path_1, path_2);
+        host.save_scene_to_path(&path_1).unwrap();
+        host.shutdown();
+
+        // Fresh editor session: clicking Open loads ALL saved scenes into isolated tabs.
+        let mut fresh = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            assets_root: Some(tmp_dir.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("fresh EngineHost::new should succeed");
+
+        let loaded = fresh.open_all_scenes().unwrap();
+        assert_eq!(loaded, 2);
+        let tabs = fresh.scene_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].title, "scene_1.rscene.ron");
+        assert_eq!(tabs[1].title, "scene_2.rscene.ron");
+        assert_ne!(tabs[0].layer_slot, tabs[1].layer_slot);
+
+        fresh.switch_to_scene(tabs[0].scene_id).unwrap();
+        assert_eq!(fresh.hierarchy_snapshot(&HashSet::new()).len(), 1);
+        fresh.switch_to_scene(tabs[1].scene_id).unwrap();
+        assert_eq!(fresh.hierarchy_snapshot(&HashSet::new()).len(), 2);
+
+        fresh.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

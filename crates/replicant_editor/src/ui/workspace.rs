@@ -280,8 +280,8 @@ impl EditorWorkspace {
             }
             ResizeHandle::Bottom => {
                 let delta = f32::from(event.position.y) - drag.start_pos;
-                // Reserve space for title bar, toolbar, dock header, status bar, and minimum viewport.
-                let chrome_h = 34.0 + 26.0 + 24.0 + 32.0 + SPLITTER_THICKNESS;
+                // Reserve space for title bar, toolbar, scene tabs, dock header, status bar, and minimum viewport.
+                let chrome_h = 34.0 + 28.0 + 26.0 + 24.0 + 32.0 + SPLITTER_THICKNESS;
                 let max_h = (win_h - chrome_h - MIN_VIEWPORT_HEIGHT)
                     .clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
                 self.bottom_height = (drag.start_size - delta).clamp(MIN_BOTTOM_HEIGHT, max_h);
@@ -336,9 +336,8 @@ impl EditorWorkspace {
     }
 
     fn do_open(&mut self, cx: &mut Context<Self>) {
-        let path = self.host.borrow().default_scene_path();
-        if let Err(err) = self.host.borrow_mut().open_scene_from_path(&path) {
-            log::error!("Open scene failed ({}): {err}", path.display());
+        if let Err(err) = self.host.borrow_mut().open_all_scenes() {
+            log::error!("Open scenes failed: {err}");
         }
         self.notify_all(cx);
     }
@@ -351,6 +350,14 @@ impl EditorWorkspace {
             "z" if ctrl_or_cmd => self.do_undo(cx),
             "y" if ctrl_or_cmd => self.do_redo(cx),
             "s" if ctrl_or_cmd => self.do_save(cx),
+            "t" if ctrl_or_cmd => {
+                if self.host.borrow().editor_mode().is_edit() {
+                    if let Err(err) = self.host.borrow_mut().add_new_scene() {
+                        log::error!("Add new scene failed: {err}");
+                    }
+                    self.notify_all(cx);
+                }
+            }
             "q" if !ctrl_or_cmd => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
                 cx.notify();
@@ -391,6 +398,7 @@ impl Render for EditorWorkspace {
             status_text,
             gizmo_tool,
             editor_mode,
+            scene_tabs,
         ) = {
             let h = self.host.borrow();
             (
@@ -402,6 +410,7 @@ impl Render for EditorWorkspace {
                 h.last_status().map(str::to_string),
                 h.gizmo_tool(),
                 h.editor_mode(),
+                h.scene_tabs(),
             )
         };
         let is_2d = stats.mode == ViewportMode::Mode2D;
@@ -723,6 +732,113 @@ impl Render for EditorWorkspace {
             });
         }
 
+        let tab_count = scene_tabs.len();
+        let mut scene_tab_bar = div()
+            .h(px(28.0))
+            .w_full()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .bg(rgb(0x161920))
+            .border_b_1()
+            .border_color(rgb(0x2e3340));
+
+        for (idx, tab) in scene_tabs.into_iter().enumerate() {
+            let scene_id = tab.scene_id;
+            let tab_label = if tab.is_dirty {
+                format!("{}*", tab.title)
+            } else {
+                tab.title
+            };
+            let bg = if tab.is_active {
+                rgb(0x252b37)
+            } else {
+                rgb(0x1b1f28)
+            };
+            let fg = if tab.is_active {
+                rgb(0xffffff)
+            } else {
+                rgb(0x94a3b8)
+            };
+            let border = if tab.is_active {
+                rgb(0x3b82f6)
+            } else {
+                rgb(0x2a303d)
+            };
+
+            let mut tab_el = div()
+                .id(("scene-tab", idx))
+                .h(px(22.0))
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_xs()
+                .text_color(fg)
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x1e293b))
+                        .text_color(rgb(0x60a5fa))
+                        .child(format!("L{}", tab.layer_slot)),
+                )
+                .child(tab_label);
+
+            if is_edit {
+                tab_el = tab_el
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2d3545)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.host.borrow_mut().switch_to_scene(scene_id) {
+                            log::error!("Switch scene failed: {err}");
+                        }
+                        this.notify_all(cx);
+                    }));
+            }
+
+            if tab_count > 1 && is_edit {
+                tab_el = tab_el.child(
+                    div()
+                        .id(("scene-tab-close", idx))
+                        .px(px(3.0))
+                        .rounded(px(2.0))
+                        .cursor_pointer()
+                        .text_color(rgb(0x94a3b8))
+                        .hover(|s| s.bg(rgb(0x5c242b)).text_color(rgb(0xfecdd3)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Err(err) = this.host.borrow_mut().close_scene(scene_id) {
+                                log::error!("Close scene failed: {err}");
+                            }
+                            this.notify_all(cx);
+                        }))
+                        .child("×"),
+                );
+            }
+
+            scene_tab_bar = scene_tab_bar.child(tab_el);
+        }
+
+        scene_tab_bar = scene_tab_bar.child(toolbar_btn(
+            "scene-tab-add",
+            "+ New Scene",
+            false,
+            is_edit,
+            cx.listener(|this, _, _, cx| {
+                if let Err(err) = this.host.borrow_mut().add_new_scene() {
+                    log::error!("Add new scene failed: {err}");
+                }
+                this.notify_all(cx);
+            }),
+        ));
+
         root.child(self.title_bar.clone()).child(
             div()
                 .track_focus(&self.focus_handle)
@@ -733,6 +849,7 @@ impl Render for EditorWorkspace {
                 .flex()
                 .flex_col()
                 .child(toolbar)
+                .child(scene_tab_bar)
                 .child(
                     div()
                         .flex_1()

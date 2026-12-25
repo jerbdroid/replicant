@@ -55,9 +55,10 @@ impl Render for TitleBar {
         let (scene_label, is_dirty, editor_mode, mode_label) = {
             let h = self.host.borrow();
             let path_label = h
-                .scene_path()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
+                .scene_tabs()
+                .into_iter()
+                .find(|t| t.is_active)
+                .map(|t| t.title)
                 .unwrap_or_else(|| "untitled.rscene.ron".to_string());
             let stats = h.stats();
             (
