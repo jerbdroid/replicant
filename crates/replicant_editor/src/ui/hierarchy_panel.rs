@@ -131,6 +131,9 @@ impl Render for HierarchyPanel {
             .child(preset_btn("add-light", "+Lgt", cx.listener(|this, _, _, cx| {
                 this.spawn_preset(EntityPreset::PointLight2d, false, cx);
             })))
+            .child(preset_btn("add-spot-light", "+Spot", cx.listener(|this, _, _, cx| {
+                this.spawn_preset(EntityPreset::SpotLight2d, false, cx);
+            })))
             .child(preset_btn("add-cam", "+Cam", cx.listener(|this, _, _, cx| {
                 this.spawn_preset(EntityPreset::Camera2d, false, cx);
             })))

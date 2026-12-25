@@ -212,7 +212,7 @@ pub fn draw_editor_2d_gizmos_system(
         draw_world_rect(&mut debug_draw, &editor_cam, logical, center, half_world, cam_color);
     }
 
-    // 2. PointLight2d radius rings.
+    // 2. PointLight2d radius rings and spotlight cone wedges.
     for (entity, gtf, light) in light_query.iter() {
         let is_sel = gizmo.selected == Some(entity);
         let color = if is_sel {
@@ -220,9 +220,31 @@ pub fn draw_editor_2d_gizmos_system(
         } else {
             Color::rgba(255, 210, 90, 110)
         };
-        let center_px = editor_cam.world_to_screen(gtf.translation().truncate(), logical);
-        let radius_px = light.radius * editor_cam.pixels_per_unit();
-        draw_screen_circle(&mut debug_draw, center_px, radius_px, 32, color);
+        let origin_world = gtf.translation().truncate();
+        if light.is_spot() {
+            let inner_color = if is_sel {
+                Color::rgba(255, 240, 160, 150)
+            } else {
+                Color::rgba(255, 230, 130, 70)
+            };
+            let dir = gtf.right().truncate().normalize_or(Vec2::X);
+            draw_world_spot_cone(
+                &mut debug_draw,
+                &editor_cam,
+                logical,
+                origin_world,
+                dir,
+                light.radius,
+                light.inner_angle_rad,
+                light.outer_angle_rad,
+                color,
+                inner_color,
+            );
+        } else {
+            let center_px = editor_cam.world_to_screen(origin_world, logical);
+            let radius_px = light.radius * editor_cam.pixels_per_unit();
+            draw_screen_circle(&mut debug_draw, center_px, radius_px, 32, color);
+        }
     }
 
     // 2b. LightOccluder2d segment wireframes.
@@ -386,6 +408,88 @@ fn draw_screen_rect(debug_draw: &mut DebugDraw, center: Vec2, half: Vec2, color:
     ];
     for i in 0..4 {
         debug_draw.line_2d(pts[i], pts[(i + 1) % 4], color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_world_spot_cone(
+    debug_draw: &mut DebugDraw,
+    editor_cam: &EditorCamera2d,
+    logical: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    radius: f32,
+    inner_angle_rad: f32,
+    outer_angle_rad: f32,
+    outer_color: Color,
+    inner_color: Color,
+) {
+    if radius <= 1e-4 || outer_angle_rad <= 1e-4 {
+        return;
+    }
+    let outer = outer_angle_rad.clamp(1e-4, std::f32::consts::PI);
+    let inner = inner_angle_rad.clamp(0.0, outer);
+    let base_angle = dir.y.atan2(dir.x);
+    let a_min = base_angle - outer;
+    let a_max = base_angle + outer;
+
+    let origin_px = editor_cam.world_to_screen(origin, logical);
+    let p_min_px = editor_cam.world_to_screen(
+        origin + Vec2::new(a_min.cos(), a_min.sin()) * radius,
+        logical,
+    );
+    let p_max_px = editor_cam.world_to_screen(
+        origin + Vec2::new(a_max.cos(), a_max.sin()) * radius,
+        logical,
+    );
+
+    // Outer cone boundary rays.
+    debug_draw.line_2d(origin_px, p_min_px, outer_color);
+    debug_draw.line_2d(origin_px, p_max_px, outer_color);
+
+    // Outer circular arc.
+    let segments = ((outer / std::f32::consts::PI) * 32.0)
+        .ceil()
+        .clamp(6.0, 32.0) as usize;
+    let mut prev = p_min_px;
+    for i in 1..=segments {
+        let t = i as f32 / segments as f32;
+        let angle = a_min + t * (a_max - a_min);
+        let next = editor_cam.world_to_screen(
+            origin + Vec2::new(angle.cos(), angle.sin()) * radius,
+            logical,
+        );
+        debug_draw.line_2d(prev, next, outer_color);
+        prev = next;
+    }
+
+    // Inner cone boundary rays when distinct from outer cone.
+    if inner > 1e-3 && inner < outer - 1e-3 {
+        let ia_min = base_angle - inner;
+        let ia_max = base_angle + inner;
+        let ip_min_px = editor_cam.world_to_screen(
+            origin + Vec2::new(ia_min.cos(), ia_min.sin()) * radius,
+            logical,
+        );
+        let ip_max_px = editor_cam.world_to_screen(
+            origin + Vec2::new(ia_max.cos(), ia_max.sin()) * radius,
+            logical,
+        );
+        debug_draw.line_2d(origin_px, ip_min_px, inner_color);
+        debug_draw.line_2d(origin_px, ip_max_px, inner_color);
+    }
+
+    // Center aim direction arrow along local +X.
+    let tip_world = origin + dir * (radius * 0.35).min(2.0);
+    let tip_px = editor_cam.world_to_screen(tip_world, logical);
+    debug_draw.line_2d(origin_px, tip_px, outer_color);
+    let seg = tip_px - origin_px;
+    let seg_len = seg.length();
+    if seg_len > 6.0 {
+        let fwd = seg / seg_len;
+        let perp = Vec2::new(-fwd.y, fwd.x);
+        debug_draw.line_2d(tip_px, tip_px - fwd * 7.0 + perp * 4.0, outer_color);
+        debug_draw.line_2d(tip_px, tip_px - fwd * 7.0 - perp * 4.0, outer_color);
     }
 }
 

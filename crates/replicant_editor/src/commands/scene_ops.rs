@@ -20,6 +20,7 @@ pub enum EntityPreset {
     Sprite2d,
     Camera2d,
     PointLight2d,
+    SpotLight2d,
 }
 
 impl EntityPreset {
@@ -30,6 +31,7 @@ impl EntityPreset {
             Self::Sprite2d => "Sprite",
             Self::Camera2d => "Camera2D",
             Self::PointLight2d => "PointLight2D",
+            Self::SpotLight2d => "SpotLight2D",
         }
     }
 }
@@ -93,6 +95,11 @@ impl EditorCommand for SpawnEntityCommand {
             EntityPreset::PointLight2d => {
                 world
                     .add_component(entity, PointLight2d::default())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::SpotLight2d => {
+                world
+                    .add_component(entity, PointLight2d::flashlight())
                     .map_err(|e| format!("{e:?}"))?;
             }
         }

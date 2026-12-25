@@ -355,14 +355,29 @@ mod tests {
         };
 
         let mut renderer = Light2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
-        let lights = vec![GpuLight2d {
-            pos_radius_falloff: [0.0, 0.0, 5.0, 2.0],
-            color_intensity: [1.0, 0.8, 0.5, 2.0],
-            cone_params: [1.0, 0.0, -1.0, -2.0],
-            height_softness: [0.5, 0.15],
-            flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
-            _pad0: 0,
-        }];
+        let lights = vec![
+            GpuLight2d {
+                pos_radius_falloff: [0.0, 0.0, 5.0, 2.0],
+                color_intensity: [1.0, 0.8, 0.5, 2.0],
+                cone_params: [1.0, 0.0, -1.0, -2.0],
+                height_softness: [0.5, 0.15],
+                flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
+                _pad0: 0,
+            },
+            GpuLight2d {
+                pos_radius_falloff: [-1.0, 0.5, 8.0, 1.8],
+                color_intensity: [1.0, 0.96, 0.86, 2.5],
+                cone_params: [
+                    1.0,
+                    0.0,
+                    15.0_f32.to_radians().cos(),
+                    35.0_f32.to_radians().cos(),
+                ],
+                height_softness: [0.5, 0.12],
+                flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
+                _pad0: 0,
+            },
+        ];
         let occluders = vec![GpuOccluderSegment2d {
             a: [-1.0, 1.0],
             b: [1.0, 1.0],
@@ -371,7 +386,7 @@ mod tests {
         let data = renderer
             .upload_and_build(&mut engine, Mat4::IDENTITY, [0.1, 0.12, 0.18], 1.0, &lights, &occluders)
             .unwrap();
-        assert_eq!(data.light_count, 1);
+        assert_eq!(data.light_count, 2);
 
         let mut graph = RenderGraph::new();
         let albedo = graph.create_transient_texture(TextureDesc {

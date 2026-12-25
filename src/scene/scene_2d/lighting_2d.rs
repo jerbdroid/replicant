@@ -120,6 +120,49 @@ impl PointLight2d {
         }
     }
 
+    /// Creates a 2D spotlight / flashlight cone pointing along local `+X`.
+    #[must_use]
+    pub fn spot(
+        color: [f32; 3],
+        intensity: f32,
+        radius: f32,
+        inner_half_angle_rad: f32,
+        outer_half_angle_rad: f32,
+    ) -> Self {
+        Self {
+            color,
+            intensity,
+            radius,
+            inner_angle_rad: inner_half_angle_rad,
+            outer_angle_rad: outer_half_angle_rad,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a sensible flashlight-style 2D spotlight preset pointing along local `+X`.
+    #[must_use]
+    pub fn flashlight() -> Self {
+        Self {
+            color: [1.0, 0.96, 0.86],
+            intensity: 2.5,
+            radius: 8.0,
+            falloff: 1.8,
+            inner_angle_rad: 15.0_f32.to_radians(),
+            outer_angle_rad: 35.0_f32.to_radians(),
+            height_z: 0.5,
+            casts_shadows: true,
+            shadow_softness: 0.12,
+            enabled: true,
+        }
+    }
+
+    /// Returns `true` when this light is configured as a directional cone (`outer_angle_rad < PI`).
+    #[inline]
+    #[must_use]
+    pub fn is_spot(&self) -> bool {
+        self.outer_angle_rad < std::f32::consts::PI - 1e-4
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_falloff(mut self, falloff: f32) -> Self {
@@ -248,6 +291,45 @@ impl FrameLight2dStaging {
     }
 }
 
+/// Computes the tight world-space AABB enclosing a 2D circular sector (spotlight cone)
+/// centered at `pos`, aimed along `dir`, with `radius` and half-angle `outer_angle_rad`.
+#[must_use]
+pub fn cone_bounds_2d(pos: Vec2, dir: Vec2, radius: f32, outer_angle_rad: f32) -> Rect2d {
+    if outer_angle_rad >= std::f32::consts::PI - 1e-4 {
+        return Rect2d::from_center_half_extents(pos, Vec2::splat(radius));
+    }
+    let dir = dir.normalize_or(Vec2::X);
+    let cos_o = outer_angle_rad.cos();
+    let sin_o = outer_angle_rad.sin();
+
+    let left_dir = Vec2::new(
+        dir.x * cos_o - dir.y * sin_o,
+        dir.x * sin_o + dir.y * cos_o,
+    );
+    let right_dir = Vec2::new(
+        dir.x * cos_o + dir.y * sin_o,
+        -dir.x * sin_o + dir.y * cos_o,
+    );
+
+    let mut min = pos;
+    let mut max = pos;
+    for pt in [pos + left_dir * radius, pos + right_dir * radius] {
+        min = min.min(pt);
+        max = max.max(pt);
+    }
+
+    // Any cardinal axis direction inside the cone achieves an extremum on the outer arc.
+    for cardinal in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+        if cardinal.dot(dir) >= cos_o {
+            let pt = pos + cardinal * radius;
+            min = min.min(pt);
+            max = max.max(pt);
+        }
+    }
+
+    Rect2d::new(min, max)
+}
+
 /// Worker-eligible system that extracts visible [`PointLight2d`]s and [`LightOccluder2d`]
 /// segments for the active primary [`Camera2d`].
 pub fn extract_lighting_2d_system(
@@ -283,12 +365,18 @@ pub fn extract_lighting_2d_system(
 
     lights.for_each_slices(|_, (tfs, light_slice)| {
         for (tf, light) in tfs.iter().zip(light_slice.iter()) {
-            if !light.enabled || light.intensity <= 0.0 || light.radius <= 0.0 {
+            if !light.enabled
+                || light.intensity <= 0.0
+                || light.radius <= 0.0
+                || light.outer_angle_rad <= 1e-4
+            {
                 continue;
             }
             let pos = tf.translation().truncate();
-            let light_bounds =
-                Rect2d::from_center_half_extents(pos, Vec2::splat(light.radius));
+            let dir = tf.right().truncate().normalize_or(Vec2::X);
+            let outer = light.outer_angle_rad.clamp(1e-4, std::f32::consts::PI);
+            let inner = light.inner_angle_rad.clamp(0.0, outer);
+            let light_bounds = cone_bounds_2d(pos, dir, light.radius, outer);
             if cam.culling {
                 stats.tested_lights += 1;
                 if !view_rect.intersects(light_bounds) {
@@ -298,11 +386,10 @@ pub fn extract_lighting_2d_system(
             }
 
             max_light_radius = max_light_radius.max(light.radius);
-            let dir = tf.right().truncate().normalize_or(Vec2::X);
-            let (cos_inner, cos_outer) = if light.outer_angle_rad >= std::f32::consts::PI - 1e-4 {
+            let (cos_inner, cos_outer) = if outer >= std::f32::consts::PI - 1e-4 {
                 (-1.0, -2.0)
             } else {
-                (light.inner_angle_rad.cos(), light.outer_angle_rad.cos())
+                (inner.cos(), outer.cos())
             };
             let mut flags = 0u32;
             if light.casts_shadows {

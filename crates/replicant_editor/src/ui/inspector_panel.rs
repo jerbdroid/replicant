@@ -520,82 +520,217 @@ impl InspectorPanel {
         if collapsed {
             return card.into_any_element();
         }
-        card.child(
-            div()
-                .flex()
-                .gap(px(4.0))
-                .child(small_chip(
-                    "lgt-enabled",
-                    if light.enabled { "Enabled" } else { "Disabled" },
-                    light.enabled,
+        let is_spot = light.is_spot();
+        let mut card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(small_chip(
+                        "lgt-enabled",
+                        if light.enabled { "Enabled" } else { "Disabled" },
+                        light.enabled,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = light;
+                            next.enabled = !next.enabled;
+                            this.run_cmd(
+                                Box::new(SetPointLight2dCommand::new(
+                                    entity,
+                                    Some(light),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "lgt-shadows",
+                        "Shadows",
+                        light.casts_shadows,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = light;
+                            next.casts_shadows = !next.casts_shadows;
+                            this.run_cmd(
+                                Box::new(SetPointLight2dCommand::new(
+                                    entity,
+                                    Some(light),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "lgt-spot-mode",
+                        if is_spot { "Spot" } else { "Point" },
+                        is_spot,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = light;
+                            if is_spot {
+                                next.inner_angle_rad = std::f32::consts::PI;
+                                next.outer_angle_rad = std::f32::consts::PI;
+                            } else {
+                                next.inner_angle_rad = 15.0_f32.to_radians();
+                                next.outer_angle_rad = 35.0_f32.to_radians();
+                            }
+                            this.run_cmd(
+                                Box::new(SetPointLight2dCommand::new(
+                                    entity,
+                                    Some(light),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    )),
+            )
+            .child(float_stepper_row(
+                "lgt-intensity",
+                "Intensity",
+                light.intensity,
+                0.25,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.intensity = (next.intensity - 0.25).max(0.0);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.intensity += 0.25;
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+            ))
+            .child(float_stepper_row(
+                "lgt-radius",
+                "Radius",
+                light.radius,
+                0.5,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.radius = (next.radius - 0.5).max(0.25);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.radius += 0.5;
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+            ))
+            .child(float_stepper_row(
+                "lgt-falloff",
+                "Falloff",
+                light.falloff,
+                0.25,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.falloff = (next.falloff - 0.25).max(0.1);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.falloff += 0.25;
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+            ))
+            .child(float_stepper_row(
+                "lgt-softness",
+                "Softness",
+                light.shadow_softness,
+                0.05,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.shadow_softness = (next.shadow_softness - 0.05).max(0.0);
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = light;
+                    next.shadow_softness += 0.05;
+                    this.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }),
+            ));
+
+        if is_spot {
+            let outer_deg = light.outer_angle_rad.to_degrees();
+            let inner_deg = light.inner_angle_rad.to_degrees().min(outer_deg);
+            card = card
+                .child(float_stepper_row(
+                    "lgt-inner-deg",
+                    "Inner (°)",
+                    inner_deg,
+                    5.0,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
-                        next.enabled = !next.enabled;
+                        let deg = (next.inner_angle_rad.to_degrees() - 5.0).max(0.0);
+                        next.inner_angle_rad = deg.to_radians().min(next.outer_angle_rad);
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = light;
+                        let max_deg = next.outer_angle_rad.to_degrees();
+                        let deg = (next.inner_angle_rad.to_degrees() + 5.0).min(max_deg);
+                        next.inner_angle_rad = deg.to_radians();
                         this.run_cmd(
                             Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
                             cx,
                         );
                     }),
                 ))
-                .child(small_chip(
-                    "lgt-shadows",
-                    "Shadows",
-                    light.casts_shadows,
+                .child(float_stepper_row(
+                    "lgt-outer-deg",
+                    "Outer (°)",
+                    outer_deg,
+                    5.0,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
-                        next.casts_shadows = !next.casts_shadows;
+                        let deg = (next.outer_angle_rad.to_degrees() - 5.0).max(2.0);
+                        next.outer_angle_rad = deg.to_radians();
+                        next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
                         this.run_cmd(
                             Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
                             cx,
                         );
                     }),
-                )),
-        )
-        .child(float_stepper_row(
-            "lgt-intensity",
-            "Intensity",
-            light.intensity,
-            0.25,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = light;
-                next.intensity = (next.intensity - 0.25).max(0.0);
-                this.run_cmd(
-                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
-                    cx,
-                );
-            }),
-            cx.listener(move |this, _, _, cx| {
-                let mut next = light;
-                next.intensity += 0.25;
-                this.run_cmd(
-                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
-                    cx,
-                );
-            }),
-        ))
-        .child(float_stepper_row(
-            "lgt-radius",
-            "Radius",
-            light.radius,
-            0.5,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = light;
-                next.radius = (next.radius - 0.5).max(0.25);
-                this.run_cmd(
-                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
-                    cx,
-                );
-            }),
-            cx.listener(move |this, _, _, cx| {
-                let mut next = light;
-                next.radius += 0.5;
-                this.run_cmd(
-                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
-                    cx,
-                );
-            }),
-        ))
-        .into_any_element()
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = light;
+                        let deg = (next.outer_angle_rad.to_degrees() + 5.0).min(179.0);
+                        next.outer_angle_rad = deg.to_radians();
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    }),
+                ));
+        }
+
+        card.into_any_element()
     }
 
     fn render_light_occluder_2d_card(

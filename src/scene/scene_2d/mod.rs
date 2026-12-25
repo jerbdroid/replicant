@@ -23,7 +23,7 @@ pub use extract_2d::{
 pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_system};
 pub use lighting_2d::{
     AmbientLight2d, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d, PointLight2d,
-    extract_lighting_2d_system,
+    cone_bounds_2d, extract_lighting_2d_system,
 };
 pub use particles_2d::{
     ColorGradient, ColorStop, Curve1d, EmitterShape2d, PARALLEL_PARTICLE_SIM_THRESHOLD,
@@ -713,5 +713,93 @@ mod tests {
         assert!((decoded.size_over_life.sample(0.5) - 0.5).abs() < 1e-5);
         assert_eq!(decoded.color_over_life.sample(0.0), Color::rgba(255, 220, 100, 255));
         assert_eq!(decoded.color_over_life.sample(1.0), Color::rgba(255, 60, 10, 0));
+    }
+
+    #[test]
+    fn cone_bounds_2d_tightly_encloses_narrow_and_wide_sectors() {
+        // Narrow 30-degree half-angle cone pointing along +X from origin, radius 10.
+        let narrow = cone_bounds_2d(Vec2::ZERO, Vec2::X, 10.0, 30.0_f32.to_radians());
+        assert!((narrow.min.x - 0.0).abs() < 1e-4);
+        assert!((narrow.max.x - 10.0).abs() < 1e-4);
+        assert!((narrow.min.y - (-5.0)).abs() < 1e-4);
+        assert!((narrow.max.y - 5.0).abs() < 1e-4);
+
+        // Wide 120-degree half-angle cone pointing along +X crosses +Y and -Y cardinals.
+        let wide = cone_bounds_2d(Vec2::ZERO, Vec2::X, 10.0, 120.0_f32.to_radians());
+        assert!((wide.min.x - (-5.0)).abs() < 1e-4);
+        assert!((wide.max.x - 10.0).abs() < 1e-4);
+        assert!((wide.min.y - (-10.0)).abs() < 1e-4);
+        assert!((wide.max.y - 10.0).abs() < 1e-4);
+
+        // Full 180-degree point light yields full square bounds.
+        let full = cone_bounds_2d(Vec2::new(2.0, -3.0), Vec2::X, 4.0, std::f32::consts::PI);
+        assert!((full.min - Vec2::new(-2.0, -7.0)).length() < 1e-4);
+        assert!((full.max - Vec2::new(6.0, 1.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn extract_lighting_2d_culls_spotlights_by_cone_direction_and_clamps_angles() {
+        let mut runtime = EngineRuntime::new(None);
+        runtime.world_mut().insert_resource(AmbientLight2d::default());
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+
+        // Camera sees [-5, 5] x [-5, 5].
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam_e,
+                Camera2d::fixed_height(10.0).with_viewport(500, 500),
+            )
+            .unwrap();
+
+        // Off-screen spotlight at x = 8, radius = 6, pointing AWAY (+X) -> culled by cone AABB
+        // (would NOT have been culled by a full radius circle [2, 14]).
+        let away_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(8.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(away_e, PointLight2d::flashlight().with_cone(0.2, 0.4))
+            .unwrap();
+
+        // Off-screen spotlight at x = 8, radius = 6, rotated 180° to point INTO (-X) -> visible!
+        // Also test clamping when inner_angle_rad > outer_angle_rad.
+        let mut toward_tf = Transform::from_xyz(8.0, 0.0, 0.0);
+        toward_tf.rotation = glam::Quat::from_rotation_z(std::f32::consts::PI);
+        let toward_e = spawn_spatial(runtime.world_mut(), toward_tf);
+        runtime
+            .world_mut()
+            .add_component(
+                toward_e,
+                PointLight2d::spot([1.0, 0.9, 0.8], 3.0, 6.0, 0.8, 0.4),
+            )
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("spot_light_2d_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext);
+        let mut schedule = builder.build().unwrap();
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let stats = *runtime.world().resource::<Light2dExtractionStats>().unwrap();
+        assert_eq!(stats.tested_lights, 2);
+        assert_eq!(stats.culled_lights, 1);
+        assert_eq!(stats.submitted_lights, 1);
+
+        let staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert!(staging.active);
+        assert_eq!(staging.lights.len(), 1);
+        let gpu = staging.lights[0];
+        // Direction should point along -X.
+        assert!((gpu.cone_params[0] - (-1.0)).abs() < 1e-4);
+        assert!(gpu.cone_params[1].abs() < 1e-4);
+        // inner was clamped to outer = 0.4 rad.
+        assert!((gpu.cone_params[2] - 0.4_f32.cos()).abs() < 1e-5);
+        assert!((gpu.cone_params[3] - 0.4_f32.cos()).abs() < 1e-5);
     }
 }

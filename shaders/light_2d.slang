@@ -125,7 +125,23 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     float4 cone   = asfloat(buf.Load4(off + 32u));
     uint4  extra  = buf.Load4(off + 48u);
 
-    float2 world_xy = pos_rf.xy + corner * pos_rf.z;
+    float2 world_xy;
+    if (cone.w > -0.999) {
+        // Tight oriented bounding quad around the 2D spotlight cone to minimize fragment overdraw.
+        float2 forward = normalize(cone.xy);
+        float2 right   = float2(-forward.y, forward.x);
+        float  radius  = pos_rf.z;
+        float  cos_o   = clamp(cone.w, -1.0, 1.0);
+        float  sin_o   = sqrt(max(0.0, 1.0 - cos_o * cos_o));
+        float  min_f   = min(0.0, radius * cos_o);
+        float  max_f   = radius;
+        float  half_r  = (cos_o < 0.0) ? radius : (radius * sin_o);
+        float  f       = lerp(min_f, max_f, corner.x * 0.5 + 0.5);
+        float  r       = corner.y * half_r;
+        world_xy = pos_rf.xy + forward * f + right * r;
+    } else {
+        world_xy = pos_rf.xy + corner * pos_rf.z;
+    }
     out.clip_position = mul(view_proj, float4(world_xy.x, world_xy.y, 0.0, 1.0));
     out.world_xy = world_xy;
     out.pos_radius_falloff = pos_rf;
