@@ -9,7 +9,10 @@ pub mod viewport;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
+use gpui::{
+    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions, point, px,
+};
 
 pub use commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetCamera2dCommand,
@@ -25,7 +28,7 @@ pub use host::{
 pub use registry::{AddableComponentEntry, EditorComponentDesc, EditorComponentRegistry};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
-    InspectorPanel, ViewportPanel,
+    InspectorPanel, TitleBar, ViewportPanel,
 };
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
@@ -83,8 +86,11 @@ impl EditorApp {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.clone().into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: cfg!(target_os = "macos")
+                        .then(|| point(px(9.0), px(9.0))),
                 }),
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
 

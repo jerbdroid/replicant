@@ -9,9 +9,10 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 
-use crate::host::{EditorMode, EngineHost};
+use crate::host::EngineHost;
 use crate::ui::{
-    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, ViewportPanel,
+    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, TitleBar,
+    ViewportPanel,
 };
 use crate::viewport::{GizmoTool, ViewportMode};
 
@@ -27,6 +28,7 @@ enum BottomTab {
 pub struct EditorWorkspace {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
+    title_bar: Entity<TitleBar>,
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
     inspector: Entity<InspectorPanel>,
@@ -39,12 +41,16 @@ pub struct EditorWorkspace {
 impl EditorWorkspace {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
         let inspector = cx.new(|_cx| InspectorPanel::new(Rc::clone(&host)));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
 
+        let sub_t = cx.subscribe(&title_bar, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
         let sub_h = cx.subscribe(&hierarchy, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
@@ -64,17 +70,19 @@ impl EditorWorkspace {
         Self {
             host,
             focus_handle,
+            title_bar,
             hierarchy,
             viewport,
             inspector,
             asset_browser,
             console,
             bottom_tab: BottomTab::Assets,
-            _subscriptions: vec![sub_h, sub_i, sub_v, sub_a, sub_c],
+            _subscriptions: vec![sub_t, sub_h, sub_i, sub_v, sub_a, sub_c],
         }
     }
 
     fn notify_all(&self, cx: &mut Context<Self>) {
+        cx.update_entity(&self.title_bar, |_, cx| cx.notify());
         cx.update_entity(&self.hierarchy, |_, cx| cx.notify());
         cx.update_entity(&self.inspector, |_, cx| cx.notify());
         cx.update_entity(&self.asset_browser, |_, cx| cx.notify());
@@ -157,28 +165,17 @@ impl Render for EditorWorkspace {
             can_undo,
             can_redo,
             is_dirty,
-            scene_label,
             status_text,
             gizmo_tool,
             editor_mode,
         ) = {
             let h = self.host.borrow();
-            let path_label = h
-                .scene_path()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "untitled.rscene.ron".to_string());
             (
                 h.stats(),
                 h.show_grid(),
                 h.can_undo(),
                 h.can_redo(),
                 h.is_dirty(),
-                if h.is_dirty() {
-                    format!("{path_label}*")
-                } else {
-                    path_label
-                },
                 h.last_status().map(str::to_string),
                 h.gizmo_tool(),
                 h.editor_mode(),
@@ -186,16 +183,15 @@ impl Render for EditorWorkspace {
         };
         let is_2d = stats.mode == ViewportMode::Mode2D;
         let is_edit = editor_mode.is_edit();
-        let is_paused = editor_mode == EditorMode::Paused;
 
         let toolbar = div()
-            .h(px(38.0))
+            .h(px(34.0))
             .w_full()
             .px(px(10.0))
             .flex()
             .items_center()
             .justify_between()
-            .bg(rgb(0x20232b))
+            .bg(rgb(0x1b1e25))
             .border_b_1()
             .border_color(rgb(0x2e3340))
             .child(
@@ -203,14 +199,6 @@ impl Render for EditorWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .child(
-                        div()
-                            .pr(px(6.0))
-                            .text_sm()
-                            .text_color(rgb(0xe5e9f0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Replicant — {scene_label}")),
-                    )
                     .child(toolbar_btn(
                         "file-new",
                         "New",
@@ -289,44 +277,6 @@ impl Render for EditorWorkspace {
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
                             cx.notify();
-                        }),
-                    ))
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
-                        "pie-play",
-                        if is_edit { "Play" } else { "Stop" },
-                        !is_edit,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            let res = if this.host.borrow().editor_mode().is_edit() {
-                                this.host.borrow_mut().enter_play_mode()
-                            } else {
-                                this.host.borrow_mut().stop_play_mode()
-                            };
-                            if let Err(err) = res {
-                                log::error!("PIE transition failed: {err}");
-                            }
-                            this.notify_all(cx);
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "pie-pause",
-                        if is_paused { "Resume" } else { "Pause" },
-                        is_paused,
-                        !is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().toggle_pause_play_mode();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "pie-step",
-                        "Step",
-                        false,
-                        is_paused,
-                        cx.listener(|this, _, _, cx| {
-                            let _ = this.host.borrow_mut().step_play_frame();
-                            this.notify_all(cx);
                         }),
                     ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
@@ -499,28 +449,37 @@ impl Render for EditorWorkspace {
             );
 
         div()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(0x15171c))
             .text_color(rgb(0xe5e9f0))
-            .child(toolbar)
+            .child(self.title_bar.clone())
             .child(
                 div()
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::on_key_down))
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .child(self.hierarchy.clone())
-                    .child(self.viewport.clone())
-                    .child(self.inspector.clone()),
+                    .flex_col()
+                    .child(toolbar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .child(self.hierarchy.clone())
+                            .child(self.viewport.clone())
+                            .child(self.inspector.clone()),
+                    )
+                    .child(bottom_section)
+                    .child(status_bar),
             )
-            .child(bottom_section)
-            .child(status_bar)
     }
 }
 
