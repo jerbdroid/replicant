@@ -4809,6 +4809,7 @@ dependencies = [
  "replicant_assets",
  "replicant_script_sdk",
  "serde",
+ "serde_json",
  "wasmtime",
  "wat",
 ]

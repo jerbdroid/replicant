@@ -2,6 +2,7 @@
 //! [`ScriptHost`] resource, [`StaticRuntime`], [`WasmRuntime`], and [`ScriptModuleAsset`].
 
 pub mod asset;
+pub mod builder;
 pub mod component;
 pub mod host;
 pub mod runtime;
@@ -9,8 +10,12 @@ pub mod runtime;
 pub mod wasm_runtime;
 
 pub use asset::{ScriptModuleAsset, ScriptModuleAssetLoader};
+pub use builder::{
+    ScriptBuildConfig, ScriptBuildDiagnostic, ScriptBuildHandle, ScriptBuildResult,
+    ScriptBuildRunner,
+};
 pub use component::{ScriptAttachment, ScriptData};
-pub use host::{ScriptEvent, ScriptHost};
+pub use host::{ScriptEvent, ScriptHost, ScriptReloadEvent};
 pub use runtime::{ScriptRuntime, StaticRuntime};
 #[cfg(feature = "wasm")]
 pub use wasm_runtime::WasmRuntime;

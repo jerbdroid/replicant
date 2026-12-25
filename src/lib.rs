@@ -110,13 +110,14 @@ pub use plugins::{
     ScriptPlugin, Sprite2dGpuState, Sprite2dPlugin, TaskPoolPlugin, TextPlugin, TextScale,
     TimePlugin, ViewportRenderPlugin, ViewportScale, WindowMode, WindowPlugin,
     record_2d_viewport_graph, render_2d_viewport_system, render_hdr_viewport_system,
-    script_asset_instantiate_system, script_fixed_update_system, script_update_system,
-    load_wasm_script_asset, sync_frame_control_to_app_control_system,
+    load_wasm_script_asset, script_asset_instantiate_system, script_fixed_update_system,
+    script_hot_reload_system, script_update_system, sync_frame_control_to_app_control_system,
     track_viewport_scale_system, upload_sprites_2d_system,
 };
 pub use scripting::{
-    ScriptAttachment, ScriptData, ScriptEvent, ScriptHost, ScriptModuleAsset,
-    ScriptModuleAssetLoader, ScriptRuntime, StaticRuntime, WasmRuntime,
+    ScriptAttachment, ScriptBuildConfig, ScriptBuildDiagnostic, ScriptBuildHandle,
+    ScriptBuildResult, ScriptBuildRunner, ScriptData, ScriptEvent, ScriptHost, ScriptModuleAsset,
+    ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime, StaticRuntime, WasmRuntime,
 };
 pub use runtime::{
     EngineRuntime, FrameControl, FrameSchedules, ViewportRenderSettings, check_quit_action_system,

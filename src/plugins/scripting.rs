@@ -11,13 +11,13 @@ use replicant_app::{
     App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
     UpdateSet,
 };
-use replicant_assets::{AssetPath, AssetServer};
+use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer};
 use replicant_platform::{ActionMap, InputState};
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
-    ScriptLogLevel, ScriptModuleAsset, ScriptModuleAssetLoader, ScriptRuntime, ScriptTime,
-    ScriptTransform, StaticRuntime, WasmRuntime,
+    ScriptLogLevel, ScriptModuleAsset, ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime,
+    ScriptTime, ScriptTransform, StaticRuntime, WasmRuntime,
 };
 
 use crate::console::{Console, ConsoleLevel};
@@ -90,7 +90,9 @@ impl ScriptPlugin {
 
 impl Plugin for ScriptPlugin {
     fn build(&self, app: &mut App) {
-        app.add_event::<ScriptEvent>().init_resource::<ScriptHost>();
+        app.add_event::<ScriptEvent>()
+            .add_event::<ScriptReloadEvent>()
+            .init_resource::<ScriptHost>();
 
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(ScriptModuleAssetLoader::new());
@@ -114,7 +116,9 @@ impl Plugin for ScriptPlugin {
         )
         .add_systems(
             ScheduleLabel::PostUpdate,
-            script_asset_instantiate_system.after(PostUpdateSet::AssetCommit),
+            (script_asset_instantiate_system, script_hot_reload_system)
+                .chain()
+                .after(PostUpdateSet::AssetCommit),
         );
     }
 }
@@ -160,6 +164,78 @@ pub fn script_asset_instantiate_system(world: &mut World) {
 
     *host.pending_wasm_assets_mut() = still_pending;
     world.insert_resource(host);
+
+    for msg in errors {
+        log_script_message(world, ScriptLogLevel::Error, msg);
+    }
+}
+
+/// Polls [`AssetEvent::Modified`] for [`ScriptModuleAsset`] after [`PostUpdateSet::AssetCommit`],
+/// hot-reloading matching [`WasmRuntime`] modules in [`ScriptHost`] while preserving live guest
+/// entity state and emitting [`ScriptReloadEvent`].
+pub fn script_hot_reload_system(world: &mut World) {
+    let Some(mut server) = world.remove_resource::<AssetServer>() else {
+        return;
+    };
+
+    let modified_ids: HashSet<AssetId<ScriptModuleAsset>> = server
+        .drain_events::<ScriptModuleAsset>()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            AssetEvent::Modified { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+
+    if modified_ids.is_empty() {
+        world.insert_resource(server);
+        return;
+    }
+
+    let Some(mut host) = world.remove_resource::<ScriptHost>() else {
+        world.insert_resource(server);
+        return;
+    };
+
+    let mut reloaded: Vec<ScriptReloadEvent> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for id in modified_ids {
+        let Some(name) = host.loaded_wasm_asset_name(id) else {
+            continue;
+        };
+        let Some(asset) = server.get(id) else {
+            continue;
+        };
+        match host.reload_wasm_bytes(&name, &asset.wasm_bytes) {
+            Ok(restored_entities) => {
+                reloaded.push(ScriptReloadEvent {
+                    module: name,
+                    restored_entities,
+                });
+            }
+            Err(err) => {
+                errors.push(format!("hot-reload failed for '{name}': {err}"));
+            }
+        }
+    }
+
+    world.insert_resource(host);
+    world.insert_resource(server);
+
+    for ev in reloaded {
+        log_script_message(
+            world,
+            ScriptLogLevel::Info,
+            format!(
+                "hot-reloaded '{}' (migrated {} entities)",
+                ev.module, ev.restored_entities
+            ),
+        );
+        if let Some(events) = world.resource_mut::<Events<ScriptReloadEvent>>() {
+            events.send(ev);
+        }
+    }
 
     for msg in errors {
         log_script_message(world, ScriptLogLevel::Error, msg);
@@ -745,9 +821,12 @@ mod tests {
     #[test]
     fn script_module_asset_loader_rejects_invalid_bytes_and_loads_valid_wasm() {
         use std::sync::Arc;
+        use replicant_app::PluginGroup;
         use replicant_assets::{AssetServer, LoadState};
         use replicant_io::{FileSystem, MemoryBackend, StorageDomain, VfsPath};
         use replicant_scripting::ScriptModuleAsset;
+
+        use crate::plugins::AssetPlugin;
 
         // Minimal valid WASM binary compiled from WAT (exports the Replicant ABI with empty manifest).
         let wat = r#"
@@ -777,7 +856,7 @@ mod tests {
         );
 
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
+        app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
             .add_plugins(ScriptPlugin::new());
         app.world()
             .resource::<FileSystem>()
@@ -813,5 +892,111 @@ mod tests {
         let host = built.world().resource::<ScriptHost>().unwrap();
         assert_eq!(host.runtimes().len(), 1);
         assert!(host.runtimes()[0].name().contains("demo.wasm"));
+    }
+
+    #[test]
+    fn wasm_hot_reload_swaps_module_and_emits_reload_event() {
+        use std::sync::Arc;
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain, VfsPath};
+        use replicant_scripting::ScriptReloadEvent;
+
+        use crate::plugins::AssetPlugin;
+
+        #[derive(Default)]
+        struct RecordedReloads(Vec<ScriptReloadEvent>);
+
+        let wat_v1 = r#"
+            (module
+                (memory (export "memory") 1)
+                (data (i32.const 16) "\00")
+                (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
+                (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_init") (result i32) (i32.const 0))
+                (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
+                (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_step_fixed") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_step_update") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_sync_out") (result i64) (i64.const 0))
+                (func (export "replicant_snapshot_state") (result i64) (i64.const 0))
+                (func (export "replicant_restore_state") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_last_error") (result i64) (i64.const 0))
+            )
+        "#;
+        let wat_v2 = r#"
+            (module
+                (memory (export "memory") 1)
+                (data (i32.const 16) "\00")
+                (global (export "version") i32 (i32.const 2))
+                (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
+                (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_init") (result i32) (i32.const 0))
+                (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
+                (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_step_fixed") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_step_update") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_sync_out") (result i64) (i64.const 0))
+                (func (export "replicant_snapshot_state") (result i64) (i64.const 0))
+                (func (export "replicant_restore_state") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_last_error") (result i64) (i64.const 0))
+            )
+        "#;
+        let wasm_v1 = WasmRuntime::parse_wat(wat_v1).expect("parse wat v1");
+        let wasm_v2 = WasmRuntime::parse_wat(wat_v2).expect("parse wat v2");
+
+        let backend = Arc::new(MemoryBackend::new());
+        backend.insert_file(VfsPath::new("scripts/live.wasm").unwrap(), wasm_v1);
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
+            .add_plugins(ScriptPlugin::new())
+            .init_resource::<RecordedReloads>()
+            .add_systems(
+                ScheduleLabel::Update,
+                |mut reader: EventReader<ScriptReloadEvent>,
+                 mut log: ResMut<RecordedReloads>| {
+                    for ev in reader.read() {
+                        log.0.push(ev.clone());
+                    }
+                },
+            );
+        app.world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend.clone());
+
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        load_wasm_script_asset(
+            built.world_mut(),
+            AssetPath::assets("scripts/live.wasm").unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..4 {
+            built
+                .update_with_delta(Duration::from_millis(16))
+                .expect("initial load update");
+        }
+        assert_eq!(
+            built.world().resource::<ScriptHost>().unwrap().runtimes().len(),
+            1
+        );
+
+        // Overwrite the .wasm file in the VFS and emit a FileChangeEvent -> full hot-reload pipeline.
+        backend
+            .write_and_notify("scripts/live.wasm", wasm_v2)
+            .unwrap();
+
+        for _ in 0..5 {
+            built
+                .update_with_delta(Duration::from_millis(16))
+                .expect("hot-reload update");
+        }
+
+        let reloads = built.world().resource::<RecordedReloads>().unwrap();
+        assert_eq!(reloads.0.len(), 1);
+        assert!(reloads.0[0].module.contains("live.wasm"));
     }
 }

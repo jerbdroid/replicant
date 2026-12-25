@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cerberus::ecs::Entity;
-use replicant_assets::Handle;
+use replicant_assets::{AssetId, Handle};
 use replicant_script_sdk::{
     ScriptApp, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptModuleManifest, ScriptValue,
 };
@@ -19,6 +19,13 @@ use crate::wasm_runtime::WasmRuntime;
 pub struct ScriptEvent {
     pub channel: String,
     pub payload: ScriptValue,
+}
+
+/// Cerberus event emitted when a script module is hot-reloaded with migrated entity state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptReloadEvent {
+    pub module: String,
+    pub restored_entities: usize,
 }
 
 impl From<ScriptEventEnvelope> for ScriptEvent {
@@ -114,6 +121,51 @@ impl ScriptHost {
         handle: Handle<ScriptModuleAsset>,
     ) {
         self.loaded_wasm_assets.insert(name, handle);
+    }
+
+    /// Returns the registered module name for a loaded [`AssetId<ScriptModuleAsset>`], if tracked.
+    #[must_use]
+    pub fn loaded_wasm_asset_name(&self, id: AssetId<ScriptModuleAsset>) -> Option<String> {
+        self.loaded_wasm_assets
+            .iter()
+            .find(|(_, handle)| handle.id() == id)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Hot-reloads an existing runtime named `name` with `new_runtime`, migrating live entity
+    /// component and behavior state from the old runtime into the new one.
+    ///
+    /// If state snapshotting or restoration fails, the previous runtime remains intact.
+    pub fn reload_runtime(
+        &mut self,
+        name: &str,
+        mut new_runtime: Box<dyn ScriptRuntime>,
+    ) -> Result<usize, ScriptError> {
+        let Some(idx) = self.runtimes.iter().position(|r| r.name() == name) else {
+            self.runtimes.push(new_runtime);
+            return Ok(0);
+        };
+
+        let snapshot = self.runtimes[idx].snapshot_state()?;
+        let count = snapshot.len();
+        if !snapshot.is_empty() {
+            new_runtime.restore_state(&snapshot)?;
+        }
+        // Swap replaces and drops the old runtime (freeing the old wasmtime::Store completely).
+        self.runtimes[idx] = new_runtime;
+        Ok(count)
+    }
+
+    /// Compiles `wasm_bytes` into a fresh [`WasmRuntime`] and hot-reloads module `name`,
+    /// migrating all live guest entity state.
+    #[cfg(feature = "wasm")]
+    pub fn reload_wasm_bytes(
+        &mut self,
+        name: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<usize, ScriptError> {
+        let new_rt = WasmRuntime::from_bytes(name, wasm_bytes)?;
+        self.reload_runtime(name, Box::new(new_rt))
     }
 
     /// Returns `true` if no script runtimes are loaded.

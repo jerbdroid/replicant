@@ -8,7 +8,7 @@ use replicant_script_sdk::{
     ScriptBehaviorSync, ScriptCommand, ScriptEntity, ScriptEntitySyncIn, ScriptError,
     ScriptFrameInput, ScriptInputSnapshot, ScriptTime, ScriptTransform, ScriptValue,
 };
-use replicant_scripting::{ScriptRuntime, WasmRuntime};
+use replicant_scripting::{ScriptBuildConfig, ScriptBuildRunner, ScriptRuntime, WasmRuntime};
 
 fn build_guest_fixture_wasm() -> Vec<u8> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -164,4 +164,24 @@ fn wasm_trap_is_isolated_as_script_error_panic() {
         matches!(err, ScriptError::Panic(_)),
         "expected ScriptError::Panic, got {err:?}"
     );
+}
+
+#[test]
+fn cargo_script_build_runner_compiles_and_atomically_copies_wasm() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_manifest = manifest_dir.join("tests/fixtures/guest_script/Cargo.toml");
+    let target_dir = manifest_dir.join("../../target/wasm_fixture_target");
+    let output_dir = manifest_dir.join("../../target/wasm_runner_test_out");
+
+    let cfg = ScriptBuildConfig::new(&fixture_manifest, &output_dir).with_target_dir(&target_dir);
+    let handle = ScriptBuildRunner::start_background_build(cfg);
+    let result = handle.wait().expect("background build completed");
+
+    assert!(result.success, "expected cargo build to succeed: {:?}", result.diagnostics);
+    assert_eq!(result.wasm_outputs.len(), 1);
+    assert!(result.wasm_outputs[0].ends_with("guest_script.wasm"));
+
+    let bytes = std::fs::read(&result.wasm_outputs[0]).expect("read copied wasm");
+    let rt = WasmRuntime::from_bytes("guest_script", &bytes).expect("instantiate copied wasm");
+    assert!(rt.manifest().find("guest::GuestMover").is_some());
 }

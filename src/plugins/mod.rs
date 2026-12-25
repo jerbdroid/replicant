@@ -50,7 +50,7 @@ pub use render_2d::{
 };
 pub use scripting::{
     ScriptPlugin, load_wasm_script_asset, script_asset_instantiate_system,
-    script_fixed_update_system, script_update_system,
+    script_fixed_update_system, script_hot_reload_system, script_update_system,
 };
 pub use text::{
     DebugText, TextGpuState, TextPlugin, TextScale, clear_debug_text_system, text_upload_system,
