@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use glam::{Quat, Vec2};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
@@ -16,7 +17,7 @@ use gpui::{
 use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
 use replicant::{
     Camera2d, Color, LightOccluder2d, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
-    SortOrder2d, SortingLayer, Sprite, Transform,
+    SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
@@ -818,12 +819,595 @@ impl InspectorPanel {
         let s_vis = sprite.clone();
         let s_fx = sprite.clone();
         let s_fy = sprite.clone();
+        let s_hard = sprite.clone();
         let s_w_dec = sprite.clone();
         let s_w_inc = sprite.clone();
         let s_w_set = sprite.clone();
         let s_h_dec = sprite.clone();
         let s_h_inc = sprite.clone();
         let s_h_set = sprite.clone();
+
+        let current_kind = sprite.shape.kind();
+        let shape_presets: [(&'static str, &'static str, SpriteShapeKind, SpriteShape); 9] = [
+            ("spr-sh-rect", "Rect", SpriteShapeKind::Rect, SpriteShape::Rect),
+            ("spr-sh-circ", "Circle", SpriteShapeKind::Circle, SpriteShape::Circle),
+            ("spr-sh-elli", "Ellipse", SpriteShapeKind::Ellipse, SpriteShape::Ellipse),
+            (
+                "spr-sh-rrect",
+                "RoundRect",
+                SpriteShapeKind::RoundedRect,
+                SpriteShape::RoundedRect {
+                    corner_radius: 0.2,
+                },
+            ),
+            (
+                "spr-sh-ring",
+                "Ring",
+                SpriteShapeKind::Ring,
+                SpriteShape::Ring { thickness: 0.15 },
+            ),
+            (
+                "spr-sh-caps",
+                "Capsule",
+                SpriteShapeKind::Capsule,
+                SpriteShape::Capsule,
+            ),
+            (
+                "spr-sh-tri",
+                "Triangle",
+                SpriteShapeKind::Triangle,
+                SpriteShape::Triangle { apex_offset: 0.0 },
+            ),
+            (
+                "spr-sh-poly",
+                "Polygon",
+                SpriteShapeKind::RegularPolygon,
+                SpriteShape::RegularPolygon {
+                    sides: 6,
+                    rotation_rad: 0.0,
+                    corner_radius: 0.0,
+                },
+            ),
+            (
+                "spr-sh-star",
+                "Star",
+                SpriteShapeKind::Star,
+                SpriteShape::Star {
+                    points: 5,
+                    inner_ratio: 0.45,
+                    rotation_rad: 0.0,
+                },
+            ),
+        ];
+
+        let mut shape_chips = div().flex().flex_wrap().gap(px(4.0));
+        for (id, label, kind, preset_shape) in shape_presets {
+            let s_cur = sprite.clone();
+            shape_chips = shape_chips.child(small_chip(
+                id,
+                label,
+                current_kind == kind,
+                cx.listener(move |this, _, _, cx| {
+                    if s_cur.shape.kind() == kind {
+                        return;
+                    }
+                    let mut next = s_cur.clone();
+                    next.shape = preset_shape;
+                    this.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(s_cur.clone()), Some(next))),
+                        cx,
+                    );
+                }),
+            ));
+        }
+
+        let shape_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pt(px(2.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Shape"),
+            )
+            .child(shape_chips);
+
+        let mut shape_params = div().flex().flex_col().gap(px(3.0));
+        match sprite.shape {
+            SpriteShape::RoundedRect { corner_radius } => {
+                let s_dec = sprite.clone();
+                let s_inc = sprite.clone();
+                let s_set = sprite.clone();
+                shape_params = shape_params.child(self.float_stepper_row(
+                    "spr-sh-corner",
+                    "Corner",
+                    entity,
+                    corner_radius,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_dec.clone();
+                        next.shape = SpriteShape::RoundedRect {
+                            corner_radius: (corner_radius - 0.05).max(0.0),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_dec.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_inc.clone();
+                        next.shape = SpriteShape::RoundedRect {
+                            corner_radius: corner_radius + 0.05,
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_inc.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_set.clone();
+                        next.shape = SpriteShape::RoundedRect {
+                            corner_radius: val.max(0.0),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_set.clone()), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+            SpriteShape::Ring { thickness } => {
+                let s_dec = sprite.clone();
+                let s_inc = sprite.clone();
+                let s_set = sprite.clone();
+                shape_params = shape_params.child(self.float_stepper_row(
+                    "spr-sh-thick",
+                    "Thick",
+                    entity,
+                    thickness,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_dec.clone();
+                        next.shape = SpriteShape::Ring {
+                            thickness: (thickness - 0.05).max(0.01),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_dec.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_inc.clone();
+                        next.shape = SpriteShape::Ring {
+                            thickness: thickness + 0.05,
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_inc.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_set.clone();
+                        next.shape = SpriteShape::Ring {
+                            thickness: val.max(0.01),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_set.clone()), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+            SpriteShape::Triangle { apex_offset } => {
+                let s_dec = sprite.clone();
+                let s_inc = sprite.clone();
+                let s_set = sprite.clone();
+                shape_params = shape_params.child(self.float_stepper_row(
+                    "spr-sh-apex",
+                    "Apex X",
+                    entity,
+                    apex_offset,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_dec.clone();
+                        next.shape = SpriteShape::Triangle {
+                            apex_offset: (apex_offset - 0.05).clamp(-0.5, 0.5),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_dec.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_inc.clone();
+                        next.shape = SpriteShape::Triangle {
+                            apex_offset: (apex_offset + 0.05).clamp(-0.5, 0.5),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_inc.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_set.clone();
+                        next.shape = SpriteShape::Triangle {
+                            apex_offset: val.clamp(-0.5, 0.5),
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_set.clone()), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+            SpriteShape::RegularPolygon {
+                sides,
+                rotation_rad,
+                corner_radius,
+            } => {
+                let s_sdec = sprite.clone();
+                let s_sinc = sprite.clone();
+                let s_sset = sprite.clone();
+                let s_rdec = sprite.clone();
+                let s_rinc = sprite.clone();
+                let s_rset = sprite.clone();
+                let s_cdec = sprite.clone();
+                let s_cinc = sprite.clone();
+                let s_cset = sprite.clone();
+                let rot_deg = rotation_rad.to_degrees();
+                shape_params = shape_params
+                    .child(self.int_stepper_row(
+                        "spr-sh-sides",
+                        "Sides",
+                        entity,
+                        i64::from(sides),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_sdec.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides: sides.saturating_sub(1).max(3),
+                                rotation_rad,
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_sdec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_sinc.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides: sides.saturating_add(1).min(32),
+                                rotation_rad,
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_sinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_sset.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides: val.clamp(3, 32) as u8,
+                                rotation_rad,
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_sset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "spr-sh-rot",
+                        "Rot deg",
+                        entity,
+                        rot_deg,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_rdec.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad: (rot_deg - 15.0).to_radians(),
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rdec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_rinc.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad: (rot_deg + 15.0).to_radians(),
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_rset.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad: val.to_radians(),
+                                corner_radius,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "spr-sh-poly-corner",
+                        "Corner",
+                        entity,
+                        corner_radius,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_cdec.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad,
+                                corner_radius: (corner_radius - 0.05).max(0.0),
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_cdec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_cinc.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad,
+                                corner_radius: corner_radius + 0.05,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_cinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_cset.clone();
+                            next.shape = SpriteShape::RegularPolygon {
+                                sides,
+                                rotation_rad,
+                                corner_radius: val.max(0.0),
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_cset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ));
+            }
+            SpriteShape::Star {
+                points,
+                inner_ratio,
+                rotation_rad,
+            } => {
+                let s_pdec = sprite.clone();
+                let s_pinc = sprite.clone();
+                let s_pset = sprite.clone();
+                let s_idec = sprite.clone();
+                let s_iinc = sprite.clone();
+                let s_iset = sprite.clone();
+                let s_rdec = sprite.clone();
+                let s_rinc = sprite.clone();
+                let s_rset = sprite.clone();
+                let rot_deg = rotation_rad.to_degrees();
+                shape_params = shape_params
+                    .child(self.int_stepper_row(
+                        "spr-sh-points",
+                        "Points",
+                        entity,
+                        i64::from(points),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_pdec.clone();
+                            next.shape = SpriteShape::Star {
+                                points: points.saturating_sub(1).max(3),
+                                inner_ratio,
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_pdec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_pinc.clone();
+                            next.shape = SpriteShape::Star {
+                                points: points.saturating_add(1).min(32),
+                                inner_ratio,
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_pinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_pset.clone();
+                            next.shape = SpriteShape::Star {
+                                points: val.clamp(3, 32) as u8,
+                                inner_ratio,
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_pset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "spr-sh-inner",
+                        "Inner",
+                        entity,
+                        inner_ratio,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_idec.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio: (inner_ratio - 0.05).clamp(0.05, 0.99),
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_idec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_iinc.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio: (inner_ratio + 0.05).clamp(0.05, 0.99),
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_iinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_iset.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio: val.clamp(0.05, 0.99),
+                                rotation_rad,
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_iset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "spr-sh-star-rot",
+                        "Rot deg",
+                        entity,
+                        rot_deg,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_rdec.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio,
+                                rotation_rad: (rot_deg - 15.0).to_radians(),
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rdec.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = s_rinc.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio,
+                                rotation_rad: (rot_deg + 15.0).to_radians(),
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rinc.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = s_rset.clone();
+                            next.shape = SpriteShape::Star {
+                                points,
+                                inner_ratio,
+                                rotation_rad: val.to_radians(),
+                            };
+                            this.run_cmd(
+                                Box::new(SetSpriteCommand::new(
+                                    entity,
+                                    Some(s_rset.clone()),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ));
+            }
+            _ => {}
+        }
 
         let palette: [(&'static str, Color, u32); 6] = [
             ("sw-sky", Color::rgba(82, 184, 245, 255), 0x52b8f5),
@@ -911,8 +1495,23 @@ impl InspectorPanel {
                             cx,
                         );
                     }),
+                ))
+                .child(small_chip(
+                    "spr-hard-edges",
+                    "Hard Edge",
+                    sprite.hard_edges,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_hard.clone();
+                        next.hard_edges = !next.hard_edges;
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(entity, Some(s_hard.clone()), Some(next))),
+                            cx,
+                        );
+                    }),
                 )),
         )
+        .child(shape_section)
+        .child(shape_params)
         .child(self.float_stepper_row(
             "spr-size-w",
             "Width",
@@ -1400,13 +1999,14 @@ impl InspectorPanel {
         &self,
         entity: Entity,
         occluder: LightOccluder2d,
-        sprite_bounds: Option<(Vec2, Vec2)>,
+        sprite_info: Option<(SpriteShape, Vec2, Vec2)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("LightOccluder2d");
         let o_remove = occluder.clone();
         let o_toggle = occluder.clone();
         let o_rect = occluder.clone();
+        let o_match = occluder.clone();
         let o_seg = occluder.clone();
         let o_clear = occluder.clone();
         let o_add = occluder.clone();
@@ -1473,8 +2073,10 @@ impl InspectorPanel {
                     "Rect",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        let mut next = match sprite_bounds {
-                            Some((size, anchor)) => LightOccluder2d::rect_with_anchor(size, anchor),
+                        let mut next = match sprite_info {
+                            Some((_, size, anchor)) => {
+                                LightOccluder2d::rect_with_anchor(size, anchor)
+                            }
                             None => LightOccluder2d::rect(Vec2::ONE),
                         };
                         next.enabled = o_rect.enabled;
@@ -1491,6 +2093,28 @@ impl InspectorPanel {
                         );
                     }),
                 ))
+                .when_some(sprite_info, |row, (shape, size, anchor)| {
+                    row.child(small_chip(
+                        "occ-preset-match-sprite",
+                        "Match Sprite",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
+                            next.enabled = o_match.enabled;
+                            this.run_cmd(
+                                Box::new(
+                                    SetComponentCommand::new(
+                                        entity,
+                                        Some(o_match.clone()),
+                                        Some(next),
+                                    )
+                                    .with_label("Match LightOccluder2d to Sprite"),
+                                ),
+                                cx,
+                            );
+                        }),
+                    ))
+                })
                 .child(small_chip(
                     "occ-preset-seg",
                     "Segment",
@@ -3498,14 +4122,14 @@ impl Render for InspectorPanel {
                 body = body.child(self.render_light_2d_card(entity, light, cx));
             }
             if let Some(occluder) = info.light_occluder_2d.clone() {
-                let sprite_bounds = info
+                let sprite_info = info
                     .sprite
                     .as_ref()
-                    .map(|s| (s.custom_size.unwrap_or(Vec2::ONE), s.anchor));
+                    .map(|s| (s.shape, s.custom_size.unwrap_or(Vec2::ONE), s.anchor));
                 body = body.child(self.render_light_occluder_2d_card(
                     entity,
                     occluder,
-                    sprite_bounds,
+                    sprite_info,
                     cx,
                 ));
             }

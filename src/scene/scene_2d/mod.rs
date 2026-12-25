@@ -1144,4 +1144,115 @@ mod tests {
             assert!(!sp.hard_edges);
         }
     }
+
+    #[test]
+    fn light_occluder_from_sprite_shape_and_particle_sprite_shapes_work() {
+        use replicant_gfx::SpriteShapeKind;
+
+        // 1. LightOccluder2d shape helpers produce expected segment counts & anchor offsets.
+        let tri_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Triangle { apex_offset: 0.0 },
+            Vec2::new(2.0, 2.0),
+            Vec2::new(0.5, 0.0),
+        );
+        assert_eq!(tri_occ.segments.len(), 3);
+        // Bottom-center anchor shifts y=0..2 -> top apex sits at (0, 2).
+        assert!(tri_occ.segments.iter().any(|s| (s[0] - Vec2::new(0.0, 2.0)).length() < 1e-4));
+
+        let hex_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::RegularPolygon {
+                sides: 6,
+                rotation_rad: std::f32::consts::FRAC_PI_6,
+                corner_radius: 0.0,
+            },
+            Vec2::splat(2.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(hex_occ.segments.len(), 6);
+
+        let star_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Star {
+                points: 5,
+                inner_ratio: 0.5,
+                rotation_rad: 0.0,
+            },
+            Vec2::splat(2.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(star_occ.segments.len(), 10);
+
+        let circle_occ =
+            LightOccluder2d::from_sprite_shape(SpriteShape::Circle, Vec2::splat(2.0), Vec2::splat(0.5));
+        assert_eq!(circle_occ.segments.len(), 16);
+
+        // 2. ParticleEffect2d with SpriteShape extracts primitive instances into Frame2dStaging.
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .world_mut()
+            .insert_resource(replicant_gfx::Frame2dDraw::new());
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameTilemap2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(SpriteExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(Particle2dStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam_e,
+                Camera2d::fixed_height(10.0).with_viewport(1000, 500),
+            )
+            .unwrap();
+
+        let fx = ParticleEffect2d::default()
+            .with_capacity(8)
+            .with_spawn_rate(0.0)
+            .with_burst(ParticleBurst2d::once(0.0, 3))
+            .with_initial_speed(RangeF32::constant(0.0))
+            .with_sprite_shape(SpriteShape::RegularPolygon {
+                sides: 6,
+                rotation_rad: 0.0,
+                corner_radius: 0.0,
+            })
+            .with_hard_edges(true);
+        let pe = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(pe, ParticleEmitter2d::new(fx))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("particle_shape_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let sim = builder.add_system(simulate_particles_2d_system);
+        let clear = builder.add_system(clear_frame_2d_system);
+        let ext_p = builder.add_system(extract_particles_2d_system);
+        let ext_s = builder.add_system(extract_sprites_2d_system);
+        builder
+            .before(prop, sim)
+            .before(sim, ext_p)
+            .before(clear, ext_p)
+            .before(ext_p, ext_s);
+        let mut schedule = builder.build().unwrap();
+
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let staging = runtime.world().resource::<Frame2dStaging>().unwrap();
+        assert_eq!(staging.instances.len(), 3);
+        for inst in &staging.instances {
+            assert_eq!(inst.shape_kind(), SpriteShapeKind::RegularPolygon);
+            assert_eq!(inst.shape_param1() & 0xFF, 6);
+            assert!(inst.shape_hard_edges());
+        }
+    }
 }

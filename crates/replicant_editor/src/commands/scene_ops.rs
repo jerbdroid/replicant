@@ -19,6 +19,9 @@ use super::EditorCommand;
 pub enum EntityPreset {
     Empty,
     Sprite2d,
+    Circle2d,
+    Triangle2d,
+    Hexagon2d,
     Camera2d,
     PointLight2d,
     SpotLight2d,
@@ -30,6 +33,9 @@ impl EntityPreset {
         match self {
             Self::Empty => "Entity",
             Self::Sprite2d => "Sprite",
+            Self::Circle2d => "Circle",
+            Self::Triangle2d => "Triangle",
+            Self::Hexagon2d => "Hexagon",
             Self::Camera2d => "Camera2D",
             Self::PointLight2d => "PointLight2D",
             Self::SpotLight2d => "SpotLight2D",
@@ -89,6 +95,39 @@ impl EditorCommand for SpawnEntityCommand {
                     .add_component(
                         entity,
                         Sprite::solid(Vec2::splat(1.0), Color::rgba(120, 190, 250, 255)),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                world
+                    .add_component(entity, SortOrder2d::new(SortingLayer::default(), 0))
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::Circle2d => {
+                world
+                    .add_component(
+                        entity,
+                        Sprite::circle(0.5, Color::rgba(235, 89, 115, 255)),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                world
+                    .add_component(entity, SortOrder2d::new(SortingLayer::default(), 0))
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::Triangle2d => {
+                world
+                    .add_component(
+                        entity,
+                        Sprite::triangle(Vec2::splat(1.0), Color::rgba(92, 199, 122, 255)),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                world
+                    .add_component(entity, SortOrder2d::new(SortingLayer::default(), 0))
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::Hexagon2d => {
+                world
+                    .add_component(
+                        entity,
+                        Sprite::hexagon(0.5, true, Color::rgba(167, 139, 250, 255)),
                     )
                     .map_err(|e| format!("{e:?}"))?;
                 world

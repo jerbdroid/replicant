@@ -14,8 +14,8 @@ use replicant::{
     KeyCode, Light2dExtractionStats, LightOccluder2d, PackedTile, Particle2dStats,
     ParticleEffect2d, ParticleEmitter2d, PixelSnapMode, PluginGroup, PointLight2d, RangeF32,
     RangeVec2, Render2dPlugin, ScheduleLabel, SimulationSpace2d, SortOrder2d, SortingLayer, Sprite,
-    Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, SpriteSheetAnimation, TextPlugin,
-    TextureAtlas, TextureFormat, TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time,
+    Sprite2dPlugin, SpriteExtractionStats, SpriteFilter, SpriteShape, SpriteSheetAnimation,
+    TextPlugin, TextureAtlas, TextureFormat, TextureRegistry, Tilemap, TilemapExtractionStats, Tileset, Time,
     Transform, Vec2, ViewportRenderPlugin, VirtualFit, WindowPlugin, spawn_spatial,
 };
 
@@ -377,7 +377,7 @@ fn setup_scene(world: &mut World) {
         .add_component(smoke_e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
         .unwrap();
 
-    // Interactive one-shot spark burst emitter triggered with Space.
+    // Interactive one-shot spark burst emitter triggered with Space (textureless Capsule particles).
     let sparks_fx = ParticleEffect2d::default()
         .with_capacity(128)
         .with_spawn_rate(0.0)
@@ -393,6 +393,7 @@ fn setup_scene(world: &mut World) {
             Color::rgba(255, 240, 160, 255),
             Color::rgba(255, 110, 20, 0),
         ))
+        .with_sprite_shape(SpriteShape::Capsule)
         .with_blend(BlendMode2d::Additive)
         .with_lit(false);
     let sparks_e = spawn_spatial(world, Transform::from_xyz(0.0, 1.5, 0.0));
@@ -403,6 +404,50 @@ fn setup_scene(world: &mut World) {
         .add_component(sparks_e, SortOrder2d::new(SortingLayer::VFX, 20))
         .unwrap();
     world.add_component(sparks_e, SparkBurstEmitter).unwrap();
+
+    // 2D analytical SDF sprite primitive gallery along y = -3.8 (with matching shadow occluders).
+    let primitives_row: [(f32, Sprite); 8] = [
+        (-5.25, Sprite::circle(0.5, Color::rgba(245, 95, 95, 255))),
+        (
+            -3.75,
+            Sprite::rounded_rect(Vec2::new(1.1, 0.85), 0.2, Color::rgba(250, 175, 65, 255)),
+        ),
+        (
+            -2.25,
+            Sprite::ring(0.5, 0.14, Color::rgba(245, 230, 85, 255)),
+        ),
+        (
+            -0.75,
+            Sprite::capsule(Vec2::new(1.15, 0.55), Color::rgba(90, 225, 125, 255)),
+        ),
+        (
+            0.75,
+            Sprite::triangle(Vec2::new(1.0, 0.95), Color::rgba(75, 210, 240, 255)),
+        ),
+        (
+            2.25,
+            Sprite::hexagon(0.52, true, Color::rgba(110, 145, 250, 255)),
+        ),
+        (
+            3.75,
+            Sprite::regular_polygon(5, 0.52, Color::rgba(185, 115, 250, 255)),
+        ),
+        (
+            5.25,
+            Sprite::star(5, 0.55, 0.45, Color::rgba(255, 110, 195, 255)),
+        ),
+    ];
+    for (x, prim_sprite) in primitives_row {
+        let size = prim_sprite.custom_size.unwrap_or(Vec2::ONE);
+        let occluder =
+            LightOccluder2d::from_sprite_shape(prim_sprite.shape, size, prim_sprite.anchor);
+        let e = spawn_spatial(world, Transform::from_xyz(x, -3.8, 0.0));
+        world.add_component(e, prim_sprite).unwrap();
+        world
+            .add_component(e, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+        world.add_component(e, occluder).unwrap();
+    }
 }
 
 fn animate_actors_system(

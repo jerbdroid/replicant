@@ -1,6 +1,8 @@
 //! 2D lighting ECS components (`PointLight2d`, `LightOccluder2d`), `AmbientLight2d` resource,
 //! and worker-eligible 2D light & shadow-occluder extraction.
 
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
@@ -8,6 +10,7 @@ use replicant_gfx::{GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOW
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
+use super::sprite::SpriteShape;
 use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -257,6 +260,110 @@ impl LightOccluder2d {
             segments,
             enabled: true,
         }
+    }
+
+    /// Creates a closed circular occluder approximated with `segments` edges (minimum 3).
+    #[must_use]
+    pub fn circle(radius: f32, segments: u32) -> Self {
+        let r = radius.max(0.0);
+        let n = segments.max(3) as usize;
+        let pts: Vec<Vec2> = (0..n)
+            .map(|i| {
+                let a = (i as f32) * (TAU / n as f32);
+                Vec2::new(a.cos() * r, a.sin() * r)
+            })
+            .collect();
+        Self::polygon(&pts)
+    }
+
+    /// Creates a closed axis-aligned elliptical occluder filling `size`.
+    #[must_use]
+    pub fn ellipse(size: Vec2, segments: u32) -> Self {
+        let half = size.max(Vec2::ZERO) * 0.5;
+        let n = segments.max(3) as usize;
+        let pts: Vec<Vec2> = (0..n)
+            .map(|i| {
+                let a = (i as f32) * (TAU / n as f32);
+                Vec2::new(a.cos() * half.x, a.sin() * half.y)
+            })
+            .collect();
+        Self::polygon(&pts)
+    }
+
+    /// Creates a closed regular convex N-gon occluder matching [`SpriteShape::RegularPolygon`].
+    #[must_use]
+    pub fn regular_polygon(sides: u8, radius: f32, rotation_rad: f32) -> Self {
+        let n = sides.max(3) as usize;
+        let r = radius.max(0.0);
+        let pts: Vec<Vec2> = (0..n)
+            .map(|i| {
+                let a = FRAC_PI_2 + rotation_rad + (i as f32) * (TAU / n as f32);
+                Vec2::new(a.cos() * r, a.sin() * r)
+            })
+            .collect();
+        Self::polygon(&pts)
+    }
+
+    /// Creates a closed triangular occluder matching [`SpriteShape::Triangle`].
+    #[must_use]
+    pub fn triangle(size: Vec2, apex_offset: f32) -> Self {
+        let half = size.max(Vec2::ZERO) * 0.5;
+        let apex_x = apex_offset.clamp(-0.5, 0.5) * size.x;
+        Self::polygon(&[
+            Vec2::new(-half.x, -half.y),
+            Vec2::new(half.x, -half.y),
+            Vec2::new(apex_x, half.y),
+        ])
+    }
+
+    /// Creates a closed N-pointed star occluder matching [`SpriteShape::Star`].
+    #[must_use]
+    pub fn star(points: u8, outer_radius: f32, inner_ratio: f32, rotation_rad: f32) -> Self {
+        let n = points.max(3) as usize;
+        let r_out = outer_radius.max(0.0);
+        let r_in = r_out * inner_ratio.clamp(0.05, 0.99);
+        let step = PI / n as f32;
+        let pts: Vec<Vec2> = (0..(n * 2))
+            .map(|i| {
+                let a = FRAC_PI_2 + rotation_rad + (i as f32) * step;
+                let r = if i % 2 == 0 { r_out } else { r_in };
+                Vec2::new(a.cos() * r, a.sin() * r)
+            })
+            .collect();
+        Self::polygon(&pts)
+    }
+
+    /// Builds a shadow-casting occluder matching a [`super::Sprite`]'s `(shape, size, anchor)`.
+    #[must_use]
+    pub fn from_sprite_shape(shape: SpriteShape, size: Vec2, anchor: Vec2) -> Self {
+        const CURVE_SEGMENTS: u32 = 16;
+        let min_r = 0.5 * size.x.min(size.y).max(0.0);
+        let mut occ = match shape {
+            SpriteShape::Rect | SpriteShape::RoundedRect { .. } | SpriteShape::Capsule => {
+                Self::rect(size)
+            }
+            SpriteShape::Circle | SpriteShape::Ring { .. } => Self::circle(min_r, CURVE_SEGMENTS),
+            SpriteShape::Ellipse => Self::ellipse(size, CURVE_SEGMENTS),
+            SpriteShape::Triangle { apex_offset } => Self::triangle(size, apex_offset),
+            SpriteShape::RegularPolygon {
+                sides,
+                rotation_rad,
+                ..
+            } => Self::regular_polygon(sides, min_r, rotation_rad),
+            SpriteShape::Star {
+                points,
+                inner_ratio,
+                rotation_rad,
+            } => Self::star(points, min_r, inner_ratio, rotation_rad),
+        };
+        let center_offset = size * (Vec2::splat(0.5) - anchor);
+        if center_offset.length_squared() > 0.0 {
+            for seg in &mut occ.segments {
+                seg[0] += center_offset;
+                seg[1] += center_offset;
+            }
+        }
+        occ
     }
 }
 

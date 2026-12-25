@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::atlas::{AtlasRegionId, TextureAtlas};
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
-use super::sprite::{SortOrder2d, SpriteSortKey};
+use super::sprite::{SortOrder2d, SpriteShape, SpriteSortKey};
 use crate::scene::manager::{
     SceneManager, SceneMember, camera_is_visible, entity_is_simulating, entity_visible_to_layers,
 };
@@ -465,6 +465,10 @@ pub struct ParticleEffect2d {
     pub frames: Vec<AtlasRegionId>,
     pub filter: SpriteFilter,
     pub blend: BlendMode2d,
+    /// Analytical 2D primitive shape rendered for each particle (defaults to [`SpriteShape::Rect`]).
+    pub sprite_shape: SpriteShape,
+    /// When `true`, particle primitive shapes use binary hard-edge cutoff instead of `fwidth` AA.
+    pub hard_edges: bool,
     /// When `true`, particles render into the 2D albedo pass and receive 2D lighting.
     /// When `false`, particles render in the post-composite unlit VFX pass so additive
     /// fire/sparks glow brightly even in dark scenes.
@@ -500,6 +504,8 @@ impl Default for ParticleEffect2d {
             frames: Vec::new(),
             filter: SpriteFilter::Nearest,
             blend: BlendMode2d::Alpha,
+            sprite_shape: SpriteShape::Rect,
+            hard_edges: false,
             lit: true,
         }
     }
@@ -636,6 +642,18 @@ impl ParticleEffect2d {
     }
 
     #[must_use]
+    pub const fn with_sprite_shape(mut self, sprite_shape: SpriteShape) -> Self {
+        self.sprite_shape = sprite_shape;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hard_edges(mut self, hard_edges: bool) -> Self {
+        self.hard_edges = hard_edges;
+        self
+    }
+
+    #[must_use]
     pub const fn with_lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self
@@ -683,6 +701,8 @@ pub struct ParticleEffect2dFile {
     pub frames: Vec<u32>,
     pub filter: ParticleFilter,
     pub blend: ParticleBlendMode,
+    pub sprite_shape: SpriteShape,
+    pub hard_edges: bool,
     pub lit: bool,
 }
 
@@ -723,6 +743,8 @@ impl ParticleEffect2dFile {
             frames: d.frames.iter().map(|id| id.0).collect(),
             filter: d.filter.into(),
             blend: d.blend.into(),
+            sprite_shape: d.sprite_shape,
+            hard_edges: d.hard_edges,
             lit: d.lit,
         }
     }
@@ -762,6 +784,8 @@ impl ParticleEffect2dFile {
             frames: self.frames.into_iter().map(AtlasRegionId).collect(),
             filter: self.filter.into(),
             blend: self.blend.into(),
+            sprite_shape: self.sprite_shape,
+            hard_edges: self.hard_edges,
             lit: self.lit,
         }
     }
@@ -850,6 +874,8 @@ impl AssetLoader for ParticleEffect2dLoader {
             frames: file.frames.into_iter().map(AtlasRegionId).collect(),
             filter: file.filter.into(),
             blend: file.blend.into(),
+            sprite_shape: file.sprite_shape,
+            hard_edges: file.hard_edges,
             lit: file.lit,
         })
     }
@@ -1592,7 +1618,7 @@ pub fn extract_particles_2d_system(
                 };
 
                 let color = effect.color_over_life.sample(life_t);
-                let instance = GpuSpriteInstance {
+                let mut instance = GpuSpriteInstance {
                     basis_xy: [col0.x, col0.y, col1.x, col1.y],
                     origin_z: [origin.x, origin.y, world_z, 0.0],
                     uv_min: GpuSpriteInstance::pack_uv(uv_min),
@@ -1604,6 +1630,11 @@ pub fn extract_particles_2d_system(
                     normal_idx: BindlessTextureIndex::INVALID.raw(),
                     custom_data: 0,
                 };
+                if effect.sprite_shape != SpriteShape::Rect {
+                    effect
+                        .sprite_shape
+                        .apply_to_instance(&mut instance, effect.hard_edges);
+                }
 
                 let sort_key = build_particle_sort_key(sort, pos.y, world_z, effect.blend, entity);
                 staging.extracted.push(ExtractedSprite {

@@ -128,6 +128,15 @@ impl Render for HierarchyPanel {
             .child(preset_btn("add-sprite", "+Spr", cx.listener(|this, _, _, cx| {
                 this.spawn_preset(EntityPreset::Sprite2d, false, cx);
             })))
+            .child(preset_btn("add-circle", "+Circ", cx.listener(|this, _, _, cx| {
+                this.spawn_preset(EntityPreset::Circle2d, false, cx);
+            })))
+            .child(preset_btn("add-triangle", "+Tri", cx.listener(|this, _, _, cx| {
+                this.spawn_preset(EntityPreset::Triangle2d, false, cx);
+            })))
+            .child(preset_btn("add-hexagon", "+Hex", cx.listener(|this, _, _, cx| {
+                this.spawn_preset(EntityPreset::Hexagon2d, false, cx);
+            })))
             .child(preset_btn("add-light", "+Lgt", cx.listener(|this, _, _, cx| {
                 this.spawn_preset(EntityPreset::PointLight2d, false, cx);
             })))
