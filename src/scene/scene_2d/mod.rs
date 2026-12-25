@@ -1185,6 +1185,77 @@ mod tests {
             LightOccluder2d::from_sprite_shape(SpriteShape::Circle, Vec2::splat(2.0), Vec2::splat(0.5));
         assert_eq!(circle_occ.segments.len(), 16);
 
+        let rrect_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::RoundedRect { corner_radius: 0.25 },
+            Vec2::new(2.0, 1.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(rrect_occ.segments.len(), 20);
+        // Sharp corner (1.0, 0.5) must be rounded away.
+        assert!(
+            rrect_occ
+                .segments
+                .iter()
+                .all(|s| (s[0] - Vec2::new(1.0, 0.5)).length() > 0.05)
+        );
+        let rrect_sharp = LightOccluder2d::from_sprite_shape(
+            SpriteShape::RoundedRect { corner_radius: 0.0 },
+            Vec2::new(2.0, 1.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(rrect_sharp.segments.len(), 4);
+
+        let h_capsule = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Capsule,
+            Vec2::new(4.0, 1.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(h_capsule.segments.len(), 18);
+        assert!(h_capsule.segments.iter().any(|s| (s[0].x - 2.0).abs() < 1e-4));
+        assert!(h_capsule.segments.iter().any(|s| (s[0].x + 2.0).abs() < 1e-4));
+
+        let v_capsule = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Capsule,
+            Vec2::new(1.0, 4.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(v_capsule.segments.len(), 18);
+        assert!(v_capsule.segments.iter().any(|s| (s[0].y - 2.0).abs() < 1e-4));
+        assert!(v_capsule.segments.iter().any(|s| (s[0].y + 2.0).abs() < 1e-4));
+
+        let rounded_hex = LightOccluder2d::from_sprite_shape(
+            SpriteShape::RegularPolygon {
+                sides: 6,
+                rotation_rad: 0.0,
+                corner_radius: 0.2,
+            },
+            Vec2::splat(2.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(rounded_hex.segments.len(), 24);
+
+        let ring_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Ring { thickness: 0.25 },
+            Vec2::splat(2.0),
+            Vec2::splat(0.5),
+        );
+        // Outer loop (16) + inner loop (16).
+        assert_eq!(ring_occ.segments.len(), 32);
+
+        let solid_ring = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Ring { thickness: 2.0 },
+            Vec2::splat(2.0),
+            Vec2::splat(0.5),
+        );
+        assert_eq!(solid_ring.segments.len(), 16);
+
+        let empty_occ = LightOccluder2d::from_sprite_shape(
+            SpriteShape::Circle,
+            Vec2::ZERO,
+            Vec2::splat(0.5),
+        );
+        assert!(empty_occ.segments.is_empty());
+
         // 2. ParticleEffect2d with SpriteShape extracts primitive instances into Frame2dStaging.
         let mut runtime = EngineRuntime::new(Some(2));
         runtime
@@ -1254,5 +1325,103 @@ mod tests {
             assert_eq!(inst.shape_param1() & 0xFF, 6);
             assert!(inst.shape_hard_edges());
         }
+    }
+
+    #[test]
+    fn extract_lighting_2d_tracks_sprite_shape_when_match_sprite_enabled() {
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(AmbientLight2d::default());
+        runtime
+            .world_mut()
+            .insert_resource(crate::SceneManager::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam_e,
+                Camera2d::fixed_height(10.0).with_viewport(1000, 500),
+            )
+            .unwrap();
+
+        let light_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(-2.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                light_e,
+                PointLight2d::new([1.0, 1.0, 1.0], 1.0, 5.0).with_shadows(true, 0.0),
+            )
+            .unwrap();
+
+        // Entity starts with a triangle sprite and an occluder with empty custom segments
+        // but match_sprite = true.
+        let occ_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(occ_e, Sprite::triangle(Vec2::splat(2.0), Color::WHITE))
+            .unwrap();
+        runtime
+            .world_mut()
+            .add_component(occ_e, LightOccluder2d::default().with_match_sprite(true))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("lighting_match_sprite_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext);
+        let mut schedule = builder.build().unwrap();
+
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<FrameLight2dStaging>()
+                .unwrap()
+                .occluders
+                .len(),
+            3
+        );
+
+        // Mutating the sprite's shape to a circle updates extracted occluder segments live.
+        runtime.world_mut().get_mut::<Sprite>(occ_e).unwrap().shape = SpriteShape::Circle;
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<FrameLight2dStaging>()
+                .unwrap()
+                .occluders
+                .len(),
+            16
+        );
+
+        // Disabling match_sprite falls back to custom segments (empty here).
+        runtime
+            .world_mut()
+            .get_mut::<LightOccluder2d>(occ_e)
+            .unwrap()
+            .match_sprite = false;
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .world()
+                .resource::<FrameLight2dStaging>()
+                .unwrap()
+                .occluders
+                .len(),
+            0
+        );
     }
 }

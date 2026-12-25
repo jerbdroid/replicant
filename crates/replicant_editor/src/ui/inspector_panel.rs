@@ -2129,8 +2129,11 @@ impl InspectorPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("LightOccluder2d");
+        let following_sprite = occluder.match_sprite && sprite_info.is_some();
         let o_remove = occluder.clone();
         let o_toggle = occluder.clone();
+        let o_follow = occluder.clone();
+        let o_bake = occluder.clone();
         let o_rect = occluder.clone();
         let o_match = occluder.clone();
         let o_seg = occluder.clone();
@@ -2165,121 +2168,159 @@ impl InspectorPanel {
         if collapsed {
             return card.into_any_element();
         }
-        card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .child(small_chip(
-                    "occ-enabled",
-                    if occluder.enabled {
-                        "Enabled"
-                    } else {
-                        "Disabled"
-                    },
-                    occluder.enabled,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = o_toggle.clone();
-                        next.enabled = !next.enabled;
-                        this.run_cmd(
-                            Box::new(
-                                SetComponentCommand::new(
-                                    entity,
-                                    Some(o_toggle.clone()),
-                                    Some(next),
-                                )
-                                .with_label("Edit LightOccluder2d"),
-                            ),
-                            cx,
-                        );
-                    }),
-                ))
-                .child(small_chip(
-                    "occ-preset-rect",
-                    "Rect",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = match sprite_info {
-                            Some((_, size, anchor)) => {
-                                LightOccluder2d::rect_with_anchor(size, anchor)
-                            }
-                            None => LightOccluder2d::rect(Vec2::ONE),
-                        };
-                        next.enabled = o_rect.enabled;
-                        this.run_cmd(
-                            Box::new(
-                                SetComponentCommand::new(
-                                    entity,
-                                    Some(o_rect.clone()),
-                                    Some(next),
-                                )
+        let mut top_row = div().flex().flex_wrap().gap(px(4.0)).child(small_chip(
+            "occ-enabled",
+            if occluder.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            occluder.enabled,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = o_toggle.clone();
+                next.enabled = !next.enabled;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_toggle.clone()), Some(next))
+                            .with_label("Edit LightOccluder2d"),
+                    ),
+                    cx,
+                );
+            }),
+        ));
+
+        if let Some((shape, size, anchor)) = sprite_info {
+            top_row = top_row.child(small_chip(
+                "occ-follow-sprite",
+                "Follow Sprite",
+                occluder.match_sprite,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = o_follow.clone();
+                    next.match_sprite = !next.match_sprite;
+                    next.segments =
+                        LightOccluder2d::from_sprite_shape(shape, size, anchor).segments;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_follow.clone()), Some(next))
+                                .with_label("Toggle LightOccluder2d Follow Sprite"),
+                        ),
+                        cx,
+                    );
+                }),
+            ));
+        }
+
+        if following_sprite {
+            let (shape, size, anchor) = sprite_info.unwrap();
+            let resolved_len =
+                LightOccluder2d::from_sprite_shape(shape, size, anchor).segments.len();
+            top_row = top_row.child(small_chip(
+                "occ-bake-custom",
+                "Bake to Custom",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
+                    next.enabled = o_bake.enabled;
+                    next.match_sprite = false;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_bake.clone()), Some(next))
+                                .with_label("Bake LightOccluder2d to Custom"),
+                        ),
+                        cx,
+                    );
+                }),
+            ));
+            card = card.child(top_row).child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("Following Sprite ({resolved_len} segments)")),
+            );
+            return card.into_any_element();
+        }
+
+        top_row = top_row
+            .child(small_chip(
+                "occ-preset-rect",
+                "Rect",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = match sprite_info {
+                        Some((_, size, anchor)) => LightOccluder2d::rect_with_anchor(size, anchor),
+                        None => LightOccluder2d::rect(Vec2::ONE),
+                    };
+                    next.enabled = o_rect.enabled;
+                    next.match_sprite = false;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_rect.clone()), Some(next))
                                 .with_label("Set LightOccluder2d Rect"),
-                            ),
-                            cx,
-                        );
-                    }),
-                ))
-                .when_some(sprite_info, |row, (shape, size, anchor)| {
-                    row.child(small_chip(
-                        "occ-preset-match-sprite",
-                        "Match Sprite",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
-                            next.enabled = o_match.enabled;
-                            this.run_cmd(
-                                Box::new(
-                                    SetComponentCommand::new(
-                                        entity,
-                                        Some(o_match.clone()),
-                                        Some(next),
-                                    )
-                                    .with_label("Match LightOccluder2d to Sprite"),
-                                ),
-                                cx,
-                            );
-                        }),
-                    ))
-                })
-                .child(small_chip(
-                    "occ-preset-seg",
-                    "Segment",
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .when_some(sprite_info, |row, (shape, size, anchor)| {
+                row.child(small_chip(
+                    "occ-preset-match-sprite",
+                    "Match Sprite",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        let mut next =
-                            LightOccluder2d::segment(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0));
-                        next.enabled = o_seg.enabled;
-                        this.run_cmd(
-                            Box::new(
-                                SetComponentCommand::new(entity, Some(o_seg.clone()), Some(next))
-                                    .with_label("Set LightOccluder2d Segment"),
-                            ),
-                            cx,
-                        );
-                    }),
-                ))
-                .child(small_chip(
-                    "occ-clear",
-                    "Clear",
-                    false,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = o_clear.clone();
-                        next.segments.clear();
+                        let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
+                        next.enabled = o_match.enabled;
+                        next.match_sprite = false;
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
                                     entity,
-                                    Some(o_clear.clone()),
+                                    Some(o_match.clone()),
                                     Some(next),
                                 )
-                                .with_label("Clear LightOccluder2d"),
+                                .with_label("Match LightOccluder2d to Sprite"),
                             ),
                             cx,
                         );
                     }),
-                )),
-        )
-        .child(
+                ))
+            })
+            .child(small_chip(
+                "occ-preset-seg",
+                "Segment",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next =
+                        LightOccluder2d::segment(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0));
+                    next.enabled = o_seg.enabled;
+                    next.match_sprite = false;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_seg.clone()), Some(next))
+                                .with_label("Set LightOccluder2d Segment"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "occ-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = o_clear.clone();
+                    next.segments.clear();
+                    next.match_sprite = false;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_clear.clone()), Some(next))
+                                .with_label("Clear LightOccluder2d"),
+                        ),
+                        cx,
+                    );
+                }),
+            ));
+
+        card = card.child(top_row).child(
             div()
                 .flex()
                 .items_center()

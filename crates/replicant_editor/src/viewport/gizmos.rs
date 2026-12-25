@@ -248,8 +248,11 @@ pub fn draw_editor_2d_gizmos_system(
     }
 
     // 2b. LightOccluder2d segment wireframes.
+    let mut resolved_segments = Vec::new();
     for (entity, gtf, occluder) in occluder_query.iter() {
-        if occluder.segments.is_empty() {
+        let sprite = sprite_query.get(entity).map(|(_, s)| s);
+        occluder.resolve_segments(sprite, &mut resolved_segments);
+        if resolved_segments.is_empty() {
             continue;
         }
         let is_sel = gizmo.selected == Some(entity);
@@ -261,7 +264,7 @@ pub fn draw_editor_2d_gizmos_system(
             Color::rgba(56, 189, 248, 150)
         };
         let mat = gtf.to_mat4();
-        for &[la, lb] in &occluder.segments {
+        for &[la, lb] in &resolved_segments {
             let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
             let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
             let pa = editor_cam.world_to_screen(wa, logical);

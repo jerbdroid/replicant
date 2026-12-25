@@ -10,7 +10,7 @@ use replicant_gfx::{GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOW
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
-use super::sprite::SpriteShape;
+use super::sprite::{Sprite, SpriteShape};
 use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -204,6 +204,11 @@ impl PointLight2d {
 pub struct LightOccluder2d {
     pub segments: Vec<[Vec2; 2]>,
     pub enabled: bool,
+    /// When `true` and the entity also has a [`Sprite`], occluder segments are dynamically
+    /// derived from that sprite's `(shape, custom_size, anchor)` during extraction and gizmo
+    /// rendering instead of using the manually stored [`Self::segments`].
+    #[serde(default)]
+    pub match_sprite: bool,
 }
 
 impl Default for LightOccluder2d {
@@ -211,6 +216,7 @@ impl Default for LightOccluder2d {
         Self {
             segments: Vec::new(),
             enabled: true,
+            match_sprite: false,
         }
     }
 }
@@ -222,7 +228,15 @@ impl LightOccluder2d {
         Self {
             segments: vec![[a, b]],
             enabled: true,
+            match_sprite: false,
         }
+    }
+
+    /// Enables or disables live tracking of a sibling [`Sprite`]'s shape, size, and anchor.
+    #[must_use]
+    pub const fn with_match_sprite(mut self, match_sprite: bool) -> Self {
+        self.match_sprite = match_sprite;
+        self
     }
 
     /// Creates a closed 4-segment rectangular occluder centered at `(0, 0)`.
@@ -234,6 +248,9 @@ impl LightOccluder2d {
     /// Creates a closed 4-segment rectangular occluder matching a [`super::Sprite`] anchor.
     #[must_use]
     pub fn rect_with_anchor(size: Vec2, anchor: Vec2) -> Self {
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
         let min = -size * anchor;
         let max = min + size;
         let p0 = Vec2::new(min.x, min.y);
@@ -243,22 +260,19 @@ impl LightOccluder2d {
         Self {
             segments: vec![[p0, p1], [p1, p2], [p2, p3], [p3, p0]],
             enabled: true,
+            match_sprite: false,
         }
     }
 
     /// Creates a closed polygon occluder from ordered vertices.
     #[must_use]
     pub fn polygon(points: &[Vec2]) -> Self {
-        if points.len() < 2 {
-            return Self::default();
-        }
         let mut segments = Vec::with_capacity(points.len());
-        for i in 0..points.len() {
-            segments.push([points[i], points[(i + 1) % points.len()]]);
-        }
+        Self::push_polygon_segments(points, &mut segments);
         Self {
             segments,
             enabled: true,
+            match_sprite: false,
         }
     }
 
@@ -266,6 +280,9 @@ impl LightOccluder2d {
     #[must_use]
     pub fn circle(radius: f32, segments: u32) -> Self {
         let r = radius.max(0.0);
+        if r <= 0.0 {
+            return Self::default();
+        }
         let n = segments.max(3) as usize;
         let pts: Vec<Vec2> = (0..n)
             .map(|i| {
@@ -279,7 +296,10 @@ impl LightOccluder2d {
     /// Creates a closed axis-aligned elliptical occluder filling `size`.
     #[must_use]
     pub fn ellipse(size: Vec2, segments: u32) -> Self {
-        let half = size.max(Vec2::ZERO) * 0.5;
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
+        let half = size * 0.5;
         let n = segments.max(3) as usize;
         let pts: Vec<Vec2> = (0..n)
             .map(|i| {
@@ -290,24 +310,160 @@ impl LightOccluder2d {
         Self::polygon(&pts)
     }
 
+    /// Creates a closed rounded-rectangle occluder matching [`SpriteShape::RoundedRect`].
+    #[must_use]
+    pub fn rounded_rect(size: Vec2, corner_radius: f32, corner_segments: u32) -> Self {
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
+        let half = size * 0.5;
+        let r = corner_radius.clamp(0.0, half.x.min(half.y));
+        if r <= 1e-4 {
+            return Self::rect(size);
+        }
+        let ix = (half.x - r).max(0.0);
+        let iy = (half.y - r).max(0.0);
+        let segs = corner_segments.max(1) as usize;
+        let centers = [
+            Vec2::new(ix, iy),
+            Vec2::new(-ix, iy),
+            Vec2::new(-ix, -iy),
+            Vec2::new(ix, -iy),
+        ];
+        let mut pts = Vec::with_capacity(4 * (segs + 1));
+        for (c, center) in centers.iter().enumerate() {
+            let start = (c as f32) * FRAC_PI_2;
+            for k in 0..=segs {
+                let a = start + (k as f32 / segs as f32) * FRAC_PI_2;
+                let p = *center + Vec2::new(a.cos(), a.sin()) * r;
+                if pts
+                    .last()
+                    .is_none_or(|prev: &Vec2| prev.distance_squared(p) > 1e-10)
+                {
+                    pts.push(p);
+                }
+            }
+        }
+        if pts.len() > 1 && pts[0].distance_squared(*pts.last().unwrap()) <= 1e-10 {
+            pts.pop();
+        }
+        Self::polygon(&pts)
+    }
+
+    /// Creates a closed stadium / capsule occluder oriented along the longer axis of `size`,
+    /// matching [`SpriteShape::Capsule`].
+    #[must_use]
+    pub fn capsule(size: Vec2, cap_segments: u32) -> Self {
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
+        let half = size * 0.5;
+        let r = half.x.min(half.y);
+        let segs = cap_segments.max(2) as usize;
+        let (c0, a0, c1, a1) = if half.x >= half.y {
+            let half_seg = (half.x - r).max(0.0);
+            (
+                Vec2::new(half_seg, 0.0),
+                -FRAC_PI_2,
+                Vec2::new(-half_seg, 0.0),
+                FRAC_PI_2,
+            )
+        } else {
+            let half_seg = (half.y - r).max(0.0);
+            (
+                Vec2::new(0.0, half_seg),
+                0.0,
+                Vec2::new(0.0, -half_seg),
+                PI,
+            )
+        };
+        let mut pts = Vec::with_capacity(2 * (segs + 1));
+        for (center, start) in [(c0, a0), (c1, a1)] {
+            for k in 0..=segs {
+                let a = start + (k as f32 / segs as f32) * PI;
+                let p = center + Vec2::new(a.cos(), a.sin()) * r;
+                if pts
+                    .last()
+                    .is_none_or(|prev: &Vec2| prev.distance_squared(p) > 1e-10)
+                {
+                    pts.push(p);
+                }
+            }
+        }
+        if pts.len() > 1 && pts[0].distance_squared(*pts.last().unwrap()) <= 1e-10 {
+            pts.pop();
+        }
+        Self::polygon(&pts)
+    }
+
     /// Creates a closed regular convex N-gon occluder matching [`SpriteShape::RegularPolygon`].
     #[must_use]
     pub fn regular_polygon(sides: u8, radius: f32, rotation_rad: f32) -> Self {
-        let n = sides.max(3) as usize;
+        Self::regular_polygon_rounded(sides, radius, rotation_rad, 0.0, 3)
+    }
+
+    /// Creates a closed regular convex N-gon occluder with optional rounded corners matching
+    /// [`SpriteShape::RegularPolygon`].
+    #[must_use]
+    pub fn regular_polygon_rounded(
+        sides: u8,
+        radius: f32,
+        rotation_rad: f32,
+        corner_radius: f32,
+        corner_segments: u32,
+    ) -> Self {
         let r = radius.max(0.0);
-        let pts: Vec<Vec2> = (0..n)
-            .map(|i| {
-                let a = FRAC_PI_2 + rotation_rad + (i as f32) * (TAU / n as f32);
-                Vec2::new(a.cos() * r, a.sin() * r)
-            })
-            .collect();
+        if r <= 0.0 {
+            return Self::default();
+        }
+        let n = sides.max(3) as usize;
+        let an = PI / n as f32;
+        let apothem = r * an.cos();
+        let cr = corner_radius.clamp(0.0, apothem);
+        if cr <= 1e-4 {
+            let pts: Vec<Vec2> = (0..n)
+                .map(|i| {
+                    let a = FRAC_PI_2 + rotation_rad + (i as f32) * (TAU / n as f32);
+                    Vec2::new(a.cos() * r, a.sin() * r)
+                })
+                .collect();
+            return Self::polygon(&pts);
+        }
+        if cr >= apothem - 1e-4 {
+            return Self::circle(apothem, 16);
+        }
+        let eff_r = (apothem - cr) / an.cos();
+        let segs = corner_segments.max(1) as usize;
+        let mut pts = Vec::with_capacity(n * (segs + 1));
+        for i in 0..n {
+            let vertex_angle = FRAC_PI_2 + rotation_rad + (i as f32) * (TAU / n as f32);
+            let center = Vec2::new(vertex_angle.cos(), vertex_angle.sin()) * eff_r;
+            let start = vertex_angle - an;
+            let sweep = 2.0 * an;
+            for k in 0..=segs {
+                let a = start + (k as f32 / segs as f32) * sweep;
+                let p = center + Vec2::new(a.cos(), a.sin()) * cr;
+                if pts
+                    .last()
+                    .is_none_or(|prev: &Vec2| prev.distance_squared(p) > 1e-10)
+                {
+                    pts.push(p);
+                }
+            }
+        }
+        if pts.len() > 1 && pts[0].distance_squared(*pts.last().unwrap()) <= 1e-10 {
+            pts.pop();
+        }
         Self::polygon(&pts)
     }
 
     /// Creates a closed triangular occluder matching [`SpriteShape::Triangle`].
     #[must_use]
     pub fn triangle(size: Vec2, apex_offset: f32) -> Self {
-        let half = size.max(Vec2::ZERO) * 0.5;
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
+        let half = size * 0.5;
         let apex_x = apex_offset.clamp(-0.5, 0.5) * size.x;
         Self::polygon(&[
             Vec2::new(-half.x, -half.y),
@@ -319,8 +475,11 @@ impl LightOccluder2d {
     /// Creates a closed N-pointed star occluder matching [`SpriteShape::Star`].
     #[must_use]
     pub fn star(points: u8, outer_radius: f32, inner_ratio: f32, rotation_rad: f32) -> Self {
-        let n = points.max(3) as usize;
         let r_out = outer_radius.max(0.0);
+        if r_out <= 0.0 {
+            return Self::default();
+        }
+        let n = points.max(3) as usize;
         let r_in = r_out * inner_ratio.clamp(0.05, 0.99);
         let step = PI / n as f32;
         let pts: Vec<Vec2> = (0..(n * 2))
@@ -333,23 +492,63 @@ impl LightOccluder2d {
         Self::polygon(&pts)
     }
 
-    /// Builds a shadow-casting occluder matching a [`super::Sprite`]'s `(shape, size, anchor)`.
+    /// Creates a hollow ring / annulus occluder matching [`SpriteShape::Ring`],
+    /// consisting of an outer circular loop and (when `thickness < outer_radius`) an inner loop.
+    #[must_use]
+    pub fn ring(outer_radius: f32, thickness: f32, segments: u32) -> Self {
+        let r_outer = outer_radius.max(0.0);
+        if r_outer <= 0.0 {
+            return Self::default();
+        }
+        let mut occ = Self::circle(r_outer, segments);
+        let r_inner = (r_outer - thickness.clamp(0.0, r_outer)).max(0.0);
+        if r_inner > 1e-4 {
+            let inner = Self::circle(r_inner, segments);
+            occ.segments.extend(inner.segments);
+        }
+        occ
+    }
+
+    /// Builds a shadow-casting occluder matching a [`Sprite`]'s `(shape, custom_size, anchor)`.
+    #[must_use]
+    pub fn from_sprite(sprite: &Sprite) -> Self {
+        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+        Self::from_sprite_shape(sprite.shape, size, sprite.anchor)
+    }
+
+    /// Builds a shadow-casting occluder matching a [`Sprite`]'s `(shape, size, anchor)`.
     #[must_use]
     pub fn from_sprite_shape(shape: SpriteShape, size: Vec2, anchor: Vec2) -> Self {
         const CURVE_SEGMENTS: u32 = 16;
+        const CORNER_SEGMENTS: u32 = 4;
+        const CAP_SEGMENTS: u32 = 8;
+        const POLY_CORNER_SEGMENTS: u32 = 3;
+
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return Self::default();
+        }
         let min_r = 0.5 * size.x.min(size.y).max(0.0);
         let mut occ = match shape {
-            SpriteShape::Rect | SpriteShape::RoundedRect { .. } | SpriteShape::Capsule => {
-                Self::rect(size)
+            SpriteShape::Rect => Self::rect(size),
+            SpriteShape::RoundedRect { corner_radius } => {
+                Self::rounded_rect(size, corner_radius, CORNER_SEGMENTS)
             }
-            SpriteShape::Circle | SpriteShape::Ring { .. } => Self::circle(min_r, CURVE_SEGMENTS),
+            SpriteShape::Capsule => Self::capsule(size, CAP_SEGMENTS),
+            SpriteShape::Circle => Self::circle(min_r, CURVE_SEGMENTS),
+            SpriteShape::Ring { thickness } => Self::ring(min_r, thickness, CURVE_SEGMENTS),
             SpriteShape::Ellipse => Self::ellipse(size, CURVE_SEGMENTS),
             SpriteShape::Triangle { apex_offset } => Self::triangle(size, apex_offset),
             SpriteShape::RegularPolygon {
                 sides,
                 rotation_rad,
-                ..
-            } => Self::regular_polygon(sides, min_r, rotation_rad),
+                corner_radius,
+            } => Self::regular_polygon_rounded(
+                sides,
+                min_r,
+                rotation_rad,
+                corner_radius,
+                POLY_CORNER_SEGMENTS,
+            ),
             SpriteShape::Star {
                 points,
                 inner_ratio,
@@ -364,6 +563,29 @@ impl LightOccluder2d {
             }
         }
         occ
+    }
+
+    /// Resolves the effective local-space segments for this occluder into `out`,
+    /// deriving them from `sprite` when [`Self::match_sprite`] is `true` and `sprite` is `Some`.
+    pub fn resolve_segments(&self, sprite: Option<&Sprite>, out: &mut Vec<[Vec2; 2]>) {
+        out.clear();
+        if self.match_sprite
+            && let Some(sprite) = sprite
+        {
+            let derived = Self::from_sprite(sprite);
+            out.extend_from_slice(&derived.segments);
+        } else {
+            out.extend_from_slice(&self.segments);
+        }
+    }
+
+    fn push_polygon_segments(points: &[Vec2], out: &mut Vec<[Vec2; 2]>) {
+        if points.len() < 2 {
+            return;
+        }
+        for i in 0..points.len() {
+            out.push([points[i], points[(i + 1) % points.len()]]);
+        }
     }
 }
 
@@ -443,7 +665,12 @@ pub fn cone_bounds_2d(pos: Vec2, dir: Vec2, radius: f32, outer_angle_rad: f32) -
 pub fn extract_lighting_2d_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
     mut lights: QueryView<(&GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
-    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d, Option<&SceneMember>)>,
+    mut occluders: QueryView<(
+        &GlobalTransform,
+        &LightOccluder2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
     (global_ambient, scene_manager): (Res<AmbientLight2d>, Res<SceneManager>),
     mut staging: ResMut<FrameLight2dStaging>,
     mut stats: ResMut<Light2dExtractionStats>,
@@ -549,17 +776,20 @@ pub fn extract_lighting_2d_system(
             view_rect.min - Vec2::splat(max_light_radius),
             view_rect.max + Vec2::splat(max_light_radius),
         );
-        occluders.for_each_slices(|_, (tfs, occ_slice, members)| {
+        let mut resolved_segments = Vec::new();
+        occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
             for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
                 let member = members.map(|m| &m[idx]);
-                if !occ.enabled
-                    || occ.segments.is_empty()
-                    || !entity_visible_to_layers(member, cam.render_layers)
-                {
+                if !occ.enabled || !entity_visible_to_layers(member, cam.render_layers) {
+                    continue;
+                }
+                let sprite = sprites.map(|s| &s[idx]);
+                occ.resolve_segments(sprite, &mut resolved_segments);
+                if resolved_segments.is_empty() {
                     continue;
                 }
                 let mat = tf.to_mat4();
-                for &[la, lb] in &occ.segments {
+                for &[la, lb] in &resolved_segments {
                     let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
                     let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
                     let seg_rect = Rect2d::new(wa.min(wb), wa.max(wb));

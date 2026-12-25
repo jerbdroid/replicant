@@ -230,10 +230,10 @@ impl EditorComponentRegistry {
             domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<LightOccluder2d>(e),
             add_default_cmd: |e, world| {
-                // Match sibling Sprite bounds when available so new occluders align immediately.
+                // Match sibling Sprite shape & bounds when available so new occluders align
+                // immediately and continue following sprite edits.
                 let occluder = if let Some(sprite) = world.get::<Sprite>(e) {
-                    let size = sprite.custom_size.unwrap_or(Vec2::ONE);
-                    LightOccluder2d::rect_with_anchor(size, sprite.anchor)
+                    LightOccluder2d::from_sprite(sprite).with_match_sprite(true)
                 } else {
                     LightOccluder2d::rect(Vec2::ONE)
                 };
@@ -400,6 +400,7 @@ mod tests {
 
         let occ = world.get::<LightOccluder2d>(entity).unwrap();
         assert!(occ.enabled);
+        assert!(occ.match_sprite);
         assert_eq!(occ.segments.len(), 4);
         assert_eq!(occ.segments[0][0], Vec2::new(-1.0, -2.0));
         assert_eq!(occ.segments[1][0], Vec2::new(1.0, -2.0));
@@ -418,6 +419,45 @@ mod tests {
         // ScriptData is an internal storage container; individual ECS script components
         // are surfaced dynamically from ScriptHost instead of exposing raw ScriptData.
         assert!(reg.get(replicant::scene::TYPE_NAME_SCRIPT_DATA).is_none());
+    }
+
+    #[test]
+    fn add_light_occluder_to_primitive_sprites_follows_shape() {
+        let reg = EditorComponentRegistry::with_builtins();
+        let desc = reg.get(TYPE_NAME_LIGHT_OCCLUDER_2D).unwrap();
+        let mut world = World::new();
+        let mut undo = UndoStack::default();
+
+        let cases: [(Sprite, usize); 6] = [
+            (Sprite::circle(0.5, Color::WHITE), 16),
+            (Sprite::triangle(Vec2::splat(2.0), Color::WHITE), 3),
+            (Sprite::hexagon(0.5, true, Color::WHITE), 6),
+            (Sprite::star(5, 0.5, 0.45, Color::WHITE), 10),
+            (Sprite::capsule(Vec2::new(2.0, 1.0), Color::WHITE), 18),
+            (
+                Sprite::rounded_rect(Vec2::new(2.0, 1.0), 0.2, Color::WHITE),
+                20,
+            ),
+        ];
+
+        for (sprite, expected_segments) in cases {
+            let e = spawn_spatial(&mut world, Transform::IDENTITY);
+            world.add_component(e, sprite).unwrap();
+            let cmd = (desc.add_default_cmd)(e, &world);
+            undo.execute(cmd, &mut world).unwrap();
+            let occ = world.get::<LightOccluder2d>(e).unwrap();
+            assert!(occ.enabled);
+            assert!(occ.match_sprite);
+            assert_eq!(occ.segments.len(), expected_segments);
+        }
+
+        // Without a sibling Sprite, defaults to a custom unit rect (match_sprite = false).
+        let bare = spawn_spatial(&mut world, Transform::IDENTITY);
+        let cmd = (desc.add_default_cmd)(bare, &world);
+        undo.execute(cmd, &mut world).unwrap();
+        let bare_occ = world.get::<LightOccluder2d>(bare).unwrap();
+        assert!(!bare_occ.match_sprite);
+        assert_eq!(bare_occ.segments.len(), 4);
     }
 
     #[test]
