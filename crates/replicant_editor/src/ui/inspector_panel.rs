@@ -2838,7 +2838,7 @@ impl InspectorPanel {
         &self,
         entity: Entity,
         script_data: Option<ScriptData>,
-        available_types: &[(String, ScriptTypeKind)],
+        available_types: &[(String, ScriptTypeKind, bool)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut header_actions = div().flex().items_center().gap(px(4.0)).child(
@@ -3094,42 +3094,61 @@ impl InspectorPanel {
 
         if !available_types.is_empty() {
             let mut attach_row = div().flex().flex_wrap().gap(px(4.0));
-            for (idx, (type_name, kind)) in available_types.iter().enumerate() {
+            for (idx, (type_name, kind, allow_multiple)) in available_types.iter().enumerate() {
                 let tn = type_name.clone();
                 let kind = *kind;
+                let already_attached = kind == ScriptTypeKind::Behavior
+                    && !*allow_multiple
+                    && script_data.as_ref().is_some_and(|sd| {
+                        sd.behaviors.iter().any(|b| b.type_name == *type_name)
+                    });
                 let prefix = match kind {
                     ScriptTypeKind::Behavior => "+ Beh:",
                     ScriptTypeKind::Component => "+ Comp:",
                 };
-                attach_row = attach_row.child(
-                    div()
-                        .id(("attach-script-type", idx))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(rgb(0x164e63))
-                        .text_xs()
-                        .text_color(rgb(0xe0f2fe))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let res = match kind {
-                                ScriptTypeKind::Behavior => this
-                                    .host
-                                    .borrow_mut()
-                                    .attach_script_behavior_to_selected(&tn),
-                                ScriptTypeKind::Component => this
-                                    .host
-                                    .borrow_mut()
-                                    .attach_script_component_to_selected(&tn),
-                            };
-                            if let Err(err) = res {
-                                log::error!("Failed to attach script type {tn}: {err}");
-                            }
-                            cx.emit(EditorChanged);
-                            cx.notify();
-                        }))
-                        .child(format!("{prefix} {type_name}")),
-                );
+                if already_attached {
+                    attach_row = attach_row.child(
+                        div()
+                            .id(("attach-script-type", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x272c38))
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child(format!("{prefix} {type_name}")),
+                    );
+                } else {
+                    attach_row = attach_row.child(
+                        div()
+                            .id(("attach-script-type", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x164e63))
+                            .text_xs()
+                            .text_color(rgb(0xe0f2fe))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let res = match kind {
+                                    ScriptTypeKind::Behavior => this
+                                        .host
+                                        .borrow_mut()
+                                        .attach_script_behavior_to_selected(&tn),
+                                    ScriptTypeKind::Component => this
+                                        .host
+                                        .borrow_mut()
+                                        .attach_script_component_to_selected(&tn),
+                                };
+                                if let Err(err) = res {
+                                    log::error!("Failed to attach script type {tn}: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }))
+                            .child(format!("{prefix} {type_name}")),
+                    );
+                }
             }
             card = card.child(attach_row);
         }

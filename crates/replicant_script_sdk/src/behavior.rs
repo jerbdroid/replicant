@@ -174,6 +174,10 @@ impl<'a> ScriptContext<'a> {
 /// Implement this on a `#[derive(Serialize, Deserialize, ScriptProperties)]` struct and
 /// register it via [`crate::ScriptApp::register_behavior`].
 pub trait ScriptBehavior: Send + Sync + 'static {
+    /// Whether multiple instances of this behavior may be attached to the same entity.
+    /// Defaults to `false`.
+    const ALLOW_MULTIPLE: bool = false;
+
     /// Invoked once when the entity enters active simulation (`SceneSimulating`).
     fn on_spawn(&mut self, _ctx: &mut ScriptContext<'_>) {}
 

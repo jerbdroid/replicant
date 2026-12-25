@@ -17,7 +17,7 @@ use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
     ScriptLogLevel, ScriptModuleAsset, ScriptModuleAssetLoader, ScriptReloadEvent, ScriptRuntime,
-    ScriptTime, ScriptTransform, StaticRuntime, WasmRuntime,
+    ScriptTime, ScriptTransform, ScriptValue, StaticRuntime, WasmRuntime,
 };
 
 use crate::console::{Console, ConsoleLevel};
@@ -138,6 +138,7 @@ pub fn script_asset_instantiate_system(world: &mut World) {
     let mut still_pending = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
+    let mut instantiated = false;
     for handle in pending {
         let maybe_asset = world
             .resource::<AssetServer>()
@@ -150,6 +151,7 @@ pub fn script_asset_instantiate_system(world: &mut World) {
                     Ok(rt) => {
                         host.add_runtime(Box::new(rt));
                         host.record_loaded_wasm_asset(name, handle);
+                        instantiated = true;
                     }
                     Err(err) => {
                         errors.push(format!("failed to instantiate '{name}': {err}"));
@@ -163,6 +165,9 @@ pub fn script_asset_instantiate_system(world: &mut World) {
     }
 
     *host.pending_wasm_assets_mut() = still_pending;
+    if instantiated {
+        sync_script_data_defaults(world, &host);
+    }
     world.insert_resource(host);
 
     for msg in errors {
@@ -222,6 +227,9 @@ pub fn script_hot_reload_system(world: &mut World) {
         }
     }
 
+    if !reloaded.is_empty() {
+        sync_script_data_defaults(world, &host);
+    }
     world.insert_resource(host);
     world.insert_resource(server);
 
@@ -244,14 +252,76 @@ pub fn script_hot_reload_system(world: &mut World) {
     }
 }
 
-/// Helper to load a `.wasm` script module via [`AssetServer`] and queue it on [`ScriptHost`].
+/// Backfills default manifest properties into existing [`ScriptData`] components and behaviors
+/// (e.g. when a newly created script finishes building after being attached as `Unit`, or when
+/// new fields are added during hot-reload) without overwriting already-edited field values.
+fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
+    let mut defaults: HashMap<String, ScriptValue> = HashMap::new();
+    for (_, manifest) in host.manifests() {
+        for entry in &manifest.types {
+            defaults.insert(entry.type_name.clone(), entry.default_value.clone());
+        }
+    }
+    if defaults.is_empty() {
+        return;
+    }
+
+    let entities: Vec<Entity> = world
+        .entity_records()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rec)| {
+            rec.alive
+                .then(|| Entity::new(idx as u32, rec.generation))
+        })
+        .collect();
+
+    for entity in entities {
+        let Some(data) = world.get_mut::<ScriptData>(entity) else {
+            continue;
+        };
+        for beh in &mut data.behaviors {
+            if let Some(default_val) = defaults.get(&beh.type_name) {
+                let mut merged = default_val.clone();
+                if !matches!(beh.properties, ScriptValue::Unit) {
+                    merged.merge_patch(&beh.properties);
+                }
+                if merged != beh.properties {
+                    beh.properties = merged;
+                }
+            }
+        }
+        for (type_name, val) in &mut data.components {
+            if let Some(default_val) = defaults.get(type_name) {
+                let mut merged = default_val.clone();
+                if !matches!(val, ScriptValue::Unit) {
+                    merged.merge_patch(val);
+                }
+                if merged != *val {
+                    *val = merged;
+                }
+            }
+        }
+    }
+}
+
+/// Helper to load (or force-reload if already cached) a `.wasm` script module via [`AssetServer`]
+/// and queue it on [`ScriptHost`].
 pub fn load_wasm_script_asset(world: &mut World, path: impl Into<AssetPath>) -> Option<()> {
-    let handle = world
-        .resource_mut::<AssetServer>()?
-        .load::<ScriptModuleAsset>(path.into());
-    world
-        .resource_mut::<ScriptHost>()?
-        .track_wasm_asset(handle);
+    let asset_path = path.into();
+    let (handle, is_cached) = {
+        let server = world.resource_mut::<AssetServer>()?;
+        let handle = server.load::<ScriptModuleAsset>(asset_path);
+        let is_cached = server.get(handle.id()).is_some();
+        if is_cached {
+            server.reload(handle.id());
+        }
+        (handle, is_cached)
+    };
+    let host = world.resource_mut::<ScriptHost>()?;
+    if !is_cached || host.loaded_wasm_asset_name(handle.id()).is_none() {
+        host.track_wasm_asset(handle);
+    }
     Some(())
 }
 

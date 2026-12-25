@@ -132,6 +132,44 @@ impl ScriptHost {
             .map(|(name, _)| name.clone())
     }
 
+    /// Removes and drops the runtime with exact name `name`, clearing its tracked asset handle
+    /// and resetting entity hydration tracking so remaining runtimes stay consistent.
+    pub fn remove_runtime(&mut self, name: &str) -> bool {
+        let before = self.runtimes.len();
+        self.runtimes.retain(|r| r.name() != name);
+        let removed_asset = self.loaded_wasm_assets.remove(name).is_some();
+        let removed = self.runtimes.len() < before || removed_asset;
+        if removed {
+            self.hydrated_entities.clear();
+        }
+        removed
+    }
+
+    /// Removes any runtime whose name matches or ends with the normalized asset path `rel_path`
+    /// (e.g. `"scripts/game.wasm"` matches `"assets://scripts/game.wasm"`).
+    pub fn remove_runtime_by_path(&mut self, rel_path: &str) -> usize {
+        let norm = rel_path.replace('\\', "/");
+        let suffix = if norm.starts_with('/') {
+            norm.clone()
+        } else {
+            format!("/{norm}")
+        };
+        let to_remove: Vec<String> = self
+            .runtimes
+            .iter()
+            .map(|r| r.name().to_owned())
+            .chain(self.loaded_wasm_assets.keys().cloned())
+            .filter(|name| *name == norm || name.ends_with(&suffix))
+            .collect();
+        let mut count = 0;
+        for name in to_remove {
+            if self.remove_runtime(&name) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Hot-reloads an existing runtime named `name` with `new_runtime`, migrating live entity
     /// component and behavior state from the old runtime into the new one.
     ///

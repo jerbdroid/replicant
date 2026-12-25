@@ -75,6 +75,9 @@ pub struct ScriptTypeManifest {
     pub kind: ScriptTypeKind,
     pub schema: PropertySchema,
     pub default_value: ScriptValue,
+    /// Whether multiple instances of this behavior may be attached to the same entity.
+    #[serde(default)]
+    pub allow_multiple: bool,
 }
 
 /// Complete manifest exported by a script module, used by the host and editor.

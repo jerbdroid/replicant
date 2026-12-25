@@ -104,6 +104,7 @@ impl ScriptApp {
             kind: ScriptTypeKind::Component,
             schema: C::property_schema(),
             default_value,
+            allow_multiple: false,
         });
         self
     }
@@ -133,6 +134,7 @@ impl ScriptApp {
             kind: ScriptTypeKind::Behavior,
             schema: B::property_schema(),
             default_value,
+            allow_multiple: B::ALLOW_MULTIPLE,
         });
         self
     }

@@ -206,8 +206,8 @@ pub struct InspectedEntity {
     pub point_light_2d: Option<PointLight2d>,
     pub light_occluder_2d: Option<LightOccluder2d>,
     pub script_data: Option<ScriptData>,
-    /// Exported script types (`(type_name, ScriptTypeKind)`) from currently loaded script modules.
-    pub available_script_types: Vec<(String, ScriptTypeKind)>,
+    /// Exported script types (`(type_name, ScriptTypeKind, allow_multiple)`) from currently loaded script modules.
+    pub available_script_types: Vec<(String, ScriptTypeKind, bool)>,
     /// All other registered components on this entity serialized via [`SceneTypeRegistry`].
     pub generic_components: Vec<(String, SceneValue)>,
     /// Components from [`EditorComponentRegistry`] not yet attached to this entity.
@@ -496,7 +496,7 @@ impl EngineHost {
             selected: initial_selected,
         };
 
-        Ok(Self {
+        let mut host = Self {
             app: Some(built),
             component_registry: EditorComponentRegistry::with_builtins(),
             tabs: vec![initial_tab],
@@ -510,7 +510,12 @@ impl EngineHost {
             script_build_handle: None,
             script_manifest_path: None,
             next_script_index: 1,
-        })
+        };
+        let preloaded = host.preload_script_assets();
+        if preloaded > 0 {
+            host.last_status = Some(format!("Preloaded {preloaded} script module(s)"));
+        }
+        Ok(host)
     }
 
     fn spawn_editor_camera(built: &mut BuiltApp, render_layers: LayerMask) {
@@ -1115,6 +1120,35 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
+    /// Discovers and queues any pre-built `.wasm` script modules under `<assets_root>/scripts/`.
+    pub fn preload_script_assets(&mut self) -> usize {
+        let scripts_dir = self.assets_root.join("scripts");
+        let Ok(entries) = std::fs::read_dir(&scripts_dir) else {
+            return 0;
+        };
+        let mut wasm_rels = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
+                && let Ok(rel) = path.strip_prefix(&self.assets_root)
+            {
+                wasm_rels.push(rel.to_path_buf());
+            }
+        }
+        wasm_rels.sort();
+        let mut loaded = 0usize;
+        for rel in &wasm_rels {
+            if self.load_script_asset(rel).is_ok() {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
     /// Loads a `.wasm` script module from `StorageDomain::Assets` into [`ScriptHost`].
     pub fn load_script_asset(&mut self, rel_path: &Path) -> Result<(), String> {
         let rel_str = rel_path.to_string_lossy().replace('\\', "/");
@@ -1132,6 +1166,87 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(())
     }
 
+    /// Removes a script file (`.rs` or `.wasm`) from the project's assets directory.
+    ///
+    /// For `.rs` source files under `scripts/src/`, this also unregisters the `mod` declaration
+    /// and any `app.register_*` / `.add_*_system` statements referencing it from `lib.rs`, then
+    /// triggers a background script rebuild if the scripts crate exists.
+    pub fn delete_script_asset(&mut self, rel_path: &Path) -> Result<(), String> {
+        if rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return Err("Refusing to delete path outside assets root".to_string());
+        }
+        let full_path = self.assets_root.join(rel_path);
+        let ext = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "rs" && ext != "wasm" {
+            return Err(format!(
+                "'{}' is not a .rs or .wasm script file",
+                rel_path.display()
+            ));
+        }
+        let file_name = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if ext == "rs" && (file_name == "lib.rs" || file_name == "main.rs") {
+            return Err(format!("Cannot delete crate entry point '{file_name}'"));
+        }
+        if !full_path.is_file() {
+            return Err(format!("Script file '{}' does not exist", rel_path.display()));
+        }
+
+        std::fs::remove_file(&full_path)
+            .map_err(|e| format!("Failed to delete '{}': {e}", full_path.display()))?;
+
+        let mut rebuilt = false;
+        let mut unloaded = 0usize;
+        if ext == "wasm" {
+            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+            if let Some(app) = self.app.as_mut()
+                && let Some(script_host) = app.world_mut().resource_mut::<ScriptHost>()
+            {
+                unloaded = script_host.remove_runtime_by_path(&rel_str);
+            }
+        } else if ext == "rs"
+            && let Some(stem) = full_path.file_stem().and_then(|s| s.to_str())
+            && let Some(parent) = full_path.parent()
+        {
+            let lib_path = parent.join("lib.rs");
+            if lib_path.is_file() {
+                unregister_from_scripts_lib(&lib_path, stem)?;
+                if parent.parent().is_some_and(|p| p.join("Cargo.toml").is_file()) {
+                    let _ = self.build_scripts();
+                    rebuilt = true;
+                }
+            }
+        }
+
+        let msg = if rebuilt {
+            format!("Removed script '{}' and queued rebuild", rel_path.display())
+        } else if unloaded > 0 {
+            format!(
+                "Removed script '{}' and unloaded {unloaded} runtime(s)",
+                rel_path.display()
+            )
+        } else {
+            format!("Removed script '{}'", rel_path.display())
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
+        }
+        self.last_status = Some(msg);
+        Ok(())
+    }
+
     /// Attaches a registered script behavior (with its manifest default properties) to the
     /// currently selected entity via an undoable command.
     pub fn attach_script_behavior_to_selected(&mut self, type_name: &str) -> Result<(), String> {
@@ -1144,15 +1259,25 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 .as_ref()
                 .ok_or_else(|| "EngineHost not initialized".to_string())?
                 .world();
-            let default_props = world
+            let (default_props, allow_multiple) = world
                 .resource::<ScriptHost>()
                 .and_then(|h| {
-                    h.manifests()
-                        .into_iter()
-                        .find_map(|(_, m)| m.find(type_name).map(|t| t.default_value.clone()))
+                    h.manifests().into_iter().find_map(|(_, m)| {
+                        m.find(type_name)
+                            .map(|t| (t.default_value.clone(), t.allow_multiple))
+                    })
                 })
                 .unwrap_or_default();
             let prev = world.get::<ScriptData>(entity).cloned();
+            if !allow_multiple
+                && prev
+                    .as_ref()
+                    .is_some_and(|sd| sd.behaviors.iter().any(|b| b.type_name == type_name))
+            {
+                return Err(format!(
+                    "Behavior '{type_name}' does not allow multiple instances on the same entity"
+                ));
+            }
             let mut next = prev.clone().unwrap_or_default();
             next.behaviors.push(ScriptAttachment {
                 module: String::new(),
@@ -2065,7 +2190,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(script_host) = world.resource::<ScriptHost>() {
             for (_, manifest) in script_host.manifests() {
                 for entry in &manifest.types {
-                    available_script_types.push((entry.type_name.clone(), entry.kind));
+                    available_script_types.push((
+                        entry.type_name.clone(),
+                        entry.kind,
+                        entry.allow_multiple,
+                    ));
                 }
             }
         }
@@ -2524,6 +2653,45 @@ fn register_in_scripts_lib(
     }
 
     std::fs::write(lib_path, contents)
+        .map_err(|e| format!("Failed to update '{}': {e}", lib_path.display()))
+}
+
+fn unregister_from_scripts_lib(lib_path: &Path, mod_name: &str) -> Result<(), String> {
+    let contents = std::fs::read_to_string(lib_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", lib_path.display()))?;
+    let mod_decl = format!("mod {mod_name};");
+    let pub_mod_decl = format!("pub mod {mod_name};");
+    let mod_prefix = format!("{mod_name}::");
+
+    let mut kept = Vec::new();
+    let mut skip_chained = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if skip_chained {
+            if trimmed.starts_with('.') {
+                skip_chained = !trimmed.ends_with(';');
+                continue;
+            }
+            skip_chained = false;
+        }
+        if trimmed == mod_decl || trimmed == pub_mod_decl {
+            continue;
+        }
+        if trimmed.contains(&mod_prefix) && trimmed.starts_with("app.") {
+            skip_chained = !trimmed.ends_with(';');
+            continue;
+        }
+        if trimmed.contains(&mod_prefix) {
+            continue;
+        }
+        kept.push(line);
+    }
+
+    let mut out = kept.join("\n");
+    if contents.ends_with('\n') {
+        out.push('\n');
+    }
+    std::fs::write(lib_path, out)
         .map_err(|e| format!("Failed to update '{}': {e}", lib_path.display()))
 }
 

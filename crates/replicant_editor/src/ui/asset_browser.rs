@@ -89,7 +89,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | TEX to spawn | SCR to load WASM"),
+                    .child("Click DIR to enter | SCN to open | TEX to spawn | SCR to load WASM | x to remove SCR"),
             );
 
         let mut grid = div()
@@ -124,69 +124,110 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Other => rgb(0x334155),
                 };
                 let rel_path = entry.rel_path.clone();
+                let rel_delete = entry.rel_path.clone();
                 let kind = entry.kind;
+                let can_delete_script = kind == AssetKind::Script
+                    && !matches!(entry.name.as_str(), "lib.rs" | "main.rs")
+                    && entry
+                        .rel_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("rs") || e.eq_ignore_ascii_case("wasm")
+                        });
 
-                grid = grid.child(
-                    div()
-                        .id(("asset-item", idx))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(0x232732))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_click(cx.listener(move |this, _, _, cx| match kind {
-                            AssetKind::Directory => {
-                                this.current_dir = rel_path.clone();
-                                cx.notify();
-                            }
-                            AssetKind::Scene => {
-                                if let Err(err) = this.host.borrow_mut().open_asset_scene(&rel_path)
-                                {
-                                    log::error!("Failed to open scene asset: {err}");
+                let mut chip = div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x232732))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id(("asset-item", idx))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| match kind {
+                                AssetKind::Directory => {
+                                    this.current_dir = rel_path.clone();
+                                    cx.notify();
                                 }
-                                cx.emit(EditorChanged);
-                                cx.notify();
-                            }
-                            AssetKind::Texture => {
+                                AssetKind::Scene => {
+                                    if let Err(err) =
+                                        this.host.borrow_mut().open_asset_scene(&rel_path)
+                                    {
+                                        log::error!("Failed to open scene asset: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }
+                                AssetKind::Texture => {
+                                    if let Err(err) =
+                                        this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
+                                    {
+                                        log::error!("Failed to spawn sprite from asset: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }
+                                AssetKind::Script => {
+                                    if let Err(err) =
+                                        this.host.borrow_mut().load_script_asset(&rel_path)
+                                    {
+                                        log::warn!("Script asset action: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(badge_bg)
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .child(entry.kind.badge()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xd8dee9))
+                                    .child(entry.name),
+                            ),
+                    );
+
+                if can_delete_script {
+                    chip = chip.child(
+                        div()
+                            .id(("asset-script-rm", idx))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(2.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(0x7f1d1d))
+                            .text_color(rgb(0xfecaca))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Err(err) =
-                                    this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
+                                    this.host.borrow_mut().delete_script_asset(&rel_delete)
                                 {
-                                    log::error!("Failed to spawn sprite from asset: {err}");
+                                    log::error!("Failed to remove script: {err}");
                                 }
                                 cx.emit(EditorChanged);
                                 cx.notify();
-                            }
-                            AssetKind::Script => {
-                                if let Err(err) =
-                                    this.host.borrow_mut().load_script_asset(&rel_path)
-                                {
-                                    log::warn!("Script asset action: {err}");
-                                }
-                                cx.emit(EditorChanged);
-                                cx.notify();
-                            }
-                            _ => {}
-                        }))
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(badge_bg)
-                                .text_xs()
-                                .text_color(rgb(0xffffff))
-                                .child(entry.kind.badge()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xd8dee9))
-                                .child(entry.name),
-                        ),
-                );
+                            }))
+                            .child("x"),
+                    );
+                }
+
+                grid = grid.child(chip);
             }
         }
 
