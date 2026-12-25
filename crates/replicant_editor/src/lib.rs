@@ -4,11 +4,13 @@ pub mod commands;
 pub mod editor;
 pub mod host;
 pub mod lsp;
+pub mod project;
 pub mod registry;
 pub mod ui;
 pub mod viewport;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -21,19 +23,23 @@ pub use commands::{
     SetComponentCommand, SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
     SetSpriteCommand, SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
+pub use editor::{RustHighlighter, ScriptDocument};
 pub use host::{
     ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorMode, EditorStats,
     EngineHost, EntityKind, HierarchyEntry, InspectedEntity, PlaySessionSnapshot,
     ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrameSink,
     ViewportSinkKind,
 };
+pub use project::{
+    EditorLayoutPrefs, EditorSession, LoadedProject, PROJECT_MANIFEST_FILE, ProjectManifest,
+    ProjectSession, ProjectTemplate, RecentProject,
+};
 pub use registry::{
     AddableComponentEntry, ComponentDomain, EditorComponentDesc, EditorComponentRegistry,
 };
-pub use editor::{RustHighlighter, ScriptDocument};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
-    InspectorPanel, OpenScriptFile, ScriptEditorPanel, TitleBar, ViewportPanel,
+    InspectorPanel, OpenScriptFile, ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
@@ -42,6 +48,7 @@ pub use viewport::{
 /// Top-level builder for launching the GPUI-hosted Replicant Editor.
 pub struct EditorApp {
     config: EditorConfig,
+    startup_project_path: Option<PathBuf>,
 }
 
 impl Default for EditorApp {
@@ -54,7 +61,11 @@ impl EditorApp {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            config: EditorConfig::default(),
+            config: EditorConfig {
+                spawn_demo_scene: false,
+                ..EditorConfig::default()
+            },
+            startup_project_path: None,
         }
     }
 
@@ -64,10 +75,59 @@ impl EditorApp {
         self
     }
 
+    #[must_use]
+    pub fn with_startup_project_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.startup_project_path = Some(path.into());
+        self
+    }
+
     /// Starts the GPUI application event loop and opens the main editor window.
     pub fn run(self) {
-        let config = self.config;
+        let mut config = self.config;
         let title = config.title.clone();
+        let mut session = EditorSession::load();
+
+        // Resolve initial project: CLI argument takes priority, then persisted `last_project`.
+        let mut startup_error: Option<String> = None;
+        if config.initial_project.is_none() {
+            if let Some(cli_path) = self.startup_project_path {
+                match LoadedProject::open(&cli_path) {
+                    Ok(project) => {
+                        session.record_project_opened(&project);
+                        session.save();
+                        config.initial_project = Some(project);
+                    }
+                    Err(err) => {
+                        log::error!(
+                            "Failed to open startup project '{}': {err}",
+                            cli_path.display()
+                        );
+                        startup_error = Some(err);
+                    }
+                }
+            } else if let Some(last_path) = session.last_project.clone() {
+                match LoadedProject::open(&last_path) {
+                    Ok(project) => {
+                        session.record_project_opened(&project);
+                        session.save();
+                        config.initial_project = Some(project);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Last opened project '{}' is unavailable ({err}); returning to Project Hub",
+                            last_path.display()
+                        );
+                        session.clear_last_project();
+                        session.save();
+                    }
+                }
+            }
+        }
+
+        let initial_project_session = config
+            .initial_project
+            .as_ref()
+            .and_then(ProjectSession::load);
 
         Application::new().run(move |cx| {
             let host = match EngineHost::new(config.clone()) {
@@ -100,8 +160,19 @@ impl EditorApp {
             };
 
             let host_for_window = Rc::clone(&host);
+            let session_for_window = session.clone();
+            let proj_session_for_window = initial_project_session.clone();
+            let err_for_window = startup_error.clone();
             let _ = cx.open_window(window_options, move |_window, cx| {
-                cx.new(|cx| EditorWorkspace::new(host_for_window, cx))
+                cx.new(|cx| {
+                    EditorWorkspace::new_with_session(
+                        host_for_window,
+                        session_for_window,
+                        proj_session_for_window,
+                        err_for_window,
+                        cx,
+                    )
+                })
             });
             cx.activate(true);
         });

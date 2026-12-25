@@ -2,155 +2,35 @@
 //! 2D/3D toggle), Hierarchy panel, central ViewportPanel, Inspector panel, and status bar.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, rgb,
+    AppContext, Context, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, div, px, rgb, rgba,
 };
 
 use crate::host::EngineHost;
+use crate::project::{
+    EditorLayoutPrefs, EditorSession, LoadedProject, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH,
+    MAX_INSPECTOR_WIDTH, MAX_SPLIT_RATIO, MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH,
+    MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession, ProjectTemplate,
+    default_projects_parent_dir, sanitize_project_dir_name,
+};
+use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
-    ScriptEditorPanel, TitleBar, ViewportPanel,
+    ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 use crate::viewport::{GizmoTool, ViewportMode};
-
-const DEFAULT_HIERARCHY_WIDTH: f32 = 230.0;
-const MIN_HIERARCHY_WIDTH: f32 = 160.0;
-const MAX_HIERARCHY_WIDTH: f32 = 520.0;
-
-const DEFAULT_INSPECTOR_WIDTH: f32 = 280.0;
-const MIN_INSPECTOR_WIDTH: f32 = 220.0;
-const MAX_INSPECTOR_WIDTH: f32 = 640.0;
-
-const DEFAULT_BOTTOM_HEIGHT: f32 = 190.0;
-const MIN_BOTTOM_HEIGHT: f32 = 80.0;
-const MAX_BOTTOM_HEIGHT: f32 = 560.0;
 
 const MIN_VIEWPORT_WIDTH: f32 = 200.0;
 const MIN_VIEWPORT_HEIGHT: f32 = 160.0;
 const SPLITTER_THICKNESS: f32 = 5.0;
-const DEFAULT_SPLIT_RATIO: f32 = 0.5;
-const MIN_SPLIT_RATIO: f32 = 0.2;
-const MAX_SPLIT_RATIO: f32 = 0.8;
-
-#[derive(Debug, Clone, Copy)]
-struct EditorLayoutPrefs {
-    hierarchy_width: f32,
-    inspector_width: f32,
-    bottom_height: f32,
-    split_ratio: f32,
-}
-
-impl Default for EditorLayoutPrefs {
-    fn default() -> Self {
-        Self {
-            hierarchy_width: DEFAULT_HIERARCHY_WIDTH,
-            inspector_width: DEFAULT_INSPECTOR_WIDTH,
-            bottom_height: DEFAULT_BOTTOM_HEIGHT,
-            split_ratio: DEFAULT_SPLIT_RATIO,
-        }
-    }
-}
-
-impl EditorLayoutPrefs {
-    fn config_path() -> Option<PathBuf> {
-        #[cfg(target_os = "windows")]
-        {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|dir| PathBuf::from(dir).join("replicant").join("editor_layout.cfg"))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-                return Some(PathBuf::from(dir).join("replicant").join("editor_layout.cfg"));
-            }
-            std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("replicant")
-                    .join("editor_layout.cfg")
-            })
-        }
-    }
-
-    fn parse(contents: &str) -> Self {
-        let mut prefs = Self::default();
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, val)) = line.split_once('=') else {
-                continue;
-            };
-            let Ok(num) = val.trim().parse::<f32>() else {
-                continue;
-            };
-            if !num.is_finite() {
-                continue;
-            }
-            match key.trim() {
-                "hierarchy_width" => {
-                    prefs.hierarchy_width = num.clamp(MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH);
-                }
-                "inspector_width" => {
-                    prefs.inspector_width = num.clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
-                }
-                "bottom_height" => {
-                    prefs.bottom_height = num.clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
-                }
-                "split_ratio" => {
-                    prefs.split_ratio = num.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
-                }
-                _ => {}
-            }
-        }
-        prefs
-    }
-
-    fn serialize(&self) -> String {
-        format!(
-            "hierarchy_width={:.1}\ninspector_width={:.1}\nbottom_height={:.1}\nsplit_ratio={:.3}\n",
-            self.hierarchy_width, self.inspector_width, self.bottom_height, self.split_ratio
-        )
-    }
-
-    fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        Self::parse(&contents)
-    }
-
-    fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            log::warn!(
-                "Failed to create editor layout directory ({}): {err}",
-                parent.display()
-            );
-            return;
-        }
-        if let Err(err) = std::fs::write(&path, self.serialize()) {
-            log::warn!(
-                "Failed to save editor layout prefs ({}): {err}",
-                path.display()
-            );
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizeHandle {
@@ -175,6 +55,24 @@ enum CenterViewMode {
     Split,
 }
 
+impl CenterViewMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Code => "code",
+            Self::Split => "split",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "code" => Self::Code,
+            "split" => Self::Split,
+            _ => Self::Scene,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BottomTab {
     #[default]
@@ -183,10 +81,53 @@ enum BottomTab {
     Hidden,
 }
 
+impl BottomTab {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assets => "assets",
+            Self::Console => "console",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "console" => Self::Console,
+            "hidden" => Self::Hidden,
+            _ => Self::Assets,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveMenu {
+    #[default]
+    None,
+    Hamburger,
+    ProjectSwitcher,
+}
+
+#[derive(Debug, Clone)]
+struct NewProjectModalState {
+    name: String,
+    parent_dir: PathBuf,
+    template: ProjectTemplate,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DeleteProjectModalState {
+    name: String,
+    path: PathBuf,
+    error: Option<String>,
+}
+
 /// Root GPUI view for the Replicant Editor window.
 pub struct EditorWorkspace {
     host: Rc<RefCell<EngineHost>>,
+    session: EditorSession,
     focus_handle: FocusHandle,
+    modal_focus_handle: FocusHandle,
     title_bar: Entity<TitleBar>,
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
@@ -201,13 +142,29 @@ pub struct EditorWorkspace {
     bottom_height: f32,
     split_ratio: f32,
     active_resize: Option<ResizeDrag>,
+    active_menu: ActiveMenu,
+    new_project_modal: Option<NewProjectModalState>,
+    delete_project_modal: Option<DeleteProjectModalState>,
+    project_error: Option<String>,
     _subscriptions: Vec<Subscription>,
     _build_poll_task: Task<()>,
 }
 
 impl EditorWorkspace {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
+        let session = EditorSession::load();
+        Self::new_with_session(host, session, None, None, cx)
+    }
+
+    pub fn new_with_session(
+        host: Rc<RefCell<EngineHost>>,
+        session: EditorSession,
+        initial_project_session: Option<ProjectSession>,
+        startup_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
+        let modal_focus_handle = cx.focus_handle();
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
@@ -218,6 +175,25 @@ impl EditorWorkspace {
 
         let sub_t = cx.subscribe(&title_bar, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
+        });
+        let sub_ta = cx.subscribe(&title_bar, |this, _, action: &TitleBarAction, cx| {
+            let next = match action {
+                TitleBarAction::ToggleHamburgerMenu => {
+                    if this.active_menu == ActiveMenu::Hamburger {
+                        ActiveMenu::None
+                    } else {
+                        ActiveMenu::Hamburger
+                    }
+                }
+                TitleBarAction::ToggleProjectSwitcher => {
+                    if this.active_menu == ActiveMenu::ProjectSwitcher {
+                        ActiveMenu::None
+                    } else {
+                        ActiveMenu::ProjectSwitcher
+                    }
+                }
+            };
+            this.set_active_menu(next, cx);
         });
         let sub_h = cx.subscribe(&hierarchy, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
@@ -230,9 +206,11 @@ impl EditorWorkspace {
             this.notify_all(cx);
         });
         let sub_s = cx.subscribe(&script_editor, |this, _, _: &EditorChanged, cx| {
+            this.save_active_project_session(cx);
             this.notify_all(cx);
         });
         let sub_a = cx.subscribe(&asset_browser, |this, _, _: &EditorChanged, cx| {
+            this.save_active_project_session(cx);
             this.notify_all(cx);
         });
         let sub_open = cx.subscribe(&asset_browser, |this, _, event: &OpenScriptFile, cx| {
@@ -242,7 +220,7 @@ impl EditorWorkspace {
             this.notify_all(cx);
         });
 
-        let prefs = EditorLayoutPrefs::load();
+        let prefs = session.layout.clamped();
 
         // Poll background script builds independently of ViewportPanel::render so
         // Ctrl+S / Build Scripts always completes and hot-reloads in Code-only mode too.
@@ -273,9 +251,11 @@ impl EditorWorkspace {
             }
         });
 
-        Self {
+        let mut ws = Self {
             host,
+            session,
             focus_handle,
+            modal_focus_handle,
             title_bar,
             hierarchy,
             viewport,
@@ -290,10 +270,352 @@ impl EditorWorkspace {
             bottom_height: prefs.bottom_height,
             split_ratio: prefs.split_ratio,
             active_resize: None,
+            active_menu: ActiveMenu::None,
+            new_project_modal: None,
+            delete_project_modal: None,
+            project_error: startup_error,
             _subscriptions: vec![
-                sub_t, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
+                sub_t, sub_ta, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
             ],
             _build_poll_task: build_poll_task,
+        };
+
+        if let Some(ps) = initial_project_session {
+            ws.apply_project_session(&ps, cx);
+        }
+
+        ws
+    }
+
+    fn prune_missing_recents(&mut self) {
+        if self.session.prune_missing_projects() {
+            self.session.save();
+        }
+    }
+
+    fn set_active_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        if menu != ActiveMenu::None {
+            self.prune_missing_recents();
+        }
+        self.active_menu = menu;
+        let menu_open = menu == ActiveMenu::Hamburger;
+        let switcher_open = menu == ActiveMenu::ProjectSwitcher;
+        cx.update_entity(&self.title_bar, |bar, cx| {
+            bar.set_menu_states(menu_open, switcher_open, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_menus(&mut self, cx: &mut Context<Self>) {
+        if self.active_menu != ActiveMenu::None {
+            self.set_active_menu(ActiveMenu::None, cx);
+        }
+    }
+
+    fn save_active_project_session(&self, cx: &mut Context<Self>) {
+        let (open_scripts, active_script_idx) = cx.update_entity(&self.script_editor, |ed, _| {
+            (ed.open_file_paths(), ed.active_tab_index())
+        });
+        let h = self.host.borrow();
+        if let Some(project) = h.active_project()
+            && let Some(ps) = h.capture_project_session(
+                &open_scripts,
+                active_script_idx,
+                self.center_mode.as_str(),
+                self.bottom_tab.as_str(),
+            )
+        {
+            ps.save(project);
+        }
+    }
+
+    fn apply_project_session(&mut self, ps: &ProjectSession, cx: &mut Context<Self>) {
+        self.center_mode = CenterViewMode::from_str_lossy(&ps.center_mode);
+        self.bottom_tab = BottomTab::from_str_lossy(&ps.bottom_tab);
+        let project_root = self
+            .host
+            .borrow()
+            .active_project()
+            .map(|p| p.root().to_path_buf());
+        if let Some(root) = project_root {
+            for rel in &ps.open_scripts {
+                let abs = root.join(rel);
+                if abs.is_file() {
+                    let _ = cx.update_entity(&self.script_editor, |ed, cx| {
+                        ed.open_file(abs, None, cx)
+                    });
+                }
+            }
+        }
+    }
+
+    fn open_project_at_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.save_active_project_session(cx);
+
+        let loaded = match LoadedProject::open(path) {
+            Ok(p) => p,
+            Err(err) => {
+                log::error!("Failed to open project '{}': {err}", path.display());
+                if !path.exists() {
+                    self.session.remove_project(path);
+                    self.session.save();
+                }
+                self.project_error = Some(err);
+                self.notify_all(cx);
+                return;
+            }
+        };
+
+        cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+
+        let open_res = self.host.borrow_mut().open_project(loaded.clone());
+        let restored_session = match open_res {
+            Ok(session) => session,
+            Err(err) => {
+                log::error!("EngineHost failed to open project: {err}");
+                self.project_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.project_error = None;
+        self.new_project_modal = None;
+        self.session.record_project_opened(&loaded);
+        self.session.save();
+
+        if let Some(ps) = restored_session {
+            self.apply_project_session(&ps, cx);
+        } else {
+            self.center_mode = CenterViewMode::Scene;
+            self.bottom_tab = BottomTab::Assets;
+        }
+        self.save_active_project_session(cx);
+        self.notify_all(cx);
+    }
+
+    fn create_project_from_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.new_project_modal.clone() else {
+            return;
+        };
+        self.save_active_project_session(cx);
+        cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+
+        let create_res = self.host.borrow_mut().create_project(
+            &modal.parent_dir,
+            &modal.name,
+            modal.template,
+        );
+        match create_res {
+            Ok(project) => {
+                self.new_project_modal = None;
+                self.project_error = None;
+                self.center_mode = CenterViewMode::Scene;
+                self.bottom_tab = BottomTab::Assets;
+                self.session.record_project_opened(&project);
+                self.session.save();
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            Err(err) => {
+                if let Some(m) = self.new_project_modal.as_mut() {
+                    m.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_active_project(&mut self, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.save_active_project_session(cx);
+        cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        let close_res = self.host.borrow_mut().close_project();
+        if let Err(err) = close_res {
+            log::error!("Failed to close project: {err}");
+            self.project_error = Some(err);
+        } else {
+            self.session.clear_last_project();
+            self.session.prune_missing_projects();
+            self.session.save();
+            self.project_error = None;
+        }
+        self.notify_all(cx);
+    }
+
+    fn request_delete_project(&mut self, name: String, path: PathBuf, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        self.new_project_modal = None;
+        self.delete_project_modal = Some(DeleteProjectModalState {
+            name,
+            path,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn confirm_delete_project(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.delete_project_modal.clone() else {
+            return;
+        };
+
+        // If deleting the currently active project, close it first so VFS mounts and
+        // rust-analyzer LSP release any OS file handles before deleting the directory.
+        let is_active = self
+            .host
+            .borrow()
+            .active_project()
+            .is_some_and(|p| p.root() == modal.path);
+        if is_active {
+            self.close_active_project(cx);
+        }
+
+        match LoadedProject::delete_directory(&modal.path) {
+            Ok(()) => {
+                self.session.remove_project(&modal.path);
+                self.session.prune_missing_projects();
+                self.session.save();
+                self.delete_project_modal = None;
+                self.project_error = None;
+                self.notify_all(cx);
+            }
+            Err(err) => {
+                log::error!(
+                    "Failed to delete project '{}': {err}",
+                    modal.path.display()
+                );
+                if let Some(m) = self.delete_project_modal.as_mut() {
+                    m.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_new_project_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        let parent_dir = self
+            .session
+            .recent_projects
+            .first()
+            .and_then(|r| r.path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(default_projects_parent_dir);
+        self.new_project_modal = Some(NewProjectModalState {
+            name: "MyGame".to_string(),
+            parent_dir,
+            template: ProjectTemplate::Starter2d,
+            error: None,
+        });
+        if let Some(win) = window {
+            win.focus(&self.modal_focus_handle);
+        }
+        cx.notify();
+    }
+
+    fn prompt_open_project_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Replicant Project Folder".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    this.open_project_at_path(&dir, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_new_project_parent_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Parent Folder for New Project".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(m) = this.new_project_modal.as_mut() {
+                        m.parent_dir = dir;
+                        m.error = None;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reveal_project_in_explorer(&self) {
+        let Some(root) = self
+            .host
+            .borrow()
+            .active_project()
+            .map(|p| p.root().to_path_buf())
+        else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("explorer").arg(&root).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(&root).spawn();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = std::process::Command::new("xdg-open").arg(&root).spawn();
+    }
+
+    fn on_modal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_project_modal.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "escape" => {
+                self.new_project_modal = None;
+                cx.notify();
+            }
+            "enter" => {
+                self.create_project_from_modal(cx);
+            }
+            "backspace" => {
+                if let Some(m) = self.new_project_modal.as_mut() {
+                    m.name.pop();
+                    m.error = None;
+                }
+                cx.notify();
+            }
+            _ => {
+                if !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && let Some(ref ch_str) = ks.key_char
+                    && !ch_str.is_empty()
+                    && ch_str.chars().all(|c| !c.is_control())
+                    && let Some(m) = self.new_project_modal.as_mut()
+                {
+                    m.name.push_str(ch_str);
+                    m.error = None;
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -392,13 +714,13 @@ impl EditorWorkspace {
 
     fn on_resize_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_resize.take().is_some() {
-            EditorLayoutPrefs {
+            self.session.layout = EditorLayoutPrefs {
                 hierarchy_width: self.hierarchy_width,
                 inspector_width: self.inspector_width,
                 bottom_height: self.bottom_height,
                 split_ratio: self.split_ratio,
-            }
-            .save();
+            };
+            self.session.save();
             cx.stop_propagation();
             cx.notify();
         }
@@ -428,32 +750,79 @@ impl EditorWorkspace {
     }
 
     fn do_save(&mut self, cx: &mut Context<Self>) {
-        let path = self.host.borrow().default_scene_path();
-        if let Err(err) = self.host.borrow_mut().save_scene_to_path(&path) {
+        let Some(path) = self.host.borrow().default_scene_path() else {
+            log::warn!("Cannot save scene: no project is open");
+            return;
+        };
+        let save_res = self.host.borrow_mut().save_scene_to_path(&path);
+        if let Err(err) = save_res {
             log::error!("Save scene failed ({}): {err}", path.display());
+        } else {
+            self.save_active_project_session(cx);
         }
         self.notify_all(cx);
     }
 
     fn do_open(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.host.borrow_mut().open_all_scenes() {
+        let open_res = self.host.borrow_mut().open_all_scenes();
+        if let Err(err) = open_res {
             log::error!("Open scenes failed: {err}");
+        } else {
+            self.save_active_project_session(cx);
         }
         self.notify_all(cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        if ks.key == "escape" {
+            if self.delete_project_modal.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.new_project_modal.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.active_menu != ActiveMenu::None {
+                self.close_menus(cx);
+                return;
+            }
+        }
+        if ctrl_or_cmd && ks.modifiers.shift {
+            match ks.key.as_str() {
+                "n" => {
+                    self.open_new_project_modal(Some(window), cx);
+                    return;
+                }
+                "o" => {
+                    self.prompt_open_project_dialog(cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !self.host.borrow().has_active_project() {
+            return;
+        }
         match ks.key.as_str() {
             "z" if ctrl_or_cmd && ks.modifiers.shift => self.do_redo(cx),
             "z" if ctrl_or_cmd => self.do_undo(cx),
             "y" if ctrl_or_cmd => self.do_redo(cx),
             "s" if ctrl_or_cmd => self.do_save(cx),
+            "b" if ctrl_or_cmd => {
+                let _ = self.host.borrow_mut().build_scripts();
+                cx.notify();
+            }
             "t" if ctrl_or_cmd => {
-                if self.host.borrow().editor_mode().is_edit() {
-                    if let Err(err) = self.host.borrow_mut().add_new_scene() {
+                let is_edit = self.host.borrow().editor_mode().is_edit();
+                if is_edit {
+                    let add_res = self.host.borrow_mut().add_new_scene();
+                    if let Err(err) = add_res {
                         log::error!("Add new scene failed: {err}");
+                    } else {
+                        self.save_active_project_session(cx);
                     }
                     self.notify_all(cx);
                 }
@@ -690,7 +1059,8 @@ impl Render for EditorWorkspace {
                         false,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            if let Err(err) = this.host.borrow_mut().create_ecs_system_script() {
+                            let res = this.host.borrow_mut().create_ecs_system_script();
+                            if let Err(err) = res {
                                 log::error!("Failed to create global ECS script: {err}");
                             } else {
                                 this.open_pending_created_script(cx);
@@ -879,6 +1249,7 @@ impl Render for EditorWorkspace {
             .is_some_and(|d| d.handle == ResizeHandle::Inspector);
 
         let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1004,7 +1375,14 @@ impl Render for EditorWorkspace {
             }),
         ));
 
-        root.child(self.title_bar.clone()).child(
+        let has_project = self.host.borrow().has_active_project();
+        let active_project_root = self
+            .host
+            .borrow()
+            .active_project()
+            .map(|p| p.root().to_path_buf());
+
+        let workspace_body = if has_project {
             div()
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
@@ -1155,9 +1533,1041 @@ impl Render for EditorWorkspace {
                         ),
                 )
                 .child(bottom_section)
-                .child(status_bar),
-        )
+                .child(status_bar)
+        } else {
+            self.render_welcome_hub(cx)
+        };
+
+        root = root.child(self.title_bar.clone()).child(workspace_body);
+
+        if self.active_menu == ActiveMenu::Hamburger {
+            root = root.child(self.render_hamburger_menu(has_project, is_edit, cx));
+        } else if self.active_menu == ActiveMenu::ProjectSwitcher {
+            root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
+        }
+
+        if self.new_project_modal.is_some() {
+            root = root.child(self.render_new_project_modal(cx));
+        }
+        if self.delete_project_modal.is_some() {
+            root = root.child(self.render_delete_project_modal(cx));
+        }
+
+        root
     }
+}
+
+impl EditorWorkspace {
+    fn render_welcome_hub(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        self.prune_missing_recents();
+        let recents = self.session.recent_projects.clone();
+        let err_msg = self.project_error.clone();
+
+        let mut recent_list = div().flex().flex_col().gap(px(4.0)).w_full();
+        if recents.is_empty() {
+            recent_list = recent_list.child(
+                div()
+                    .py(px(12.0))
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("No recent projects yet. Create a new project or open an existing folder."),
+            );
+        } else {
+            for (idx, entry) in recents.into_iter().enumerate() {
+                let open_path = entry.path.clone();
+                let delete_path = entry.path.clone();
+                let delete_name = entry.name.clone();
+                let remove_path = entry.path.clone();
+                let path_display = entry.path.to_string_lossy().into_owned();
+                recent_list = recent_list.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x1f232d))
+                        .hover(|s| s.bg(rgb(0x282e3b)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(("hub-recent-open", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_project_at_path(&open_path, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe5e9f0))
+                                        .child(entry.name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x64748b))
+                                        .child(path_display),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("hub-recent-delete", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0x94a3b8))
+                                        .hover(|s| s.bg(rgb(0x7f1d1d)).text_color(rgb(0xfecaca)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_delete_project(
+                                                delete_name.clone(),
+                                                delete_path.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Delete"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("hub-recent-rm", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0x64748b))
+                                        .hover(|s| s.bg(rgb(0x334155)).text_color(rgb(0xe2e8f0)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.session.remove_project(&remove_path);
+                                            this.session.save();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(0x15171c))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .child(
+                div()
+                    .w(px(560.0))
+                    .p(px(24.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1b1e26))
+                    .border_1()
+                    .border_color(rgb(0x2e3340))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x3b82f6))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("R"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf1f5f9))
+                                            .child("Replicant Project Hub"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x94a3b8))
+                                            .child("Each project has its own isolated assets, scenes, and Rust scripts directory."),
+                                    ),
+                            ),
+                    )
+                    .when_some(err_msg, |el, msg| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x451a1a))
+                                .border_1()
+                                .border_color(rgb(0x991b1b))
+                                .text_xs()
+                                .text_color(rgb(0xfecaca))
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("hub-new-project-btn")
+                                    .px(px(14.0))
+                                    .py(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x3b82f6))
+                                    .hover(|s| s.bg(rgb(0x2563eb)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_project_modal(Some(window), cx);
+                                    }))
+                                    .child("+ New Project"),
+                            )
+                            .child(
+                                div()
+                                    .id("hub-open-project-btn")
+                                    .px(px(14.0))
+                                    .py(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x2b303b))
+                                    .hover(|s| s.bg(rgb(0x363d4a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xe5e9f0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prompt_open_project_dialog(cx);
+                                    }))
+                                    .child("Open Project..."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("RECENT PROJECTS"),
+                            )
+                            .child(recent_list),
+                    ),
+            )
+    }
+
+    fn render_hamburger_menu(
+        &self,
+        has_project: bool,
+        is_edit: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let recents: Vec<_> = self.session.recent_projects.iter().take(5).cloned().collect();
+        let left_offset = if cfg!(target_os = "macos") {
+            px(76.0)
+        } else {
+            px(8.0)
+        };
+
+        let mut menu = div()
+            .id("hamburger-menu-popover")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT + 2.0))
+            .left(left_offset)
+            .w(px(250.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Project"))
+            .child(menu_item(
+                "menu-new-project",
+                "New Project...",
+                Some("Ctrl+Shift+N"),
+                true,
+                cx.listener(|this, _, window, cx| {
+                    this.open_new_project_modal(Some(window), cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-open-project",
+                "Open Project...",
+                Some("Ctrl+Shift+O"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.prompt_open_project_dialog(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-close-project",
+                "Close Project",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_active_project(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-delete-project",
+                "Delete Project...",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    let active = this
+                        .host
+                        .borrow()
+                        .active_project()
+                        .map(|p| (p.name().to_owned(), p.root().to_path_buf()));
+                    if let Some((name, path)) = active {
+                        this.request_delete_project(name, path, cx);
+                    }
+                }),
+            ));
+
+        if !recents.is_empty() {
+            menu = menu
+                .child(menu_divider())
+                .child(menu_section_label("Recent Projects"));
+            for (idx, r) in recents.into_iter().enumerate() {
+                let path = r.path.clone();
+                menu = menu.child(menu_item_indexed(
+                    ("menu-recent-proj", idx),
+                    r.name,
+                    None,
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_project_at_path(&path, cx);
+                    }),
+                ));
+            }
+        }
+
+        menu = menu
+            .child(menu_divider())
+            .child(menu_section_label("Scene & Scripts"))
+            .child(menu_item(
+                "menu-new-scene",
+                "New Scene",
+                Some("Ctrl+T"),
+                has_project && is_edit,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let add_res = this.host.borrow_mut().add_new_scene();
+                    if let Err(err) = add_res {
+                        log::error!("Add new scene failed: {err}");
+                    } else {
+                        this.save_active_project_session(cx);
+                    }
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-save-scene",
+                "Save Scene",
+                Some("Ctrl+S"),
+                has_project && is_edit,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.do_save(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-open-all-scenes",
+                "Open All Project Scenes",
+                None,
+                has_project && is_edit,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.do_open(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-build-scripts",
+                "Build Scripts",
+                Some("Ctrl+B"),
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let _ = this.host.borrow_mut().build_scripts();
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-reveal-project",
+                "Reveal Project Folder",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.reveal_project_in_explorer();
+                }),
+            ))
+            .child(menu_divider())
+            .child(menu_item(
+                "menu-quit",
+                "Quit Replicant",
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.save_active_project_session(cx);
+                    this.session.save();
+                    cx.quit();
+                }),
+            ));
+
+        div()
+            .id("hamburger-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_project_switcher(
+        &self,
+        active_root: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let recents = self.session.recent_projects.clone();
+        let left_offset = if cfg!(target_os = "macos") {
+            px(124.0)
+        } else {
+            px(56.0)
+        };
+
+        let mut popover = div()
+            .id("project-switcher-popover")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT + 2.0))
+            .left(left_offset)
+            .w(px(300.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Switch Project"));
+
+        if recents.is_empty() {
+            popover = popover.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("No recent projects"),
+            );
+        } else {
+            for (idx, r) in recents.into_iter().enumerate() {
+                let is_current = active_root.is_some_and(|cur| cur == r.path);
+                let path = r.path.clone();
+                let path_str = r.path.to_string_lossy().into_owned();
+                popover = popover.child(
+                    div()
+                        .id(("switcher-recent", idx))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .cursor_pointer()
+                        .bg(if is_current {
+                            rgb(0x293245)
+                        } else {
+                            rgb(0x20242e)
+                        })
+                        .hover(|s| s.bg(rgb(0x2d3546)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_project_at_path(&path, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe5e9f0))
+                                        .child(r.name),
+                                )
+                                .when(is_current, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x60a5fa))
+                                            .child("Active"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child(path_str),
+                        ),
+                );
+            }
+        }
+
+        popover = popover
+            .child(menu_divider())
+            .child(menu_item(
+                "switcher-new-project",
+                "+ New Project...",
+                None,
+                true,
+                cx.listener(|this, _, window, cx| {
+                    this.open_new_project_modal(Some(window), cx);
+                }),
+            ))
+            .child(menu_item(
+                "switcher-open-project",
+                "Open Project...",
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.prompt_open_project_dialog(cx);
+                }),
+            ));
+
+        div()
+            .id("project-switcher-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .child(popover)
+    }
+
+    fn render_new_project_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal = self.new_project_modal.clone().unwrap_or_else(|| NewProjectModalState {
+            name: String::new(),
+            parent_dir: default_projects_parent_dir(),
+            template: ProjectTemplate::Starter2d,
+            error: None,
+        });
+        let slug = sanitize_project_dir_name(&modal.name);
+        let preview_path = if slug.is_empty() {
+            modal.parent_dir.display().to_string()
+        } else {
+            modal.parent_dir.join(&slug).display().to_string()
+        };
+        let is_starter = modal.template == ProjectTemplate::Starter2d;
+
+        div()
+            .id("new-project-modal-backdrop")
+            .track_focus(&self.modal_focus_handle)
+            .on_key_down(cx.listener(Self::on_modal_key_down))
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0b0d12b8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.new_project_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("new-project-modal-card")
+                    .w(px(460.0))
+                    .p(px(20.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1d212a))
+                    .border_1()
+                    .border_color(rgb(0x333b4a))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = window;
+                    })
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf1f5f9))
+                            .child("New Replicant Project"),
+                    )
+                    // Name input
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Project Name (type to edit)"),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-project-name-input")
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x14171e))
+                                    .border_1()
+                                    .border_color(rgb(0x3b82f6))
+                                    .text_sm()
+                                    .text_color(rgb(0xe5e9f0))
+                                    .on_click(cx.listener(|this, _, window, _| {
+                                        window.focus(&this.modal_focus_handle);
+                                    }))
+                                    .child(if modal.name.is_empty() {
+                                        "Enter project name...".to_string()
+                                    } else {
+                                        format!("{}|", modal.name)
+                                    }),
+                            ),
+                    )
+                    // Location picker
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Parent Location"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x14171e))
+                                            .border_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .text_xs()
+                                            .text_color(rgb(0xcbd5e1))
+                                            .child(modal.parent_dir.display().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("modal-browse-parent-btn")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x2b303b))
+                                            .hover(|s| s.bg(rgb(0x363d4a)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xe5e9f0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_new_project_parent_dialog(cx);
+                                            }))
+                                            .child("Browse..."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748b))
+                                    .child(format!("Project folder: {preview_path}")),
+                            ),
+                    )
+                    // Template selector
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Template"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("modal-template-starter")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if is_starter {
+                                                rgb(0x3b82f6)
+                                            } else {
+                                                rgb(0x2b303b)
+                                            })
+                                            .text_color(rgb(0xffffff))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.new_project_modal.as_mut() {
+                                                    m.template = ProjectTemplate::Starter2d;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(ProjectTemplate::Starter2d.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("modal-template-empty")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if !is_starter {
+                                                rgb(0x3b82f6)
+                                            } else {
+                                                rgb(0x2b303b)
+                                            })
+                                            .text_color(rgb(0xffffff))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.new_project_modal.as_mut() {
+                                                    m.template = ProjectTemplate::Empty;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(ProjectTemplate::Empty.label()),
+                                    ),
+                            ),
+                    )
+                    .when_some(modal.error, |el, err| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x451a1a))
+                                .border_1()
+                                .border_color(rgb(0x991b1b))
+                                .text_xs()
+                                .text_color(rgb(0xfecaca))
+                                .child(err),
+                        )
+                    })
+                    // Footer buttons
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("modal-cancel-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2b303b))
+                                    .hover(|s| s.bg(rgb(0x363d4a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe5e9f0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_project_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-create-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x3b82f6))
+                                    .hover(|s| s.bg(rgb(0x2563eb)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.create_project_from_modal(cx);
+                                    }))
+                                    .child("Create Project"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_delete_project_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(modal) = self.delete_project_modal.clone() else {
+            return div().id("delete-project-modal-empty");
+        };
+        let path_display = modal.path.display().to_string();
+        let remove_only_path = modal.path.clone();
+
+        div()
+            .id("delete-project-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0b0d12b8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.delete_project_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("delete-project-modal-card")
+                    .w(px(460.0))
+                    .p(px(20.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1d212a))
+                    .border_1()
+                    .border_color(rgb(0x7f1d1d))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xfecaca))
+                            .child(format!("Delete Project \"{}\"?", modal.name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xcbd5e1))
+                            .child("This will permanently delete the project folder and all of its assets, scenes, and scripts from disk. This action cannot be undone."),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x14171e))
+                            .border_1()
+                            .border_color(rgb(0x2e3340))
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(path_display),
+                    )
+                    .when_some(modal.error, |el, err| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x451a1a))
+                                .border_1()
+                                .border_color(rgb(0x991b1b))
+                                .text_xs()
+                                .text_color(rgb(0xfecaca))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("delete-modal-cancel-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2b303b))
+                                    .hover(|s| s.bg(rgb(0x363d4a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe5e9f0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_project_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("delete-modal-remove-list-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x334155))
+                                    .hover(|s| s.bg(rgb(0x475569)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.session.remove_project(&remove_only_path);
+                                        this.session.save();
+                                        this.delete_project_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Remove from List"),
+                            )
+                            .child(
+                                div()
+                                    .id("delete-modal-confirm-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0xb91c1c))
+                                    .hover(|s| s.bg(rgb(0xdc2626)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete_project(cx);
+                                    }))
+                                    .child("Delete Permanently"),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn menu_section_label(label: &'static str) -> impl IntoElement {
+    div()
+        .px(px(12.0))
+        .pt(px(5.0))
+        .pb(px(2.0))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0x64748b))
+        .child(label)
+}
+
+fn menu_divider() -> impl IntoElement {
+    div().my(px(4.0)).h(px(1.0)).w_full().bg(rgb(0x2e3340))
+}
+
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let mut el = div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(if enabled {
+            rgb(0xe5e9f0)
+        } else {
+            rgb(0x475569)
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2d3546)))
+            .on_click(on_click);
+    }
+    el.child(label).when_some(shortcut, |d, sc| {
+        d.child(div().text_xs().text_color(rgb(0x64748b)).child(sc))
+    })
+}
+
+fn menu_item_indexed(
+    id: (&'static str, usize),
+    label: String,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let mut el = div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(if enabled {
+            rgb(0xe5e9f0)
+        } else {
+            rgb(0x475569)
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2d3546)))
+            .on_click(on_click);
+    }
+    el.child(label).when_some(shortcut, |d, sc| {
+        d.child(div().text_xs().text_color(rgb(0x64748b)).child(sc))
+    })
 }
 
 fn toolbar_btn(

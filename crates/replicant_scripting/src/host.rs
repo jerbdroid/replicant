@@ -158,6 +158,25 @@ impl ScriptHost {
             .map(|(name, _)| name.clone())
     }
 
+    /// Removes and drops all loaded script runtimes, tracked `.wasm` asset handles, and
+    /// entity hydration state (e.g. when switching projects in the editor).
+    pub fn clear(&mut self) {
+        let had_any = !self.runtimes.is_empty()
+            || !self.loaded_wasm_assets.is_empty()
+            || !self.pending_wasm_assets.is_empty()
+            || !self.hydrated_entities.is_empty();
+        self.runtimes.clear();
+        self.entity_to_script.clear();
+        self.script_to_entity.clear();
+        self.hydrated_entities.clear();
+        self.incoming_events.clear();
+        self.pending_wasm_assets.clear();
+        self.loaded_wasm_assets.clear();
+        if had_any {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Removes and drops the runtime with exact name `name`, clearing its tracked asset handle
     /// and resetting entity hydration tracking so remaining runtimes stay consistent.
     pub fn remove_runtime(&mut self, name: &str) -> bool {

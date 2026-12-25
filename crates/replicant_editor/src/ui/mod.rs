@@ -23,6 +23,6 @@ pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::HierarchyPanel;
 pub use inspector_panel::InspectorPanel;
 pub use script_editor_panel::ScriptEditorPanel;
-pub use title_bar::TitleBar;
+pub use title_bar::{TitleBar, TitleBarAction};
 pub use viewport_panel::ViewportPanel;
 pub use workspace::EditorWorkspace;

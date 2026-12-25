@@ -4758,6 +4758,7 @@ dependencies = [
  "log",
  "lsp-types",
  "replicant",
+ "ron",
  "ropey",
  "serde",
  "serde_json",

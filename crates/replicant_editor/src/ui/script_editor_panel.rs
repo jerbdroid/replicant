@@ -457,6 +457,60 @@ impl ScriptEditorPanel {
         !self.tabs.is_empty()
     }
 
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.tabs.iter().any(|t| t.doc.is_dirty())
+    }
+
+    #[must_use]
+    pub fn open_file_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .map(|t| t.doc.path().to_path_buf())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn active_tab_index(&self) -> Option<usize> {
+        if self.tabs.is_empty() {
+            None
+        } else {
+            Some(self.active_tab.min(self.tabs.len() - 1))
+        }
+    }
+
+    /// Closes all open script tabs and shuts down `rust-analyzer` so the next opened
+    /// script initializes LSP against the newly active project's `scripts/` workspace.
+    pub fn reset_for_project(&mut self, cx: &mut Context<Self>) {
+        if let Some(client) = self.lsp.as_ref() {
+            for tab in &self.tabs {
+                client.did_close(tab.doc.path());
+            }
+        }
+        self.tabs.clear();
+        self.active_tab = 0;
+        self.line_layouts.borrow_mut().clear();
+        self.is_selecting = false;
+        self.last_error = None;
+        self.lsp = None;
+        self.lsp_attempted = false;
+        self.lsp_synced_open_tabs = false;
+        self.lsp_status = LspStatus::Stopped;
+        self.diagnostics.clear();
+        self.pending_lsp_sync = None;
+        self.completion = None;
+        self.active_completion_req = None;
+        self.active_hover_req = None;
+        self.active_hover_target = None;
+        self.active_def_req = None;
+        self.hover = None;
+        self.hover_mouse_inside_popup = false;
+        self.hover_dismiss_at = None;
+        self.pending_mouse_hover = None;
+        self._lsp_poll_task = None;
+        cx.notify();
+    }
+
     /// Opens `path` in a tab (or focuses it if already open).
     pub fn open_file(
         &mut self,

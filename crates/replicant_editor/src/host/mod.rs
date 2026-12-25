@@ -29,13 +29,13 @@ use replicant::script_sdk::{ScriptLogLevel, ScriptTypeKind};
 use replicant::{
     App, AppError, AssetPath, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
     DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
-    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, Name, NativeFsBackend, Parent,
-    Plugin, PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment, SceneDocument,
-    SceneId, SceneManager, SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel,
-    ScriptAttachment, ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner, ScriptData,
-    ScriptHost, ScriptPlugin, SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
-    Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy,
-    ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
+    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
+    Parent, Plugin, PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment,
+    SceneDocument, SceneId, SceneManager, SceneMember, SceneTypeRegistry, SceneValue,
+    ScheduleLabel, ScriptAttachment, ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner,
+    ScriptData, ScriptHost, ScriptPlugin, SerializeContext, SortOrder2d, SortingLayer,
+    SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient,
+    UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
     load_wasm_script_asset, record_2d_viewport_graph, save_world_to_ron,
     scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
@@ -44,6 +44,7 @@ use crate::commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetComponentCommand,
     SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
+use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
@@ -141,9 +142,13 @@ pub struct EditorConfig {
     pub initial_mode: ViewportMode,
     pub graphics: GraphicsConfig,
     pub sink_kind: ViewportSinkKind,
-    /// Optional root directory mounted at `StorageDomain::Assets` for the Asset Browser.
+    /// Optional root directory mounted at `StorageDomain::Assets` for the Asset Browser
+    /// (used by tests/headless harnesses when no [`LoadedProject`] is supplied).
     pub assets_root: Option<PathBuf>,
-    /// When `true` (default), spawns a small demo 2D scene if the world has no `Sprite`s yet.
+    /// Optional dedicated Replicant project to load immediately on startup.
+    pub initial_project: Option<LoadedProject>,
+    /// When `true` (default), spawns a small demo 2D scene if the world has no `Sprite`s yet
+    /// and no `initial_project` was provided.
     pub spawn_demo_scene: bool,
 }
 
@@ -156,6 +161,7 @@ impl Default for EditorConfig {
             graphics: GraphicsConfig::default(),
             sink_kind: ViewportSinkKind::Readback,
             assets_root: None,
+            initial_project: None,
             spawn_demo_scene: true,
         }
     }
@@ -411,10 +417,14 @@ pub struct EngineHost {
     next_untitled_index: usize,
     pie_scene: Option<SceneId>,
     pie_selected: Option<Entity>,
-    assets_root: PathBuf,
+    active_project: Option<LoadedProject>,
+    assets_root: Option<PathBuf>,
+    assets_mount_id: Option<MountId>,
+    project_epoch: u64,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
     script_build_handle: Option<ScriptBuildHandle>,
+    script_build_epoch: u64,
     script_manifest_path: Option<PathBuf>,
     last_created_script_path: Option<PathBuf>,
     next_script_index: usize,
@@ -427,14 +437,11 @@ impl EngineHost {
     /// Builds and starts a headless-GPU Replicant [`BuiltApp`] ready to be stepped by GPUI.
     pub fn new(config: EditorConfig) -> Result<Self, AppError> {
         let target_format = TextureFormat::Bgra8Unorm;
-        let assets_root = config.assets_root.clone().unwrap_or_else(|| {
-            let candidate = PathBuf::from("assets");
-            if candidate.is_dir() {
-                candidate
-            } else {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            }
-        });
+        let initial_assets_root = config
+            .initial_project
+            .as_ref()
+            .map(LoadedProject::assets_dir)
+            .or_else(|| config.assets_root.clone());
 
         let mut app = App::new();
         app.add_plugins(
@@ -460,10 +467,12 @@ impl EngineHost {
         );
 
         let mut built = app.build()?;
-        if let Some(fs) = built.world().resource::<FileSystem>()
-            && let Ok(backend) = NativeFsBackend::new_read_only(&assets_root)
+        let mut assets_mount_id = None;
+        if let Some(ref root) = initial_assets_root
+            && let Some(fs) = built.world().resource::<FileSystem>()
+            && let Ok(backend) = NativeFsBackend::new_read_only(root)
         {
-            fs.mount(StorageDomain::Assets, 0, Arc::new(backend));
+            assets_mount_id = Some(fs.mount(StorageDomain::Assets, 0, Arc::new(backend)));
         }
 
         let edit_scene = built
@@ -479,7 +488,7 @@ impl EngineHost {
             .unwrap_or_default();
 
         Self::spawn_editor_camera(&mut built, edit_layer.mask());
-        let initial_selected = if config.spawn_demo_scene {
+        let initial_selected = if config.initial_project.is_none() && config.spawn_demo_scene {
             Self::spawn_demo_2d_scene(&mut built, edit_scene)
         } else {
             None
@@ -512,10 +521,14 @@ impl EngineHost {
             next_untitled_index: 2,
             pie_scene: None,
             pie_selected: None,
-            assets_root,
+            active_project: None,
+            assets_root: initial_assets_root,
+            assets_mount_id,
+            project_epoch: 0,
             last_status: None,
             gizmo_drag: None,
             script_build_handle: None,
+            script_build_epoch: 0,
             script_manifest_path: None,
             last_created_script_path: None,
             next_script_index: 1,
@@ -523,11 +536,353 @@ impl EngineHost {
             pending_script_reload: false,
             ui_dirty: false,
         };
-        let preloaded = host.preload_script_assets();
-        if preloaded > 0 {
-            host.last_status = Some(format!("Preloaded {preloaded} script module(s)"));
+
+        if let Some(project) = config.initial_project {
+            if let Err(err) = host.open_project(project) {
+                log::error!("Failed to open initial project: {err}");
+            }
+        } else if host.assets_root.is_some() {
+            let preloaded = host.preload_script_assets();
+            if preloaded > 0 {
+                host.last_status = Some(format!("Preloaded {preloaded} script module(s)"));
+            }
         }
         Ok(host)
+    }
+
+    // -------------------------------------------------------------------------
+    // Project Lifecycle (Isolated Assets, Scripts & Session Support)
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    #[must_use]
+    pub fn active_project(&self) -> Option<&LoadedProject> {
+        self.active_project.as_ref()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_active_project(&self) -> bool {
+        self.active_project.is_some()
+    }
+
+    #[must_use]
+    pub fn active_project_name(&self) -> Option<&str> {
+        self.active_project.as_ref().map(LoadedProject::name)
+    }
+
+    #[must_use]
+    pub fn scripts_root(&self) -> Option<PathBuf> {
+        if let Some(ref project) = self.active_project {
+            return Some(project.scripts_dir());
+        }
+        self.assets_root.as_ref().map(|r| r.join("scripts"))
+    }
+
+    #[must_use]
+    pub fn has_unsaved_scene_changes(&self) -> bool {
+        self.tabs.iter().any(|t| t.undo.is_dirty())
+    }
+
+    /// Opens `project`, unmounting any previous project's assets/scripts/scenes, mounting
+    /// `project.assets_dir()` at `StorageDomain::Assets`, preloading `.wasm` scripts, and
+    /// restoring any saved [`ProjectSession`] scenes (or `manifest.default_scene`).
+    pub fn open_project(
+        &mut self,
+        project: LoadedProject,
+    ) -> Result<Option<ProjectSession>, String> {
+        if self.editor_mode().is_playing_or_paused() {
+            self.stop_play_mode()?;
+        }
+
+        // 1. Bump epoch so any in-flight background script build from the previous project is ignored.
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.script_build_handle = None;
+        self.last_created_script_path = None;
+        self.pending_script_reload = false;
+        self.gizmo_drag = None;
+
+        // 2. Unload all open scenes, clear ScriptHost & AssetServer, and remount Assets VFS.
+        let assets_dir = project.assets_dir();
+        if let Some(app) = self.app.as_mut() {
+            let world = app.world_mut();
+            let old_ids: Vec<SceneId> = self.tabs.iter().map(|t| t.scene_id).collect();
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                for id in old_ids {
+                    mgr.unload(id);
+                }
+            }
+            scene_manager_lifecycle_system(world);
+
+            if let Some(script_host) = world.resource_mut::<ScriptHost>() {
+                script_host.clear();
+            }
+
+            // Remount StorageDomain::Assets and clear AssetServer path cache.
+            if let Some(fs) = world.remove_resource::<FileSystem>() {
+                if let Some(old_mount) = self.assets_mount_id.take() {
+                    fs.unmount(old_mount);
+                }
+                if let Some(server) = world.resource_mut::<AssetServer>() {
+                    server.clear_for_remount(&fs);
+                }
+                let backend = NativeFsBackend::new_read_only(&assets_dir).map_err(|e| {
+                    format!(
+                        "Failed to mount project assets '{}': {e}",
+                        assets_dir.display()
+                    )
+                })?;
+                self.assets_mount_id = Some(fs.mount(StorageDomain::Assets, 0, Arc::new(backend)));
+                world.insert_resource(fs);
+            }
+
+            let fresh_scene = world
+                .resource_mut::<SceneManager>()
+                .ok_or_else(|| "SceneManager missing".to_string())?
+                .create_empty("Scene 1", IsolationPolicy::Dedicated)
+                .map_err(|e| e.to_string())?;
+            self.tabs = vec![EditorSceneTab {
+                scene_id: fresh_scene,
+                name: "Scene 1".to_string(),
+                path: None,
+                undo: UndoStack::default(),
+                selected: None,
+            }];
+            self.active_tab = 0;
+            self.next_untitled_index = 2;
+        }
+
+        self.assets_root = Some(assets_dir);
+        self.script_manifest_path = Some(project.scripts_manifest_path());
+        self.active_project = Some(project.clone());
+        self.next_script_index = 1;
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+
+        // 3. Preload any compiled .wasm modules in <project>/assets/scripts/.
+        let preloaded = self.preload_script_assets();
+
+        // 4. Restore per-project session scenes or default scene.
+        let session = ProjectSession::load(&project);
+        let mut restored_any_scene = false;
+        if let Some(ref s) = session {
+            let mut opened_ids = Vec::new();
+            for rel in &s.open_scenes {
+                let abs = project.assets_dir().join(rel);
+                if abs.is_file() {
+                    match self.open_scene_in_tab(&abs) {
+                        Ok(id) => {
+                            opened_ids.push(id);
+                            restored_any_scene = true;
+                        }
+                        Err(err) => {
+                            log::warn!("Skipping scene '{}': {err}", abs.display());
+                        }
+                    }
+                }
+            }
+            if !opened_ids.is_empty() {
+                let target_idx = s.active_scene_index.min(opened_ids.len() - 1);
+                let _ = self.switch_to_scene(opened_ids[target_idx]);
+            }
+            let vp_mode = if s.viewport_mode.eq_ignore_ascii_case("3d") {
+                ViewportMode::Mode3D
+            } else {
+                ViewportMode::Mode2D
+            };
+            self.set_viewport_mode(vp_mode);
+            self.set_camera_2d(
+                Vec2::new(s.camera_2d_center[0], s.camera_2d_center[1]),
+                s.camera_2d_zoom,
+            );
+        }
+
+        if !restored_any_scene
+            && let Some(default_scene) = project.default_scene_abs_path()
+            && default_scene.is_file()
+        {
+            let _ = self.open_scene_in_tab(&default_scene);
+        }
+
+        let msg = if preloaded > 0 {
+            format!(
+                "Opened project '{}' ({preloaded} script module(s))",
+                project.name()
+            )
+        } else {
+            format!("Opened project '{}'", project.name())
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(
+                ConsoleLevel::Info,
+                format!(
+                    "[project] Opened '{}' at {}",
+                    project.name(),
+                    project.root().display()
+                ),
+            );
+        }
+        self.last_status = Some(msg);
+        self.ui_dirty = true;
+        Ok(session)
+    }
+
+    /// Creates a new isolated Replicant project on disk, opens it, and initializes its starter
+    /// scene (`assets/scenes/main.rscene.ron`).
+    pub fn create_project(
+        &mut self,
+        parent_dir: &Path,
+        name: &str,
+        template: ProjectTemplate,
+    ) -> Result<LoadedProject, String> {
+        let project = LoadedProject::create(parent_dir, name, template)?;
+        let _ = self.open_project(project.clone())?;
+
+        if template == ProjectTemplate::Starter2d {
+            let edit_scene = self.edit_scene_id();
+            if let Some(app) = self.app.as_mut() {
+                let first = Self::spawn_demo_2d_scene(app, edit_scene);
+                self.active_tab_mut().selected = first;
+                self.sync_gizmo_selection();
+            }
+        }
+
+        if let Some(default_scene) = project.default_scene_abs_path() {
+            self.save_scene_to_path(&default_scene)?;
+        }
+
+        self.last_status = Some(format!("Created project '{}'", project.name()));
+        self.ui_dirty = true;
+        Ok(project)
+    }
+
+    /// Closes the active project, unloading all scenes, scripts, and VFS mounts, and returns
+    /// the host to the no-project state.
+    pub fn close_project(&mut self) -> Result<(), String> {
+        if self.editor_mode().is_playing_or_paused() {
+            self.stop_play_mode()?;
+        }
+        self.project_epoch = self.project_epoch.wrapping_add(1);
+        self.script_build_handle = None;
+        self.last_created_script_path = None;
+        self.pending_script_reload = false;
+        self.gizmo_drag = None;
+
+        if let Some(app) = self.app.as_mut() {
+            let world = app.world_mut();
+            let old_ids: Vec<SceneId> = self.tabs.iter().map(|t| t.scene_id).collect();
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                for id in old_ids {
+                    mgr.unload(id);
+                }
+            }
+            scene_manager_lifecycle_system(world);
+
+            if let Some(script_host) = world.resource_mut::<ScriptHost>() {
+                script_host.clear();
+            }
+            if let Some(fs) = world.remove_resource::<FileSystem>() {
+                if let Some(old_mount) = self.assets_mount_id.take() {
+                    fs.unmount(old_mount);
+                }
+                if let Some(server) = world.resource_mut::<AssetServer>() {
+                    server.clear_for_remount(&fs);
+                }
+                world.insert_resource(fs);
+            }
+
+            let fresh_scene = world
+                .resource_mut::<SceneManager>()
+                .ok_or_else(|| "SceneManager missing".to_string())?
+                .create_empty("Scene 1", IsolationPolicy::Dedicated)
+                .map_err(|e| e.to_string())?;
+            self.tabs = vec![EditorSceneTab {
+                scene_id: fresh_scene,
+                name: "Scene 1".to_string(),
+                path: None,
+                undo: UndoStack::default(),
+                selected: None,
+            }];
+            self.active_tab = 0;
+            self.next_untitled_index = 2;
+        }
+
+        self.active_project = None;
+        self.assets_root = None;
+        self.script_manifest_path = None;
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+        self.last_status = Some("Closed project".to_string());
+        self.ui_dirty = true;
+        Ok(())
+    }
+
+    /// Captures a [`ProjectSession`] snapshot for the active project (if any).
+    #[must_use]
+    pub fn capture_project_session(
+        &self,
+        open_scripts_abs: &[PathBuf],
+        active_script_index: Option<usize>,
+        center_mode: &str,
+        bottom_tab: &str,
+    ) -> Option<ProjectSession> {
+        let project = self.active_project.as_ref()?;
+        let assets_dir = project.assets_dir();
+        let proj_root = project.root();
+
+        let mut open_scenes = Vec::new();
+        let mut active_scene_index = 0usize;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if let Some(ref p) = tab.path {
+                let rel = p
+                    .strip_prefix(&assets_dir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| p.clone());
+                if idx == self.active_tab {
+                    active_scene_index = open_scenes.len();
+                }
+                open_scenes.push(rel);
+            }
+        }
+
+        let open_scripts: Vec<PathBuf> = open_scripts_abs
+            .iter()
+            .filter_map(|p| p.strip_prefix(proj_root).ok().map(Path::to_path_buf))
+            .collect();
+
+        let stats = self.stats();
+        let viewport_mode = match stats.mode {
+            ViewportMode::Mode2D => "2d",
+            ViewportMode::Mode3D => "3d",
+        };
+
+        Some(ProjectSession {
+            open_scenes,
+            active_scene_index,
+            open_scripts,
+            active_script_index,
+            center_mode: center_mode.to_string(),
+            bottom_tab: bottom_tab.to_string(),
+            viewport_mode: viewport_mode.to_string(),
+            camera_2d_center: [stats.camera_center.x, stats.camera_center.y],
+            camera_2d_zoom: stats.camera_zoom,
+            ..ProjectSession::default()
+        })
+    }
+
+    pub fn set_camera_2d(&mut self, center: Vec2, zoom: f32) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+        {
+            if center.x.is_finite() && center.y.is_finite() {
+                cam.center = center;
+            }
+            if zoom.is_finite() && zoom > 0.05 {
+                cam.zoom = zoom.clamp(0.1, 20.0);
+            }
+        }
     }
 
     fn spawn_editor_camera(built: &mut BuiltApp, render_layers: LayerMask) {
@@ -855,8 +1210,14 @@ impl EngineHost {
 
     /// Resolves a path relative to `assets_root` into an absolute filesystem path.
     #[must_use]
-    pub fn resolve_asset_path(&self, rel_path: &Path) -> PathBuf {
-        self.assets_root.join(rel_path)
+    pub fn resolve_asset_path(&self, rel_path: &Path) -> Option<PathBuf> {
+        self.assets_root.as_ref().map(|root| root.join(rel_path))
+    }
+
+    /// Resolves a path relative to the active project's `scripts/` directory into an absolute path.
+    #[must_use]
+    pub fn resolve_script_path(&self, rel_path: &Path) -> Option<PathBuf> {
+        self.scripts_root().map(|root| root.join(rel_path))
     }
 
     /// Returns and clears the path of the most recently scaffolded `.rs` script file.
@@ -873,96 +1234,27 @@ impl EngineHost {
     }
 
     /// Finds an existing `scripts/Cargo.toml` or scaffolds a ready-to-build standalone
-    /// Cargo `wasm32-unknown-unknown` script project under `<assets_root>/scripts/`.
+    /// Cargo `wasm32-unknown-unknown` script project inside the active project's `scripts/` folder.
     pub fn ensure_scripts_crate(&mut self) -> Result<PathBuf, String> {
+        if let Some(ref project) = self.active_project {
+            let manifest = project.ensure_scripts_crate()?;
+            self.script_manifest_path = Some(manifest.clone());
+            return Ok(manifest);
+        }
         if let Some(ref configured) = self.script_manifest_path
             && configured.is_file()
         {
             return Ok(configured.clone());
         }
-        let candidates = [
-            self.assets_root.join("scripts/Cargo.toml"),
-            self.assets_root
-                .parent()
-                .unwrap_or(&self.assets_root)
-                .join("scripts/Cargo.toml"),
-        ];
-        if let Some(existing) = candidates.into_iter().find(|p| p.is_file()) {
+        let Some(ref assets_root) = self.assets_root else {
+            return Err("No project is open. Create or open a project first.".to_string());
+        };
+        let existing = assets_root.join("scripts/Cargo.toml");
+        if existing.is_file() {
             self.script_manifest_path = Some(existing.clone());
             return Ok(existing);
         }
-
-        let scripts_dir = self.assets_root.join("scripts");
-        let src_dir = scripts_dir.join("src");
-        std::fs::create_dir_all(&src_dir)
-            .map_err(|e| format!("Failed to create '{}': {e}", src_dir.display()))?;
-
-        // Resolve replicant_script_sdk relative to this editor crate's workspace location.
-        let sdk_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../replicant_script_sdk")
-            .canonicalize()
-            .unwrap_or_else(|_| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replicant_script_sdk")
-            });
-        // Strip Windows verbatim prefix `\\?\` so Cargo parses the path cleanly.
-        let sdk_str = sdk_path
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .replace('\\', "/");
-
-        let cargo_toml = format!(
-            "[package]\n\
-name = \"game_scripts\"\n\
-version = \"0.1.0\"\n\
-edition = \"2024\"\n\
-\n\
-[workspace]\n\
-\n\
-[lib]\n\
-crate-type = [\"cdylib\", \"rlib\"]\n\
-\n\
-[dependencies]\n\
-replicant_script_sdk = {{ path = \"{sdk_str}\" }}\n\
-serde = {{ version = \"1\", features = [\"derive\"] }}\n\
-\n\
-[profile.dev]\n\
-debug = false\n\
-opt-level = 1\n"
-        );
-        let manifest_path = scripts_dir.join("Cargo.toml");
-        std::fs::write(&manifest_path, cargo_toml)
-            .map_err(|e| format!("Failed to write '{}': {e}", manifest_path.display()))?;
-
-        let lib_rs = "\
-use replicant_script_sdk::prelude::*;
-
-// [replicant:mods]
-
-fn register(app: &mut ScriptApp) {
-    let _ = app;
-    // [replicant:register]
-}
-
-replicant_script_sdk::export_script_module!(register);
-";
-        let lib_path = src_dir.join("lib.rs");
-        if !lib_path.exists() {
-            std::fs::write(&lib_path, lib_rs)
-                .map_err(|e| format!("Failed to write '{}': {e}", lib_path.display()))?;
-        }
-
-        self.script_manifest_path = Some(manifest_path.clone());
-        let msg = format!(
-            "Initialized Cargo script project at '{}'",
-            scripts_dir.display()
-        );
-        if let Some(app) = self.app.as_mut()
-            && let Some(console) = app.world_mut().resource_mut::<Console>()
-        {
-            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
-        }
-        self.last_status = Some(msg);
-        Ok(manifest_path)
+        Err("No active project is open to scaffold a scripts crate.".to_string())
     }
 
     /// Scaffolds a new entity-attached [`ScriptBehavior`] script in `scripts/src/`, wires it
@@ -1099,14 +1391,28 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     }
 
     /// Locates (or scaffolds) `scripts/Cargo.toml` and starts a non-blocking `wasm32-unknown-unknown`
-    /// Cargo build, copying output `.wasm` modules into `<assets_root>/scripts/`.
+    /// Cargo build, copying output `.wasm` modules into `<project>/assets/scripts/` and placing
+    /// Cargo build artifacts under `<project>/.replicant/target/`.
     pub fn build_scripts(&mut self) -> Result<(), String> {
         if self.is_building_scripts() {
             return Ok(());
         }
         let manifest = self.ensure_scripts_crate()?;
-        let output_dir = self.assets_root.join("scripts");
-        let cfg = ScriptBuildConfig::new(manifest, output_dir);
+        let (output_dir, target_dir) = if let Some(ref project) = self.active_project {
+            (
+                project.scripts_wasm_output_dir(),
+                Some(project.cargo_target_dir()),
+            )
+        } else if let Some(ref assets_root) = self.assets_root {
+            (assets_root.join("scripts"), None)
+        } else {
+            return Err("No project is open".to_string());
+        };
+        let mut cfg = ScriptBuildConfig::new(manifest, output_dir);
+        if let Some(td) = target_dir {
+            cfg = cfg.with_target_dir(td);
+        }
+        self.script_build_epoch = self.project_epoch;
         self.script_build_handle = Some(ScriptBuildRunner::start_background_build(cfg));
         self.last_status = Some("Building scripts (wasm32)...".to_string());
         Ok(())
@@ -1122,6 +1428,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return false;
         };
         self.script_build_handle = None;
+
+        // Ignore stale builds that belonged to a previously closed/switched project.
+        if self.script_build_epoch != self.project_epoch {
+            return false;
+        }
 
         match result {
             Ok(build) => {
@@ -1146,9 +1457,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 }
 
                 if build.success {
-                    for wasm_path in &build.wasm_outputs {
-                        if let Ok(rel) = wasm_path.strip_prefix(&self.assets_root) {
-                            let _ = self.load_script_asset(rel);
+                    if let Some(assets_root) = self.assets_root.clone() {
+                        for wasm_path in &build.wasm_outputs {
+                            if let Ok(rel) = wasm_path.strip_prefix(&assets_root) {
+                                let _ = self.load_script_asset(rel);
+                            }
                         }
                     }
                     self.last_status = Some(format!(
@@ -1179,7 +1492,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
 
     /// Discovers and queues any pre-built `.wasm` script modules under `<assets_root>/scripts/`.
     pub fn preload_script_assets(&mut self) -> usize {
-        let scripts_dir = self.assets_root.join("scripts");
+        let Some(assets_root) = self.assets_root.clone() else {
+            return 0;
+        };
+        let scripts_dir = assets_root.join("scripts");
         let Ok(entries) = std::fs::read_dir(&scripts_dir) else {
             return 0;
         };
@@ -1191,7 +1507,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
-                && let Ok(rel) = path.strip_prefix(&self.assets_root)
+                && let Ok(rel) = path.strip_prefix(&assets_root)
             {
                 wasm_rels.push(rel.to_path_buf());
             }
@@ -1224,19 +1540,33 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(())
     }
 
-    /// Removes a script file (`.rs` or `.wasm`) from the project's assets directory.
+    /// Removes a script file (`.rs` or `.wasm`) from either the project's `assets/` or `scripts/`
+    /// directory. When `in_scripts_root` is `true`, `rel_path` is resolved relative to
+    /// `<project>/scripts/`; otherwise it is resolved relative to `<project>/assets/`.
     ///
     /// For `.rs` source files under `scripts/src/`, this also unregisters the `mod` declaration
     /// and any `app.register_*` / `.add_*_system` statements referencing it from `lib.rs`, then
     /// triggers a background script rebuild if the scripts crate exists.
-    pub fn delete_script_asset(&mut self, rel_path: &Path) -> Result<(), String> {
+    pub fn delete_script_file(
+        &mut self,
+        rel_path: &Path,
+        in_scripts_root: bool,
+    ) -> Result<(), String> {
         if rel_path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
         {
-            return Err("Refusing to delete path outside assets root".to_string());
+            return Err("Refusing to delete path outside project root".to_string());
         }
-        let full_path = self.assets_root.join(rel_path);
+        let base_dir = if in_scripts_root {
+            self.scripts_root()
+                .ok_or_else(|| "No active project scripts root".to_string())?
+        } else {
+            self.assets_root
+                .clone()
+                .ok_or_else(|| "No active project assets root".to_string())?
+        };
+        let full_path = base_dir.join(rel_path);
         let ext = full_path
             .extension()
             .and_then(|e| e.to_str())
@@ -1953,10 +2283,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     }
 
     #[must_use]
-    pub fn default_scene_path(&self) -> PathBuf {
+    pub fn default_scene_path(&self) -> Option<PathBuf> {
         if let Some(path) = &self.active_tab().path {
-            return path.clone();
+            return Some(path.clone());
         }
+        let scenes_base = if let Some(ref project) = self.active_project {
+            project.scenes_dir()
+        } else {
+            self.assets_root.clone()?
+        };
         let slug: String = self
             .active_tab()
             .name
@@ -1974,7 +2309,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         } else {
             format!("{slug}.rscene.ron")
         };
-        self.assets_root.join(filename)
+        Some(scenes_base.join(filename))
     }
 
     #[must_use]
@@ -2413,44 +2748,26 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     // -------------------------------------------------------------------------
 
     #[must_use]
-    pub fn assets_root(&self) -> &Path {
-        &self.assets_root
+    pub fn assets_root(&self) -> Option<&Path> {
+        self.assets_root.as_deref()
     }
 
     /// Lists entries inside `assets_root / rel_dir`, sorted with directories first.
     #[must_use]
     pub fn list_assets_dir(&self, rel_dir: &Path) -> Vec<AssetEntry> {
-        let abs = if rel_dir.as_os_str().is_empty() {
-            self.assets_root.clone()
-        } else {
-            self.assets_root.join(rel_dir)
-        };
-        let Ok(read_dir) = std::fs::read_dir(&abs) else {
+        let Some(ref root) = self.assets_root else {
             return Vec::new();
         };
-        let mut entries = Vec::new();
-        for item in read_dir.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
-                continue;
-            }
-            let path = item.path();
-            let is_dir = path.is_dir();
-            let rel_path = if rel_dir.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                rel_dir.join(&name)
-            };
-            let kind = AssetKind::from_path(&path, is_dir);
-            entries.push(AssetEntry {
-                name,
-                rel_path,
-                is_dir,
-                kind,
-            });
-        }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-        entries
+        list_dir_entries(root, rel_dir)
+    }
+
+    /// Lists entries inside `<project>/scripts / rel_dir`, sorted with directories first.
+    #[must_use]
+    pub fn list_scripts_dir(&self, rel_dir: &Path) -> Vec<AssetEntry> {
+        let Some(root) = self.scripts_root() else {
+            return Vec::new();
+        };
+        list_dir_entries(&root, rel_dir)
     }
 
     /// Opens a `.rscene.ron` file non-destructively:
@@ -2493,14 +2810,17 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if !self.editor_mode().is_edit() {
             return Err("Cannot open scenes while in Play mode".to_string());
         }
+        let Some(assets_root) = self.assets_root.clone() else {
+            return Err("No project is open".to_string());
+        };
         let mut scene_files = Vec::new();
-        collect_scene_files(&self.assets_root, &mut scene_files);
+        collect_scene_files(&assets_root, &mut scene_files);
         scene_files.sort();
 
         if scene_files.is_empty() {
             self.last_status = Some(format!(
                 "No .rscene.ron scenes found in {}",
-                self.assets_root.display()
+                assets_root.display()
             ));
             return Ok(0);
         }
@@ -2550,7 +2870,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     /// If already open in an editor tab, focuses that tab; otherwise opens it in a new
     /// isolated scene tab (or reuses the active tab if it is untitled, clean, and empty).
     pub fn open_asset_scene(&mut self, rel_path: &Path) -> Result<(), String> {
-        let abs = self.assets_root.join(rel_path);
+        let assets_root = self
+            .assets_root
+            .as_ref()
+            .ok_or_else(|| "No project is open".to_string())?;
+        let abs = assets_root.join(rel_path);
         self.open_scene_in_tab(&abs).map(|_| ())
     }
 
@@ -2666,6 +2990,40 @@ impl Drop for EngineHost {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn list_dir_entries(root: &Path, rel_dir: &Path) -> Vec<AssetEntry> {
+    let abs = if rel_dir.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel_dir)
+    };
+    let Ok(read_dir) = std::fs::read_dir(&abs) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = item.path();
+        let is_dir = path.is_dir();
+        let rel_path = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel_dir.join(&name)
+        };
+        let kind = AssetKind::from_path(&path, is_dir);
+        entries.push(AssetEntry {
+            name,
+            rel_path,
+            is_dir,
+            kind,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    entries
 }
 
 fn canonical_or_owned(path: &Path) -> PathBuf {
@@ -3235,7 +3593,7 @@ mod tests {
         let _s2_b = host.spawn_preset(EntityPreset::PointLight2d, None).unwrap().unwrap();
 
         // Save Scene 2 using its default path -> scene_2.rscene.ron.
-        let path_2 = host.default_scene_path();
+        let path_2 = host.default_scene_path().unwrap();
         assert!(path_2.ends_with("scene_2.rscene.ron"));
         host.save_scene_to_path(&path_2).unwrap();
 
@@ -3249,7 +3607,7 @@ mod tests {
         assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 1);
 
         // Save Scene 1 -> scene_1.rscene.ron (distinct from scene_2.rscene.ron).
-        let path_1 = host.default_scene_path();
+        let path_1 = host.default_scene_path().unwrap();
         assert!(path_1.ends_with("scene_1.rscene.ron"));
         assert_ne!(path_1, path_2);
         host.save_scene_to_path(&path_1).unwrap();
@@ -3291,16 +3649,22 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
         let mut host = EngineHost::new(EditorConfig {
-            assets_root: Some(tmp_dir.clone()),
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
             ..EditorConfig::default()
         })
         .unwrap();
 
+        let project = host
+            .create_project(&tmp_dir, "ScriptsTestGame", ProjectTemplate::Starter2d)
+            .expect("create_project should succeed");
+        let scripts_dir = project.scripts_dir();
+
         // 1. Create an entity-attached behavior script on the selected Hero entity.
         let beh_type = host.create_entity_behavior_script().unwrap();
         assert_eq!(beh_type, "game::HeroBehavior");
-        assert!(tmp_dir.join("scripts/Cargo.toml").is_file());
-        assert!(tmp_dir.join("scripts/src/hero_behavior.rs").is_file());
+        assert!(scripts_dir.join("Cargo.toml").is_file());
+        assert!(scripts_dir.join("src/hero_behavior.rs").is_file());
 
         let inspected = host.inspect_selected().unwrap();
         let sd = inspected.script_data.expect("ScriptData attached");
@@ -3310,9 +3674,9 @@ mod tests {
         // 2. Create a global ECS script (component + fixed system).
         let ecs_type = host.create_ecs_system_script().unwrap();
         assert_eq!(ecs_type, "game::EcsSystemData");
-        assert!(tmp_dir.join("scripts/src/ecs_system.rs").is_file());
+        assert!(scripts_dir.join("src/ecs_system.rs").is_file());
 
-        let lib_rs = std::fs::read_to_string(tmp_dir.join("scripts/src/lib.rs")).unwrap();
+        let lib_rs = std::fs::read_to_string(scripts_dir.join("src/lib.rs")).unwrap();
         assert!(lib_rs.contains("mod hero_behavior;"));
         assert!(lib_rs.contains("mod ecs_system;"));
         assert!(lib_rs.contains("register_behavior::<hero_behavior::HeroBehavior>"));
@@ -3322,6 +3686,57 @@ mod tests {
         if let Some(handle) = host.script_build_handle.take() {
             let _ = handle.wait();
         }
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn project_switch_and_close_isolate_scenes_and_assets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_editor_project_switch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .unwrap();
+
+        // Starts with no active project and refuses to scaffold scripts into CWD.
+        assert!(!host.has_active_project());
+        assert!(host.default_scene_path().is_none());
+        assert!(host.ensure_scripts_crate().is_err());
+
+        // Create Project A (Starter2d -> 4 sprites) and Project B (Empty -> 0 sprites).
+        let proj_a = host
+            .create_project(&tmp_dir, "Project A", ProjectTemplate::Starter2d)
+            .unwrap();
+        assert_eq!(host.active_project_name(), Some("Project A"));
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 4);
+        assert!(proj_a.default_scene_abs_path().unwrap().is_file());
+
+        let proj_b = host
+            .create_project(&tmp_dir, "Project B", ProjectTemplate::Empty)
+            .unwrap();
+        assert_eq!(host.active_project_name(), Some("Project B"));
+        assert!(host.hierarchy_snapshot(&HashSet::new()).is_empty());
+
+        // Switch back to Project A and verify its starter scene reloads cleanly.
+        let _ = host.open_project(proj_a.clone()).unwrap();
+        assert_eq!(host.active_project_name(), Some("Project A"));
+        assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 4);
+
+        // Close project and verify clean no-project state.
+        host.close_project().unwrap();
+        assert!(!host.has_active_project());
+        assert!(host.assets_root().is_none());
+        assert!(host.default_scene_path().is_none());
+
+        let _ = proj_b;
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

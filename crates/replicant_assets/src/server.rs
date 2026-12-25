@@ -401,6 +401,30 @@ impl AssetServer {
             .push(ServerCommand::Cancel { id: id.untyped() });
     }
 
+    /// Clears path deduplication caches, pending load tasks, and dependency graph entries
+    /// while preserving registered asset storages, loaders, and generational allocators.
+    ///
+    /// Intended for switching mounted asset roots (e.g. switching projects in the editor) so
+    /// relative asset paths from the previous project cannot alias with the newly mounted root.
+    pub fn clear_for_remount(&mut self, fs: &FileSystem) {
+        {
+            let mut shared = self.shared.lock().expect("asset shared mutex poisoned");
+            shared.path_to_handle.clear();
+            shared.pending_commands.clear();
+        }
+        for (&io_handle, _) in &self.in_flight_io {
+            fs.cancel(io_handle);
+        }
+        self.in_flight_io.clear();
+        self.pending_tasks.clear();
+        self.asset_paths.clear();
+        self.graph = AssetGraph::new();
+        self.decoded_ready
+            .lock()
+            .expect("asset decoded_ready mutex poisoned")
+            .clear();
+    }
+
     /// Notifies the server that a raw VFS file changed (e.g. from a file watcher),
     /// queuing reloads for all directly or transitively dependent assets in bottom-up
     /// topological order.
