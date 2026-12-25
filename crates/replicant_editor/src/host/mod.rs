@@ -2223,7 +2223,34 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             }
         }
 
-        let addable_components = self.component_registry.available_for(world, entity);
+        let mut addable_components = self.component_registry.available_for(world, entity);
+        for (type_name, kind, _) in &available_script_types {
+            if *kind != ScriptTypeKind::Component {
+                continue;
+            }
+            if script_data
+                .as_ref()
+                .is_some_and(|sd| sd.components.contains_key(type_name))
+            {
+                continue;
+            }
+            if addable_components
+                .iter()
+                .any(|entry| entry.type_name.as_ref() == type_name.as_str())
+            {
+                continue;
+            }
+            let display_name = type_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(type_name.as_str())
+                .to_owned();
+            addable_components.push(AddableComponentEntry {
+                type_name: std::borrow::Cow::Owned(type_name.clone()),
+                display_name: std::borrow::Cow::Owned(display_name),
+                category: std::borrow::Cow::Borrowed("Script"),
+            });
+        }
 
         Some(InspectedEntity {
             entity,
@@ -2253,29 +2280,52 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         &mut self.component_registry
     }
 
-    /// Adds a registered component (by canonical `type_name`) to the currently selected entity
-    /// via an undoable command.
+    /// Adds a registered built-in or ECS script component (by canonical `type_name`) to the
+    /// currently selected entity via an undoable command.
     pub fn add_component_to_selected(&mut self, type_name: &str) -> Result<(), String> {
         let entity = self
             .selected_entity()
             .ok_or_else(|| "No entity selected".to_string())?;
-        let desc = self
-            .component_registry
-            .get(type_name)
-            .copied()
-            .ok_or_else(|| format!("Unknown editor component `{type_name}`"))?;
-        let cmd = {
+        if let Some(desc) = self.component_registry.get(type_name).copied() {
+            let cmd = {
+                let world = self
+                    .app
+                    .as_ref()
+                    .ok_or_else(|| "EngineHost not initialized".to_string())?
+                    .world();
+                if (desc.is_present)(world, entity) {
+                    return Ok(());
+                }
+                (desc.add_default_cmd)(entity, world)
+            };
+            return self.execute_command(cmd);
+        }
+
+        let (is_script_component, already_present) = {
             let world = self
                 .app
                 .as_ref()
                 .ok_or_else(|| "EngineHost not initialized".to_string())?
                 .world();
-            if (desc.is_present)(world, entity) {
+            let is_comp = world.resource::<ScriptHost>().is_some_and(|host| {
+                host.manifests().into_iter().any(|(_, m)| {
+                    m.find(type_name)
+                        .is_some_and(|entry| entry.kind == ScriptTypeKind::Component)
+                })
+            });
+            let present = world
+                .get::<ScriptData>(entity)
+                .is_some_and(|sd| sd.components.contains_key(type_name));
+            (is_comp, present)
+        };
+        if is_script_component {
+            if already_present {
                 return Ok(());
             }
-            (desc.add_default_cmd)(entity, world)
-        };
-        self.execute_command(cmd)
+            return self.attach_script_component_to_selected(type_name);
+        }
+
+        Err(format!("Unknown editor component `{type_name}`"))
     }
 
     // -------------------------------------------------------------------------
@@ -3194,5 +3244,130 @@ mod tests {
         }
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ecs_script_components_appear_as_normal_addable_components() {
+        use std::collections::BTreeMap;
+
+        use replicant::ScriptRuntime;
+        use replicant::script_sdk::{
+            PropertySchema, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
+            ScriptFrameOutput, ScriptModuleManifest, ScriptTypeManifest, ScriptValue,
+        };
+
+        struct MockRuntime {
+            manifest: ScriptModuleManifest,
+        }
+        impl ScriptRuntime for MockRuntime {
+            fn name(&self) -> &str {
+                "test_mod"
+            }
+            fn manifest(&self) -> &ScriptModuleManifest {
+                &self.manifest
+            }
+            fn sync_in(&mut self, _frame: &ScriptFrameInput) -> Result<(), ScriptError> {
+                Ok(())
+            }
+            fn step_fixed(&mut self, _dt: f32) -> Result<(), ScriptError> {
+                Ok(())
+            }
+            fn step_update(&mut self, _dt: f32) -> Result<(), ScriptError> {
+                Ok(())
+            }
+            fn sync_out(&mut self) -> ScriptFrameOutput {
+                ScriptFrameOutput::default()
+            }
+            fn snapshot_state(
+                &mut self,
+            ) -> Result<BTreeMap<ScriptEntity, ScriptEntitySnapshot>, ScriptError> {
+                Ok(BTreeMap::new())
+            }
+            fn restore_state(
+                &mut self,
+                _snapshot: &BTreeMap<ScriptEntity, ScriptEntitySnapshot>,
+            ) -> Result<(), ScriptError> {
+                Ok(())
+            }
+        }
+
+        let mut default_fields = BTreeMap::new();
+        default_fields.insert("speed".to_string(), ScriptValue::F64(3.0));
+        let manifest = ScriptModuleManifest {
+            types: vec![
+                ScriptTypeManifest {
+                    type_name: "game::TestVelocity".to_string(),
+                    kind: ScriptTypeKind::Component,
+                    schema: PropertySchema::default(),
+                    default_value: ScriptValue::Map(default_fields),
+                    allow_multiple: false,
+                },
+                ScriptTypeManifest {
+                    type_name: "game::TestBehavior".to_string(),
+                    kind: ScriptTypeKind::Behavior,
+                    schema: PropertySchema::default(),
+                    default_value: ScriptValue::Unit,
+                    allow_multiple: false,
+                },
+            ],
+        };
+
+        let mut host = EngineHost::new(EditorConfig::default()).unwrap();
+        host.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<ScriptHost>()
+            .unwrap()
+            .add_runtime(Box::new(MockRuntime { manifest }));
+
+        // ECS script component is listed as a normal addable component; raw ScriptData and
+        // behaviors are not.
+        let inspected = host.inspect_selected().unwrap();
+        assert!(
+            !inspected
+                .addable_components
+                .iter()
+                .any(|c| c.type_name == TYPE_NAME_SCRIPT_DATA)
+        );
+        assert!(
+            !inspected
+                .addable_components
+                .iter()
+                .any(|c| c.type_name == "game::TestBehavior")
+        );
+        let vel_entry = inspected
+            .addable_components
+            .iter()
+            .find(|c| c.type_name == "game::TestVelocity")
+            .expect("ECS script component should appear in addable_components");
+        assert_eq!(vel_entry.display_name, "TestVelocity");
+
+        // Adding via add_component_to_selected works just like any built-in component and is undoable.
+        host.add_component_to_selected("game::TestVelocity").unwrap();
+        let after_add = host.inspect_selected().unwrap();
+        assert!(
+            after_add
+                .script_data
+                .as_ref()
+                .is_some_and(|sd| sd.components.contains_key("game::TestVelocity"))
+        );
+        assert!(
+            !after_add
+                .addable_components
+                .iter()
+                .any(|c| c.type_name == "game::TestVelocity")
+        );
+
+        host.undo().unwrap();
+        let after_undo = host.inspect_selected().unwrap();
+        assert!(
+            after_undo
+                .addable_components
+                .iter()
+                .any(|c| c.type_name == "game::TestVelocity")
+        );
+
+        host.shutdown();
     }
 }

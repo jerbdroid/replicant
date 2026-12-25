@@ -3,18 +3,20 @@
 //! Kept strictly inside `replicant_editor` so the engine crate (`replicant`) stays free of
 //! editor UI metadata and default-construction hooks.
 
+use std::borrow::Cow;
+
 use cerberus::ecs::{Entity, World};
 use glam::Vec2;
 use replicant::scene::{
     Camera, DirectionalLight, ParticleEffect2d, PointLight, SpotLight, TYPE_NAME_CAMERA,
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
     TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
-    TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE,
-    TYPE_NAME_SPRITE_ANIMATION, TYPE_NAME_SPRITE_SLICE,
+    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
+    TYPE_NAME_SPRITE_SLICE,
 };
 use replicant::{
-    Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, ScriptData, SortOrder2d,
-    Sprite, SpriteSheetAnimation, SpriteSlice,
+    Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, SortOrder2d, Sprite,
+    SpriteSheetAnimation, SpriteSlice,
 };
 
 use crate::commands::{EditorCommand, SetComponentCommand};
@@ -45,11 +47,11 @@ impl std::fmt::Debug for EditorComponentDesc {
 }
 
 /// Snapshot entry for the Inspector's "Add Component" bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddableComponentEntry {
-    pub type_name: &'static str,
-    pub display_name: &'static str,
-    pub category: &'static str,
+    pub type_name: Cow<'static, str>,
+    pub display_name: Cow<'static, str>,
+    pub category: Cow<'static, str>,
 }
 
 /// Editor-local registry mapping component type names to UI metadata and undoable add commands.
@@ -131,9 +133,14 @@ impl EditorComponentRegistry {
             display_name: "Camera2d",
             category: "2D",
             is_present: |w, e| w.has::<Camera2d>(e),
-            add_default_cmd: |e, _| {
-                let mut cam = Camera2d::default();
+            add_default_cmd: |e, w| {
+                let mut cam = Camera2d::pixels_per_unit(32.0, 1.0);
                 cam.active = false;
+                if let Some(member) = w.get::<replicant::SceneMember>(e)
+                    && member.layer != replicant::IsolationLayer::DEFAULT
+                {
+                    cam.render_layers = member.layer.mask();
+                }
                 Box::new(
                     SetComponentCommand::new(e, None, Some(cam)).with_label("Add Camera2d"),
                 )
@@ -195,9 +202,14 @@ impl EditorComponentRegistry {
             display_name: "Camera (3D)",
             category: "3D",
             is_present: |w, e| w.has::<Camera>(e),
-            add_default_cmd: |e, _| {
+            add_default_cmd: |e, w| {
                 let mut cam = Camera::default();
                 cam.active = false;
+                if let Some(member) = w.get::<replicant::SceneMember>(e)
+                    && member.layer != replicant::IsolationLayer::DEFAULT
+                {
+                    cam.render_layers = member.layer.mask();
+                }
                 Box::new(SetComponentCommand::new(e, None, Some(cam)).with_label("Add Camera"))
             },
         });
@@ -238,20 +250,6 @@ impl EditorComponentRegistry {
             },
         });
 
-        // Scripting
-        reg.register(EditorComponentDesc {
-            type_name: TYPE_NAME_SCRIPT_DATA,
-            display_name: "ScriptData",
-            category: "Scripting",
-            is_present: |w, e| w.has::<ScriptData>(e),
-            add_default_cmd: |e, _| {
-                Box::new(
-                    SetComponentCommand::new(e, None, Some(ScriptData::default()))
-                        .with_label("Add ScriptData"),
-                )
-            },
-        });
-
         reg
     }
 
@@ -286,9 +284,9 @@ impl EditorComponentRegistry {
             .iter()
             .filter(|desc| !(desc.is_present)(world, entity))
             .map(|desc| AddableComponentEntry {
-                type_name: desc.type_name,
-                display_name: desc.display_name,
-                category: desc.category,
+                type_name: Cow::Borrowed(desc.type_name),
+                display_name: Cow::Borrowed(desc.display_name),
+                category: Cow::Borrowed(desc.category),
             })
             .collect()
     }
@@ -344,15 +342,8 @@ mod tests {
         undo.redo(&mut world).unwrap();
         assert!(world.has::<LightOccluder2d>(entity));
 
-        // Verify ScriptData is registered and undoable via the editor registry.
-        let script_desc = reg
-            .get(TYPE_NAME_SCRIPT_DATA)
-            .expect("ScriptData registered");
-        assert_eq!(script_desc.category, "Scripting");
-        let add_script = (script_desc.add_default_cmd)(entity, &world);
-        undo.execute(add_script, &mut world).unwrap();
-        assert!(world.has::<ScriptData>(entity));
-        undo.undo(&mut world).unwrap();
-        assert!(!world.has::<ScriptData>(entity));
+        // ScriptData is an internal storage container; individual ECS script components
+        // are surfaced dynamically from ScriptHost instead of exposing raw ScriptData.
+        assert!(reg.get(replicant::scene::TYPE_NAME_SCRIPT_DATA).is_none());
     }
 }

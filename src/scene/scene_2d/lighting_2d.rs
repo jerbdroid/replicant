@@ -1,15 +1,13 @@
 //! 2D lighting ECS components (`PointLight2d`, `LightOccluder2d`), `AmbientLight2d` resource,
 //! and worker-eligible 2D light & shadow-occluder extraction.
 
-use cerberus::ecs::QueryView;
+use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
-use replicant_gfx::{
-    GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, ViewId,
-};
+use replicant_gfx::{GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS};
 use serde::{Deserialize, Serialize};
 
-use super::camera_2d::{Camera2d, Rect2d};
+use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -346,20 +344,24 @@ pub fn extract_lighting_2d_system(
     staging.clear();
     *stats = Light2dExtractionStats::default();
 
-    let mut active_cam: Option<(GlobalTransform, Camera2d, Option<SceneId>)> = None;
-    cameras.for_each_slices(|_, (tfs, cams, members)| {
+    let mut active_cam: Option<(Entity, GlobalTransform, Camera2d, Option<SceneId>)> = None;
+    cameras.for_each_slices(|entities, (tfs, cams, members)| {
         for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !cam.active || !camera_is_visible(member) {
                 continue;
             }
-            if cam.view_id == ViewId(0) || active_cam.is_none() {
-                active_cam = Some((*tf, *cam, member.map(|m| m.scene)));
+            let entity = entities[idx];
+            if prefer_active_camera_2d(
+                active_cam.as_ref().map(|(e, _, prev, _)| (*e, prev)),
+                (entity, cam),
+            ) {
+                active_cam = Some((entity, *tf, *cam, member.map(|m| m.scene)));
             }
         }
     });
 
-    let Some((cam_tf, cam, cam_scene)) = active_cam else {
+    let Some((_, cam_tf, cam, cam_scene)) = active_cam else {
         return;
     };
 

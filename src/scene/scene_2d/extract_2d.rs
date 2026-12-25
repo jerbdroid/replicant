@@ -8,11 +8,11 @@ use glam::{Mat4, Vec2};
 use replicant_assets::AssetServer;
 use replicant_gfx::{
     BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Frame2dDraw, GpuSpriteInstance,
-    SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, UpscaleFilter, ViewId,
+    SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, UpscaleFilter,
 };
 
 use super::atlas::TextureAtlas;
-use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
+use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
 use super::helpers::SpriteSlice;
 use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
 use crate::scene::manager::{
@@ -321,22 +321,26 @@ pub fn extract_sprites_2d_system(
     staging.unlit_batches.clear();
     *stats = SpriteExtractionStats::default();
 
-    // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
-    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams, members)| {
+    // Find active primary Camera2d (ViewId(0)), with deterministic priority/entity tie-breaking.
+    let mut active_cam: Option<(Entity, GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|entities, (tfs, cams, members)| {
         for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !cam.active || !camera_is_visible(member) {
                 continue;
             }
             stats.active_cameras += 1;
-            if cam.view_id == ViewId(0) || active_cam.is_none() {
-                active_cam = Some((*tf, *cam));
+            let entity = entities[idx];
+            if prefer_active_camera_2d(
+                active_cam.as_ref().map(|(e, _, prev)| (*e, prev)),
+                (entity, cam),
+            ) {
+                active_cam = Some((entity, *tf, *cam));
             }
         }
     });
 
-    let Some((cam_tf, cam)) = active_cam else {
+    let Some((_, cam_tf, cam)) = active_cam else {
         return;
     };
 

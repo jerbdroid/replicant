@@ -96,7 +96,7 @@ impl EditorCommand for SpawnEntityCommand {
                     .map_err(|e| format!("{e:?}"))?;
             }
             EntityPreset::Camera2d => {
-                let mut cam = Camera2d::default();
+                let mut cam = Camera2d::pixels_per_unit(32.0, 1.0);
                 cam.active = false;
                 world
                     .add_component(entity, cam)

@@ -14,12 +14,12 @@ use replicant_assets::{
 };
 use replicant_gfx::{
     BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Color, GpuSpriteInstance,
-    SPRITE_FLAG_SOLID, SpriteFilter, ViewId,
+    SPRITE_FLAG_SOLID, SpriteFilter,
 };
 use serde::{Deserialize, Serialize};
 
 use super::atlas::{AtlasRegionId, TextureAtlas};
-use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
+use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
 use crate::scene::manager::{
@@ -1449,21 +1449,25 @@ pub fn extract_particles_2d_system(
     stats.culled_emitters = 0;
     stats.submitted_particles = 0;
 
-    // Find active primary Camera2d (ViewId(0)), or first active Camera2d.
-    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams, members)| {
+    // Find active primary Camera2d (ViewId(0)), with deterministic priority/entity tie-breaking.
+    let mut active_cam: Option<(Entity, GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|entities, (tfs, cams, members)| {
         for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !cam.active || !camera_is_visible(member) {
                 continue;
             }
-            if cam.view_id == ViewId(0) || active_cam.is_none() {
-                active_cam = Some((*tf, *cam));
+            let entity = entities[idx];
+            if prefer_active_camera_2d(
+                active_cam.as_ref().map(|(e, _, prev)| (*e, prev)),
+                (entity, cam),
+            ) {
+                active_cam = Some((entity, *tf, *cam));
             }
         }
     });
 
-    let Some((cam_tf, cam)) = active_cam else {
+    let Some((_, cam_tf, cam)) = active_cam else {
         return;
     };
 

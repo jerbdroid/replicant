@@ -3,17 +3,17 @@
 
 use std::collections::HashMap;
 
-use cerberus::ecs::QueryView;
+use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Vec2, Vec3};
 use replicant_assets::{AssetServer, Handle, TextureAsset};
 use replicant_gfx::{
     BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Color, GpuSpriteInstance,
-    GpuTileChunkDesc, SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, SpriteFilter, Tilemap2dBatch, ViewId,
+    GpuTileChunkDesc, SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, SpriteFilter, Tilemap2dBatch,
 };
 use serde::{Deserialize, Serialize};
 
-use super::camera_2d::{Camera2d, Rect2d};
+use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
 use crate::scene::manager::{SceneMember, camera_is_visible, entity_visible_to_layers};
@@ -500,20 +500,24 @@ pub fn extract_tilemaps_2d_system(
     tilemap_staging.clear();
     *stats = TilemapExtractionStats::default();
 
-    let mut active_cam: Option<(GlobalTransform, Camera2d)> = None;
-    cameras.for_each_slices(|_, (tfs, cams, members)| {
+    let mut active_cam: Option<(Entity, GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|entities, (tfs, cams, members)| {
         for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !cam.active || !camera_is_visible(member) {
                 continue;
             }
-            if cam.view_id == ViewId(0) || active_cam.is_none() {
-                active_cam = Some((*tf, *cam));
+            let entity = entities[idx];
+            if prefer_active_camera_2d(
+                active_cam.as_ref().map(|(e, _, prev)| (*e, prev)),
+                (entity, cam),
+            ) {
+                active_cam = Some((entity, *tf, *cam));
             }
         }
     });
 
-    let Some((cam_tf, cam)) = active_cam else {
+    let Some((_, cam_tf, cam)) = active_cam else {
         return;
     };
 

@@ -137,6 +137,7 @@ pub fn sync_editor_camera_2d_system(
             tf.translation = Vec3::new(editor_cam.center.x, editor_cam.center.y, 0.0);
         }
         cam.active = editor_cam_active;
+        cam.priority = i32::MAX;
         cam.render_layers = editor_cam.render_layers;
         cam.scaling = ScalingMode2d::PixelsPerUnit {
             ppu: editor_cam.ppu,

@@ -1,6 +1,8 @@
 //! Dedicated 2D orthographic camera, scaling modes, pixel-snapping, and coordinate helpers.
 
-use cerberus::ecs::QueryView;
+use std::cmp::Reverse;
+
+use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::Res;
 use glam::{Mat4, Vec2, Vec4};
 use replicant_gfx::{UpscaleFilter, ViewId};
@@ -172,6 +174,8 @@ pub struct Camera2d {
     pub culling: bool,
     /// Bitmask of [`crate::scene::IsolationLayer`]s visible to this camera (defaults to [`LayerMask::DEFAULT`]).
     pub render_layers: LayerMask,
+    /// Selection priority when multiple active 2D cameras share the same [`ViewId`] (higher wins).
+    pub priority: i32,
     pub active: bool,
     /// Synchronized physical viewport size in pixels (updated by [`sync_camera_2d_viewport_system`]).
     pub viewport_physical: (u32, u32),
@@ -191,6 +195,7 @@ impl Default for Camera2d {
             flip_y: true,
             culling: true,
             render_layers: LayerMask::DEFAULT,
+            priority: 0,
             active: true,
             viewport_physical: (1280, 720),
             scale_factor: 1.0,
@@ -311,6 +316,13 @@ impl Camera2d {
     #[must_use]
     pub const fn with_render_layers(mut self, render_layers: LayerMask) -> Self {
         self.render_layers = render_layers;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
         self
     }
 
@@ -592,6 +604,35 @@ impl Camera2d {
         };
         Vec2::new(px_x, px_y)
     }
+}
+
+/// Returns `true` if `candidate` should replace `current` as the active 2D camera.
+///
+/// Selection is deterministic and independent of ECS archetype iteration order:
+/// 1. Primary view (`ViewId(0)`) is preferred over non-zero view IDs.
+/// 2. Higher [`Camera2d::priority`] wins.
+/// 3. Lower [`Entity::index`] breaks remaining ties.
+#[inline]
+#[must_use]
+pub fn prefer_active_camera_2d(
+    current: Option<(Entity, &Camera2d)>,
+    candidate: (Entity, &Camera2d),
+) -> bool {
+    let Some((cur_entity, cur_cam)) = current else {
+        return true;
+    };
+    let (cand_entity, cand_cam) = candidate;
+    let cur_key = (
+        cur_cam.view_id == ViewId(0),
+        cur_cam.priority,
+        Reverse(cur_entity.index()),
+    );
+    let cand_key = (
+        cand_cam.view_id == ViewId(0),
+        cand_cam.priority,
+        Reverse(cand_entity.index()),
+    );
+    cand_key > cur_key
 }
 
 /// Worker-eligible system that keeps primary [`Camera2d`] (`ViewId(0)`) viewport dimensions

@@ -84,12 +84,13 @@ impl PlaySessionSnapshot {
             .cloned()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
 
-        let (pie_scene, pie_layer) = {
+        let (pie_scene, pie_layer, src_layer) = {
             let mgr = world
                 .resource_mut::<SceneManager>()
                 .ok_or_else(|| "SceneManager missing".to_string())?;
             let src_env = mgr.context(source_scene).map(|c| c.environment_3d);
             let src_amb = mgr.context(source_scene).map(|c| c.ambient_2d);
+            let src_layer = mgr.layer_of(source_scene);
             let pie = mgr
                 .create_empty("PIE", IsolationPolicy::Dedicated)
                 .map_err(|e| e.to_string())?;
@@ -104,7 +105,7 @@ impl PlaySessionSnapshot {
             let layer = mgr
                 .layer_of(pie)
                 .ok_or_else(|| "PIE layer missing".to_string())?;
-            (pie, layer)
+            (pie, layer, src_layer)
         };
 
         let mut opts = SpawnOptions::default()
@@ -127,6 +128,24 @@ impl PlaySessionSnapshot {
         } else {
             spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?
         };
+
+        // Remap cameras targeting the source Edit layer so they render the isolated PIE layer.
+        if let Some(src_layer) = src_layer
+            && src_layer != pie_layer
+        {
+            for (_, entity) in spawned.entity_map.iter() {
+                if let Some(cam) = world.get_mut::<replicant::Camera>(entity)
+                    && cam.render_layers.contains(src_layer)
+                {
+                    cam.render_layers = cam.render_layers.without(src_layer).with(pie_layer);
+                }
+                if let Some(cam2d) = world.get_mut::<replicant::Camera2d>(entity)
+                    && cam2d.render_layers.contains(src_layer)
+                {
+                    cam2d.render_layers = cam2d.render_layers.without(src_layer).with(pie_layer);
+                }
+            }
+        }
 
         if let Some(mgr) = world.resource_mut::<SceneManager>()
             && let Some(ctx) = mgr.context_mut(pie_scene)

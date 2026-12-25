@@ -14,7 +14,8 @@ pub use atlas::{
     AtlasGridDesc, AtlasRegion, AtlasRegionId, TextureAtlas, TextureAtlasFile, TextureAtlasLoader,
 };
 pub use camera_2d::{
-    Camera2d, PixelSnapMode, Rect2d, ScalingMode2d, VirtualFit, sync_camera_2d_viewport_system,
+    Camera2d, PixelSnapMode, Rect2d, ScalingMode2d, VirtualFit, prefer_active_camera_2d,
+    sync_camera_2d_viewport_system,
 };
 pub use extract_2d::{
     ExtractedSprite, Frame2dStaging, PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE, SpriteExtractionStats,
@@ -909,5 +910,48 @@ mod tests {
         // inner was clamped to outer = 0.4 rad.
         assert!((gpu.cone_params[2] - 0.4_f32.cos()).abs() < 1e-5);
         assert!((gpu.cone_params[3] - 0.4_f32.cos()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prefer_active_camera_2d_orders_by_view_priority_and_entity() {
+        let mut world = cerberus::ecs::World::new();
+        let e0 = world.spawn();
+        let e1 = world.spawn();
+
+        let primary_low = Camera2d::default();
+        let primary_high = Camera2d::default().with_priority(10);
+        let secondary_high = Camera2d::default()
+            .with_view_id(replicant_gfx::ViewId(1))
+            .with_priority(100);
+
+        // Any camera replaces None.
+        assert!(prefer_active_camera_2d(None, (e1, &secondary_high)));
+        // ViewId(0) beats non-zero ViewId regardless of priority.
+        assert!(prefer_active_camera_2d(
+            Some((e0, &secondary_high)),
+            (e1, &primary_low),
+        ));
+        assert!(!prefer_active_camera_2d(
+            Some((e1, &primary_low)),
+            (e0, &secondary_high),
+        ));
+        // Higher priority wins on the same ViewId.
+        assert!(prefer_active_camera_2d(
+            Some((e0, &primary_low)),
+            (e1, &primary_high),
+        ));
+        assert!(!prefer_active_camera_2d(
+            Some((e1, &primary_high)),
+            (e0, &primary_low),
+        ));
+        // Equal ViewId and priority breaks ties deterministically by lower entity index.
+        assert!(prefer_active_camera_2d(
+            Some((e1, &primary_low)),
+            (e0, &primary_low),
+        ));
+        assert!(!prefer_active_camera_2d(
+            Some((e0, &primary_low)),
+            (e1, &primary_low),
+        ));
     }
 }

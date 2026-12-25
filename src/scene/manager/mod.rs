@@ -404,6 +404,18 @@ impl SceneManager {
         world.add_component(entity, SceneMember::with_flags(scene, layer, sim, vis))?;
         lifecycle::set_entity_tag::<SceneSimulating>(world, entity, sim);
         lifecycle::set_entity_tag::<SceneVisible>(world, entity, vis);
+        if layer != IsolationLayer::DEFAULT {
+            if let Some(cam) = world.get_mut::<crate::scene::Camera>(entity)
+                && cam.render_layers == LayerMask::DEFAULT
+            {
+                cam.render_layers = layer.mask();
+            }
+            if let Some(cam2d) = world.get_mut::<crate::scene::Camera2d>(entity)
+                && cam2d.render_layers == LayerMask::DEFAULT
+            {
+                cam2d.render_layers = layer.mask();
+            }
+        }
 
         if let Some(ctx) = self.context_mut(scene)
             && !ctx.roots.contains(&entity)

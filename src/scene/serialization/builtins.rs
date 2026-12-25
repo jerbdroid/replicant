@@ -437,6 +437,8 @@ struct Camera2dProxy {
     culling: bool,
     #[serde(default)]
     render_layers: crate::scene::LayerMask,
+    #[serde(default)]
+    priority: i32,
     active: bool,
 }
 
@@ -456,6 +458,7 @@ fn serialize_camera_2d(
         flip_y: cam.flip_y,
         culling: cam.culling,
         render_layers: cam.render_layers,
+        priority: cam.priority,
         active: cam.active,
     };
     Some(to_scene_value(&proxy))
@@ -478,6 +481,7 @@ fn deserialize_camera_2d(
         flip_y: proxy.flip_y,
         culling: proxy.culling,
         render_layers: proxy.render_layers,
+        priority: proxy.priority,
         active: proxy.active,
         ..Camera2d::default()
     };

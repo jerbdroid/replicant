@@ -15,8 +15,8 @@ use gpui::{
 };
 use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
 use replicant::{
-    Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, ScriptData, SortOrder2d,
-    SortingLayer, Sprite, Transform,
+    Camera2d, Color, LightOccluder2d, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
+    SortOrder2d, SortingLayer, Sprite, Transform,
 };
 
 use crate::commands::{
@@ -1827,8 +1827,6 @@ impl InspectorPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("Camera2d");
-        let c_remove = cam.clone();
-        let c_toggle = cam.clone();
         let card = section_card(
             "cam2d-toggle",
             "Camera2d",
@@ -1840,7 +1838,7 @@ impl InspectorPanel {
                     false,
                     cx.listener(move |this, _, _, cx| {
                         this.run_cmd(
-                            Box::new(SetCamera2dCommand::new(entity, Some(c_remove.clone()), None)),
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), None)),
                             cx,
                         );
                     }),
@@ -1854,30 +1852,274 @@ impl InspectorPanel {
         if collapsed {
             return card.into_any_element();
         }
-        card.child(small_chip(
-            "cam2d-active",
-            if cam.active { "Active" } else { "Inactive" },
-            cam.active,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = c_toggle.clone();
-                next.active = !next.active;
-                this.run_cmd(
-                    Box::new(SetCamera2dCommand::new(
-                        entity,
-                        Some(c_toggle.clone()),
-                        Some(next),
+        let is_fixed_h = matches!(cam.scaling, ScalingMode2d::FixedHeight(_));
+        let is_fixed_w = matches!(cam.scaling, ScalingMode2d::FixedWidth(_));
+        let is_ppu = matches!(cam.scaling, ScalingMode2d::PixelsPerUnit { .. });
+
+        let (rw, rh) = cam.render_target_dimensions();
+        let eff_ppu = cam.effective_ppu();
+        let round2 = |v: f32| (v * 100.0).round() / 100.0;
+
+        let mut card = card
+            .child(small_chip(
+                "cam2d-active",
+                if cam.active { "Active" } else { "Inactive" },
+                cam.active,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = cam;
+                    next.active = !next.active;
+                    this.run_cmd(
+                        Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                        cx,
+                    );
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child(small_chip(
+                        "cam2d-mode-fixed-h",
+                        "Fixed Height",
+                        is_fixed_h,
+                        cx.listener(move |this, _, _, cx| {
+                            if is_fixed_h {
+                                return;
+                            }
+                            let height = round2((rh as f32 / eff_ppu).max(0.1));
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::FixedHeight(height);
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "cam2d-mode-fixed-w",
+                        "Fixed Width",
+                        is_fixed_w,
+                        cx.listener(move |this, _, _, cx| {
+                            if is_fixed_w {
+                                return;
+                            }
+                            let width = round2((rw as f32 / eff_ppu).max(0.1));
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::FixedWidth(width);
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "cam2d-mode-ppu",
+                        "PPU",
+                        is_ppu,
+                        cx.listener(move |this, _, _, cx| {
+                            if is_ppu {
+                                return;
+                            }
+                            let ppu = round2(eff_ppu.max(0.1));
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu,
+                                zoom: 1.0,
+                                use_dpi_scale: false,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
                     )),
+            );
+
+        match cam.scaling {
+            ScalingMode2d::FixedHeight(height) => {
+                card = card.child(self.float_stepper_row(
+                    "cam2d-fixed-h",
+                    "Height",
+                    entity,
+                    height,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedHeight((height - 1.0).max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedHeight((height + 1.0).max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedHeight(val.max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    },
                     cx,
-                );
-            }),
-        ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(0x94a3b8))
-                .child(format!("Scaling: {:?}", cam.scaling)),
-        )
-        .into_any_element()
+                ));
+            }
+            ScalingMode2d::FixedWidth(width) => {
+                card = card.child(self.float_stepper_row(
+                    "cam2d-fixed-w",
+                    "Width",
+                    entity,
+                    width,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedWidth((width - 1.0).max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedWidth((width + 1.0).max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = cam;
+                        next.scaling = ScalingMode2d::FixedWidth(val.max(0.1));
+                        this.run_cmd(
+                            Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+            ScalingMode2d::PixelsPerUnit {
+                ppu,
+                zoom,
+                use_dpi_scale,
+            } => {
+                card = card
+                    .child(self.float_stepper_row(
+                        "cam2d-ppu",
+                        "PPU",
+                        entity,
+                        ppu,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu: (ppu - 4.0).max(0.1),
+                                zoom,
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu: (ppu + 4.0).max(0.1),
+                                zoom,
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu: val.max(0.1),
+                                zoom,
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "cam2d-zoom",
+                        "Zoom",
+                        entity,
+                        zoom,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu,
+                                zoom: (zoom - 0.25).max(0.05),
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu,
+                                zoom: (zoom + 0.25).max(0.05),
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                        move |this, val, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu,
+                                zoom: val.max(0.05),
+                                use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(small_chip(
+                        "cam2d-dpi",
+                        if use_dpi_scale {
+                            "DPI Scale: On"
+                        } else {
+                            "DPI Scale: Off"
+                        },
+                        use_dpi_scale,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cam;
+                            next.scaling = ScalingMode2d::PixelsPerUnit {
+                                ppu,
+                                zoom,
+                                use_dpi_scale: !use_dpi_scale,
+                            };
+                            this.run_cmd(
+                                Box::new(SetCamera2dCommand::new(entity, Some(cam), Some(next))),
+                                cx,
+                            );
+                        }),
+                    ));
+            }
+        }
+
+        card.into_any_element()
     }
 
     fn render_generic_component_card(
@@ -2834,6 +3076,74 @@ impl InspectorPanel {
         }
     }
 
+    fn render_script_component_card(
+        &self,
+        entity: Entity,
+        comp_idx: usize,
+        root_data: &ScriptData,
+        type_name: &str,
+        value: &ScriptValue,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains(type_name);
+        let display_name = type_name.rsplit("::").next().unwrap_or(type_name);
+        let toggle_name = type_name.to_string();
+        let prev_remove = root_data.clone();
+        let mut next_remove = root_data.clone();
+        next_remove.components.remove(type_name);
+        let next_remove_opt = if next_remove.is_empty() {
+            None
+        } else {
+            Some(next_remove)
+        };
+
+        let mut card = section_card(
+            ("script-comp-toggle", comp_idx),
+            display_name,
+            collapsed,
+            Some(
+                div()
+                    .id(("script-comp-rm", comp_idx))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(rgb(0x2b303b))
+                    .text_xs()
+                    .text_color(rgb(0xcbd5e1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cmd = SetComponentCommand::new(
+                            entity,
+                            Some(prev_remove.clone()),
+                            next_remove_opt.clone(),
+                        )
+                        .with_label("Remove Script Component");
+                        this.run_cmd(Box::new(cmd), cx);
+                    }))
+                    .child("Remove")
+                    .into_any_element(),
+            ),
+            cx.listener(move |this, _, _, cx| {
+                this.toggle_component_collapsed(&toggle_name, cx);
+            }),
+        );
+
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        card = card.child(self.render_script_value_editor(
+            entity,
+            (1 << 20) + comp_idx * 256,
+            root_data,
+            value,
+            ScriptFieldTarget::Component(type_name.to_string()),
+            cx,
+        ));
+
+        card.into_any_element()
+    }
+
     fn render_script_data_card(
         &self,
         entity: Entity,
@@ -2861,7 +3171,15 @@ impl InspectorPanel {
                 .child("+ New Script"),
         );
 
-        if let Some(prev_data) = script_data.clone() {
+        if let Some(prev_data) = script_data.as_ref().filter(|sd| !sd.behaviors.is_empty()) {
+            let prev_clear = prev_data.clone();
+            let mut next_clear = prev_data.clone();
+            next_clear.behaviors.clear();
+            let next_clear_opt = if next_clear.is_empty() {
+                None
+            } else {
+                Some(next_clear)
+            };
             header_actions = header_actions.child(
                 div()
                     .id("remove-script-data-btn")
@@ -2873,8 +3191,12 @@ impl InspectorPanel {
                     .text_xs()
                     .text_color(rgb(0xfecaca))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let cmd = SetComponentCommand::new(entity, Some(prev_data.clone()), None)
-                            .with_label("Remove ScriptData");
+                        let cmd = SetComponentCommand::new(
+                            entity,
+                            Some(prev_clear.clone()),
+                            next_clear_opt.clone(),
+                        )
+                        .with_label("Remove Script Behaviors");
                         let _ = this.host.borrow_mut().execute_command(Box::new(cmd));
                         cx.emit(EditorChanged);
                         cx.notify();
@@ -2908,204 +3230,137 @@ impl InspectorPanel {
                     .child(header_actions),
             );
 
-        if let Some(ref data) = script_data {
-            if !data.behaviors.is_empty() {
+        if let Some(ref data) = script_data
+            && !data.behaviors.is_empty()
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Behaviors"),
+            );
+            for (b_idx, beh) in data.behaviors.iter().enumerate() {
+                let prev_toggle = data.clone();
+                let mut next_toggle = data.clone();
+                next_toggle.behaviors[b_idx].enabled = !beh.enabled;
+
+                let prev_remove = data.clone();
+                let mut next_remove = data.clone();
+                next_remove.behaviors.remove(b_idx);
+                let next_remove_opt = if next_remove.is_empty() {
+                    None
+                } else {
+                    Some(next_remove)
+                };
+
+                let props_editor = self.render_script_value_editor(
+                    entity,
+                    b_idx * 256,
+                    data,
+                    &beh.properties,
+                    ScriptFieldTarget::Behavior(b_idx),
+                    cx,
+                );
                 card = card.child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0x94a3b8))
-                        .child("Behaviors"),
+                        .p(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x1b1f29))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xe2e8f0))
+                                        .child(beh.type_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id(("script-beh-toggle", b_idx))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(2.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if beh.enabled {
+                                                    rgb(0x059669)
+                                                } else {
+                                                    rgb(0x475569)
+                                                })
+                                                .text_color(rgb(0xffffff))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let cmd = SetComponentCommand::new(
+                                                        entity,
+                                                        Some(prev_toggle.clone()),
+                                                        Some(next_toggle.clone()),
+                                                    )
+                                                    .with_label("Toggle Script Behavior");
+                                                    let _ = this
+                                                        .host
+                                                        .borrow_mut()
+                                                        .execute_command(Box::new(cmd));
+                                                    cx.emit(EditorChanged);
+                                                    cx.notify();
+                                                }))
+                                                .child(if beh.enabled { "On" } else { "Off" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("script-beh-rm", b_idx))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(2.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(rgb(0x7f1d1d))
+                                                .text_color(rgb(0xfecaca))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let cmd = SetComponentCommand::new(
+                                                        entity,
+                                                        Some(prev_remove.clone()),
+                                                        next_remove_opt.clone(),
+                                                    )
+                                                    .with_label("Remove Script Behavior");
+                                                    let _ = this
+                                                        .host
+                                                        .borrow_mut()
+                                                        .execute_command(Box::new(cmd));
+                                                    cx.emit(EditorChanged);
+                                                    cx.notify();
+                                                }))
+                                                .child("x"),
+                                        ),
+                                ),
+                        )
+                        .child(props_editor),
                 );
-                for (b_idx, beh) in data.behaviors.iter().enumerate() {
-                    let prev_toggle = data.clone();
-                    let mut next_toggle = data.clone();
-                    next_toggle.behaviors[b_idx].enabled = !beh.enabled;
-
-                    let prev_remove = data.clone();
-                    let mut next_remove = data.clone();
-                    next_remove.behaviors.remove(b_idx);
-
-                    let props_editor = self.render_script_value_editor(
-                        entity,
-                        b_idx * 256,
-                        data,
-                        &beh.properties,
-                        ScriptFieldTarget::Behavior(b_idx),
-                        cx,
-                    );
-                    card = card.child(
-                        div()
-                            .p(px(5.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(0x1b1f29))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xe2e8f0))
-                                            .child(beh.type_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .id(("script-beh-toggle", b_idx))
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(2.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if beh.enabled {
-                                                        rgb(0x059669)
-                                                    } else {
-                                                        rgb(0x475569)
-                                                    })
-                                                    .text_color(rgb(0xffffff))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let cmd = SetComponentCommand::new(
-                                                            entity,
-                                                            Some(prev_toggle.clone()),
-                                                            Some(next_toggle.clone()),
-                                                        )
-                                                        .with_label("Toggle Script Behavior");
-                                                        let _ = this
-                                                            .host
-                                                            .borrow_mut()
-                                                            .execute_command(Box::new(cmd));
-                                                        cx.emit(EditorChanged);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if beh.enabled { "On" } else { "Off" }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("script-beh-rm", b_idx))
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(2.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(rgb(0x7f1d1d))
-                                                    .text_color(rgb(0xfecaca))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let cmd = SetComponentCommand::new(
-                                                            entity,
-                                                            Some(prev_remove.clone()),
-                                                            Some(next_remove.clone()),
-                                                        )
-                                                        .with_label("Remove Script Behavior");
-                                                        let _ = this
-                                                            .host
-                                                            .borrow_mut()
-                                                            .execute_command(Box::new(cmd));
-                                                        cx.emit(EditorChanged);
-                                                        cx.notify();
-                                                    }))
-                                                    .child("x"),
-                                            ),
-                                    ),
-                            )
-                            .child(props_editor),
-                    );
-                }
-            }
-
-            if !data.components.is_empty() {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x94a3b8))
-                        .child("Script Components"),
-                );
-                for (c_idx, (cname, cval)) in data.components.iter().enumerate() {
-                    let prev_remove = data.clone();
-                    let mut next_remove = data.clone();
-                    next_remove.components.remove(cname);
-
-                    card = card.child(
-                        div()
-                            .p(px(5.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(0x1b1f29))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xe2e8f0))
-                                            .child(cname.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("script-comp-rm", c_idx))
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(2.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(rgb(0x7f1d1d))
-                                            .text_color(rgb(0xfecaca))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let cmd = SetComponentCommand::new(
-                                                    entity,
-                                                    Some(prev_remove.clone()),
-                                                    Some(next_remove.clone()),
-                                                )
-                                                .with_label("Remove Script Component");
-                                                let _ = this
-                                                    .host
-                                                    .borrow_mut()
-                                                    .execute_command(Box::new(cmd));
-                                                cx.emit(EditorChanged);
-                                                cx.notify();
-                                            }))
-                                            .child("x"),
-                                    ),
-                            )
-                            .child(self.render_script_value_editor(
-                                entity,
-                                (1 << 20) + c_idx * 256,
-                                data,
-                                cval,
-                                ScriptFieldTarget::Component(cname.clone()),
-                                cx,
-                            )),
-                    );
-                }
             }
         }
 
-        if !available_types.is_empty() {
+        let available_behaviors: Vec<_> = available_types
+            .iter()
+            .filter(|(_, kind, _)| *kind == ScriptTypeKind::Behavior)
+            .collect();
+        if !available_behaviors.is_empty() {
             let mut attach_row = div().flex().flex_wrap().gap(px(4.0));
-            for (idx, (type_name, kind, allow_multiple)) in available_types.iter().enumerate() {
+            for (idx, (type_name, _, allow_multiple)) in available_behaviors.into_iter().enumerate() {
                 let tn = type_name.clone();
-                let kind = *kind;
-                let already_attached = kind == ScriptTypeKind::Behavior
-                    && !*allow_multiple
+                let already_attached = !*allow_multiple
                     && script_data.as_ref().is_some_and(|sd| {
                         sd.behaviors.iter().any(|b| b.type_name == *type_name)
                     });
-                let prefix = match kind {
-                    ScriptTypeKind::Behavior => "+ Beh:",
-                    ScriptTypeKind::Component => "+ Comp:",
-                };
                 if already_attached {
                     attach_row = attach_row.child(
                         div()
@@ -3116,7 +3371,7 @@ impl InspectorPanel {
                             .bg(rgb(0x272c38))
                             .text_xs()
                             .text_color(rgb(0x64748b))
-                            .child(format!("{prefix} {type_name}")),
+                            .child(format!("+ Beh: {type_name}")),
                     );
                 } else {
                     attach_row = attach_row.child(
@@ -3130,23 +3385,17 @@ impl InspectorPanel {
                             .text_xs()
                             .text_color(rgb(0xe0f2fe))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let res = match kind {
-                                    ScriptTypeKind::Behavior => this
-                                        .host
-                                        .borrow_mut()
-                                        .attach_script_behavior_to_selected(&tn),
-                                    ScriptTypeKind::Component => this
-                                        .host
-                                        .borrow_mut()
-                                        .attach_script_component_to_selected(&tn),
-                                };
-                                if let Err(err) = res {
-                                    log::error!("Failed to attach script type {tn}: {err}");
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .attach_script_behavior_to_selected(&tn)
+                                {
+                                    log::error!("Failed to attach script behavior {tn}: {err}");
                                 }
                                 cx.emit(EditorChanged);
                                 cx.notify();
                             }))
-                            .child(format!("{prefix} {type_name}")),
+                            .child(format!("+ Beh: {type_name}")),
                     );
                 }
             }
@@ -3263,12 +3512,13 @@ impl Render for InspectorPanel {
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
             }
-            body = body.child(self.render_script_data_card(
-                entity,
-                info.script_data.clone(),
-                &info.available_script_types,
-                cx,
-            ));
+            if let Some(ref sd) = info.script_data {
+                for (comp_idx, (cname, cval)) in sd.components.iter().enumerate() {
+                    body = body.child(self.render_script_component_card(
+                        entity, comp_idx, sd, cname, cval, cx,
+                    ));
+                }
+            }
 
             for (comp_idx, (type_name, val)) in info.generic_components.into_iter().enumerate() {
                 body = body.child(self.render_generic_component_card(
@@ -3276,10 +3526,18 @@ impl Render for InspectorPanel {
                 ));
             }
 
-            // Registry-driven Add Component bar
+            body = body.child(self.render_script_data_card(
+                entity,
+                info.script_data.clone(),
+                &info.available_script_types,
+                cx,
+            ));
+
+            // Registry-driven Add Component bar (built-ins + ECS script components)
             let mut add_row = div().flex().flex_wrap().gap(px(4.0));
             for (idx, entry) in info.addable_components.into_iter().enumerate() {
-                let type_name = entry.type_name;
+                let type_name = entry.type_name.into_owned();
+                let display_name = entry.display_name;
                 add_row = add_row.child(
                     div()
                         .id(("add-comp", idx))
@@ -3292,14 +3550,14 @@ impl Render for InspectorPanel {
                         .text_color(rgb(0xcbd5e1))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Err(err) =
-                                this.host.borrow_mut().add_component_to_selected(type_name)
+                                this.host.borrow_mut().add_component_to_selected(&type_name)
                             {
                                 log::error!("Failed to add component {type_name}: {err}");
                             }
                             cx.emit(EditorChanged);
                             cx.notify();
                         }))
-                        .child(format!("+ {}", entry.display_name)),
+                        .child(format!("+ {display_name}")),
                 );
             }
 
