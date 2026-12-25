@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod editor;
 pub mod host;
+pub mod lsp;
 pub mod registry;
 pub mod ui;
 pub mod viewport;

@@ -29,12 +29,15 @@ gpui = "0.2.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ktx2 = "0.4"
 log = "0.4"
+lsp-types = "0.97"
 postcard = { version = "1", features = ["use-std"] }
 raw-window-handle = "0.6"
 ron = "0.8"
 ropey = "1.6"
 ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
 wasmtime = { version = "27", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 windows-link = "0.2"
 replicant = { path = "." }

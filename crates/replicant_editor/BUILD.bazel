@@ -12,6 +12,9 @@ rust_library(
         "src/host/mode.rs",
         "src/host/viewport_sink.rs",
         "src/lib.rs",
+        "src/lsp/client.rs",
+        "src/lsp/mod.rs",
+        "src/lsp/transport.rs",
         "src/registry.rs",
         "src/ui/asset_browser.rs",
         "src/ui/console_panel.rs",
@@ -38,7 +41,11 @@ rust_library(
         "@crates//:gpui",
         "@crates//:image",
         "@crates//:log",
+        "@crates//:lsp-types",
         "@crates//:ropey",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:url",
     ],
 )
 

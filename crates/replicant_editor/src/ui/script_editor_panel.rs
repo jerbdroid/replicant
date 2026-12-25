@@ -6,16 +6,20 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    StyledText, TextLayout, UniformListScrollHandle, Window, div, px, rgb, rgba, uniform_list,
+    StyledText, Task, TextLayout, UnderlineStyle, UniformListScrollHandle, Window, div, px, rgb,
+    rgba, uniform_list,
 };
 
+use crate::editor::highlight::utf16_col_to_byte;
 use crate::editor::{RustHighlighter, ScriptDocument};
 use crate::host::EngineHost;
+use crate::lsp::{DiagnosticSeverity, LspClient, LspDiagnostic, LspEvent, LspStatus};
 use crate::ui::EditorChanged;
 
 #[cfg(target_os = "windows")]
@@ -40,8 +44,8 @@ impl OpenScriptTab {
     }
 }
 
-/// GPUI panel providing multi-tab Rust script editing with live syntax highlighting
-/// and save-to-build integration with [`EngineHost`].
+/// GPUI panel providing multi-tab Rust script editing with live syntax highlighting,
+/// `rust-analyzer` LSP diagnostics/semantic tokens, and save-to-build integration.
 pub struct ScriptEditorPanel {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
@@ -51,6 +55,12 @@ pub struct ScriptEditorPanel {
     line_layouts: Rc<RefCell<HashMap<usize, TextLayout>>>,
     is_selecting: bool,
     last_error: Option<String>,
+    lsp: Option<LspClient>,
+    lsp_attempted: bool,
+    lsp_status: LspStatus,
+    diagnostics: HashMap<PathBuf, Vec<LspDiagnostic>>,
+    pending_lsp_sync: Option<Instant>,
+    _lsp_poll_task: Option<Task<()>>,
 }
 
 impl EventEmitter<EditorChanged> for ScriptEditorPanel {}
@@ -66,6 +76,118 @@ impl ScriptEditorPanel {
             line_layouts: Rc::new(RefCell::new(HashMap::new())),
             is_selecting: false,
             last_error: None,
+            lsp: None,
+            lsp_attempted: false,
+            lsp_status: LspStatus::Stopped,
+            diagnostics: HashMap::new(),
+            pending_lsp_sync: None,
+            _lsp_poll_task: None,
+        }
+    }
+
+    fn ensure_lsp_started(&mut self, file_path: &Path, cx: &mut Context<Self>) {
+        if self.lsp_attempted {
+            return;
+        }
+        self.lsp_attempted = true;
+
+        let workspace_root = find_cargo_root(file_path).or_else(|| {
+            self.host
+                .borrow_mut()
+                .ensure_scripts_crate()
+                .ok()
+                .and_then(|m| m.parent().map(Path::to_path_buf))
+        });
+
+        let Some(root) = workspace_root else {
+            self.lsp_status = LspStatus::Unavailable("No scripts/Cargo.toml found".to_string());
+            return;
+        };
+
+        match LspClient::start(root) {
+            Ok(client) => {
+                self.lsp = Some(client);
+                self.lsp_status = LspStatus::Starting;
+                let task = cx.spawn(async move |weak, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let keep_going = weak
+                            .update(cx, |panel, cx| {
+                                panel.poll_lsp(cx);
+                            })
+                            .is_ok();
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                });
+                self._lsp_poll_task = Some(task);
+            }
+            Err(err) => {
+                log::warn!("rust-analyzer unavailable: {err}");
+                self.lsp_status = LspStatus::Unavailable(err);
+            }
+        }
+    }
+
+    fn poll_lsp(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        // Flush debounced document changes to rust-analyzer.
+        if let Some(since) = self.pending_lsp_sync
+            && since.elapsed() >= Duration::from_millis(150)
+        {
+            self.pending_lsp_sync = None;
+            self.flush_active_tab_to_lsp();
+        }
+
+        let events = match self.lsp.as_ref() {
+            Some(client) => client.poll_events(),
+            None => return,
+        };
+
+        for ev in events {
+            match ev {
+                LspEvent::StatusChanged(status) => {
+                    let became_ready = status == LspStatus::Ready
+                        && self.lsp_status != LspStatus::Ready;
+                    self.lsp_status = status;
+                    if became_ready && let Some(client) = self.lsp.as_ref() {
+                        for tab in &self.tabs {
+                            client.request_semantic_tokens(tab.doc.path());
+                        }
+                    }
+                    changed = true;
+                }
+                LspEvent::Diagnostics { path, diagnostics } => {
+                    self.diagnostics.insert(normalize_path(&path), diagnostics);
+                    changed = true;
+                }
+                LspEvent::SemanticTokens { path, tokens } => {
+                    let norm = normalize_path(&path);
+                    for tab in &mut self.tabs {
+                        if normalize_path(tab.doc.path()) == norm {
+                            tab.highlighter.set_semantic_tokens(&tab.doc, &tokens);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn flush_active_tab_to_lsp(&self) {
+        if let Some(client) = self.lsp.as_ref()
+            && let Some(tab) = self.tabs.get(self.active_tab)
+        {
+            client.did_change(tab.doc.path(), tab.doc.version(), tab.doc.text());
+            client.request_semantic_tokens(tab.doc.path());
         }
     }
 
@@ -101,7 +223,12 @@ impl ScriptEditorPanel {
             return Ok(());
         }
 
-        let doc = ScriptDocument::open(path)?;
+        let doc = ScriptDocument::open(path.clone())?;
+        self.ensure_lsp_started(&path, cx);
+        if let Some(client) = self.lsp.as_ref() {
+            client.did_open(doc.path(), doc.version(), doc.text());
+            client.request_semantic_tokens(doc.path());
+        }
         self.tabs.push(OpenScriptTab::new(doc));
         self.active_tab = self.tabs.len() - 1;
         self.last_error = None;
@@ -120,6 +247,10 @@ impl ScriptEditorPanel {
             if !tab.doc.is_dirty() && tab.doc.path().is_file() {
                 if tab.doc.reload_from_disk().is_ok() {
                     tab.highlighter.sync(&tab.doc);
+                    if let Some(client) = self.lsp.as_ref() {
+                        client.did_change(tab.doc.path(), tab.doc.version(), tab.doc.text());
+                        client.request_semantic_tokens(tab.doc.path());
+                    }
                     changed = true;
                 }
             }
@@ -131,13 +262,22 @@ impl ScriptEditorPanel {
 
     /// Saves the active script tab to disk and triggers a background WASM script build.
     pub fn save_active_and_build(&mut self, cx: &mut Context<Self>) {
+        if self.pending_lsp_sync.take().is_some() {
+            self.flush_active_tab_to_lsp();
+        }
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
         let file_name = tab.doc.file_name();
+        let saved_path = tab.doc.path().to_path_buf();
+        let saved_text = tab.doc.text();
         match tab.doc.save() {
             Ok(()) => {
                 self.last_error = None;
+                if let Some(client) = self.lsp.as_ref() {
+                    client.did_save(&saved_path, Some(saved_text));
+                    client.request_semantic_tokens(&saved_path);
+                }
                 let build_res = self.host.borrow_mut().build_scripts();
                 if let Err(err) = build_res {
                     self.last_error = Some(format!("Saved {file_name}, build failed: {err}"));
@@ -158,7 +298,10 @@ impl ScriptEditorPanel {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        if let Some(client) = self.lsp.as_ref() {
+            client.did_close(removed.doc.path());
+        }
         if self.tabs.is_empty() {
             self.active_tab = 0;
         } else if self.active_tab >= self.tabs.len() {
@@ -279,6 +422,7 @@ impl ScriptEditorPanel {
                         && tab.doc.redo()
                     {
                         tab.highlighter.sync(&tab.doc);
+                        self.pending_lsp_sync = Some(Instant::now());
                         self.ensure_cursor_visible();
                         cx.notify();
                     }
@@ -289,6 +433,7 @@ impl ScriptEditorPanel {
                         && tab.doc.undo()
                     {
                         tab.highlighter.sync(&tab.doc);
+                        self.pending_lsp_sync = Some(Instant::now());
                         self.ensure_cursor_visible();
                         cx.notify();
                     }
@@ -299,6 +444,7 @@ impl ScriptEditorPanel {
                         && tab.doc.redo()
                     {
                         tab.highlighter.sync(&tab.doc);
+                        self.pending_lsp_sync = Some(Instant::now());
                         self.ensure_cursor_visible();
                         cx.notify();
                     }
@@ -326,6 +472,7 @@ impl ScriptEditorPanel {
                         cx.write_to_clipboard(ClipboardItem::new_string(sel));
                         tab.doc.backspace();
                         tab.highlighter.sync(&tab.doc);
+                        self.pending_lsp_sync = Some(Instant::now());
                         self.ensure_cursor_visible();
                         cx.notify();
                     }
@@ -337,6 +484,7 @@ impl ScriptEditorPanel {
                     {
                         tab.doc.insert_str(&text);
                         tab.highlighter.sync(&tab.doc);
+                        self.pending_lsp_sync = Some(Instant::now());
                         self.ensure_cursor_visible();
                         cx.notify();
                     }
@@ -455,6 +603,7 @@ impl ScriptEditorPanel {
 
         if edited {
             tab.highlighter.sync(&tab.doc);
+            self.pending_lsp_sync = Some(Instant::now());
             self.ensure_cursor_visible();
             cx.notify();
         } else if moved {
@@ -588,6 +737,12 @@ impl Render for ScriptEditorPanel {
                     let sel_bg: Hsla = rgba(0x3b82f655).into();
                     let caret_bg: Hsla = rgba(0x60a5faaa).into();
                     let caret_fg: Hsla = rgb(0x0f172a).into();
+                    let active_path_norm = normalize_path(tab.doc.path());
+                    let file_diags = view
+                        .diagnostics
+                        .get(&active_path_norm)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
 
                     range
                         .map(|line_idx| {
@@ -608,6 +763,34 @@ impl Render for ScriptEditorPanel {
                                 }
                             });
 
+                            // Collect diagnostic underline spans and worst gutter severity for this line.
+                            let mut diag_spans: Vec<(Range<usize>, DiagnosticSeverity)> = Vec::new();
+                            let mut worst_severity: Option<DiagnosticSeverity> = None;
+                            for diag in file_diags {
+                                if line_idx < diag.range.start.line || line_idx > diag.range.end.line {
+                                    continue;
+                                }
+                                worst_severity = Some(match worst_severity {
+                                    Some(prev) => prev.min(diag.severity),
+                                    None => diag.severity,
+                                });
+                                let start_b = if line_idx == diag.range.start.line {
+                                    utf16_col_to_byte(&raw_line, diag.range.start.col_utf16)
+                                } else {
+                                    0
+                                };
+                                let mut end_b = if line_idx == diag.range.end.line {
+                                    utf16_col_to_byte(&raw_line, diag.range.end.col_utf16)
+                                } else {
+                                    raw_line.len()
+                                };
+                                if end_b <= start_b {
+                                    end_b = next_char_boundary_in(&raw_line, start_b)
+                                        .max((start_b + 1).min(raw_line.len() + 1));
+                                }
+                                diag_spans.push((start_b..end_b, diag.severity));
+                            }
+
                             // Append a trailing space so empty lines and end-of-line carets render cleanly.
                             let mut display_text = raw_line.clone();
                             display_text.push(' ');
@@ -624,6 +807,7 @@ impl Render for ScriptEditorPanel {
                             let highlights = build_line_highlights(
                                 &display_text,
                                 spans,
+                                &diag_spans,
                                 line_sel_bytes,
                                 sel_bg,
                                 caret_bytes,
@@ -639,6 +823,15 @@ impl Render for ScriptEditorPanel {
                             let view_down = view_entity.clone();
                             let view_move = view_entity.clone();
 
+                            let gutter_dot = match worst_severity {
+                                Some(DiagnosticSeverity::Error) => Some(rgb(0xef4444)),
+                                Some(DiagnosticSeverity::Warning) => Some(rgb(0xf59e0b)),
+                                Some(DiagnosticSeverity::Information | DiagnosticSeverity::Hint) => {
+                                    Some(rgb(0x38bdf8))
+                                }
+                                None => None,
+                            };
+
                             div()
                                 .id(("code-line", line_idx))
                                 .h(px(LINE_HEIGHT_PX))
@@ -652,17 +845,28 @@ impl Render for ScriptEditorPanel {
                                 })
                                 .child(
                                     div()
-                                        .w(px(48.0))
+                                        .w(px(54.0))
                                         .pr(px(10.0))
+                                        .pl(px(4.0))
                                         .flex_shrink_0()
                                         .flex()
-                                        .justify_end()
+                                        .items_center()
+                                        .justify_between()
                                         .text_xs()
                                         .font_family(MONO_FONT)
                                         .text_color(if is_active_line {
                                             rgb(0x93c5fd)
                                         } else {
                                             rgb(0x475569)
+                                        })
+                                        .child(if let Some(dot_color) = gutter_dot {
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(3.0))
+                                                .bg(dot_color)
+                                        } else {
+                                            div().w(px(6.0)).h(px(6.0))
                                         })
                                         .child(format!("{}", line_idx + 1)),
                                 )
@@ -773,6 +977,88 @@ impl Render for ScriptEditorPanel {
                 .into_any_element()
         };
 
+        let (lsp_label, lsp_color) = match &self.lsp_status {
+            LspStatus::Stopped => ("RA: Idle".to_string(), rgb(0x64748b)),
+            LspStatus::Starting => ("RA: Starting...".to_string(), rgb(0x60a5fa)),
+            LspStatus::Indexing(msg) => (format!("RA: {msg}"), rgb(0xfbbf24)),
+            LspStatus::Ready => ("RA: Ready".to_string(), rgb(0x4ade80)),
+            LspStatus::Unavailable(_) => ("RA: Unavailable".to_string(), rgb(0x94a3b8)),
+        };
+
+        let (err_count, warn_count, cursor_diag_msg) = if let Some(tab) =
+            self.tabs.get(self.active_tab)
+        {
+            let norm = normalize_path(tab.doc.path());
+            let (cursor_line, _) = tab.doc.cursor_line_col();
+            let diags = self
+                .diagnostics
+                .get(&norm)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let errs = diags
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Error)
+                .count();
+            let warns = diags
+                .iter()
+                .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                .count();
+            let active_msg = diags
+                .iter()
+                .find(|d| cursor_line >= d.range.start.line && cursor_line <= d.range.end.line)
+                .map(|d| d.message.lines().next().unwrap_or(&d.message).to_string());
+            (errs, warns, active_msg)
+        } else {
+            (0, 0, None)
+        };
+
+        let lsp_footer = div()
+            .h(px(22.0))
+            .w_full()
+            .px(px(8.0))
+            .bg(rgb(0x181b22))
+            .border_t_1()
+            .border_color(rgb(0x2e3340))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(div().text_color(lsp_color).child(lsp_label))
+                    .child(
+                        div()
+                            .text_color(if err_count > 0 {
+                                rgb(0xf87171)
+                            } else {
+                                rgb(0x64748b)
+                            })
+                            .child(format!("E:{err_count}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(if warn_count > 0 {
+                                rgb(0xfbbf24)
+                            } else {
+                                rgb(0x64748b)
+                            })
+                            .child(format!("W:{warn_count}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_color(rgb(0xfca5a5))
+                    .child(cursor_diag_msg.unwrap_or_default()),
+            );
+
         let mut root = div()
             .id("script-editor-root")
             .track_focus(&self.focus_handle)
@@ -784,7 +1070,8 @@ impl Render for ScriptEditorPanel {
             .flex_col()
             .bg(rgb(0x14171f))
             .child(tab_bar)
-            .child(body);
+            .child(body)
+            .child(lsp_footer);
 
         if let Some(err) = &self.last_error {
             root = root.child(
@@ -805,7 +1092,25 @@ impl Render for ScriptEditorPanel {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
+fn find_cargo_root(file_path: &Path) -> Option<PathBuf> {
+    let mut cur = file_path.parent()?;
+    loop {
+        if cur.join("Cargo.toml").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
 }
 
 fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
@@ -833,11 +1138,13 @@ fn next_char_boundary_in(text: &str, byte_idx: usize) -> usize {
     next
 }
 
-/// Combines syntax highlight spans, optional selection range, and optional caret range
-/// into non-overlapping, strictly ordered GPUI `HighlightStyle` runs.
+/// Combines syntax highlight spans, diagnostic underlines, optional selection range,
+/// and optional caret range into non-overlapping, strictly ordered GPUI `HighlightStyle` runs.
+#[allow(clippy::too_many_arguments)]
 fn build_line_highlights(
     text: &str,
     syntax_spans: &[crate::editor::HighlightSpan],
+    diag_spans: &[(Range<usize>, DiagnosticSeverity)],
     selection: Option<Range<usize>>,
     selection_bg: Hsla,
     caret: Option<Range<usize>>,
@@ -850,12 +1157,16 @@ fn build_line_highlights(
     }
 
     // Collect all boundary points to partition the line cleanly without overlaps.
-    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + 6);
+    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + diag_spans.len() * 2 + 6);
     cuts.push(0);
     cuts.push(len);
     for sp in syntax_spans {
         cuts.push(sp.range.start.min(len));
         cuts.push(sp.range.end.min(len));
+    }
+    for (dr, _) in diag_spans {
+        cuts.push(dr.start.min(len));
+        cuts.push(dr.end.min(len));
     }
     if let Some(sel) = &selection {
         cuts.push(sel.start.min(len));
@@ -888,6 +1199,24 @@ fn build_line_highlights(
         } else {
             HighlightStyle::default()
         };
+
+        let worst_diag = diag_spans
+            .iter()
+            .filter(|(r, _)| r.start <= start && end <= r.end)
+            .map(|(_, sev)| *sev)
+            .min();
+        if let Some(sev) = worst_diag {
+            let color: Hsla = match sev {
+                DiagnosticSeverity::Error => rgb(0xef4444).into(),
+                DiagnosticSeverity::Warning => rgb(0xf59e0b).into(),
+                DiagnosticSeverity::Information | DiagnosticSeverity::Hint => rgb(0x38bdf8).into(),
+            };
+            style.underline = Some(UnderlineStyle {
+                thickness: px(1.5),
+                color: Some(color),
+                wavy: true,
+            });
+        }
 
         let in_sel = selection
             .as_ref()

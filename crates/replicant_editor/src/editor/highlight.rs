@@ -3,11 +3,13 @@
 //! Designed as Tier 1 highlighting (zero C dependencies, instant on every keystroke),
 //! ready to be layered with `rust-analyzer` semantic tokens in Milestone 2.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, rgb};
 
 use crate::editor::ScriptDocument;
+use crate::lsp::SemanticTokenSpan;
 
 /// Syntax token category mapped to Replicant's dark-theme palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct RustHighlighter {
     cached_version: Option<i32>,
     line_end_states: Vec<LexState>,
     line_spans: Vec<Vec<HighlightSpan>>,
+    semantic_version: Option<i32>,
+    semantic_spans: HashMap<usize, Vec<HighlightSpan>>,
 }
 
 impl RustHighlighter {
@@ -82,10 +86,46 @@ impl RustHighlighter {
             state = next_state;
         }
         self.cached_version = Some(doc.version());
+        if self.semantic_version != Some(doc.version()) {
+            self.semantic_spans.clear();
+            self.semantic_version = None;
+        }
+    }
+
+    /// Overlays decoded `rust-analyzer` semantic tokens for the current document version.
+    pub fn set_semantic_tokens(&mut self, doc: &ScriptDocument, tokens: &[SemanticTokenSpan]) {
+        self.semantic_spans.clear();
+        for tok in tokens {
+            if tok.line >= doc.len_lines() || tok.len_utf16 == 0 {
+                continue;
+            }
+            let line_str = doc.line_str(tok.line);
+            let start = utf16_col_to_byte(&line_str, tok.start_utf16);
+            let end = utf16_col_to_byte(&line_str, tok.start_utf16 + tok.len_utf16);
+            if start < end {
+                self.semantic_spans
+                    .entry(tok.line)
+                    .or_default()
+                    .push(HighlightSpan {
+                        range: start..end,
+                        kind: tok.kind,
+                    });
+            }
+        }
+        for spans in self.semantic_spans.values_mut() {
+            spans.sort_by_key(|s| s.range.start);
+        }
+        self.semantic_version = Some(doc.version());
     }
 
     #[must_use]
     pub fn spans_for_line(&self, line_idx: usize) -> &[HighlightSpan] {
+        if self.semantic_version.is_some()
+            && self.semantic_version == self.cached_version
+            && let Some(sem) = self.semantic_spans.get(&line_idx)
+        {
+            return sem.as_slice();
+        }
         self.line_spans
             .get(line_idx)
             .map(Vec::as_slice)
@@ -455,6 +495,19 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
         next += 1;
     }
     next
+}
+
+/// Converts a UTF-16 code-unit column on `line` to a valid UTF-8 byte offset.
+#[must_use]
+pub fn utf16_col_to_byte(line: &str, col_utf16: usize) -> usize {
+    let mut utf16 = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if utf16 >= col_utf16 {
+            return byte_idx;
+        }
+        utf16 += ch.len_utf16();
+    }
+    line.len()
 }
 
 fn next_non_ws_byte(bytes: &[u8], mut i: usize) -> Option<u8> {
