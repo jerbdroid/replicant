@@ -1,0 +1,15 @@
+[package]
+name = "replicant_publish"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "replicant-publish"
+path = "src/main.rs"
+
+[dependencies]
+replicant_io.workspace = true
+replicant_player.workspace = true
+replicant_project.workspace = true
+serde.workspace = true
+serde_json.workspace = true

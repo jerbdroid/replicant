@@ -40,6 +40,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//:replicant_lib",
+        "//crates/replicant_project",
         "@cerberus//:cerberus",
         "@crates//:glam",
         "@crates//:gpui",

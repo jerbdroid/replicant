@@ -4758,6 +4758,7 @@ dependencies = [
  "log",
  "lsp-types",
  "replicant",
+ "replicant_project",
  "ron",
  "ropey",
  "serde",
@@ -4801,6 +4802,40 @@ version = "0.1.0"
 dependencies = [
  "raw-window-handle",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "replicant_player"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "replicant",
+ "replicant_app",
+ "replicant_io",
+ "replicant_platform",
+ "replicant_project",
+ "replicant_script_sdk",
+ "ron",
+ "serde",
+]
+
+[[package]]
+name = "replicant_project"
+version = "0.1.0"
+dependencies = [
+ "ron",
+ "serde",
+]
+
+[[package]]
+name = "replicant_publish"
+version = "0.1.0"
+dependencies = [
+ "replicant_io",
+ "replicant_player",
+ "replicant_project",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

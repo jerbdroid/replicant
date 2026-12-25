@@ -8,6 +8,9 @@ members = [
     "crates/replicant_gltf",
     "crates/replicant_io",
     "crates/replicant_platform",
+    "crates/replicant_player",
+    "crates/replicant_project",
+    "crates/replicant_publish",
     "crates/replicant_rhi",
     "crates/replicant_script_macros",
     "crates/replicant_script_sdk",
@@ -47,6 +50,9 @@ replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
 replicant_io = { path = "crates/replicant_io" }
 replicant_platform = { path = "crates/replicant_platform" }
+replicant_player = { path = "crates/replicant_player" }
+replicant_project = { path = "crates/replicant_project" }
+replicant_publish = { path = "crates/replicant_publish" }
 replicant_rhi = { path = "crates/replicant_rhi" }
 replicant_script_macros = { path = "crates/replicant_script_macros" }
 replicant_script_sdk = { path = "crates/replicant_script_sdk" }

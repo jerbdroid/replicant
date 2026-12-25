@@ -1,0 +1,8 @@
+[package]
+name = "replicant_project"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ron.workspace = true
+serde.workspace = true

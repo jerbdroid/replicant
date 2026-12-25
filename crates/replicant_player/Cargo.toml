@@ -1,0 +1,15 @@
+[package]
+name = "replicant_player"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+log.workspace = true
+replicant = { path = "../..", default-features = false }
+replicant_app.workspace = true
+replicant_io.workspace = true
+replicant_platform.workspace = true
+replicant_project.workspace = true
+replicant_script_sdk.workspace = true
+ron.workspace = true
+serde.workspace = true

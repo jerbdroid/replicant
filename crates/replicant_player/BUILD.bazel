@@ -1,0 +1,25 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "replicant_player",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:replicant_lib",
+        "//crates/replicant_app",
+        "//crates/replicant_io",
+        "//crates/replicant_platform",
+        "//crates/replicant_project",
+        "//crates/replicant_script_sdk",
+        "@crates//:log",
+        "@crates//:ron",
+        "@crates//:serde",
+    ],
+)
+
+rust_test(
+    name = "replicant_player_test",
+    crate = ":replicant_player",
+    edition = "2024",
+)
