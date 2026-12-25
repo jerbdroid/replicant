@@ -38,6 +38,9 @@ fn main() {
             "--dev" => {
                 options.dev_profile = true;
             }
+            "--macos-app" => {
+                options.macos_app_bundle = true;
+            }
             "--signed-macos-app" => {
                 options.signed_macos_app = true;
             }
@@ -73,6 +76,9 @@ fn main() {
             println!("  Binary: {}", res.executable_path.display());
             if let Some(ref sidecar) = res.sidecar_pak_path {
                 println!("  Pak:    {}", sidecar.display());
+            }
+            if let Some(ref bundle) = res.app_bundle_path {
+                println!("  Bundle: {}", bundle.display());
             }
         }
         Err(PublishError::BuildFailed {

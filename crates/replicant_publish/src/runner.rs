@@ -1,6 +1,8 @@
 //! Cargo release build orchestrator and binary bundler (`SingleBinary` & `SidecarPak`).
 
 use std::io::{BufRead, BufReader};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -54,7 +56,10 @@ pub struct PublishOptions {
     pub dev_profile: bool,
     /// Optional explicit Cargo `--target-dir` (defaults to `<project>/.replicant/publish/target`).
     pub target_dir_override: Option<PathBuf>,
-    /// Set `true` when packaging for a signed macOS `.app` bundle (triggers warning / `SidecarPak` fallback).
+    /// Wrap output into a macOS `.app` bundle (`<Name>.app/Contents/{MacOS,Resources,Info.plist}`).
+    pub macos_app_bundle: bool,
+    /// Set `true` when packaging for a signed macOS `.app` bundle (implies `macos_app_bundle`
+    /// and triggers warning / `SidecarPak` fallback).
     pub signed_macos_app: bool,
     /// Optional override for `PublishConfig::single_binary_size_threshold_bytes`.
     pub size_threshold_override: Option<u64>,
@@ -65,6 +70,7 @@ pub struct PublishOptions {
 pub struct PublishResult {
     pub executable_path: PathBuf,
     pub sidecar_pak_path: Option<PathBuf>,
+    pub app_bundle_path: Option<PathBuf>,
     pub effective_bundle_mode: AssetBundleMode,
     pub pak_stats: PakBuildStats,
     pub warnings: Vec<String>,
@@ -161,7 +167,7 @@ impl PublishRunner {
         let (built_exe, diagnostics) =
             compile_launcher(&launcher.manifest_path, &target_dir, options.dev_profile)?;
 
-        // 6. Copy executable to dist/ and bundle .rpak (SingleBinary append or SidecarPak).
+        // 6. Copy executable to dist/ and bundle .rpak (SingleBinary append, SidecarPak, or macOS .app).
         let output_dir = options
             .output_dir
             .clone()
@@ -174,24 +180,66 @@ impl PublishRunner {
         })?;
 
         let exe_file_name = format!("{}{}", launcher.bin_name, std::env::consts::EXE_SUFFIX);
-        let executable_path = output_dir.join(&exe_file_name);
-        atomic_copy_file(&built_exe, &executable_path)?;
+        let create_macos_app = options.macos_app_bundle || options.signed_macos_app;
 
-        let (pak_stats, sidecar_pak_path) = match effective_bundle_mode {
-            AssetBundleMode::SingleBinary => {
-                let stats = staged_pak.append_to_executable(&executable_path)?;
-                (stats, None)
+        let (executable_path, sidecar_pak_path, app_bundle_path, pak_stats) = if create_macos_app {
+            let bundle_dir = output_dir.join(format!("{}.app", project.resolved_window_title()));
+            let contents_dir = bundle_dir.join("Contents");
+            let macos_dir = contents_dir.join("MacOS");
+            let resources_dir = contents_dir.join("Resources");
+            std::fs::create_dir_all(&macos_dir).map_err(|e| {
+                PublishError::Io(format!("failed to create '{}': {e}", macos_dir.display()))
+            })?;
+            std::fs::create_dir_all(&resources_dir).map_err(|e| {
+                PublishError::Io(format!(
+                    "failed to create '{}': {e}",
+                    resources_dir.display()
+                ))
+            })?;
+
+            let exe_dst = macos_dir.join(&exe_file_name);
+            atomic_copy_file(&built_exe, &exe_dst)?;
+
+            let plist = format_macos_info_plist(
+                &project.resolved_window_title(),
+                &project.resolved_app_id(),
+                &exe_file_name,
+            );
+            std::fs::write(contents_dir.join("Info.plist"), plist).map_err(|e| {
+                PublishError::Io(format!("failed to write macOS Info.plist: {e}"))
+            })?;
+
+            match effective_bundle_mode {
+                AssetBundleMode::SingleBinary => {
+                    let stats = staged_pak.append_to_executable(&exe_dst)?;
+                    (exe_dst, None, Some(bundle_dir), stats)
+                }
+                AssetBundleMode::SidecarPak => {
+                    let sidecar = resources_dir.join(DEFAULT_SIDECAR_PAK_NAME);
+                    let stats = staged_pak.write_sidecar(&sidecar)?;
+                    (exe_dst, Some(sidecar), Some(bundle_dir), stats)
+                }
             }
-            AssetBundleMode::SidecarPak => {
-                let sidecar = output_dir.join(DEFAULT_SIDECAR_PAK_NAME);
-                let stats = staged_pak.write_sidecar(&sidecar)?;
-                (stats, Some(sidecar))
+        } else {
+            let exe_dst = output_dir.join(&exe_file_name);
+            atomic_copy_file(&built_exe, &exe_dst)?;
+            match effective_bundle_mode {
+                AssetBundleMode::SingleBinary => {
+                    let stats = staged_pak.append_to_executable(&exe_dst)?;
+                    (exe_dst, None, None, stats)
+                }
+                AssetBundleMode::SidecarPak => {
+                    let sidecar = output_dir.join(DEFAULT_SIDECAR_PAK_NAME);
+                    let stats = staged_pak.write_sidecar(&sidecar)?;
+                    (exe_dst, Some(sidecar), None, stats)
+                }
             }
         };
 
         Ok(PublishResult {
             executable_path,
             sidecar_pak_path,
+            app_bundle_path,
             effective_bundle_mode,
             pak_stats,
             warnings,
@@ -307,6 +355,11 @@ fn compile_launcher(
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = cmd
         .spawn()
@@ -349,6 +402,34 @@ fn compile_launcher(
     })?;
 
     Ok((exe_path, diagnostics))
+}
+
+fn format_macos_info_plist(display_name: &str, app_id: &str, executable_name: &str) -> String {
+    let bundle_id = format!("com.replicant.{app_id}");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+    <key>CFBundleName</key>\n\
+    <string>{display_name}</string>\n\
+    <key>CFBundleDisplayName</key>\n\
+    <string>{display_name}</string>\n\
+    <key>CFBundleIdentifier</key>\n\
+    <string>{bundle_id}</string>\n\
+    <key>CFBundleVersion</key>\n\
+    <string>0.1.0</string>\n\
+    <key>CFBundleShortVersionString</key>\n\
+    <string>0.1.0</string>\n\
+    <key>CFBundleExecutable</key>\n\
+    <string>{executable_name}</string>\n\
+    <key>CFBundlePackageType</key>\n\
+    <string>APPL</string>\n\
+    <key>NSHighResolutionCapable</key>\n\
+    <true/>\n\
+</dict>\n\
+</plist>\n"
+    )
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path) -> Result<(), PublishError> {

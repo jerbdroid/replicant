@@ -14,6 +14,9 @@ use gpui::{
     Task, Window, div, px, rgb, rgba,
 };
 
+use replicant_project::AssetBundleMode;
+use replicant_publish::PublishOptions;
+
 use crate::host::EngineHost;
 use crate::project::{
     EditorLayoutPrefs, EditorSession, LoadedProject, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH,
@@ -108,6 +111,16 @@ enum ActiveMenu {
 }
 
 #[derive(Debug, Clone)]
+struct PublishModalState {
+    output_dir: PathBuf,
+    bundle_mode: AssetBundleMode,
+    dev_profile: bool,
+    macos_app_bundle: bool,
+    signed_macos_app: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct NewProjectModalState {
     name: String,
     parent_dir: PathBuf,
@@ -145,6 +158,7 @@ pub struct EditorWorkspace {
     active_menu: ActiveMenu,
     new_project_modal: Option<NewProjectModalState>,
     delete_project_modal: Option<DeleteProjectModalState>,
+    publish_modal: Option<PublishModalState>,
     project_error: Option<String>,
     _subscriptions: Vec<Subscription>,
     _build_poll_task: Task<()>,
@@ -232,6 +246,9 @@ impl EditorWorkspace {
                 let keep_going = weak
                     .update(cx, |this, cx| {
                         let mut changed = this.host.borrow_mut().poll_script_build();
+                        if this.host.borrow_mut().poll_publish_job() {
+                            changed = true;
+                        }
                         if this.center_mode == CenterViewMode::Code
                             && this.host.borrow().has_pending_script_reload()
                         {
@@ -273,6 +290,7 @@ impl EditorWorkspace {
             active_menu: ActiveMenu::None,
             new_project_modal: None,
             delete_project_modal: None,
+            publish_modal: None,
             project_error: startup_error,
             _subscriptions: vec![
                 sub_t, sub_ta, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
@@ -777,6 +795,10 @@ impl EditorWorkspace {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         if ks.key == "escape" {
+            if self.publish_modal.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.delete_project_modal.take().is_some() {
                 cx.notify();
                 return;
@@ -1552,6 +1574,9 @@ impl Render for EditorWorkspace {
         if self.delete_project_modal.is_some() {
             root = root.child(self.render_delete_project_modal(cx));
         }
+        if self.publish_modal.is_some() {
+            root = root.child(self.render_publish_modal(cx));
+        }
 
         root
     }
@@ -1838,6 +1863,15 @@ impl EditorWorkspace {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.prompt_open_project_dialog(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-publish-game",
+                "Publish Game...",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.open_publish_modal(cx);
                 }),
             ))
             .child(menu_item(
@@ -2355,6 +2389,429 @@ impl EditorWorkspace {
             )
     }
 
+    fn open_publish_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_menu = ActiveMenu::None;
+        let host = self.host.borrow();
+        let Some(project) = host.active_project() else {
+            return;
+        };
+        let pub_cfg = &project.manifest().publish;
+        self.publish_modal = Some(PublishModalState {
+            output_dir: project.default_dist_dir(),
+            bundle_mode: pub_cfg.bundle_mode,
+            dev_profile: false,
+            macos_app_bundle: cfg!(target_os = "macos"),
+            signed_macos_app: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn prompt_publish_output_dir_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Publish Output Folder".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(m) = this.publish_modal.as_mut() {
+                        m.output_dir = dir;
+                        m.error = None;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_publish_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.publish_modal.clone() else {
+            return;
+        };
+        // Save the active scene before packing assets so published output includes latest edits.
+        self.do_save(cx);
+        let options = PublishOptions {
+            output_dir: Some(modal.output_dir),
+            bundle_mode_override: Some(modal.bundle_mode),
+            dev_profile: modal.dev_profile,
+            target_dir_override: None,
+            macos_app_bundle: modal.macos_app_bundle,
+            signed_macos_app: modal.signed_macos_app,
+            size_threshold_override: None,
+        };
+        match self.host.borrow_mut().start_publish_game(options) {
+            Ok(()) => {
+                if let Some(m) = self.publish_modal.as_mut() {
+                    m.error = None;
+                }
+                self.bottom_tab = BottomTab::Console;
+                self.notify_all(cx);
+            }
+            Err(err) => {
+                if let Some(m) = self.publish_modal.as_mut() {
+                    m.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_publish_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(modal) = self.publish_modal.clone() else {
+            return div().id("publish-modal-empty");
+        };
+        let host = self.host.borrow();
+        let is_publishing = host.is_publishing();
+        let last_result = host.last_publish_result().cloned();
+        let project_name = host
+            .active_project()
+            .map(|p| p.name().to_owned())
+            .unwrap_or_else(|| "Game".to_string());
+        drop(host);
+
+        let is_single = modal.bundle_mode == AssetBundleMode::SingleBinary;
+        let is_release = !modal.dev_profile;
+
+        div()
+            .id("publish-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0b0d12b8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.publish_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("publish-modal-card")
+                    .w(px(500.0))
+                    .p(px(20.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1d212a))
+                    .border_1()
+                    .border_color(rgb(0x333b4a))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf1f5f9))
+                            .child(format!("Publish Game — {project_name}")),
+                    )
+                    // Bundle mode toggle
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Asset Packaging"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("publish-mode-single")
+                                            .flex_1()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if is_single { rgb(0x2563eb) } else { rgb(0x252a35) })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xf1f5f9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.publish_modal.as_mut() {
+                                                    m.bundle_mode = AssetBundleMode::SingleBinary;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Single Binary (Default)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("publish-mode-sidecar")
+                                            .flex_1()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if !is_single { rgb(0x2563eb) } else { rgb(0x252a35) })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xf1f5f9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.publish_modal.as_mut() {
+                                                    m.bundle_mode = AssetBundleMode::SidecarPak;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Sidecar data.rpak"),
+                                    ),
+                            ),
+                    )
+                    // Build profile toggle
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Build Profile (Static Native AOT)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("publish-profile-release")
+                                            .flex_1()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if is_release { rgb(0x2563eb) } else { rgb(0x252a35) })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xf1f5f9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.publish_modal.as_mut() {
+                                                    m.dev_profile = false;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Release (Optimized / LTO)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("publish-profile-dev")
+                                            .flex_1()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if !is_release { rgb(0x2563eb) } else { rgb(0x252a35) })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xf1f5f9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.publish_modal.as_mut() {
+                                                    m.dev_profile = true;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Dev (Fast Build)"),
+                                    ),
+                            ),
+                    )
+                    // Output directory picker
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("Output Directory"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x14171e))
+                                            .border_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .text_xs()
+                                            .text_color(rgb(0xcbd5e1))
+                                            .child(modal.output_dir.display().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("publish-browse-out-btn")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x2b303b))
+                                            .hover(|s| s.bg(rgb(0x363d4a)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xe5e9f0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_publish_output_dir_dialog(cx);
+                                            }))
+                                            .child("Browse..."),
+                                    ),
+                            ),
+                    )
+                    // Status / Result banner
+                    .when(is_publishing, |el| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x1e293b))
+                                .text_xs()
+                                .text_color(rgb(0x93c5fd))
+                                .child("Building standalone binary & bundling assets... (check Console for progress)"),
+                        )
+                    })
+                    .when_some(modal.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x3b1d24))
+                                .text_xs()
+                                .text_color(rgb(0xfca5a5))
+                                .child(err),
+                        )
+                    })
+                    .when(!is_publishing, |el| {
+                        match last_result {
+                            Some(Ok(res)) => {
+                                let open_dir = res
+                                    .executable_path
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| modal.output_dir.clone());
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x172b20))
+                                        .flex()
+                                        .flex_col()
+                                        .items_start()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x86efac))
+                                                .child(format!(
+                                                    "Published in {:.2}s ({:?}, {} assets): {}",
+                                                    res.duration.as_secs_f32(),
+                                                    res.effective_bundle_mode,
+                                                    res.pak_stats.file_count,
+                                                    res.executable_path.display()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("publish-open-folder-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x22543d))
+                                                .hover(|s| s.bg(rgb(0x2f855a)))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(rgb(0xf0fdf4))
+                                                .on_click(move |_, _, _| {
+                                                    open_folder_in_os(&open_dir);
+                                                })
+                                                .child("Open Output Folder"),
+                                        ),
+                                )
+                            }
+                            Some(Err(err)) => el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x3b1d24))
+                                    .text_xs()
+                                    .text_color(rgb(0xfca5a5))
+                                    .child(format!("Publish failed: {err} (see Console)")),
+                            ),
+                            None => el,
+                        }
+                    })
+                    // Footer buttons
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("publish-close-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2b303b))
+                                    .hover(|s| s.bg(rgb(0x363d4a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe5e9f0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.publish_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(if is_publishing {
+                                        "Run in Background"
+                                    } else {
+                                        "Close"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("publish-start-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_publishing { rgb(0x334155) } else { rgb(0x3b82f6) })
+                                    .when(!is_publishing, |d| {
+                                        d.hover(|s| s.bg(rgb(0x2563eb))).cursor_pointer()
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .when(!is_publishing, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_publish_modal(cx);
+                                        }))
+                                    })
+                                    .child(if is_publishing { "Publishing..." } else { "Publish" }),
+                            ),
+                    ),
+            )
+    }
+
     fn render_delete_project_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(modal) = self.delete_project_modal.clone() else {
             return div().id("delete-project-modal-empty");
@@ -2601,4 +3058,13 @@ fn toolbar_btn(
         el = el.cursor_pointer().on_click(on_click);
     }
     el.child(label)
+}
+
+fn open_folder_in_os(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }

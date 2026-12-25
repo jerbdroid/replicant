@@ -40,6 +40,11 @@ use replicant::{
     scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
+use replicant_publish::{
+    PublishDiagnosticLevel, PublishError, PublishHandle, PublishOptions, PublishResult,
+    PublishRunner,
+};
+
 use crate::commands::{
     DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetComponentCommand,
     SetTransformCommand, SpawnEntityCommand, UndoStack,
@@ -425,6 +430,9 @@ pub struct EngineHost {
     gizmo_drag: Option<GizmoDragSession>,
     script_build_handle: Option<ScriptBuildHandle>,
     script_build_epoch: u64,
+    publish_handle: Option<PublishHandle>,
+    publish_epoch: u64,
+    last_publish_result: Option<Result<PublishResult, String>>,
     script_manifest_path: Option<PathBuf>,
     last_created_script_path: Option<PathBuf>,
     next_script_index: usize,
@@ -529,6 +537,9 @@ impl EngineHost {
             gizmo_drag: None,
             script_build_handle: None,
             script_build_epoch: 0,
+            publish_handle: None,
+            publish_epoch: 0,
+            last_publish_result: None,
             script_manifest_path: None,
             last_created_script_path: None,
             next_script_index: 1,
@@ -598,6 +609,8 @@ impl EngineHost {
         // 1. Bump epoch so any in-flight background script build from the previous project is ignored.
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.script_build_handle = None;
+        self.publish_handle = None;
+        self.last_publish_result = None;
         self.last_created_script_path = None;
         self.pending_script_reload = false;
         self.gizmo_drag = None;
@@ -766,6 +779,8 @@ impl EngineHost {
         }
         self.project_epoch = self.project_epoch.wrapping_add(1);
         self.script_build_handle = None;
+        self.publish_handle = None;
+        self.last_publish_result = None;
         self.last_created_script_path = None;
         self.pending_script_reload = false;
         self.gizmo_drag = None;
@@ -1165,6 +1180,7 @@ impl EngineHost {
     /// Advances Replicant by one frame and updates the cached viewport [`RenderImage`].
     pub fn step_frame(&mut self) -> Result<(), AppError> {
         self.poll_script_build();
+        self.poll_publish_job();
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
@@ -1416,6 +1432,136 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.script_build_handle = Some(ScriptBuildRunner::start_background_build(cfg));
         self.last_status = Some("Building scripts (wasm32)...".to_string());
         Ok(())
+    }
+
+    /// Starts a non-blocking background standalone game publish for the active project.
+    pub fn start_publish_game(&mut self, options: PublishOptions) -> Result<(), String> {
+        if self.is_publishing() {
+            return Err("A publish build is already in progress".to_string());
+        }
+        let project = self
+            .active_project
+            .clone()
+            .ok_or_else(|| "Open a project before publishing".to_string())?;
+        self.publish_epoch = self.project_epoch;
+        self.last_publish_result = None;
+        self.publish_handle = Some(PublishRunner::start_background_publish(project, options));
+        self.last_status = Some("Publishing standalone game...".to_string());
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, "[publish] Starting standalone game build...");
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_publishing(&self) -> bool {
+        self.publish_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    #[must_use]
+    pub fn last_publish_result(&self) -> Option<&Result<PublishResult, String>> {
+        self.last_publish_result.as_ref()
+    }
+
+    /// Polls any in-flight background standalone publish job, streaming diagnostics and warnings
+    /// into the editor Console. Returns `true` when a publish job just finished.
+    pub fn poll_publish_job(&mut self) -> bool {
+        let Some(handle) = self.publish_handle.as_mut() else {
+            return false;
+        };
+        let Some(result) = handle.try_recv() else {
+            return false;
+        };
+        self.publish_handle = None;
+
+        if self.publish_epoch != self.project_epoch {
+            return false;
+        }
+
+        match result {
+            Ok(pub_res) => {
+                if let Some(app) = self.app.as_mut()
+                    && let Some(console) = app.world_mut().resource_mut::<Console>()
+                {
+                    for warn in &pub_res.warnings {
+                        console.push_line(ConsoleLevel::Warn, format!("[publish] {warn}"));
+                    }
+                    for diag in &pub_res.diagnostics {
+                        let lvl = match diag.level {
+                            PublishDiagnosticLevel::Error => ConsoleLevel::Error,
+                            PublishDiagnosticLevel::Warning => ConsoleLevel::Warn,
+                            PublishDiagnosticLevel::Info => ConsoleLevel::Info,
+                        };
+                        let loc = match (&diag.file, diag.line) {
+                            (Some(f), Some(l)) => format!("{f}:{l}: "),
+                            (Some(f), None) => format!("{f}: "),
+                            _ => String::new(),
+                        };
+                        console.push_line(lvl, format!("[publish] {loc}{}", diag.message));
+                    }
+                    console.push_line(
+                        ConsoleLevel::Info,
+                        format!(
+                            "[publish] Published '{}' ({:?}, {} assets, {:.2}s)",
+                            pub_res.executable_path.display(),
+                            pub_res.effective_bundle_mode,
+                            pub_res.pak_stats.file_count,
+                            pub_res.duration.as_secs_f32()
+                        ),
+                    );
+                }
+                self.last_status = Some(format!(
+                    "Published '{}' ({:.2}s)",
+                    pub_res
+                        .executable_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("game"),
+                    pub_res.duration.as_secs_f32()
+                ));
+                self.last_publish_result = Some(Ok(pub_res));
+            }
+            Err(PublishError::BuildFailed {
+                message,
+                diagnostics,
+            }) => {
+                if let Some(app) = self.app.as_mut()
+                    && let Some(console) = app.world_mut().resource_mut::<Console>()
+                {
+                    for diag in &diagnostics {
+                        let lvl = match diag.level {
+                            PublishDiagnosticLevel::Error => ConsoleLevel::Error,
+                            PublishDiagnosticLevel::Warning => ConsoleLevel::Warn,
+                            PublishDiagnosticLevel::Info => ConsoleLevel::Info,
+                        };
+                        let loc = match (&diag.file, diag.line) {
+                            (Some(f), Some(l)) => format!("{f}:{l}: "),
+                            (Some(f), None) => format!("{f}: "),
+                            _ => String::new(),
+                        };
+                        console.push_line(lvl, format!("[publish] {loc}{}", diag.message));
+                    }
+                    console.push_line(ConsoleLevel::Error, format!("[publish] {message}"));
+                }
+                self.last_status = Some(format!("Publish failed: {message}"));
+                self.last_publish_result = Some(Err(message));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(app) = self.app.as_mut()
+                    && let Some(console) = app.world_mut().resource_mut::<Console>()
+                {
+                    console.push_line(ConsoleLevel::Error, format!("[publish] {msg}"));
+                }
+                self.last_status = Some(format!("Publish failed: {msg}"));
+                self.last_publish_result = Some(Err(msg));
+            }
+        }
+        true
     }
 
     /// Polls any in-flight background Cargo script build and applies its diagnostics and

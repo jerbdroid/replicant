@@ -4759,6 +4759,7 @@ dependencies = [
  "lsp-types",
  "replicant",
  "replicant_project",
+ "replicant_publish",
  "ron",
  "ropey",
  "serde",

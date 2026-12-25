@@ -41,6 +41,7 @@ rust_library(
     deps = [
         "//:replicant_lib",
         "//crates/replicant_project",
+        "//crates/replicant_publish",
         "@cerberus//:cerberus",
         "@crates//:glam",
         "@crates//:gpui",

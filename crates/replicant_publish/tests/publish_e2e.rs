@@ -110,11 +110,9 @@ replicant_script_sdk::export_script_module!(register);
         &project,
         &PublishOptions {
             output_dir: Some(dist_dir),
-            bundle_mode_override: None, // default = SingleBinary
             dev_profile: true,
             target_dir_override: Some(shared_target_dir),
-            signed_macos_app: false,
-            size_threshold_override: None,
+            ..PublishOptions::default()
         },
     )
     .expect("publish_sync should succeed");
@@ -182,6 +180,10 @@ replicant_script_sdk::export_script_module!(register);
     assert!(
         x > 1.0,
         "expected Runner to move along +X via statically linked DriftBehavior, got x={x} (line: {runner_line})"
+    );
+    assert!(
+        stdout.lines().any(|line| line.starts_with("ENTITY name=DefaultCamera2D pos=(")),
+        "expected fallback DefaultCamera2D to be spawned when scene has no Camera2d; stdout:\n{stdout}"
     );
 
     let _ = std::fs::remove_dir_all(&work_root);

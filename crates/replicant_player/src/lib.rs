@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use replicant::cerberus::ecs::{Entity, World};
 use replicant::{
-    App, AppError, AssetPlugin, AssetServer, ConsolePlugin, DefaultPlugins, DesktopStoragePaths,
-    FileSystem, HdrForwardPlugin, LogicalSize, MinimalPlugins, Name, NativeFsBackend, PakBackend,
-    PendingSceneInstance, PluginGroup, Render2dPlugin, SceneAsset, SceneInstance, SceneSimulating,
-    SceneVisible, ScheduleLabel, ScriptPlugin, Sprite2dPlugin, StorageDomain, Transform,
-    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin,
+    App, AppError, AssetPlugin, AssetServer, Camera, Camera2d, ConsolePlugin, DefaultPlugins,
+    DesktopStoragePaths, FileSystem, HdrForwardPlugin, LogicalSize, MinimalPlugins, Name,
+    NativeFsBackend, PakBackend, PendingSceneInstance, PluginGroup, Render2dPlugin, ScalingMode2d,
+    SceneAsset, SceneInstance, SceneLoadError, SceneSimulating, SceneVisible, ScheduleLabel,
+    ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform,
+    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin, spawn_spatial,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
 use replicant_script_sdk::ScriptApp;
@@ -156,9 +157,11 @@ impl From<AppError> for PlayerError {
 }
 
 /// ECS resource tracking the initial boot scene anchor so spawned entities are marked
-/// `SceneSimulating` + `SceneVisible` as soon as the scene finishes loading.
+/// `SceneSimulating` + `SceneVisible` as soon as the scene finishes loading, and ensuring a
+/// default camera exists if the scene did not author one.
 struct BootSceneState {
     scene_path: Option<String>,
+    render_pipeline: RenderPipelinePreset,
     anchor: Option<Entity>,
     activated: bool,
 }
@@ -240,10 +243,14 @@ pub fn run_with_options(
     }
 
     app.add_plugins(ScriptPlugin::new().with_static_module("game_scripts", register_scripts));
+    if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
+        server.register_loader(TextureAssetLoader::default());
+    }
     mount_player_filesystem(app.world(), &config.app_id, pak_backend, patch_pak, true)?;
 
     app.insert_resource(BootSceneState {
         scene_path: config.default_scene.clone(),
+        render_pipeline: config.render_pipeline,
         anchor: None,
         activated: false,
     });
@@ -265,11 +272,15 @@ fn run_headless(
     let mut app = App::new();
     app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
         .add_plugins(ScriptPlugin::new().with_static_module("game_scripts", register_scripts));
+    if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
+        server.register_loader(TextureAssetLoader::default());
+    }
 
     mount_player_filesystem(app.world(), &config.app_id, pak_backend, patch_pak, false)?;
 
     app.insert_resource(BootSceneState {
         scene_path: config.default_scene.clone(),
+        render_pipeline: config.render_pipeline,
         anchor: None,
         activated: false,
     });
@@ -308,7 +319,7 @@ fn open_assets_pak(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let sidecar_path = exe_dir.join(&config.sidecar_pak_name);
+    let sidecar_path = resolve_sidecar_pak_path(&exe_dir, &config.sidecar_pak_name);
 
     match config.bundle_mode {
         AssetBundleMode::SingleBinary => {
@@ -345,6 +356,22 @@ fn open_assets_pak(
                 ))
             }),
     }
+}
+
+/// Resolves the sidecar `.rpak` path beside the executable, or inside `../Resources/` when
+/// running from a macOS `.app/Contents/MacOS/<bin>` bundle.
+fn resolve_sidecar_pak_path(exe_dir: &Path, pak_name: &str) -> PathBuf {
+    let direct = exe_dir.join(pak_name);
+    if direct.is_file() {
+        return direct;
+    }
+    if let Some(contents_dir) = exe_dir.parent() {
+        let macos_resources = contents_dir.join("Resources").join(pak_name);
+        if macos_resources.is_file() {
+            return macos_resources;
+        }
+    }
+    direct
 }
 
 fn find_optional_patch_pak() -> Option<Arc<PakBackend>> {
@@ -416,12 +443,16 @@ fn mount_player_filesystem(
 }
 
 fn boot_scene_startup_system(world: &mut World) {
-    let scene_path = world
+    let raw_scene_path = world
         .resource::<BootSceneState>()
         .and_then(|s| s.scene_path.clone());
-    let Some(path) = scene_path else {
+    let Some(raw_path) = raw_scene_path else {
         return;
     };
+    let path = raw_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_owned();
 
     let handle = {
         let Some(server) = world.resource_mut::<AssetServer>() else {
@@ -430,6 +461,7 @@ fn boot_scene_startup_system(world: &mut World) {
         match server.load_str::<SceneAsset>(&path) {
             Ok(h) => h,
             Err(err) => {
+                eprintln!("[replicant_player] Failed to queue default scene '{path}': {err}");
                 log::error!("Failed to queue default scene '{path}': {err}");
                 return;
             }
@@ -444,8 +476,8 @@ fn boot_scene_startup_system(world: &mut World) {
 }
 
 fn activate_boot_scene_system(world: &mut World) {
-    let (anchor, already_activated) = match world.resource::<BootSceneState>() {
-        Some(s) => (s.anchor, s.activated),
+    let (anchor, already_activated, render_pipeline) = match world.resource::<BootSceneState>() {
+        Some(s) => (s.anchor, s.activated, s.render_pipeline),
         None => return,
     };
     if already_activated {
@@ -454,6 +486,15 @@ fn activate_boot_scene_system(world: &mut World) {
     let Some(anchor) = anchor else {
         return;
     };
+
+    if let Some(err) = world.get::<SceneLoadError>(anchor).cloned() {
+        eprintln!("[replicant_player] Boot scene failed to load: {}", err.0);
+        log::error!("Boot scene failed to load: {}", err.0);
+        if let Some(state) = world.resource_mut::<BootSceneState>() {
+            state.activated = true;
+        }
+        return;
+    }
 
     let spawned_entities: Vec<Entity> = match world.get::<SceneInstance>(anchor) {
         Some(inst) => inst.entity_map.iter().map(|(_, e)| e).collect(),
@@ -465,8 +506,54 @@ fn activate_boot_scene_system(world: &mut World) {
         let _ = world.add_component(entity, SceneVisible);
     }
 
+    ensure_fallback_camera(world, render_pipeline);
+
     if let Some(state) = world.resource_mut::<BootSceneState>() {
         state.activated = true;
+    }
+}
+
+/// Spawns a default camera matching the editor's framing if the loaded scene contains no camera
+/// for the active [`RenderPipelinePreset`].
+fn ensure_fallback_camera(world: &mut World, pipeline: RenderPipelinePreset) {
+    match pipeline {
+        RenderPipelinePreset::Mode2d => {
+            let has_cam_2d = world.entity_records().iter().enumerate().any(|(idx, rec)| {
+                rec.alive && world.has::<Camera2d>(Entity::new(idx as u32, rec.generation))
+            });
+            if !has_cam_2d {
+                let cam_entity = spawn_spatial(world, Transform::IDENTITY);
+                let mut cam = Camera2d::default();
+                cam.scaling = ScalingMode2d::PixelsPerUnit {
+                    ppu: 32.0,
+                    zoom: 1.0,
+                    use_dpi_scale: true,
+                };
+                let _ = world.add_component(cam_entity, cam);
+                let _ = world.add_component(cam_entity, Name::new("DefaultCamera2D"));
+                let _ = world.add_component(cam_entity, SceneVisible);
+                let _ = world.add_component(cam_entity, SceneSimulating);
+            }
+        }
+        RenderPipelinePreset::Forward3d | RenderPipelinePreset::HdrForward3d => {
+            let has_cam_3d = world.entity_records().iter().enumerate().any(|(idx, rec)| {
+                rec.alive && world.has::<Camera>(Entity::new(idx as u32, rec.generation))
+            });
+            if !has_cam_3d {
+                let cam_entity = spawn_spatial(
+                    world,
+                    Transform::from_xyz(0.0, 2.0, 6.0)
+                        .looking_at(replicant::Vec3::ZERO, replicant::Vec3::Y),
+                );
+                let _ = world.add_component(
+                    cam_entity,
+                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0),
+                );
+                let _ = world.add_component(cam_entity, Name::new("DefaultCamera3D"));
+                let _ = world.add_component(cam_entity, SceneVisible);
+                let _ = world.add_component(cam_entity, SceneSimulating);
+            }
+        }
     }
 }
 
