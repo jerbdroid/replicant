@@ -2,8 +2,9 @@
 
 use cerberus::ecs::{Entity, World};
 use replicant::{
-    AssetServer, SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, UnknownTypePolicy,
-    save_world, spawn_scene, spawn_scene_with_assets,
+    AssetServer, IsolationPolicy, SaveOptions, SceneAssignment, SceneDocument, SceneId,
+    SceneManager, SceneTypeRegistry, SpawnOptions, UnknownTypePolicy, save_world,
+    scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
 };
 
 /// Active editor simulation mode stored as an ECS resource.
@@ -41,7 +42,10 @@ impl EditorMode {
     }
 }
 
-/// In-memory snapshot of the edit-mode scene captured on Play start and restored on Stop.
+/// In-memory snapshot of the edit-mode scene captured on Play start.
+///
+/// Used both for standalone snapshot/restore and to seed a dedicated Play-In-Editor (PIE)
+/// [`SceneId`] isolation layer without disturbing the authored Edit scene.
 pub struct PlaySessionSnapshot {
     pub document: SceneDocument,
 }
@@ -56,6 +60,84 @@ impl PlaySessionSnapshot {
             save_world(world, reg, &SaveOptions::default()).map_err(|e| e.to_string())?;
 
         Ok(Self { document })
+    }
+
+    /// Captures only the entities and scene-scoped resources belonging to `scene_id`.
+    pub fn capture_scene(world: &World, scene_id: SceneId) -> Result<Self, String> {
+        let reg = world
+            .resource::<SceneTypeRegistry>()
+            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+        let document =
+            save_world(world, reg, &SaveOptions::scene(scene_id)).map_err(|e| e.to_string())?;
+        Ok(Self { document })
+    }
+
+    /// Spawns this snapshot into a brand-new dedicated [`SceneId`] isolation layer for
+    /// non-destructive Play-In-Editor execution, returning `(pie_scene_id, roots)`.
+    pub fn spawn_isolated_pie(
+        &self,
+        world: &mut World,
+        source_scene: SceneId,
+    ) -> Result<(SceneId, Vec<Entity>), String> {
+        let reg = world
+            .resource::<SceneTypeRegistry>()
+            .cloned()
+            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+
+        let (pie_scene, pie_layer) = {
+            let mgr = world
+                .resource_mut::<SceneManager>()
+                .ok_or_else(|| "SceneManager missing".to_string())?;
+            let src_env = mgr.context(source_scene).map(|c| c.environment_3d);
+            let src_amb = mgr.context(source_scene).map(|c| c.ambient_2d);
+            let pie = mgr
+                .create_empty("PIE", IsolationPolicy::Dedicated)
+                .map_err(|e| e.to_string())?;
+            if let Some(ctx) = mgr.context_mut(pie) {
+                if let Some(env) = src_env {
+                    ctx.environment_3d = env;
+                }
+                if let Some(amb) = src_amb {
+                    ctx.ambient_2d = amb;
+                }
+            }
+            let layer = mgr
+                .layer_of(pie)
+                .ok_or_else(|| "PIE layer missing".to_string())?;
+            (pie, layer)
+        };
+
+        let mut opts = SpawnOptions::default()
+            .with_unknown_policy(UnknownTypePolicy::Ignore)
+            .with_scene_assignment(SceneAssignment::new(pie_scene, pie_layer, true, true));
+        opts.load_resources = false;
+
+        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
+            let res = spawn_scene_with_assets(
+                world,
+                &reg,
+                &self.document,
+                &opts,
+                &asset_server,
+                None,
+                None,
+            );
+            world.insert_resource(asset_server);
+            res.map_err(|e| e.to_string())?
+        } else {
+            spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?
+        };
+
+        if let Some(mgr) = world.resource_mut::<SceneManager>()
+            && let Some(ctx) = mgr.context_mut(pie_scene)
+        {
+            ctx.roots = spawned.roots.clone();
+            ctx.entity_map = spawned.entity_map;
+        }
+
+        // Flush any pending lifecycle state immediately.
+        scene_manager_lifecycle_system(world);
+        Ok((pie_scene, spawned.roots))
     }
 
     /// Restores the snapshot into `world`, replacing all non-[`Transient`] entities.

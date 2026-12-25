@@ -28,12 +28,13 @@ use replicant::scene::{
 use replicant::{
     App, AppError, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
     DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
-    IntoSystemConfigs, LightOccluder2d, Name, NativeFsBackend, Parent, Plugin, PluginGroup,
-    PointLight2d, RenderSet, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue,
-    ScheduleLabel, SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
-    Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy,
-    ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
-    record_2d_viewport_graph, save_world_to_ron, spawn_scene, spawn_scene_with_assets,
+    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, Name, NativeFsBackend, Parent,
+    Plugin, PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment, SceneDocument,
+    SceneId, SceneManager, SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel,
+    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
+    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
+    ViewportScale, WindowPlugin, is_descendant_or_self, record_2d_viewport_graph,
+    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
     spawn_spatial,
 };
 
@@ -45,7 +46,7 @@ use crate::registry::{AddableComponentEntry, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
     apply_gizmo_drag_2d, draw_editor_2d_gizmos_system, draw_editor_2d_grid_system,
-    hit_test_gizmo_2d, pick_entity_2d, sync_editor_camera_2d_system,
+    hit_test_gizmo_2d, pick_entity_2d_in_layers, sync_editor_camera_2d_system,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -368,17 +369,20 @@ struct GizmoDragSession {
 }
 
 /// Owns a compiled Replicant [`BuiltApp`], [`UndoStack`], selection, active gizmo drag,
-/// Play-In-Editor snapshot, mounted assets root, and active scene path on GPUI's main thread.
+/// managed Edit & Play-In-Editor [`SceneId`] isolation layers, mounted assets root, and
+/// active scene path on GPUI's main thread.
 pub struct EngineHost {
     app: Option<BuiltApp>,
     undo: UndoStack,
     component_registry: EditorComponentRegistry,
+    edit_scene: SceneId,
+    pie_scene: Option<SceneId>,
     selected: Option<Entity>,
+    pre_play_selected: Option<Entity>,
     scene_path: Option<PathBuf>,
     assets_root: PathBuf,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
-    pie_snapshot: Option<PlaySessionSnapshot>,
 }
 
 impl EngineHost {
@@ -423,9 +427,21 @@ impl EngineHost {
             fs.mount(StorageDomain::Assets, 0, Arc::new(backend));
         }
 
-        Self::spawn_editor_camera(&mut built);
+        let edit_scene = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .ok_or_else(|| AppError::custom("SceneManager missing"))?
+            .create_empty("EditScene", IsolationPolicy::Dedicated)
+            .map_err(|e| AppError::custom(e.to_string()))?;
+        let edit_layer = built
+            .world()
+            .resource::<SceneManager>()
+            .and_then(|m| m.layer_of(edit_scene))
+            .unwrap_or_default();
+
+        Self::spawn_editor_camera(&mut built, edit_layer.mask());
         let initial_selected = if config.spawn_demo_scene {
-            Self::spawn_demo_2d_scene(&mut built)
+            Self::spawn_demo_2d_scene(&mut built, edit_scene)
         } else {
             None
         };
@@ -433,6 +449,9 @@ impl EngineHost {
         // Start with simulation Time paused in Edit mode.
         if let Some(time) = built.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
+        }
+        if let Some(cam) = built.world_mut().resource_mut::<EditorCamera2d>() {
+            cam.render_layers = edit_layer.mask();
         }
         if let Some(gizmo) = built.world_mut().resource_mut::<EditorGizmoState>() {
             gizmo.selected = initial_selected;
@@ -442,19 +461,21 @@ impl EngineHost {
             app: Some(built),
             undo: UndoStack::default(),
             component_registry: EditorComponentRegistry::with_builtins(),
+            edit_scene,
+            pie_scene: None,
             selected: initial_selected,
+            pre_play_selected: None,
             scene_path: None,
             assets_root,
             last_status: None,
             gizmo_drag: None,
-            pie_snapshot: None,
         })
     }
 
-    fn spawn_editor_camera(built: &mut BuiltApp) {
+    fn spawn_editor_camera(built: &mut BuiltApp, render_layers: LayerMask) {
         let world = built.world_mut();
         let cam_entity = spawn_spatial(world, Transform::IDENTITY);
-        let mut cam = Camera2d::default();
+        let mut cam = Camera2d::default().with_render_layers(render_layers);
         cam.clear_color = [0.11, 0.12, 0.15, 1.0];
         let _ = world.add_component(cam_entity, cam);
         let _ = world.add_component(cam_entity, EditorCamera2dTag);
@@ -462,7 +483,7 @@ impl EngineHost {
         let _ = world.add_component(cam_entity, Name::new("EditorCamera2D"));
     }
 
-    fn spawn_demo_2d_scene(built: &mut BuiltApp) -> Option<Entity> {
+    fn spawn_demo_2d_scene(built: &mut BuiltApp, edit_scene: SceneId) -> Option<Entity> {
         let world = built.world_mut();
         let demo_sprites = [
             (
@@ -495,17 +516,60 @@ impl EngineHost {
             ),
         ];
 
+        let mut mgr = world.remove_resource::<SceneManager>();
         let mut first = None;
         for (label, pos, size, color, order) in demo_sprites {
             let e = spawn_spatial(world, Transform::from_xyz(pos.x, pos.y, 0.0));
             let _ = world.add_component(e, Name::new(label));
             let _ = world.add_component(e, Sprite::solid(size, color));
             let _ = world.add_component(e, SortOrder2d::new(SortingLayer::default(), order));
+            if let Some(ref mut m) = mgr {
+                let _ = m.register_entity(world, e, edit_scene);
+            }
             if first.is_none() {
                 first = Some(e);
             }
         }
+        if let Some(m) = mgr {
+            world.insert_resource(m);
+        }
         first
+    }
+
+    /// Returns the managed [`SceneId`] currently authored in Edit mode.
+    #[inline]
+    #[must_use]
+    pub const fn edit_scene_id(&self) -> SceneId {
+        self.edit_scene
+    }
+
+    /// Returns the active isolated PIE [`SceneId`] while in Play / Paused mode, if any.
+    #[inline]
+    #[must_use]
+    pub const fn pie_scene_id(&self) -> Option<SceneId> {
+        self.pie_scene
+    }
+
+    /// Returns the currently viewed [`SceneId`] (`pie_scene` in Play/Paused mode, else `edit_scene`).
+    #[inline]
+    #[must_use]
+    pub fn viewed_scene_id(&self) -> SceneId {
+        self.pie_scene.unwrap_or(self.edit_scene)
+    }
+
+    fn sync_editor_camera_layers(&mut self) {
+        let target = self.viewed_scene_id();
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let mask = app
+            .world()
+            .resource::<SceneManager>()
+            .and_then(|m| m.layer_of(target))
+            .map_or(LayerMask::DEFAULT, |l| l.mask());
+        if let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>() {
+            cam.render_layers = mask;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -742,10 +806,15 @@ impl EngineHost {
             }
         }
 
-        // 2. Otherwise, pick topmost 2D entity under cursor.
+        // 2. Otherwise, pick topmost 2D entity under cursor in the active Edit scene's layer.
         let world_pos = editor_cam.screen_to_world(cursor_logical, viewport_logical);
         let icon_radius = (14.0 / editor_cam.pixels_per_unit()).clamp(0.15, 2.0);
-        let picked = pick_entity_2d(app.world(), world_pos, icon_radius);
+        let edit_layers = app
+            .world()
+            .resource::<SceneManager>()
+            .and_then(|m| m.layer_of(self.edit_scene))
+            .map_or(LayerMask::ALL, |l| l.mask());
+        let picked = pick_entity_2d_in_layers(app.world(), world_pos, icon_radius, edit_layers);
         self.select_entity(picked);
         true
     }
@@ -813,7 +882,8 @@ impl EngineHost {
             .unwrap_or(EditorMode::Edit)
     }
 
-    /// Captures the edit-mode scene and enters live Play-In-Editor simulation.
+    /// Captures the edit-mode scene and enters live Play-In-Editor simulation inside a
+    /// dedicated [`SceneId`] isolation layer, leaving the Edit scene intact and frozen in memory.
     pub fn enter_play_mode(&mut self) -> Result<(), String> {
         if self.editor_mode().is_playing_or_paused() {
             return Ok(());
@@ -821,8 +891,19 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
-        let snapshot = PlaySessionSnapshot::capture(app.world())?;
-        self.pie_snapshot = Some(snapshot);
+        let snapshot = PlaySessionSnapshot::capture_scene(app.world(), self.edit_scene)?;
+
+        // Deactivate (pause + hide) the Edit scene non-destructively.
+        if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
+            mgr.deactivate(self.edit_scene);
+        }
+        scene_manager_lifecycle_system(app.world_mut());
+
+        // Spawn the live PIE session into its own dedicated IsolationLayer.
+        let (pie_scene, pie_roots) = snapshot.spawn_isolated_pie(app.world_mut(), self.edit_scene)?;
+        self.pie_scene = Some(pie_scene);
+        self.pre_play_selected = self.selected;
+        self.selected = pie_roots.first().copied();
         self.gizmo_drag = None;
 
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
@@ -832,7 +913,9 @@ impl EngineHost {
             time.unpause();
             time.reset_clock();
         }
-        self.last_status = Some("Entered Play mode".to_string());
+        self.sync_editor_camera_layers();
+        self.sync_gizmo_selection();
+        self.last_status = Some("Entered Play mode (isolated PIE layer)".to_string());
         Ok(())
     }
 
@@ -880,7 +963,8 @@ impl EngineHost {
         Ok(())
     }
 
-    /// Exits Play-In-Editor mode and restores the captured edit-mode scene snapshot.
+    /// Exits Play-In-Editor mode, unloading the isolated PIE scene and re-activating the
+    /// untouched Edit scene (preserving all original entity handles and undo history).
     pub fn stop_play_mode(&mut self) -> Result<(), String> {
         if self.editor_mode().is_edit() {
             return Ok(());
@@ -888,18 +972,26 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
-        if let Some(snapshot) = self.pie_snapshot.take() {
-            let roots = snapshot.restore(app.world_mut())?;
-            self.selected = roots.first().copied();
+        if let Some(pie_id) = self.pie_scene.take()
+            && let Some(mgr) = app.world_mut().resource_mut::<SceneManager>()
+        {
+            mgr.unload(pie_id);
         }
+        if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
+            mgr.activate(self.edit_scene);
+        }
+        scene_manager_lifecycle_system(app.world_mut());
+
+        self.selected = self.pre_play_selected.take();
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Edit;
         }
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
         }
+        self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
-        self.last_status = Some("Stopped Play mode (scene restored)".to_string());
+        self.last_status = Some("Stopped Play mode (Edit scene restored)".to_string());
         Ok(())
     }
 
@@ -921,16 +1013,19 @@ impl EngineHost {
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
-        let cmd = Box::new(SpawnEntityCommand::new(preset, preset.default_name(), parent));
+        let cmd = Box::new(
+            SpawnEntityCommand::new(preset, preset.default_name(), parent)
+                .with_scene(self.edit_scene),
+        );
         self.undo.execute(cmd, app.world_mut())?;
-        let newest = self.find_newest_non_transient_entity();
+        let newest = self.find_newest_scene_entity(self.edit_scene);
         self.selected = newest;
         self.sync_gizmo_selection();
         self.last_status = Some(format!("Spawned {}", preset.default_name()));
         Ok(newest)
     }
 
-    fn find_newest_non_transient_entity(&self) -> Option<Entity> {
+    fn find_newest_scene_entity(&self, scene_id: SceneId) -> Option<Entity> {
         let world = self.app.as_ref()?.world();
         world
             .entity_records()
@@ -943,10 +1038,12 @@ impl EngineHost {
                 }
                 let e = Entity::new(idx as u32, rec.generation);
                 if world.has::<Transient>(e) {
-                    None
-                } else {
-                    Some(e)
+                    return None;
                 }
+                world
+                    .get::<SceneMember>(e)
+                    .filter(|m| m.scene == scene_id)
+                    .map(|_| e)
             })
     }
 
@@ -1076,38 +1173,31 @@ impl EngineHost {
     // Scene Save / Load (.rscene.ron)
     // -------------------------------------------------------------------------
 
-    /// Clears all non-[`Transient`] entities and resets undo history & active scene path.
+    /// Unloads the current Edit scene, creates a fresh isolated Edit scene, and resets undo
+    /// history & active scene path.
     pub fn new_scene(&mut self) {
         if let Some(app) = self.app.as_mut() {
             let world = app.world_mut();
-            let to_destroy: Vec<Entity> = world
-                .entity_records()
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, rec)| {
-                    if !rec.alive {
-                        return None;
-                    }
-                    let e = Entity::new(idx as u32, rec.generation);
-                    if world.has::<Transient>(e) {
-                        None
-                    } else {
-                        Some(e)
-                    }
-                })
-                .collect();
-            for e in to_destroy {
-                world.destroy(e);
+            if let Some(mgr) = world.resource_mut::<SceneManager>() {
+                mgr.unload(self.edit_scene);
+            }
+            scene_manager_lifecycle_system(world);
+
+            if let Some(mgr) = world.resource_mut::<SceneManager>()
+                && let Ok(fresh) = mgr.create_empty("EditScene", IsolationPolicy::Dedicated)
+            {
+                self.edit_scene = fresh;
             }
         }
         self.selected = None;
+        self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
         self.scene_path = None;
         self.undo.clear();
         self.last_status = Some("New scene created".to_string());
     }
 
-    /// Saves all non-[`Transient`] entities and resources to a `.rscene.ron` file.
+    /// Saves all entities and scene-scoped resources in the active Edit scene to a `.rscene.ron` file.
     pub fn save_scene_to_path(&mut self, path: &Path) -> Result<(), String> {
         let Some(app) = self.app.as_ref() else {
             return Err("EngineHost is shut down".to_string());
@@ -1116,7 +1206,7 @@ impl EngineHost {
         let reg = world
             .resource::<SceneTypeRegistry>()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
-        let ron = save_world_to_ron(world, reg, &SaveOptions::default())
+        let ron = save_world_to_ron(world, reg, &SaveOptions::scene(self.edit_scene))
             .map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1130,7 +1220,7 @@ impl EngineHost {
         Ok(())
     }
 
-    /// Loads a `.rscene.ron` file, replacing all non-[`Transient`] entities.
+    /// Loads a `.rscene.ron` file into a fresh isolated Edit scene, unloading the previous one.
     pub fn open_scene_from_path(&mut self, path: &Path) -> Result<(), String> {
         let ron = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let doc = SceneDocument::from_ron(&ron).map_err(|e| e.to_string())?;
@@ -1138,11 +1228,37 @@ impl EngineHost {
             return Err("EngineHost is shut down".to_string());
         };
         let world = app.world_mut();
+        if let Some(mgr) = world.resource_mut::<SceneManager>() {
+            mgr.unload(self.edit_scene);
+        }
+        scene_manager_lifecycle_system(world);
+
+        let scene_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "EditScene".to_string());
+        let (new_scene, new_layer) = {
+            let mgr = world
+                .resource_mut::<SceneManager>()
+                .ok_or_else(|| "SceneManager missing".to_string())?;
+            let id = mgr
+                .create_empty(scene_name, IsolationPolicy::Dedicated)
+                .map_err(|e| e.to_string())?;
+            let layer = mgr
+                .layer_of(id)
+                .ok_or_else(|| "IsolationLayer missing".to_string())?;
+            (id, layer)
+        };
+        self.edit_scene = new_scene;
+
         let reg = world
             .resource::<SceneTypeRegistry>()
             .cloned()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
-        let opts = SpawnOptions::replace().with_unknown_policy(UnknownTypePolicy::Ignore);
+        let mut opts = SpawnOptions::default()
+            .with_unknown_policy(UnknownTypePolicy::Ignore)
+            .with_scene_assignment(SceneAssignment::new(new_scene, new_layer, true, true));
+        opts.load_resources = false;
         let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
             let res = spawn_scene_with_assets(world, &reg, &doc, &opts, &asset_server, None, None);
             world.insert_resource(asset_server);
@@ -1150,7 +1266,15 @@ impl EngineHost {
         } else {
             spawn_scene(world, &reg, &doc, &opts).map_err(|e| e.to_string())?
         };
+        if let Some(mgr) = world.resource_mut::<SceneManager>()
+            && let Some(ctx) = mgr.context_mut(new_scene)
+        {
+            ctx.roots = spawned.roots.clone();
+            ctx.entity_map = spawned.entity_map.clone();
+        }
+
         self.selected = spawned.roots.first().copied();
+        self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
         self.scene_path = Some(path.to_path_buf());
         self.undo.clear();
@@ -1166,13 +1290,15 @@ impl EngineHost {
     // Hierarchy & Inspector Snapshots
     // -------------------------------------------------------------------------
 
-    /// Builds a flattened tree snapshot of all non-[`Transient`] entities for the Hierarchy panel.
+    /// Builds a flattened tree snapshot of all non-[`Transient`] entities belonging to the
+    /// currently viewed scene (`edit_scene` in Edit mode, `pie_scene` in Play/Paused mode).
     #[must_use]
     pub fn hierarchy_snapshot(&self, collapsed: &HashSet<Entity>) -> Vec<HierarchyEntry> {
         let Some(app) = self.app.as_ref() else {
             return Vec::new();
         };
         let world = app.world();
+        let viewed_scene = self.viewed_scene_id();
 
         let mut roots = Vec::new();
         for (idx, rec) in world.entity_records().iter().enumerate() {
@@ -1183,9 +1309,19 @@ impl EngineHost {
             if world.has::<Transient>(entity) {
                 continue;
             }
-            let has_valid_parent = world
-                .get::<Parent>(entity)
-                .is_some_and(|p| world.is_alive(p.entity()) && !world.has::<Transient>(p.entity()));
+            if world
+                .get::<SceneMember>(entity)
+                .is_none_or(|m| m.scene != viewed_scene)
+            {
+                continue;
+            }
+            let has_valid_parent = world.get::<Parent>(entity).is_some_and(|p| {
+                world.is_alive(p.entity())
+                    && !world.has::<Transient>(p.entity())
+                    && world
+                        .get::<SceneMember>(p.entity())
+                        .is_some_and(|m| m.scene == viewed_scene)
+            });
             if !has_valid_parent {
                 roots.push(entity);
             }
@@ -1427,6 +1563,10 @@ impl EngineHost {
         let _ = world.add_component(entity, Name::new(label));
         let _ = world.add_component(entity, Sprite::from_texture(handle));
         let _ = world.add_component(entity, SortOrder2d::new(SortingLayer::default(), 0));
+        if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+            let _ = mgr.register_entity(world, entity, self.edit_scene);
+            world.insert_resource(mgr);
+        }
 
         self.selected = Some(entity);
         self.sync_gizmo_selection();
@@ -1667,14 +1807,24 @@ mod tests {
         assert!(undone_x.abs() < 1e-3);
         host.redo().unwrap();
 
-        // 3. Play-In-Editor: enter Play, mutate world, pause + step, then Stop restores original state.
+        // 3. Play-In-Editor: enter Play in a dedicated IsolationLayer, mutate the PIE entity,
+        //    pause + step, then Stop unloads PIE and re-activates the untouched Edit scene.
+        let edit_scene = host.edit_scene_id();
         host.enter_play_mode().unwrap();
         assert_eq!(host.editor_mode(), EditorMode::Play);
+        let pie_scene = host
+            .pie_scene_id()
+            .expect("PIE should allocate a dedicated SceneId");
+        assert_ne!(pie_scene, edit_scene);
         host.step_frame().unwrap();
 
-        // Mutate transform during Play mode directly.
+        // Mutate transform of the live PIE entity (distinct from Edit's `sprite_entity`).
+        let pie_entity = host
+            .selected_entity()
+            .expect("PIE should select its spawned root");
+        assert_ne!(pie_entity, sprite_entity);
         if let Some(app) = host.app.as_mut()
-            && let Some(tf) = app.world_mut().get_mut::<Transform>(sprite_entity)
+            && let Some(tf) = app.world_mut().get_mut::<Transform>(pie_entity)
         {
             tf.translation.x = 42.0;
         }
@@ -1682,12 +1832,19 @@ mod tests {
         assert_eq!(host.editor_mode(), EditorMode::Paused);
         host.step_play_frame().unwrap();
 
-        // Stop restores the pre-Play snapshot (x ~= 1.0, Sprite preserved).
+        // Stop unloads the PIE layer and re-activates the original Edit scene with intact handles
+        // and intact undo history (x ~= 1.0, Sprite preserved).
         host.stop_play_mode().unwrap();
         assert_eq!(host.editor_mode(), EditorMode::Edit);
+        assert_eq!(host.pie_scene_id(), None);
+        assert_eq!(host.selected_entity(), Some(sprite_entity));
         let restored = host.inspect_selected().unwrap();
         assert!((restored.transform.unwrap().translation.x - 1.0).abs() < 1e-3);
         assert!(restored.sprite.is_some());
+
+        // Undo still works on the original Edit entity handle after PIE round-trip!
+        host.undo().unwrap();
+        assert!(host.inspect_selected().unwrap().transform.unwrap().translation.x.abs() < 1e-3);
 
         host.shutdown();
     }

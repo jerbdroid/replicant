@@ -2,14 +2,29 @@
 
 use cerberus::ecs::{Entity, World};
 use glam::{Vec2, Vec3};
-use replicant::{Camera2d, GlobalTransform, PointLight2d, SortOrder2d, Sprite, Transient};
+use replicant::{
+    Camera2d, GlobalTransform, LayerMask, PointLight2d, SceneMember, SortOrder2d, Sprite,
+    Transient, entity_visible_to_layers,
+};
 
-/// Picks the topmost non-[`Transient`] 2D entity at `world_pos`.
+/// Picks the topmost non-[`Transient`] 2D entity at `world_pos` across all visible layers.
 ///
 /// `icon_pick_radius` is the world-space click radius used for non-sprite entities
 /// (`PointLight2d`, `Camera2d`, empty nodes) so they remain clickable at any zoom level.
 #[must_use]
 pub fn pick_entity_2d(world: &World, world_pos: Vec2, icon_pick_radius: f32) -> Option<Entity> {
+    pick_entity_2d_in_layers(world, world_pos, icon_pick_radius, LayerMask::ALL)
+}
+
+/// Picks the topmost non-[`Transient`] 2D entity at `world_pos` whose [`SceneMember`] is
+/// visible and intersects `layers`.
+#[must_use]
+pub fn pick_entity_2d_in_layers(
+    world: &World,
+    world_pos: Vec2,
+    icon_pick_radius: f32,
+    layers: LayerMask,
+) -> Option<Entity> {
     let mut best: Option<((u8, i16, i32, u32), Entity)> = None;
 
     for (idx, rec) in world.entity_records().iter().enumerate() {
@@ -18,6 +33,9 @@ pub fn pick_entity_2d(world: &World, world_pos: Vec2, icon_pick_radius: f32) -> 
         }
         let entity = Entity::new(idx as u32, rec.generation);
         if world.has::<Transient>(entity) {
+            continue;
+        }
+        if !entity_visible_to_layers(world.get::<SceneMember>(entity), layers) {
             continue;
         }
         let Some(gtf) = world.get::<GlobalTransform>(entity) else {

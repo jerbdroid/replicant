@@ -6,9 +6,10 @@ use cerberus::ecs::{Entity, World};
 use glam::{Mat4, Vec2};
 use replicant::{
     AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name,
-    Parent, PointLight2d, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue, SortOrder2d,
-    SortingLayer, SpawnOptions, Sprite, Transform, UnknownTypePolicy, remove_parent, save_world,
-    set_parent, spawn_scene, spawn_scene_with_assets, spawn_spatial,
+    Parent, PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager,
+    SceneMember, SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
+    Transform, UnknownTypePolicy, remove_parent, save_world, set_parent, spawn_scene,
+    spawn_scene_with_assets, spawn_spatial,
 };
 
 use super::EditorCommand;
@@ -36,11 +37,13 @@ impl EntityPreset {
     }
 }
 
-/// Spawns a new entity from an [`EntityPreset`], optionally parented under `parent`.
+/// Spawns a new entity from an [`EntityPreset`], optionally parented under `parent` and
+/// registered into `scene`.
 pub struct SpawnEntityCommand {
     preset: EntityPreset,
     name: String,
     parent: Option<Entity>,
+    scene: Option<SceneId>,
     spawned: Option<Entity>,
 }
 
@@ -51,8 +54,15 @@ impl SpawnEntityCommand {
             preset,
             name: name.into(),
             parent,
+            scene: None,
             spawned: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_scene(mut self, scene: SceneId) -> Self {
+        self.scene = Some(scene);
+        self
     }
 
     #[must_use]
@@ -104,6 +114,14 @@ impl EditorCommand for SpawnEntityCommand {
             }
         }
 
+        if let Some(scene_id) = self.scene
+            && let Some(mut mgr) = world.remove_resource::<SceneManager>()
+        {
+            let res = mgr.register_entity(world, entity, scene_id);
+            world.insert_resource(mgr);
+            res.map_err(|e| e.to_string())?;
+        }
+
         if let Some(parent) = self.parent
             && world.is_alive(parent)
         {
@@ -132,6 +150,7 @@ impl EditorCommand for SpawnEntityCommand {
 pub struct DeleteEntityCommand {
     target: Entity,
     parent: Option<Entity>,
+    scene: Option<SceneId>,
     snapshot: Option<SceneDocument>,
 }
 
@@ -141,6 +160,7 @@ impl DeleteEntityCommand {
         Self {
             target,
             parent: None,
+            scene: None,
             snapshot: None,
         }
     }
@@ -156,6 +176,7 @@ impl EditorCommand for DeleteEntityCommand {
             return Err("Target entity is no longer alive".to_string());
         }
         self.parent = world.get::<Parent>(self.target).map(|p| p.entity());
+        self.scene = world.get::<SceneMember>(self.target).map(|m| m.scene);
 
         let reg = world
             .resource::<SceneTypeRegistry>()
@@ -179,6 +200,17 @@ impl EditorCommand for DeleteEntityCommand {
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
         let mut opts = SpawnOptions::default().with_unknown_policy(UnknownTypePolicy::Ignore);
         opts.load_resources = false;
+        if let Some(scene_id) = self.scene
+            && let Some(mgr) = world.resource::<SceneManager>()
+            && let Some(ctx) = mgr.context(scene_id)
+        {
+            opts = opts.with_scene_assignment(SceneAssignment::new(
+                scene_id,
+                ctx.layer,
+                ctx.should_simulate(),
+                ctx.should_render(),
+            ));
+        }
         if let Some(parent) = self.parent
             && world.is_alive(parent)
         {

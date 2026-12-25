@@ -4,7 +4,8 @@ use cerberus::ecs::QueryView;
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant::{
-    Camera2d, Color, DebugDraw, ScalingMode2d, Transform, ViewportScale,
+    Camera2d, Color, DebugDraw, LayerMask, ScalingMode2d, SceneMember, Transform, ViewportScale,
+    camera_is_visible,
 };
 
 use super::ViewportMode;
@@ -31,6 +32,8 @@ pub struct EditorCamera2d {
     pub show_grid: bool,
     /// Base grid cell size in world units.
     pub grid_spacing: f32,
+    /// Active isolation layer mask rendered by the editor's 2D viewport camera.
+    pub render_layers: LayerMask,
 }
 
 impl Default for EditorCamera2d {
@@ -43,6 +46,7 @@ impl Default for EditorCamera2d {
             max_zoom: 32.0,
             show_grid: true,
             grid_spacing: 1.0,
+            render_layers: LayerMask::DEFAULT,
         }
     }
 }
@@ -112,13 +116,20 @@ pub fn sync_editor_camera_2d_system(
     editor_cam: Res<EditorCamera2d>,
     mode: Res<ViewportMode>,
     editor_mode: Res<EditorMode>,
-    mut cams: QueryView<(&mut Camera2d, Option<&EditorCamera2dTag>, Option<&mut Transform>)>,
+    mut cams: QueryView<(
+        &mut Camera2d,
+        Option<&EditorCamera2dTag>,
+        Option<&mut Transform>,
+        Option<&SceneMember>,
+    )>,
 ) {
     let has_game_cam = editor_mode.is_playing_or_paused()
-        && cams.iter_mut().any(|(cam, tag, _)| tag.is_none() && cam.active);
+        && cams.iter_mut().any(|(cam, tag, _, member)| {
+            tag.is_none() && cam.active && camera_is_visible(member)
+        });
     let editor_cam_active = *mode == ViewportMode::Mode2D && !has_game_cam;
 
-    for (cam, tag, tf) in cams.iter_mut() {
+    for (cam, tag, tf, _) in cams.iter_mut() {
         if tag.is_none() {
             continue;
         }
@@ -126,6 +137,7 @@ pub fn sync_editor_camera_2d_system(
             tf.translation = Vec3::new(editor_cam.center.x, editor_cam.center.y, 0.0);
         }
         cam.active = editor_cam_active;
+        cam.render_layers = editor_cam.render_layers;
         cam.scaling = ScalingMode2d::PixelsPerUnit {
             ppu: editor_cam.ppu,
             zoom: editor_cam.zoom,

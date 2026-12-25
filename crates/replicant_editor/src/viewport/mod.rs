@@ -9,7 +9,7 @@ pub use gizmos::{
     EditorGizmoState, GizmoAxis, GizmoTool, apply_gizmo_drag_2d, draw_editor_2d_gizmos_system,
     hit_test_gizmo_2d,
 };
-pub use picking::pick_entity_2d;
+pub use picking::{pick_entity_2d, pick_entity_2d_in_layers};
 
 /// Active rendering and interaction mode for the editor viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
