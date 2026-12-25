@@ -2216,6 +2216,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let script_data = world.get::<ScriptData>(entity).cloned();
 
         let mut available_script_types = Vec::new();
+        let mut script_component_domains = std::collections::HashMap::new();
         if let Some(script_host) = world.resource::<ScriptHost>() {
             for (_, manifest) in script_host.manifests() {
                 for entry in &manifest.types {
@@ -2224,6 +2225,12 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                         entry.kind,
                         entry.allow_multiple,
                     ));
+                    if entry.kind == ScriptTypeKind::Component {
+                        script_component_domains.insert(
+                            entry.type_name.clone(),
+                            ComponentDomain::from(entry.domain),
+                        );
+                    }
                 }
             }
         }
@@ -2274,11 +2281,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 .next()
                 .unwrap_or(type_name.as_str())
                 .to_owned();
+            let domain = script_component_domains
+                .get(type_name)
+                .copied()
+                .unwrap_or(ComponentDomain::Shared);
             addable_components.push(AddableComponentEntry {
                 type_name: std::borrow::Cow::Owned(type_name.clone()),
                 display_name: std::borrow::Cow::Owned(display_name),
                 category: std::borrow::Cow::Borrowed("Script"),
-                domain: ComponentDomain::Shared,
+                domain,
             });
         }
 
@@ -3286,7 +3297,8 @@ mod tests {
         use replicant::ScriptRuntime;
         use replicant::script_sdk::{
             PropertySchema, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
-            ScriptFrameOutput, ScriptModuleManifest, ScriptTypeManifest, ScriptValue,
+            ScriptComponentDomain, ScriptFrameOutput, ScriptModuleManifest, ScriptTypeManifest,
+            ScriptValue,
         };
 
         struct MockRuntime {
@@ -3334,6 +3346,23 @@ mod tests {
                     schema: PropertySchema::default(),
                     default_value: ScriptValue::Map(default_fields),
                     allow_multiple: false,
+                    domain: ScriptComponentDomain::Shared,
+                },
+                ScriptTypeManifest {
+                    type_name: "game::Test2dOnly".to_string(),
+                    kind: ScriptTypeKind::Component,
+                    schema: PropertySchema::default(),
+                    default_value: ScriptValue::Unit,
+                    allow_multiple: false,
+                    domain: ScriptComponentDomain::Only2D,
+                },
+                ScriptTypeManifest {
+                    type_name: "game::Test3dOnly".to_string(),
+                    kind: ScriptTypeKind::Component,
+                    schema: PropertySchema::default(),
+                    default_value: ScriptValue::Unit,
+                    allow_multiple: false,
+                    domain: ScriptComponentDomain::Only3D,
                 },
                 ScriptTypeManifest {
                     type_name: "game::TestBehavior".to_string(),
@@ -3341,6 +3370,7 @@ mod tests {
                     schema: PropertySchema::default(),
                     default_value: ScriptValue::Unit,
                     allow_multiple: false,
+                    domain: ScriptComponentDomain::Shared,
                 },
             ],
         };
@@ -3393,6 +3423,20 @@ mod tests {
         assert_eq!(cam3d_entry.domain, ComponentDomain::Only3D);
         assert!(vel_entry.domain.matches_viewport(ViewportMode::Mode2D));
         assert!(vel_entry.domain.matches_viewport(ViewportMode::Mode3D));
+
+        // Scoped script components propagate their manifest domain into addable_components.
+        let comp2d_entry = inspected
+            .addable_components
+            .iter()
+            .find(|c| c.type_name == "game::Test2dOnly")
+            .expect("2D-scoped script component should be addable");
+        assert_eq!(comp2d_entry.domain, ComponentDomain::Only2D);
+        let comp3d_entry = inspected
+            .addable_components
+            .iter()
+            .find(|c| c.type_name == "game::Test3dOnly")
+            .expect("3D-scoped script component should be addable");
+        assert_eq!(comp3d_entry.domain, ComponentDomain::Only3D);
 
         host.set_viewport_mode(ViewportMode::Mode3D);
         let inspected_3d = host.inspect_selected().unwrap();

@@ -52,13 +52,27 @@ pub trait HasPropertySchema {
     fn property_schema() -> PropertySchema;
 }
 
+/// Spatial mode(s) in which a script component or behavior is primarily relevant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ScriptComponentDomain {
+    /// Relevant only in 2D workflows.
+    Only2D,
+    /// Relevant only in 3D workflows.
+    Only3D,
+    /// Relevant in both 2D and 3D workflows (default).
+    #[default]
+    Shared,
+}
+
 /// Marker trait for user-defined ECS components stored in [`crate::ScriptWorld`] and
 /// serialized via `ScriptData`.
 ///
-/// Derive with `#[derive(ScriptComponent)]`.
+/// Derive with `#[derive(ScriptComponent)]` and optionally scope with
+/// `#[script(domain = "2d" | "3d" | "shared")]`.
 pub trait ScriptComponent:
     Serialize + DeserializeOwned + HasPropertySchema + Default + Send + Sync + 'static
 {
+    const DOMAIN: ScriptComponentDomain = ScriptComponentDomain::Shared;
 }
 
 /// Distinguishes pure ECS data components from entity-attached behaviors in a manifest.
@@ -78,6 +92,9 @@ pub struct ScriptTypeManifest {
     /// Whether multiple instances of this behavior may be attached to the same entity.
     #[serde(default)]
     pub allow_multiple: bool,
+    /// Spatial mode(s) in which this component is primarily applicable in the editor.
+    #[serde(default)]
+    pub domain: ScriptComponentDomain,
 }
 
 /// Complete manifest exported by a script module, used by the host and editor.

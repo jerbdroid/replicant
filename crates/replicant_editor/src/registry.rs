@@ -47,6 +47,16 @@ impl ComponentDomain {
     }
 }
 
+impl From<replicant::script_sdk::ScriptComponentDomain> for ComponentDomain {
+    fn from(domain: replicant::script_sdk::ScriptComponentDomain) -> Self {
+        match domain {
+            replicant::script_sdk::ScriptComponentDomain::Only2D => Self::Only2D,
+            replicant::script_sdk::ScriptComponentDomain::Only3D => Self::Only3D,
+            replicant::script_sdk::ScriptComponentDomain::Shared => Self::Shared,
+        }
+    }
+}
+
 /// Editor metadata and default-construction hook for a single component type.
 #[derive(Clone, Copy)]
 pub struct EditorComponentDesc {

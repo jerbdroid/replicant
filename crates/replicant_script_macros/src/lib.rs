@@ -22,12 +22,58 @@ pub fn derive_script_properties(input: TokenStream) -> TokenStream {
 
 /// Derives both `replicant_script_sdk::HasPropertySchema` and
 /// `replicant_script_sdk::ScriptComponent` for a user-defined ECS script component.
-#[proc_macro_derive(ScriptComponent, attributes(prop))]
+///
+/// Supports an optional struct-level `#[script(domain = "2d" | "3d" | "shared")]` attribute
+/// (defaults to `"shared"`).
+#[proc_macro_derive(ScriptComponent, attributes(prop, script))]
 pub fn derive_script_component(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_schema_impl(&input, true)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+fn parse_script_domain_attr(attrs: &[syn::Attribute]) -> syn::Result<proc_macro2::TokenStream> {
+    let mut domain_tok = quote!(::replicant_script_sdk::ScriptComponentDomain::Shared);
+
+    for attr in attrs {
+        if !attr.path().is_ident("script") {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("domain") {
+                let value: Expr = meta.value()?.parse()?;
+                if let Expr::Lit(expr_lit) = value
+                    && let Lit::Str(s) = expr_lit.lit
+                {
+                    domain_tok = match s.value().to_ascii_lowercase().as_str() {
+                        "2d" | "only2d" => {
+                            quote!(::replicant_script_sdk::ScriptComponentDomain::Only2D)
+                        }
+                        "3d" | "only3d" => {
+                            quote!(::replicant_script_sdk::ScriptComponentDomain::Only3D)
+                        }
+                        "shared" | "both" => {
+                            quote!(::replicant_script_sdk::ScriptComponentDomain::Shared)
+                        }
+                        other => {
+                            return Err(syn::Error::new_spanned(
+                                s,
+                                format!(
+                                    "unknown #[script(domain = \"{other}\")] value; expected \"2d\", \"3d\", or \"shared\""
+                                ),
+                            ));
+                        }
+                    };
+                    return Ok(());
+                }
+                return Err(meta.error("expected string literal for `domain`"));
+            }
+            Err(meta.error("unknown #[script(...)] attribute; expected `domain`"))
+        })?;
+    }
+
+    Ok(domain_tok)
 }
 
 struct PropAttrs {
@@ -232,8 +278,11 @@ fn expand_schema_impl(
     }
 
     let component_impl = if also_script_component {
+        let domain_tok = parse_script_domain_attr(&input.attrs)?;
         quote! {
-            impl #impl_generics ::replicant_script_sdk::ScriptComponent for #name #ty_generics #where_clause {}
+            impl #impl_generics ::replicant_script_sdk::ScriptComponent for #name #ty_generics #where_clause {
+                const DOMAIN: ::replicant_script_sdk::ScriptComponentDomain = #domain_tok;
+            }
         }
     } else {
         quote! {}

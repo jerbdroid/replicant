@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 
 use crate::behavior::{ScriptBehavior, ScriptContext};
 use crate::schema::{
-    HasPropertySchema, ScriptComponent, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
+    HasPropertySchema, ScriptComponent, ScriptComponentDomain, ScriptModuleManifest,
+    ScriptTypeKind, ScriptTypeManifest,
 };
 use crate::types::{
     ScriptBehaviorSync, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
@@ -105,6 +106,7 @@ impl ScriptApp {
             schema: C::property_schema(),
             default_value,
             allow_multiple: false,
+            domain: C::DOMAIN,
         });
         self
     }
@@ -135,6 +137,7 @@ impl ScriptApp {
             schema: B::property_schema(),
             default_value,
             allow_multiple: B::ALLOW_MULTIPLE,
+            domain: ScriptComponentDomain::Shared,
         });
         self
     }
@@ -489,5 +492,48 @@ mod tests {
             .expect("unit values should hydrate using defaults");
         assert!(instance.behaviors.contains_key(&entity));
         assert!(instance.world.get::<TestComp>(entity).is_some());
+    }
+
+    #[test]
+    fn derive_script_component_domain_attribute_propagates_to_manifest() {
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize, crate::DeriveScriptComponent)]
+        struct DefaultSharedComp {
+            value: f32,
+        }
+
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize, crate::DeriveScriptComponent)]
+        #[script(domain = "2d")]
+        struct Only2dComp {
+            layer: i32,
+        }
+
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize, crate::DeriveScriptComponent)]
+        #[script(domain = "3d")]
+        struct Only3dComp {
+            lod: u32,
+        }
+
+        let mut app = ScriptApp::new();
+        app.register_component::<DefaultSharedComp>("game::DefaultSharedComp");
+        app.register_component::<Only2dComp>("game::Only2dComp");
+        app.register_component::<Only3dComp>("game::Only3dComp");
+        let instance = app.build();
+
+        assert_eq!(
+            instance
+                .manifest()
+                .find("game::DefaultSharedComp")
+                .unwrap()
+                .domain,
+            ScriptComponentDomain::Shared
+        );
+        assert_eq!(
+            instance.manifest().find("game::Only2dComp").unwrap().domain,
+            ScriptComponentDomain::Only2D
+        );
+        assert_eq!(
+            instance.manifest().find("game::Only3dComp").unwrap().domain,
+            ScriptComponentDomain::Only3D
+        );
     }
 }

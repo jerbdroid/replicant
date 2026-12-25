@@ -5,6 +5,9 @@
 //! - **ECS-style**: user-defined [`ScriptComponent`]s + systems over [`ScriptWorld`].
 //! - **Entity-attached behaviors**: [`ScriptBehavior`]s with [`ScriptContext`].
 
+#[cfg(test)]
+extern crate self as replicant_script_sdk;
+
 pub mod app;
 pub mod behavior;
 pub mod schema;
@@ -19,7 +22,7 @@ pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use replicant_script_macros::{ScriptComponent as DeriveScriptComponent, ScriptProperties};
 pub use schema::{
     HasPropertySchema, PropertyFieldDesc, PropertyKind, PropertySchema, ScriptComponent,
-    ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
+    ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
 };
 pub use types::{
     ScriptBehaviorSync, ScriptCommand, ScriptEntity, ScriptEntitySnapshot, ScriptEntitySyncIn,
@@ -33,7 +36,7 @@ pub use world::ScriptWorld;
 pub mod prelude {
     pub use crate::app::{ScriptApp, ScriptStage};
     pub use crate::behavior::{ScriptBehavior, ScriptContext};
-    pub use crate::schema::{HasPropertySchema, ScriptComponent};
+    pub use crate::schema::{HasPropertySchema, ScriptComponent, ScriptComponentDomain};
     pub use crate::types::{
         ScriptEntity, ScriptEventEnvelope, ScriptInputSnapshot, ScriptLogLevel, ScriptTime,
         ScriptTransform,
