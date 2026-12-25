@@ -14,10 +14,10 @@ use std::time::Duration;
 use replicant::cerberus::ecs::{Entity, World};
 use replicant::{
     App, AppError, AssetPlugin, AssetServer, Camera, Camera2d, ConsolePlugin, DefaultPlugins,
-    DesktopStoragePaths, FileSystem, HdrForwardPlugin, LogicalSize, MinimalPlugins, Name,
-    NativeFsBackend, PakBackend, PendingSceneInstance, PluginGroup, Render2dPlugin, ScalingMode2d,
-    SceneAsset, SceneInstance, SceneLoadError, SceneSimulating, SceneVisible, ScheduleLabel,
-    ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform,
+    DesktopStoragePaths, FileSystem, HdrForwardPlugin, IsolationLayer, LogicalSize, MinimalPlugins,
+    Name, NativeFsBackend, PakBackend, PendingSceneInstance, PluginGroup, Render2dPlugin,
+    ScalingMode2d, SceneAsset, SceneInstance, SceneLoadError, SceneSimulating, SceneVisible,
+    ScheduleLabel, ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform,
     ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin, spawn_spatial,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
@@ -506,52 +506,109 @@ fn activate_boot_scene_system(world: &mut World) {
         let _ = world.add_component(entity, SceneVisible);
     }
 
-    ensure_fallback_camera(world, render_pipeline);
+    ensure_active_camera(world, render_pipeline);
 
     if let Some(state) = world.resource_mut::<BootSceneState>() {
         state.activated = true;
     }
 }
 
-/// Spawns a default camera matching the editor's framing if the loaded scene contains no camera
-/// for the active [`RenderPipelinePreset`].
-fn ensure_fallback_camera(world: &mut World, pipeline: RenderPipelinePreset) {
+/// Ensures at least one camera is active and renders `IsolationLayer::DEFAULT` (normalizing
+/// editor-isolated `Camera2d`/`Camera` entities that were saved with `active: false` or a
+/// dedicated editor `render_layers` mask), or spawns a fallback camera if the scene has none.
+fn ensure_active_camera(world: &mut World, pipeline: RenderPipelinePreset) {
     match pipeline {
         RenderPipelinePreset::Mode2d => {
-            let has_cam_2d = world.entity_records().iter().enumerate().any(|(idx, rec)| {
-                rec.alive && world.has::<Camera2d>(Entity::new(idx as u32, rec.generation))
-            });
-            if !has_cam_2d {
-                let cam_entity = spawn_spatial(world, Transform::IDENTITY);
-                let mut cam = Camera2d::default();
-                cam.scaling = ScalingMode2d::PixelsPerUnit {
-                    ppu: 32.0,
-                    zoom: 1.0,
-                    use_dpi_scale: true,
-                };
-                let _ = world.add_component(cam_entity, cam);
-                let _ = world.add_component(cam_entity, Name::new("DefaultCamera2D"));
-                let _ = world.add_component(cam_entity, SceneVisible);
-                let _ = world.add_component(cam_entity, SceneSimulating);
+            let cam_entities: Vec<Entity> = world
+                .entity_records()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, rec)| {
+                    if !rec.alive {
+                        return None;
+                    }
+                    let e = Entity::new(idx as u32, rec.generation);
+                    world.has::<Camera2d>(e).then_some(e)
+                })
+                .collect();
+
+            let mut any_active = false;
+            for &entity in &cam_entities {
+                if let Some(cam) = world.get_mut::<Camera2d>(entity) {
+                    if !cam.render_layers.contains(IsolationLayer::DEFAULT) {
+                        cam.render_layers = cam.render_layers.with(IsolationLayer::DEFAULT);
+                    }
+                    if cam.active {
+                        any_active = true;
+                    }
+                }
+            }
+
+            if !any_active {
+                if let Some(&first_cam) = cam_entities.first() {
+                    if let Some(cam) = world.get_mut::<Camera2d>(first_cam) {
+                        cam.active = true;
+                    }
+                } else {
+                    let cam_entity = spawn_spatial(world, Transform::IDENTITY);
+                    let mut cam = Camera2d::default();
+                    cam.scaling = ScalingMode2d::PixelsPerUnit {
+                        ppu: 32.0,
+                        zoom: 1.0,
+                        use_dpi_scale: true,
+                    };
+                    let _ = world.add_component(cam_entity, cam);
+                    let _ = world.add_component(cam_entity, Name::new("DefaultCamera2D"));
+                    let _ = world.add_component(cam_entity, SceneVisible);
+                    let _ = world.add_component(cam_entity, SceneSimulating);
+                }
             }
         }
         RenderPipelinePreset::Forward3d | RenderPipelinePreset::HdrForward3d => {
-            let has_cam_3d = world.entity_records().iter().enumerate().any(|(idx, rec)| {
-                rec.alive && world.has::<Camera>(Entity::new(idx as u32, rec.generation))
-            });
-            if !has_cam_3d {
-                let cam_entity = spawn_spatial(
-                    world,
-                    Transform::from_xyz(0.0, 2.0, 6.0)
-                        .looking_at(replicant::Vec3::ZERO, replicant::Vec3::Y),
-                );
-                let _ = world.add_component(
-                    cam_entity,
-                    Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0),
-                );
-                let _ = world.add_component(cam_entity, Name::new("DefaultCamera3D"));
-                let _ = world.add_component(cam_entity, SceneVisible);
-                let _ = world.add_component(cam_entity, SceneSimulating);
+            let cam_entities: Vec<Entity> = world
+                .entity_records()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, rec)| {
+                    if !rec.alive {
+                        return None;
+                    }
+                    let e = Entity::new(idx as u32, rec.generation);
+                    world.has::<Camera>(e).then_some(e)
+                })
+                .collect();
+
+            let mut any_active = false;
+            for &entity in &cam_entities {
+                if let Some(cam) = world.get_mut::<Camera>(entity) {
+                    if !cam.render_layers.contains(IsolationLayer::DEFAULT) {
+                        cam.render_layers = cam.render_layers.with(IsolationLayer::DEFAULT);
+                    }
+                    if cam.active {
+                        any_active = true;
+                    }
+                }
+            }
+
+            if !any_active {
+                if let Some(&first_cam) = cam_entities.first() {
+                    if let Some(cam) = world.get_mut::<Camera>(first_cam) {
+                        cam.active = true;
+                    }
+                } else {
+                    let cam_entity = spawn_spatial(
+                        world,
+                        Transform::from_xyz(0.0, 2.0, 6.0)
+                            .looking_at(replicant::Vec3::ZERO, replicant::Vec3::Y),
+                    );
+                    let _ = world.add_component(
+                        cam_entity,
+                        Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0),
+                    );
+                    let _ = world.add_component(cam_entity, Name::new("DefaultCamera3D"));
+                    let _ = world.add_component(cam_entity, SceneVisible);
+                    let _ = world.add_component(cam_entity, SceneSimulating);
+                }
             }
         }
     }
