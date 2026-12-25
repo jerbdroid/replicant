@@ -118,7 +118,9 @@ impl ScriptApp {
             B: ScriptBehavior + Default + Serialize + DeserializeOwned,
         {
             let mut merged = to_script_value(&B::default())?;
-            merged.merge_patch(value);
+            if !matches!(value, ScriptValue::Unit) {
+                merged.merge_patch(value);
+            }
             let inner: B = from_script_value(&merged)?;
             Ok(Box::new(TypedBehaviorInstance { inner }))
         }
@@ -421,5 +423,69 @@ impl ScriptModuleInstance {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PropertySchema, ScriptBehaviorSync, ScriptComponent, ScriptEntitySyncIn};
+
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    struct TestBehavior {
+        speed: f32,
+    }
+
+    impl HasPropertySchema for TestBehavior {
+        fn property_schema() -> PropertySchema {
+            PropertySchema::default()
+        }
+    }
+
+    impl ScriptBehavior for TestBehavior {}
+
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct TestComp {
+        hp: i32,
+    }
+
+    impl HasPropertySchema for TestComp {
+        fn property_schema() -> PropertySchema {
+            PropertySchema::default()
+        }
+    }
+
+    impl ScriptComponent for TestComp {}
+
+    #[test]
+    fn unit_value_hydrates_behavior_and_component_with_defaults() {
+        let mut app = ScriptApp::new();
+        app.register_behavior::<TestBehavior>("game::TestBehavior");
+        app.register_component::<TestComp>("game::TestComp");
+        let mut instance = app.build();
+
+        let entity = ScriptEntity(1);
+        let mut components = BTreeMap::new();
+        components.insert("game::TestComp".into(), ScriptValue::Unit);
+        let frame = ScriptFrameInput {
+            entities: vec![ScriptEntitySyncIn {
+                entity,
+                name: Some("hero".into()),
+                transform: None,
+                initial_components: Some(components),
+                initial_behaviors: Some(vec![ScriptBehaviorSync {
+                    type_name: "game::TestBehavior".into(),
+                    enabled: true,
+                    properties: ScriptValue::Unit,
+                }]),
+            }],
+            ..Default::default()
+        };
+
+        instance
+            .sync_in(&frame)
+            .expect("unit values should hydrate using defaults");
+        assert!(instance.behaviors.contains_key(&entity));
+        assert!(instance.world.get::<TestComp>(entity).is_some());
     }
 }

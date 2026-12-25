@@ -13,7 +13,7 @@ use gpui::{
     KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
     Styled, Window, div, px, rgb,
 };
-use replicant::script_sdk::ScriptTypeKind;
+use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
 use replicant::{
     Camera2d, Color, LightOccluder2d, PointLight2d, SceneValue, ScriptData, SortOrder2d,
     SortingLayer, Sprite, Transform,
@@ -33,6 +33,46 @@ enum FieldKey {
     Static(&'static str),
     OccluderSegment { idx: usize, component: &'static str },
     SceneField { type_name: String, key: String },
+    ScriptBehaviorField { index: usize, key: String },
+    ScriptComponentField { name: String, key: String },
+}
+
+#[derive(Debug, Clone)]
+enum ScriptFieldTarget {
+    Behavior(usize),
+    Component(String),
+}
+
+impl ScriptFieldTarget {
+    fn field_key(&self, key: &str) -> FieldKey {
+        match self {
+            Self::Behavior(index) => FieldKey::ScriptBehaviorField {
+                index: *index,
+                key: key.to_string(),
+            },
+            Self::Component(name) => FieldKey::ScriptComponentField {
+                name: name.clone(),
+                key: key.to_string(),
+            },
+        }
+    }
+
+    fn set_value(&self, data: &mut ScriptData, key: &str, new_val: ScriptValue) {
+        let slot = match self {
+            Self::Behavior(index) => data.behaviors.get_mut(*index).map(|b| &mut b.properties),
+            Self::Component(name) => data.components.get_mut(name),
+        };
+        if let Some(target_val) = slot {
+            match target_val {
+                ScriptValue::Map(map) => {
+                    map.insert(key.to_string(), new_val);
+                }
+                other => {
+                    *other = new_val;
+                }
+            }
+        }
+    }
 }
 
 struct ActiveEdit {
@@ -2332,6 +2372,468 @@ impl InspectorPanel {
                 .into_any_element(),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn render_script_value_editor(
+        &self,
+        entity: Entity,
+        id_base: usize,
+        root_data: &ScriptData,
+        value: &ScriptValue,
+        target: ScriptFieldTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match value {
+            ScriptValue::Unit => div()
+                .text_xs()
+                .text_color(rgb(0x64748b))
+                .child("No editable properties")
+                .into_any_element(),
+            ScriptValue::Map(map) if map.is_empty() => div()
+                .text_xs()
+                .text_color(rgb(0x64748b))
+                .child("No editable properties")
+                .into_any_element(),
+            ScriptValue::Map(map) => {
+                let mut col = div().flex().flex_col().gap(px(3.0));
+                for (f_idx, (key, field_val)) in map.iter().enumerate() {
+                    col = col.child(self.render_script_value_field(
+                        entity,
+                        id_base + f_idx,
+                        root_data,
+                        key,
+                        field_val,
+                        target.clone(),
+                        cx,
+                    ));
+                }
+                col.into_any_element()
+            }
+            _ => self.render_script_value_field(
+                entity,
+                id_base,
+                root_data,
+                "value",
+                value,
+                target,
+                cx,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_script_value_field(
+        &self,
+        entity: Entity,
+        id_hash: usize,
+        root_data: &ScriptData,
+        key: &str,
+        val: &ScriptValue,
+        target: ScriptFieldTarget,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let field_key = target.field_key(key);
+        let apply_change =
+            move |before: &ScriptData, key: &str, new_val: ScriptValue| -> ScriptData {
+                let mut after = before.clone();
+                target.set_value(&mut after, key, new_val);
+                after
+            };
+        let cmd_label = "Edit Script Property";
+
+        match val {
+            ScriptValue::Bool(b) => {
+                let b_val = *b;
+                let before = root_data.clone();
+                let k = key.to_string();
+                let apply = apply_change.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(("scv-bool", id_hash))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if b_val { rgb(0x2563eb) } else { rgb(0x2b303b) })
+                            .text_xs()
+                            .text_color(rgb(0xf8fafc))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let after = apply(&before, &k, ScriptValue::Bool(!b_val));
+                                this.run_cmd(
+                                    Box::new(
+                                        SetComponentCommand::new(
+                                            entity,
+                                            Some(before.clone()),
+                                            Some(after),
+                                        )
+                                        .with_label(cmd_label),
+                                    ),
+                                    cx,
+                                );
+                            }))
+                            .child(if b_val { "true" } else { "false" }),
+                    )
+                    .into_any_element()
+            }
+            ScriptValue::F64(f) => {
+                let f_val = *f;
+                let before1 = root_data.clone();
+                let before2 = root_data.clone();
+                let before3 = root_data.clone();
+                let k1 = key.to_string();
+                let k2 = key.to_string();
+                let k3 = key.to_string();
+                let apply1 = apply_change.clone();
+                let apply2 = apply_change.clone();
+                let apply3 = apply_change;
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<f64>()
+                        && parsed.is_finite()
+                    {
+                        let after = apply3(&before3, &k3, ScriptValue::F64(parsed));
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(before3.clone()),
+                                    Some(after),
+                                )
+                                .with_label(cmd_label),
+                            ),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("scv-f-val", id_hash),
+                    52.0,
+                    entity,
+                    field_key,
+                    format!("{f_val:.2}"),
+                    format_float_edit(f_val),
+                    false,
+                    commit,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("scv-f-dec", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after =
+                                            apply1(&before1, &k1, ScriptValue::F64(f_val - 0.1));
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before1.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(value_box)
+                            .child(
+                                div()
+                                    .id(("scv-f-inc", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after =
+                                            apply2(&before2, &k2, ScriptValue::F64(f_val + 0.1));
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before2.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ScriptValue::I64(i) => {
+                let i_val = *i;
+                let before1 = root_data.clone();
+                let before2 = root_data.clone();
+                let before3 = root_data.clone();
+                let k1 = key.to_string();
+                let k2 = key.to_string();
+                let k3 = key.to_string();
+                let apply1 = apply_change.clone();
+                let apply2 = apply_change.clone();
+                let apply3 = apply_change;
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<i64>() {
+                        let after = apply3(&before3, &k3, ScriptValue::I64(parsed));
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(before3.clone()),
+                                    Some(after),
+                                )
+                                .with_label(cmd_label),
+                            ),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("scv-i-val", id_hash),
+                    52.0,
+                    entity,
+                    field_key,
+                    format!("{i_val}"),
+                    format!("{i_val}"),
+                    true,
+                    commit,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("scv-i-dec", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after =
+                                            apply1(&before1, &k1, ScriptValue::I64(i_val - 1));
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before1.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(value_box)
+                            .child(
+                                div()
+                                    .id(("scv-i-inc", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after =
+                                            apply2(&before2, &k2, ScriptValue::I64(i_val + 1));
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before2.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ScriptValue::U64(u) => {
+                let u_val = *u;
+                let before1 = root_data.clone();
+                let before2 = root_data.clone();
+                let before3 = root_data.clone();
+                let k1 = key.to_string();
+                let k2 = key.to_string();
+                let k3 = key.to_string();
+                let apply1 = apply_change.clone();
+                let apply2 = apply_change.clone();
+                let apply3 = apply_change;
+                let commit: CommitFn = Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<u64>() {
+                        let after = apply3(&before3, &k3, ScriptValue::U64(parsed));
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(
+                                    entity,
+                                    Some(before3.clone()),
+                                    Some(after),
+                                )
+                                .with_label(cmd_label),
+                            ),
+                            cx,
+                        );
+                    }
+                });
+                let value_box = self.render_value_box(
+                    ("scv-u-val", id_hash),
+                    52.0,
+                    entity,
+                    field_key,
+                    format!("{u_val}"),
+                    format!("{u_val}"),
+                    true,
+                    commit,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(key.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("scv-u-dec", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after = apply1(
+                                            &before1,
+                                            &k1,
+                                            ScriptValue::U64(u_val.saturating_sub(1)),
+                                        );
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before1.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(value_box)
+                            .child(
+                                div()
+                                    .id(("scv-u-inc", id_hash))
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2b303b))
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let after = apply2(
+                                            &before2,
+                                            &k2,
+                                            ScriptValue::U64(u_val.saturating_add(1)),
+                                        );
+                                        this.run_cmd(
+                                            Box::new(
+                                                SetComponentCommand::new(
+                                                    entity,
+                                                    Some(before2.clone()),
+                                                    Some(after),
+                                                )
+                                                .with_label(cmd_label),
+                                            ),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("+"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            _ => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(key.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xcbd5e1))
+                        .child(format!("{val:?}")),
+                )
+                .into_any_element(),
+        }
+    }
+
     fn render_script_data_card(
         &self,
         entity: Entity,
@@ -2423,7 +2925,14 @@ impl InspectorPanel {
                     let mut next_remove = data.clone();
                     next_remove.behaviors.remove(b_idx);
 
-                    let props_summary = format!("{:?}", beh.properties);
+                    let props_editor = self.render_script_value_editor(
+                        entity,
+                        b_idx * 256,
+                        data,
+                        &beh.properties,
+                        ScriptFieldTarget::Behavior(b_idx),
+                        cx,
+                    );
                     card = card.child(
                         div()
                             .p(px(5.0))
@@ -2507,12 +3016,7 @@ impl InspectorPanel {
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(props_summary),
-                            ),
+                            .child(props_editor),
                     );
                 }
             }
@@ -2575,12 +3079,14 @@ impl InspectorPanel {
                                             .child("x"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(format!("{cval:?}")),
-                            ),
+                            .child(self.render_script_value_editor(
+                                entity,
+                                (1 << 20) + c_idx * 256,
+                                data,
+                                cval,
+                                ScriptFieldTarget::Component(cname.clone()),
+                                cx,
+                            )),
                     );
                 }
             }

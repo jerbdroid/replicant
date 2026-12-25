@@ -469,6 +469,9 @@ fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFr
 }
 
 fn step_all_runtimes(world: &mut World, is_fixed: bool) {
+    if world.resource::<Time>().is_some_and(Time::is_paused) {
+        return;
+    }
     let Some(mut host) = world.remove_resource::<ScriptHost>() else {
         return;
     };
