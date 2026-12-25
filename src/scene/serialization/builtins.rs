@@ -24,7 +24,7 @@ use crate::scene::{
     AmbientLight2d, AtlasRegionId, Camera, Camera2d, DirectionalLight, GlobalTransform,
     LightOccluder2d, Name, PackedTile, ParticleEffect2d, ParticleEffect2dFile,
     ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight, PointLight2d, Projection,
-    ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite,
+    ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite, SpriteShape,
     SpriteSheetAnimation, SpriteSlice, TextureAtlas, TileChunk, Tilemap, Tileset, Transform,
     TransformCache,
 };
@@ -709,6 +709,10 @@ struct SpriteProxy {
     #[serde(default = "default_sprite_color")]
     color: [u8; 4],
     #[serde(default)]
+    shape: SpriteShape,
+    #[serde(default)]
+    hard_edges: bool,
+    #[serde(default)]
     flip_x: bool,
     #[serde(default)]
     flip_y: bool,
@@ -735,6 +739,8 @@ fn serialize_sprite(
         custom_size: sprite.custom_size,
         anchor: sprite.anchor,
         color: sprite.color.to_rgba_u8(),
+        shape: sprite.shape,
+        hard_edges: sprite.hard_edges,
         flip_x: sprite.flip_x,
         flip_y: sprite.flip_y,
         filter: sprite.filter.into(),
@@ -766,6 +772,8 @@ fn deserialize_sprite(
         custom_size: proxy.custom_size,
         anchor: proxy.anchor,
         color: Color(proxy.color),
+        shape: proxy.shape,
+        hard_edges: proxy.hard_edges,
         flip_x: proxy.flip_x,
         flip_y: proxy.flip_y,
         filter: proxy.filter.into(),

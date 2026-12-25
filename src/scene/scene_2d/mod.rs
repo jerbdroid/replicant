@@ -33,7 +33,7 @@ pub use particles_2d::{
     RangeU32, RangeVec2, SimulationSpace2d, extract_particles_2d_system,
     simulate_particles_2d_system,
 };
-pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteSortKey};
+pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteSortKey};
 pub use tilemap::{
     ExtractedTileChunk, FrameTilemap2dStaging, PackedTile, TileChunk, Tilemap,
     TilemapExtractionStats, Tileset, extract_tilemaps_2d_system,
@@ -953,5 +953,195 @@ mod tests {
             Some((e0, &primary_low)),
             (e1, &primary_low),
         ));
+    }
+
+    #[test]
+    fn sprite_primitives_extract_into_single_mega_batch_with_shape_payloads() {
+        use replicant_gfx::SpriteShapeKind;
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .world_mut()
+            .insert_resource(replicant_gfx::Frame2dDraw::new());
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameTilemap2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(SpriteExtractionStats::default());
+
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam_e,
+                Camera2d::fixed_height(10.0).with_viewport(1000, 500),
+            )
+            .unwrap();
+
+        let sprites_to_spawn: Vec<(Sprite, SpriteShapeKind)> = vec![
+            (Sprite::rect(Vec2::ONE, Color::WHITE), SpriteShapeKind::Rect),
+            (Sprite::circle(0.5, Color::RED), SpriteShapeKind::Circle),
+            (
+                Sprite::ellipse(Vec2::new(2.0, 1.0), Color::GREEN),
+                SpriteShapeKind::Ellipse,
+            ),
+            (
+                Sprite::rounded_rect(Vec2::new(2.0, 1.0), 0.25, Color::BLUE),
+                SpriteShapeKind::RoundedRect,
+            ),
+            (
+                Sprite::ring(1.0, 0.2, Color::CYAN),
+                SpriteShapeKind::Ring,
+            ),
+            (
+                Sprite::capsule(Vec2::new(2.0, 0.8), Color::YELLOW),
+                SpriteShapeKind::Capsule,
+            ),
+            (
+                Sprite::triangle(Vec2::new(1.5, 1.2), Color::ORANGE),
+                SpriteShapeKind::Triangle,
+            ),
+            (
+                Sprite::hexagon(1.0, true, Color::MAGENTA).with_hard_edges(true),
+                SpriteShapeKind::RegularPolygon,
+            ),
+            (
+                Sprite::star(5, 1.0, 0.45, Color::WHITE),
+                SpriteShapeKind::Star,
+            ),
+        ];
+
+        for (i, (sprite, _)) in sprites_to_spawn.iter().enumerate() {
+            let e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+            runtime.world_mut().add_component(e, sprite.clone()).unwrap();
+            runtime
+                .world_mut()
+                .add_component(e, SortOrder2d::new(SortingLayer::ENTITIES, i as i16))
+                .unwrap();
+        }
+
+        let mut builder = runtime.schedule_builder("sprite_primitives_extract_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let clear = builder.add_system(clear_frame_2d_system);
+        let ext = builder.add_system(extract_sprites_2d_system);
+        builder.before(prop, ext).before(clear, ext);
+        let mut schedule = builder.build().unwrap();
+
+        runtime.step(&mut schedule).unwrap();
+
+        let stats = *runtime.world().resource::<SpriteExtractionStats>().unwrap();
+        assert_eq!(stats.submitted_sprites, 9);
+        assert_eq!(stats.batch_count, 1);
+
+        let staging = runtime.world().resource::<Frame2dStaging>().unwrap();
+        for (i, (_, expected_kind)) in sprites_to_spawn.iter().enumerate() {
+            assert_eq!(staging.instances[i].shape_kind(), *expected_kind);
+        }
+        // RoundedRect corner_radius = 0.25
+        assert!((staging.instances[3].shape_param0() - 0.25).abs() < 1e-6);
+        // Ring thickness = 0.2
+        assert!((staging.instances[4].shape_param0() - 0.2).abs() < 1e-6);
+        // Flat-top hexagon: rotation = FRAC_PI_6, sides = 6, hard_edges = true
+        assert!((staging.instances[7].shape_param0() - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        assert_eq!(staging.instances[7].shape_param1() & 0xFF, 6);
+        assert!(staging.instances[7].shape_hard_edges());
+        // 5-pointed star
+        assert_eq!(staging.instances[8].shape_param1() & 0xFF, 5);
+    }
+
+    #[test]
+    fn sprite_shape_ron_serialization_roundtrip_and_backwards_compat() {
+        use crate::scene::{
+            SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, save_world_to_ron,
+            spawn_scene,
+        };
+
+        let mut src = EngineRuntime::new(Some(1));
+        let e_hex = spawn_spatial(src.world_mut(), Transform::from_xyz(1.0, 2.0, 0.0));
+        src.world_mut()
+            .add_component(
+                e_hex,
+                Sprite::hexagon(1.5, true, Color::CYAN)
+                    .with_shape(SpriteShape::RegularPolygon {
+                        sides: 6,
+                        rotation_rad: std::f32::consts::FRAC_PI_6,
+                        corner_radius: 0.15,
+                    })
+                    .with_hard_edges(true),
+            )
+            .unwrap();
+
+        let e_star = spawn_spatial(src.world_mut(), Transform::from_xyz(-1.0, 0.0, 0.0));
+        src.world_mut()
+            .add_component(e_star, Sprite::star(7, 1.0, 0.4, Color::YELLOW))
+            .unwrap();
+
+        let reg = src.world().resource::<SceneTypeRegistry>().unwrap().clone();
+        let ron = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
+        assert!(ron.contains("RegularPolygon"));
+        assert!(ron.contains("Star"));
+
+        let doc = SceneDocument::from_ron(&ron).unwrap();
+        let mut dst = EngineRuntime::new(Some(1));
+        let spawned = spawn_scene(dst.world_mut(), &reg, &doc, &SpawnOptions::default()).unwrap();
+        assert_eq!(spawned.entity_map.len(), 2);
+
+        let mut saw_hex = false;
+        let mut saw_star = false;
+        for (_, e) in spawned.entity_map.iter() {
+            let sp = dst.world().get::<Sprite>(e).unwrap();
+            match sp.shape {
+                SpriteShape::RegularPolygon {
+                    sides,
+                    rotation_rad,
+                    corner_radius,
+                } => {
+                    assert_eq!(sides, 6);
+                    assert!((rotation_rad - std::f32::consts::FRAC_PI_6).abs() < 1e-5);
+                    assert!((corner_radius - 0.15).abs() < 1e-5);
+                    assert!(sp.hard_edges);
+                    saw_hex = true;
+                }
+                SpriteShape::Star {
+                    points,
+                    inner_ratio,
+                    rotation_rad,
+                } => {
+                    assert_eq!(points, 7);
+                    assert!((inner_ratio - 0.4).abs() < 1e-5);
+                    assert!(rotation_rad.abs() < 1e-5);
+                    assert!(!sp.hard_edges);
+                    saw_star = true;
+                }
+                other => panic!("unexpected sprite shape: {other:?}"),
+            }
+        }
+        assert!(saw_hex && saw_star);
+
+        // Backwards compatibility: remove `shape` and `hard_edges` from the serialized Sprite
+        // map and ensure a legacy scene document deserializes cleanly as Rect with hard_edges=false.
+        let mut legacy_doc = doc;
+        for entity in &mut legacy_doc.entities {
+            if let Some(crate::scene::SceneValue::Map(map)) =
+                entity.components.get_mut(crate::scene::TYPE_NAME_SPRITE)
+            {
+                map.remove("shape");
+                map.remove("hard_edges");
+            }
+        }
+        let mut legacy_dst = EngineRuntime::new(Some(1));
+        let legacy_spawned =
+            spawn_scene(legacy_dst.world_mut(), &reg, &legacy_doc, &SpawnOptions::default())
+                .unwrap();
+        for (_, e) in legacy_spawned.entity_map.iter() {
+            let sp = legacy_dst.world().get::<Sprite>(e).unwrap();
+            assert_eq!(sp.shape, SpriteShape::Rect);
+            assert!(!sp.hard_edges);
+        }
     }
 }

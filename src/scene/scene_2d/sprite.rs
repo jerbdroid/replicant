@@ -1,8 +1,12 @@
 //! 2D Sprite ECS component, sorting layers, and deterministic 64-bit sort keys.
 
+use std::f32::consts::{FRAC_PI_6, PI};
+
 use glam::Vec2;
 use replicant_assets::{Handle, TextureAsset};
-use replicant_gfx::{BindlessTextureIndex, BlendMode2d, Color, SpriteFilter};
+use replicant_gfx::{
+    BindlessTextureIndex, BlendMode2d, Color, GpuSpriteInstance, SpriteFilter, SpriteShapeKind,
+};
 use serde::{Deserialize, Serialize};
 
 use super::atlas::{AtlasRegionId, TextureAtlas};
@@ -133,11 +137,151 @@ impl SpriteSortKey {
     }
 }
 
+/// Analytical 2D primitive shape evaluated per-pixel in `shaders/sprite_2d.slang`.
+///
+/// Works with both solid colored sprites and textured/atlas sprites (acting as an alpha mask).
+/// Defaults to [`SpriteShape::Rect`] with zero SDF overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum SpriteShape {
+    /// Standard full-quad rectangle (fast path; zero SDF evaluation overhead).
+    #[default]
+    Rect,
+    /// Rectangle with circular corners (`corner_radius` in world units, clamped to `min(w, h) * 0.5`).
+    RoundedRect { corner_radius: f32 },
+    /// Inscribed circle (`radius = min(width, height) * 0.5`).
+    Circle,
+    /// Axis-aligned ellipse filling `(width, height)`.
+    Ellipse,
+    /// Hollow circle/annulus (`thickness` in world units, clamped to outer radius).
+    Ring { thickness: f32 },
+    /// Stadium / capsule oriented automatically along the longer axis of `(width, height)`.
+    Capsule,
+    /// Isosceles/skewed triangle (`apex_offset` in `[-0.5, 0.5]` shifts top apex horizontally).
+    Triangle { apex_offset: f32 },
+    /// Regular convex N-gon (`sides >= 3`, e.g. 3=triangle, 5=pentagon, 6=hexagon, 8=octagon).
+    ///
+    /// `rotation_rad == 0.0` places vertex 0 at the top (`+Y`); e.g. `FRAC_PI_6` produces a flat-top hexagon.
+    /// `corner_radius` is in world units (clamped to the polygon's apothem).
+    RegularPolygon {
+        sides: u8,
+        #[serde(default)]
+        rotation_rad: f32,
+        #[serde(default)]
+        corner_radius: f32,
+    },
+    /// Regular N-pointed star (`points >= 3`, `inner_ratio` in `[0.05, 0.99]`).
+    Star {
+        points: u8,
+        inner_ratio: f32,
+        #[serde(default)]
+        rotation_rad: f32,
+    },
+}
+
+impl SpriteShape {
+    /// Returns the corresponding low-level GPU [`SpriteShapeKind`].
+    #[inline]
+    #[must_use]
+    pub const fn kind(self) -> SpriteShapeKind {
+        match self {
+            Self::Rect => SpriteShapeKind::Rect,
+            Self::Circle => SpriteShapeKind::Circle,
+            Self::Ellipse => SpriteShapeKind::Ellipse,
+            Self::RoundedRect { .. } => SpriteShapeKind::RoundedRect,
+            Self::Ring { .. } => SpriteShapeKind::Ring,
+            Self::Capsule => SpriteShapeKind::Capsule,
+            Self::Triangle { .. } => SpriteShapeKind::Triangle,
+            Self::RegularPolygon { .. } => SpriteShapeKind::RegularPolygon,
+            Self::Star { .. } => SpriteShapeKind::Star,
+        }
+    }
+
+    /// Encodes this shape and `hard_edges` onto a [`GpuSpriteInstance`].
+    ///
+    /// Uses `instance.basis_xy` to normalize world-space corner radii for [`Self::RegularPolygon`]
+    /// so non-uniform transforms remain consistent with `shaders/sprite_2d.slang`.
+    pub fn apply_to_instance(self, instance: &mut GpuSpriteInstance, hard_edges: bool) {
+        match self {
+            Self::Rect => {
+                instance.set_shape_raw(SpriteShapeKind::Rect, 0.0, 0, false);
+            }
+            Self::Circle => {
+                instance.set_shape_raw(SpriteShapeKind::Circle, 0.0, 0, hard_edges);
+            }
+            Self::Ellipse => {
+                instance.set_shape_raw(SpriteShapeKind::Ellipse, 0.0, 0, hard_edges);
+            }
+            Self::RoundedRect { corner_radius } => {
+                instance.set_shape_raw(
+                    SpriteShapeKind::RoundedRect,
+                    corner_radius.max(0.0),
+                    0,
+                    hard_edges,
+                );
+            }
+            Self::Ring { thickness } => {
+                instance.set_shape_raw(
+                    SpriteShapeKind::Ring,
+                    thickness.max(0.0),
+                    0,
+                    hard_edges,
+                );
+            }
+            Self::Capsule => {
+                instance.set_shape_raw(SpriteShapeKind::Capsule, 0.0, 0, hard_edges);
+            }
+            Self::Triangle { apex_offset } => {
+                instance.set_shape_raw(
+                    SpriteShapeKind::Triangle,
+                    apex_offset.clamp(-0.5, 0.5),
+                    0,
+                    hard_edges,
+                );
+            }
+            Self::RegularPolygon {
+                sides,
+                rotation_rad,
+                corner_radius,
+            } => {
+                let n = sides.max(3);
+                let col0_len = Vec2::new(instance.basis_xy[0], instance.basis_xy[1]).length();
+                let col1_len = Vec2::new(instance.basis_xy[2], instance.basis_xy[3]).length();
+                let radius = 0.5 * col0_len.min(col1_len);
+                let apothem = radius * (PI / f32::from(n)).cos();
+                let corner_norm = if apothem > 1e-6 {
+                    (corner_radius.max(0.0) / apothem).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                instance.set_shape_raw(
+                    SpriteShapeKind::RegularPolygon,
+                    rotation_rad,
+                    GpuSpriteInstance::pack_shape_param1(n, corner_norm),
+                    hard_edges,
+                );
+            }
+            Self::Star {
+                points,
+                inner_ratio,
+                rotation_rad,
+            } => {
+                let n = points.max(3);
+                instance.set_shape_raw(
+                    SpriteShapeKind::Star,
+                    rotation_rad,
+                    GpuSpriteInstance::pack_shape_param1(n, inner_ratio.clamp(0.05, 0.99)),
+                    hard_edges,
+                );
+            }
+        }
+    }
+}
+
 /// 2D Sprite ECS component paired with [`super::super::Transform`] / [`super::super::GlobalTransform`].
 ///
 /// Supports:
-/// - Solid colored quads (`Sprite::solid(...)`)
-/// - Asset-backed textures (`Handle<TextureAsset>`) with hot-reload
+/// - Solid colored quads & analytical 2D primitives (`Sprite::solid`, `Sprite::circle`, `Sprite::hexagon`, ...)
+/// - Asset-backed textures (`Handle<TextureAsset>`) with hot-reload & optional shape masking
 /// - Atlas sub-regions (`Handle<TextureAtlas>` + [`AtlasRegionId`])
 /// - Direct bindless textures (`BindlessTextureIndex`, useful for procedural/runtime textures)
 #[derive(Debug, Clone)]
@@ -163,6 +307,10 @@ pub struct Sprite {
     pub anchor: Vec2,
     /// sRGB RGBA8 tint multiplied with sampled texel color.
     pub color: Color,
+    /// Analytical 2D primitive shape (defaults to [`SpriteShape::Rect`]).
+    pub shape: SpriteShape,
+    /// When `true`, primitive shapes use binary hard-edge cutoff (`d <= 0.0`) instead of `fwidth` AA.
+    pub hard_edges: bool,
     pub flip_x: bool,
     pub flip_y: bool,
     pub filter: SpriteFilter,
@@ -183,6 +331,8 @@ impl Default for Sprite {
             custom_size: None,
             anchor: Vec2::splat(0.5),
             color: Color::WHITE,
+            shape: SpriteShape::Rect,
+            hard_edges: false,
             flip_x: false,
             flip_y: false,
             filter: SpriteFilter::Nearest,
@@ -201,6 +351,88 @@ impl Sprite {
             color: color.into(),
             ..Self::default()
         }
+    }
+
+    /// Creates a solid-color 2D rectangle primitive (alias for [`Self::solid`]).
+    #[must_use]
+    pub fn rect(size: Vec2, color: impl Into<Color>) -> Self {
+        Self::solid(size, color)
+    }
+
+    /// Creates a solid-color 2D rounded rectangle primitive.
+    #[must_use]
+    pub fn rounded_rect(size: Vec2, corner_radius: f32, color: impl Into<Color>) -> Self {
+        Self::solid(size, color).with_shape(SpriteShape::RoundedRect { corner_radius })
+    }
+
+    /// Creates a solid-color 2D circle primitive with world-space `radius`.
+    #[must_use]
+    pub fn circle(radius: f32, color: impl Into<Color>) -> Self {
+        let d = (radius.max(0.0)) * 2.0;
+        Self::solid(Vec2::splat(d), color).with_shape(SpriteShape::Circle)
+    }
+
+    /// Creates a solid-color 2D axis-aligned ellipse primitive filling `size`.
+    #[must_use]
+    pub fn ellipse(size: Vec2, color: impl Into<Color>) -> Self {
+        Self::solid(size, color).with_shape(SpriteShape::Ellipse)
+    }
+
+    /// Creates a solid-color 2D hollow ring / annulus primitive.
+    #[must_use]
+    pub fn ring(outer_radius: f32, thickness: f32, color: impl Into<Color>) -> Self {
+        let d = (outer_radius.max(0.0)) * 2.0;
+        Self::solid(Vec2::splat(d), color).with_shape(SpriteShape::Ring { thickness })
+    }
+
+    /// Creates a solid-color 2D stadium / capsule primitive oriented along the longer axis of `size`.
+    #[must_use]
+    pub fn capsule(size: Vec2, color: impl Into<Color>) -> Self {
+        Self::solid(size, color).with_shape(SpriteShape::Capsule)
+    }
+
+    /// Creates a solid-color 2D isosceles triangle primitive filling `size`.
+    #[must_use]
+    pub fn triangle(size: Vec2, color: impl Into<Color>) -> Self {
+        Self::solid(size, color).with_shape(SpriteShape::Triangle { apex_offset: 0.0 })
+    }
+
+    /// Creates a solid-color 2D regular hexagon primitive with circumradius `radius`.
+    #[must_use]
+    pub fn hexagon(radius: f32, flat_top: bool, color: impl Into<Color>) -> Self {
+        let d = (radius.max(0.0)) * 2.0;
+        Self::solid(Vec2::splat(d), color).with_shape(SpriteShape::RegularPolygon {
+            sides: 6,
+            rotation_rad: if flat_top { FRAC_PI_6 } else { 0.0 },
+            corner_radius: 0.0,
+        })
+    }
+
+    /// Creates a solid-color 2D regular convex N-gon primitive with circumradius `radius`.
+    #[must_use]
+    pub fn regular_polygon(sides: u8, radius: f32, color: impl Into<Color>) -> Self {
+        let d = (radius.max(0.0)) * 2.0;
+        Self::solid(Vec2::splat(d), color).with_shape(SpriteShape::RegularPolygon {
+            sides: sides.max(3),
+            rotation_rad: 0.0,
+            corner_radius: 0.0,
+        })
+    }
+
+    /// Creates a solid-color 2D regular N-pointed star primitive.
+    #[must_use]
+    pub fn star(
+        points: u8,
+        outer_radius: f32,
+        inner_ratio: f32,
+        color: impl Into<Color>,
+    ) -> Self {
+        let d = (outer_radius.max(0.0)) * 2.0;
+        Self::solid(Vec2::splat(d), color).with_shape(SpriteShape::Star {
+            points: points.max(3),
+            inner_ratio: inner_ratio.clamp(0.05, 0.99),
+            rotation_rad: 0.0,
+        })
     }
 
     /// Creates a sprite backed by a managed [`TextureAsset`] handle.
@@ -255,6 +487,20 @@ impl Sprite {
     #[must_use]
     pub fn with_color(mut self, color: impl Into<Color>) -> Self {
         self.color = color.into();
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shape(mut self, shape: SpriteShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_hard_edges(mut self, hard_edges: bool) -> Self {
+        self.hard_edges = hard_edges;
         self
     }
 

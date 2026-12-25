@@ -14,7 +14,7 @@ use replicant_gfx::{
 use super::atlas::TextureAtlas;
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
 use super::helpers::SpriteSlice;
-use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
+use super::sprite::{SortOrder2d, Sprite, SpriteShape, SpriteSortKey};
 use crate::scene::manager::{
     LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -247,7 +247,9 @@ fn extract_sprite_slice(
             entity.index(),
         );
 
-        if let Some(nine_slice) = slices.map(|s| &s[idx]) {
+        if let Some(nine_slice) = slices.map(|s| &s[idx])
+            && matches!(sprite.shape, SpriteShape::Rect)
+        {
             nine_slice.expand_instances(
                 world,
                 size,
@@ -283,6 +285,9 @@ fn extract_sprite_slice(
                 tex_bindless,
                 BindlessSamplerIndex::INVALID,
             );
+            sprite
+                .shape
+                .apply_to_instance(&mut instance, sprite.hard_edges);
             if let Some(n) = norm_idx_raw {
                 instance.normal_idx = n;
             }
