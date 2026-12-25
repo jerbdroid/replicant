@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use replicant::console::ConsoleLevel;
 
@@ -35,6 +35,8 @@ pub struct ConsolePanel {
     tab: ConsoleTab,
     filter: LogFilter,
     input_buffer: String,
+    logs_scroll_handle: ScrollHandle,
+    cvars_scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<EditorChanged> for ConsolePanel {}
@@ -47,6 +49,8 @@ impl ConsolePanel {
             tab: ConsoleTab::Logs,
             filter: LogFilter::All,
             input_buffer: String::new(),
+            logs_scroll_handle: ScrollHandle::new(),
+            cvars_scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -179,13 +183,17 @@ impl Render for ConsolePanel {
             );
 
         let body = if is_logs {
-            let lines = self.host.borrow().console_lines(18);
+            let lines = self.host.borrow().console_lines(200);
             let mut list = div()
+                .id("console-logs-scroll")
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
-                .overflow_hidden();
+                .pr(px(4.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.logs_scroll_handle);
 
             for line in lines {
                 let keep = match self.filter {
@@ -217,6 +225,7 @@ impl Render for ConsolePanel {
 
             div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -238,15 +247,20 @@ impl Render for ConsolePanel {
                         })
                         .child(prompt_text),
                 )
+                .into_any_element()
         } else {
             let cvars = self.host.borrow().cvars_snapshot();
             let mut list = div()
+                .id("console-cvars-scroll")
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .overflow_hidden();
-            for cvar in cvars.into_iter().take(24) {
+                .pr(px(4.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.cvars_scroll_handle);
+            for cvar in cvars {
                 list = list.child(
                     div()
                         .flex()
@@ -273,7 +287,7 @@ impl Render for ConsolePanel {
                         ),
                 );
             }
-            list
+            list.into_any_element()
         };
 
         div()

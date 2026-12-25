@@ -2,6 +2,7 @@
 //! 2D/3D toggle), Hierarchy panel, central ViewportPanel, Inspector panel, and status bar.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -32,6 +33,115 @@ const MAX_BOTTOM_HEIGHT: f32 = 560.0;
 const MIN_VIEWPORT_WIDTH: f32 = 200.0;
 const MIN_VIEWPORT_HEIGHT: f32 = 160.0;
 const SPLITTER_THICKNESS: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy)]
+struct EditorLayoutPrefs {
+    hierarchy_width: f32,
+    inspector_width: f32,
+    bottom_height: f32,
+}
+
+impl Default for EditorLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            hierarchy_width: DEFAULT_HIERARCHY_WIDTH,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
+            bottom_height: DEFAULT_BOTTOM_HEIGHT,
+        }
+    }
+}
+
+impl EditorLayoutPrefs {
+    fn config_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|dir| PathBuf::from(dir).join("replicant").join("editor_layout.cfg"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+                return Some(PathBuf::from(dir).join("replicant").join("editor_layout.cfg"));
+            }
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("replicant")
+                    .join("editor_layout.cfg")
+            })
+        }
+    }
+
+    fn parse(contents: &str) -> Self {
+        let mut prefs = Self::default();
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(num) = val.trim().parse::<f32>() else {
+                continue;
+            };
+            if !num.is_finite() {
+                continue;
+            }
+            match key.trim() {
+                "hierarchy_width" => {
+                    prefs.hierarchy_width = num.clamp(MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH);
+                }
+                "inspector_width" => {
+                    prefs.inspector_width = num.clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
+                }
+                "bottom_height" => {
+                    prefs.bottom_height = num.clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    fn serialize(&self) -> String {
+        format!(
+            "hierarchy_width={:.1}\ninspector_width={:.1}\nbottom_height={:.1}\n",
+            self.hierarchy_width, self.inspector_width, self.bottom_height
+        )
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        Self::parse(&contents)
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            log::warn!(
+                "Failed to create editor layout directory ({}): {err}",
+                parent.display()
+            );
+            return;
+        }
+        if let Err(err) = std::fs::write(&path, self.serialize()) {
+            log::warn!(
+                "Failed to save editor layout prefs ({}): {err}",
+                path.display()
+            );
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizeHandle {
@@ -102,6 +212,8 @@ impl EditorWorkspace {
             this.notify_all(cx);
         });
 
+        let prefs = EditorLayoutPrefs::load();
+
         Self {
             host,
             focus_handle,
@@ -112,9 +224,9 @@ impl EditorWorkspace {
             asset_browser,
             console,
             bottom_tab: BottomTab::Assets,
-            hierarchy_width: DEFAULT_HIERARCHY_WIDTH,
-            inspector_width: DEFAULT_INSPECTOR_WIDTH,
-            bottom_height: DEFAULT_BOTTOM_HEIGHT,
+            hierarchy_width: prefs.hierarchy_width,
+            inspector_width: prefs.inspector_width,
+            bottom_height: prefs.bottom_height,
             active_resize: None,
             _subscriptions: vec![sub_t, sub_h, sub_i, sub_v, sub_a, sub_c],
         }
@@ -181,6 +293,12 @@ impl EditorWorkspace {
 
     fn on_resize_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_resize.take().is_some() {
+            EditorLayoutPrefs {
+                hierarchy_width: self.hierarchy_width,
+                inspector_width: self.inspector_width,
+                bottom_height: self.bottom_height,
+            }
+            .save();
             cx.stop_propagation();
             cx.notify();
         }

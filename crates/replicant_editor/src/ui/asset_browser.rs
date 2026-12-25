@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
+    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
@@ -17,6 +17,7 @@ use crate::ui::EditorChanged;
 pub struct AssetBrowserPanel {
     host: Rc<RefCell<EngineHost>>,
     current_dir: PathBuf,
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
@@ -26,6 +27,7 @@ impl AssetBrowserPanel {
         Self {
             host,
             current_dir: PathBuf::new(),
+            scroll_handle: ScrollHandle::new(),
         }
     }
 }
@@ -91,12 +93,16 @@ impl Render for AssetBrowserPanel {
             );
 
         let mut grid = div()
+            .id("asset-browser-scroll")
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_wrap()
             .content_start()
             .gap(px(6.0))
-            .overflow_hidden();
+            .pr(px(4.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle);
 
         if entries.is_empty() {
             grid = grid.child(
