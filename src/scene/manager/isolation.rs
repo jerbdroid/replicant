@@ -371,6 +371,19 @@ impl SceneAssignment {
     }
 }
 
+/// Returns `true` if an entity is eligible to simulate (transforms, animations, particles).
+///
+/// - Entities with [`SceneMember`] require `member.simulating == true` (`SceneState::Active`).
+/// - Legacy/untagged entities (`member.is_none()`) always simulate.
+#[inline]
+#[must_use]
+pub const fn entity_is_simulating(member: Option<&SceneMember>) -> bool {
+    match member {
+        Some(m) => m.simulating,
+        None => true,
+    }
+}
+
 /// Returns `true` if a camera entity is eligible to render.
 ///
 /// Cameras belonging to a managed scene (`member.is_some()`) require `member.visible == true`.

@@ -13,7 +13,7 @@ pub use context::{SceneContext, SceneResources, SceneState, SceneTime};
 pub use isolation::{
     IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
     SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible, camera_is_visible,
-    entity_visible_to_layers,
+    entity_is_simulating, entity_visible_to_layers,
 };
 pub use lifecycle::{scene_manager_lifecycle_system, scene_manager_tick_time_system};
 
@@ -103,6 +103,12 @@ pub enum SceneEvent {
     VisibilityChanged { id: SceneId, visible: bool },
     Unloaded { id: SceneId, layer: IsolationLayer },
     LoadFailed { id: SceneId, error: String },
+    TransitionCompleted { from: SceneId, to: SceneId },
+    TransitionFailed {
+        from: SceneId,
+        to: SceneId,
+        error: String,
+    },
 }
 
 pub(crate) struct PendingSceneLoad {
@@ -147,6 +153,9 @@ pub struct SceneManager {
     pub(crate) active_scene: Option<SceneId>,
     pub(crate) pending_commands: VecDeque<SceneCommand>,
     pub(crate) pending_loads: HashMap<SceneId, PendingSceneLoad>,
+    /// Maps a preloading target `SceneId` to the `from` `SceneId` that will be atomically
+    /// unloaded once the target finishes loading.
+    pub(crate) pending_transitions: HashMap<SceneId, SceneId>,
 }
 
 impl Default for SceneManager {
@@ -182,6 +191,7 @@ impl SceneManager {
             active_scene: None,
             pending_commands: VecDeque::new(),
             pending_loads: HashMap::new(),
+            pending_transitions: HashMap::new(),
         }
     }
 
@@ -306,6 +316,67 @@ impl SceneManager {
         let asset_path = AssetPath::parse(path)
             .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
         self.load_async(asset_path, options)
+    }
+
+    /// Starts an atomic scene transition from `from` to `to_path`:
+    ///
+    /// 1. Preloads `to_path` in the background as an isolated [`SceneState::Inactive`] scene
+    ///    while `from` keeps running undisturbed.
+    /// 2. On the frame `to_path` (and all transitive dependencies) finishes spawning,
+    ///    atomically activates the new scene, unloads `from`, and emits
+    ///    [`SceneEvent::TransitionCompleted`].
+    /// 3. If loading fails, `from` remains untouched and [`SceneEvent::TransitionFailed`] is
+    ///    emitted.
+    pub fn transition(
+        &mut self,
+        from: SceneId,
+        to_path: impl Into<AssetPath>,
+        mut options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        options.activate_on_load = false;
+        options.visible_on_load = false;
+        let to_id = self.load_async(to_path, options)?;
+        self.pending_transitions.insert(to_id, from);
+        Ok(to_id)
+    }
+
+    /// String-path convenience wrapper around [`Self::transition`].
+    pub fn transition_str(
+        &mut self,
+        from: SceneId,
+        to_path: &str,
+        options: SceneLoadOptions,
+    ) -> Result<SceneId, SceneError> {
+        let asset_path = AssetPath::parse(to_path)
+            .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
+        self.transition(from, asset_path, options)
+    }
+
+    /// Computes the effective per-frame delta seconds for `member` using its owning scene's
+    /// [`SceneTime`] scale/pause state (or `global_time.delta_secs()` for untagged entities).
+    #[inline]
+    #[must_use]
+    pub fn delta_secs_for(
+        &self,
+        member: Option<&SceneMember>,
+        global_time: &replicant_app::Time,
+    ) -> f32 {
+        let Some(m) = member else {
+            return global_time.delta_secs();
+        };
+        if !m.simulating {
+            return 0.0;
+        }
+        if m.scene.is_persistent() {
+            return global_time.delta_secs();
+        }
+        let Some(ctx) = self.context(m.scene) else {
+            return 0.0;
+        };
+        if !ctx.should_simulate() || ctx.time.is_paused() || ctx.time.scale() <= 0.0 {
+            return 0.0;
+        }
+        (global_time.delta().as_secs_f64() * ctx.time.scale()) as f32
     }
 
     /// Registers an existing ECS `entity` as a member of `scene`, stamping [`SceneMember`],
@@ -1292,5 +1363,295 @@ mod tests {
             .unwrap();
         assert_eq!(l2d_stats2.submitted_lights, 2);
         assert_eq!(l2d_stats2.submitted_occluder_segments, 2);
+    }
+
+    #[test]
+    fn phase3_simulation_isolation_freezes_paused_scene_and_scales_active_scene() {
+        use glam::Vec2;
+        use replicant_gfx::Color;
+
+        use crate::runtime::EngineRuntime;
+        use crate::scene::{
+            AtlasRegionId, GlobalTransform, Particle2dStats, ParticleEffect2d, ParticleEmitter2d,
+            Sprite, SpriteSheetAnimation, advance_sprite_animations_system,
+            propagate_transforms_system, simulate_particles_2d_system,
+        };
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime
+            .world_mut()
+            .insert_resource(Particle2dStats::default());
+
+        let (scene_a, scene_b) = {
+            let mgr = runtime.world_mut().resource_mut::<SceneManager>().unwrap();
+            let a = mgr
+                .create_empty("PausedScene", IsolationPolicy::Dedicated)
+                .unwrap();
+            let b = mgr
+                .create_empty("FastScene", IsolationPolicy::Dedicated)
+                .unwrap();
+            mgr.pause(a);
+            mgr.context_mut(b).unwrap().time.set_scale(2.0);
+            (a, b)
+        };
+
+        let mut effect = ParticleEffect2d::default();
+        effect.spawn_rate = 100.0;
+
+        let (ent_a, ent_b) = {
+            let w = runtime.world_mut();
+            let a = spawn_spatial(w, Transform::from_xyz(1.0, 0.0, 0.0));
+            w.add_component(a, Sprite::solid(Vec2::ONE, Color::RED))
+                .unwrap();
+            w.add_component(a, SpriteSheetAnimation::from_range(0, 4, 10.0))
+                .unwrap();
+            w.add_component(a, ParticleEmitter2d::new(effect.clone()))
+                .unwrap();
+
+            let b = spawn_spatial(w, Transform::from_xyz(1.0, 0.0, 0.0));
+            w.add_component(b, Sprite::solid(Vec2::ONE, Color::BLUE))
+                .unwrap();
+            w.add_component(b, SpriteSheetAnimation::from_range(0, 4, 10.0))
+                .unwrap();
+            w.add_component(b, ParticleEmitter2d::new(effect))
+                .unwrap();
+            (a, b)
+        };
+
+        {
+            let mut mgr = runtime
+                .world_mut()
+                .remove_resource::<SceneManager>()
+                .unwrap();
+            mgr.register_entity(runtime.world_mut(), ent_a, scene_a)
+                .unwrap();
+            mgr.register_entity(runtime.world_mut(), ent_b, scene_b)
+                .unwrap();
+            runtime.world_mut().insert_resource(mgr);
+        }
+
+        let mut sched = {
+            let mut b = runtime.schedule_builder("phase3_sim_iso");
+            let life = b.add_system(scene_manager_lifecycle_system);
+            let anim = b.add_system(advance_sprite_animations_system);
+            let part = b.add_system(simulate_particles_2d_system);
+            let prop = b.add_system(propagate_transforms_system);
+            b.before(life, anim)
+                .before(life, part)
+                .before(life, prop);
+            b.build().unwrap()
+        };
+
+        // Frame 1: apply pause(scene_a), then mutate local Transforms on both scenes.
+        runtime.step(&mut sched).unwrap();
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(ent_a)
+            .unwrap()
+            .translation = Vec3::new(10.0, 0.0, 0.0);
+        runtime
+            .world_mut()
+            .get_mut::<Transform>(ent_b)
+            .unwrap()
+            .translation = Vec3::new(10.0, 0.0, 0.0);
+
+        // Advance global Time by 100ms -> Scene B sees 200ms (2 frames at 10fps), Scene A stays frozen.
+        runtime
+            .step_with_delta(&mut sched, Duration::from_millis(100))
+            .unwrap();
+
+        // Paused Scene A: GlobalTransform stayed at x=1.0, animation stayed at frame 0, 0 particles.
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(ent_a)
+                .unwrap()
+                .translation(),
+            Vec3::new(1.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            runtime
+                .world()
+                .get::<SpriteSheetAnimation>(ent_a)
+                .unwrap()
+                .current_frame,
+            0
+        );
+        assert_eq!(
+            runtime
+                .world()
+                .get::<ParticleEmitter2d>(ent_a)
+                .unwrap()
+                .alive_count(),
+            0
+        );
+
+        // Active 2x Scene B: GlobalTransform updated to x=10.0, animation advanced 2 frames, particles spawned.
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(ent_b)
+                .unwrap()
+                .translation(),
+            Vec3::new(10.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            runtime
+                .world()
+                .get::<Sprite>(ent_b)
+                .unwrap()
+                .region,
+            Some(AtlasRegionId(2))
+        );
+        assert!(
+            runtime
+                .world()
+                .get::<ParticleEmitter2d>(ent_b)
+                .unwrap()
+                .alive_count()
+                > 0
+        );
+
+        // Activating Scene A immediately propagates its pending Transform on the activation frame.
+        runtime
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .activate(scene_a);
+        runtime.step(&mut sched).unwrap();
+        assert_eq!(
+            runtime
+                .world()
+                .get::<GlobalTransform>(ent_a)
+                .unwrap()
+                .translation(),
+            Vec3::new(10.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn phase3_atomic_transition_swaps_scenes_and_preserves_source_on_failure() {
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let make_ron = |label: &str, pid: u64| {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new(label)).unwrap();
+            w.add_component(e, PersistentId::new(pid)).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/lvl1.rscene.ron", make_ron("Level1Hero", 1))
+                .unwrap()
+                .with_file("levels/lvl2.rscene.ron", make_ron("Level2Hero", 2))
+                .unwrap(),
+        );
+
+        #[derive(Default)]
+        struct RecordedEvents(Vec<SceneEvent>);
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .init_resource::<RecordedEvents>()
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            |mut reader: EventReader<SceneEvent>, mut log: ResMut<RecordedEvents>| {
+                for ev in reader.read() {
+                    log.0.push(ev.clone());
+                }
+            },
+        );
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        // 1. Load Level 1 active.
+        let lvl1 = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/lvl1.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+        for _ in 0..3 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+        let lvl1_entity = built
+            .world()
+            .resource::<SceneManager>()
+            .unwrap()
+            .context(lvl1)
+            .unwrap()
+            .entity_map
+            .resolve_entity(crate::scene::SceneEntityId(1))
+            .unwrap();
+        assert!(built.world().is_alive(lvl1_entity));
+
+        // 2. Atomic transition Level 1 -> Level 2.
+        let lvl2 = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .transition_str(lvl1, "levels/lvl2.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        // Level 1 is unloaded & destroyed; Level 2 is active & visible.
+        assert!(!built.world().is_alive(lvl1_entity));
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert!(!mgr.is_alive(lvl1));
+            assert_eq!(mgr.state(lvl2), Some(SceneState::Active));
+            assert_eq!(mgr.active_scene(), Some(lvl2));
+        }
+        let recorded = &built.world().resource::<RecordedEvents>().unwrap().0;
+        assert!(recorded.contains(&SceneEvent::TransitionCompleted {
+            from: lvl1,
+            to: lvl2,
+        }));
+
+        // 3. Failing transition Level 2 -> missing file keeps Level 2 alive & active.
+        let bad_lvl = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .transition_str(
+                lvl2,
+                "levels/does_not_exist.rscene.ron",
+                SceneLoadOptions::default(),
+            )
+            .unwrap();
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert_eq!(mgr.state(lvl2), Some(SceneState::Active));
+            assert_eq!(mgr.state(bad_lvl), Some(SceneState::Failed));
+            assert_eq!(mgr.active_scene(), Some(lvl2));
+        }
+        let recorded = &built.world().resource::<RecordedEvents>().unwrap().0;
+        assert!(recorded.iter().any(|ev| matches!(
+            ev,
+            SceneEvent::TransitionFailed { from, to, .. } if *from == lvl2 && *to == bad_lvl
+        )));
+
+        built.shutdown().unwrap();
     }
 }

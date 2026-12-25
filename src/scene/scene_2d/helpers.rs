@@ -262,15 +262,25 @@ impl SpriteSheetAnimation {
     }
 }
 
-/// Worker-eligible system that advances all [`SpriteSheetAnimation`] components and writes
-/// the active [`AtlasRegionId`] onto their paired [`Sprite`].
+/// Worker-eligible system that advances all simulating [`SpriteSheetAnimation`] components
+/// using their owning scene's [`crate::scene::SceneTime`] (or global [`Time`] for untagged
+/// entities) and writes the active [`AtlasRegionId`] onto their paired [`Sprite`].
 pub fn advance_sprite_animations_system(
     time: Res<Time>,
-    mut query: QueryView<(&mut SpriteSheetAnimation, &mut Sprite)>,
+    scene_manager: Res<crate::scene::SceneManager>,
+    mut query: QueryView<(
+        &mut SpriteSheetAnimation,
+        &mut Sprite,
+        Option<&crate::scene::SceneMember>,
+    )>,
 ) {
-    let dt = time.delta_secs();
-    query.for_each_slices(|_, (anims, sprites)| {
-        for (anim, sprite) in anims.iter_mut().zip(sprites.iter_mut()) {
+    query.for_each_slices(|_, (anims, sprites, members)| {
+        for (idx, (anim, sprite)) in anims.iter_mut().zip(sprites.iter_mut()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !crate::scene::entity_is_simulating(member) {
+                continue;
+            }
+            let dt = scene_manager.delta_secs_for(member, &time);
             if let Some(region) = anim.advance(dt) {
                 sprite.region = Some(region);
             }

@@ -96,7 +96,17 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                             ctx.state = SceneState::Failed;
                             ctx.load_error = Some(err.clone());
                         }
-                        emitted_events.push(SceneEvent::LoadFailed { id, error: err });
+                        emitted_events.push(SceneEvent::LoadFailed {
+                            id,
+                            error: err.clone(),
+                        });
+                        if let Some(from) = manager.pending_transitions.remove(&id) {
+                            emitted_events.push(SceneEvent::TransitionFailed {
+                                from,
+                                to: id,
+                                error: err,
+                            });
+                        }
                     }
                 }
             }
@@ -128,8 +138,15 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                     }
                     emitted_events.push(SceneEvent::LoadFailed {
                         id,
-                        error: err_msg,
+                        error: err_msg.clone(),
                     });
+                    if let Some(from) = manager.pending_transitions.remove(&id) {
+                        emitted_events.push(SceneEvent::TransitionFailed {
+                            from,
+                            to: id,
+                            error: err_msg,
+                        });
+                    }
                     continue;
                 }
 
@@ -145,12 +162,18 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                     continue;
                 };
 
-                let target_state = if pending.options.activate_on_load {
+                let pending_transition_from = manager.pending_transitions.remove(&id);
+                let activate_now = pending.options.activate_on_load || pending_transition_from.is_some();
+                let target_state = if activate_now {
                     SceneState::Active
                 } else {
                     SceneState::Inactive
                 };
-                let target_visible = pending.options.visible_on_load && pending.options.activate_on_load;
+                let target_visible = if pending_transition_from.is_some() {
+                    true
+                } else {
+                    pending.options.visible_on_load && pending.options.activate_on_load
+                };
                 let assignment = SceneAssignment::new(
                     id,
                     layer,
@@ -193,6 +216,14 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                         if target_state == SceneState::Active {
                             emitted_events.push(SceneEvent::Activated { id });
                         }
+                        if let Some(from_id) = pending_transition_from {
+                            apply_unload(world, &mut manager, from_id, &mut emitted_events);
+                            manager.active_scene = Some(id);
+                            emitted_events.push(SceneEvent::TransitionCompleted {
+                                from: from_id,
+                                to: id,
+                            });
+                        }
                     }
                     Err(err) => {
                         let err_msg = err.to_string();
@@ -202,8 +233,15 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                         }
                         emitted_events.push(SceneEvent::LoadFailed {
                             id,
-                            error: err_msg,
+                            error: err_msg.clone(),
                         });
+                        if let Some(from_id) = pending_transition_from {
+                            emitted_events.push(SceneEvent::TransitionFailed {
+                                from: from_id,
+                                to: id,
+                                error: err_msg,
+                            });
+                        }
                     }
                 }
             }

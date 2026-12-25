@@ -264,9 +264,12 @@ impl Plugin for ScenePlugin {
             .init_resource::<SceneSpatialIndex>()
             .init_resource::<SceneEnvironment>()
             .add_systems(
+                ScheduleLabel::PreUpdate,
+                scene_manager_tick_time_system.after(PreUpdateSet::Input),
+            )
+            .add_systems(
                 ScheduleLabel::PostUpdate,
                 (
-                    scene_manager_tick_time_system,
                     scene_manager_lifecycle_system,
                     pending_scene_spawn_system,
                     pending_prefab_spawn_system,

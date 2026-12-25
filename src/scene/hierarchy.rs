@@ -5,7 +5,7 @@ use cerberus::ecs::{Entity, Has, QueryView, StaleEntityError, World};
 use cerberus::scheduler::Local;
 use glam::Mat4;
 
-use super::manager::{SceneId, SceneMember};
+use super::manager::{SceneId, SceneMember, entity_is_simulating};
 use super::serialization::SceneError;
 use super::transform::{GlobalTransform, Transform, TransformCache};
 
@@ -213,6 +213,7 @@ pub fn propagate_transforms_system(
         &Transform,
         &mut GlobalTransform,
         Option<&mut TransformCache>,
+        Option<&SceneMember>,
         Has<Parent>,
         Has<Children>,
     )>,
@@ -229,11 +230,10 @@ pub fn propagate_transforms_system(
     // Pass 1: update all roots (archetypes without `Parent`) in parallel chunks.
     // - Non-root archetypes (`has::<Parent>()`) are filtered out in O(1) before chunk splitting.
     // - Flat leaf-root archetypes (`!has::<Parent>() && !has::<Children>()`) are skipped in O(1)
-    //   when neither their `Transform` nor `TransformCache` bucket was touched since `prev_tick`,
-    //   avoiding both parallel chunk dispatch and any slice reads/writes on untouched static
-    //   archetypes.
-    // - Touched flat leaf roots perform zero synchronization and skip `to_mat4()` + writes for
-    //   individual unchanged entities via `TransformCache`.
+    //   when neither their `Transform`, `TransformCache`, nor `SceneMember` bucket was touched
+    //   since `prev_tick`, avoiding both parallel chunk dispatch and any slice reads/writes on
+    //   untouched static archetypes.
+    // - Entities belonging to paused/inactive managed scenes (`!member.simulating`) are skipped.
     // - Hierarchy roots (`!has::<Parent>() && has::<Children>()`) buffer `(entity, world_mat, dirty)`
     //   per chunk and flush once per chunk to seed Pass 2.
     {
@@ -253,16 +253,23 @@ pub fn propagate_transforms_system(
                     || combo
                         .change_tick::<TransformCache>()
                         .is_some_and(|t| t > prev_tick)
+                    || combo
+                        .change_tick::<SceneMember>()
+                        .is_some_and(|t| t > prev_tick)
             },
-            |entities, (locals, globals, caches, _has_parent, has_children)| {
+            |entities, (locals, globals, caches, members, _has_parent, has_children)| {
                 if !has_children {
                     match caches {
                         Some(caches) => {
-                            for ((local, global), cache) in locals
+                            for (idx, ((local, global), cache)) in locals
                                 .iter()
                                 .zip(globals.iter_mut())
                                 .zip(caches.iter_mut())
+                                .enumerate()
                             {
+                                if !entity_is_simulating(members.map(|m| &m[idx])) {
+                                    continue;
+                                }
                                 if cache.is_fresh_root(local) {
                                     continue;
                                 }
@@ -271,7 +278,12 @@ pub fn propagate_transforms_system(
                             }
                         }
                         None => {
-                            for (local, global) in locals.iter().zip(globals.iter_mut()) {
+                            for (idx, (local, global)) in
+                                locals.iter().zip(globals.iter_mut()).enumerate()
+                            {
+                                if !entity_is_simulating(members.map(|m| &m[idx])) {
+                                    continue;
+                                }
                                 *global = GlobalTransform::from_mat4(local.to_mat4());
                             }
                         }
@@ -282,12 +294,16 @@ pub fn propagate_transforms_system(
                 let mut local_roots = Vec::with_capacity(entities.len());
                 match caches {
                     Some(caches) => {
-                        for (((&entity, local), global), cache) in entities
+                        for (idx, (((&entity, local), global), cache)) in entities
                             .iter()
                             .zip(locals.iter())
                             .zip(globals.iter_mut())
                             .zip(caches.iter_mut())
+                            .enumerate()
                         {
+                            if !entity_is_simulating(members.map(|m| &m[idx])) {
+                                continue;
+                            }
                             if cache.is_fresh_root(local) {
                                 local_roots.push((entity, global.to_mat4(), false));
                             } else {
@@ -299,11 +315,15 @@ pub fn propagate_transforms_system(
                         }
                     }
                     None => {
-                        for ((&entity, local), global) in entities
+                        for (idx, ((&entity, local), global)) in entities
                             .iter()
                             .zip(locals.iter())
                             .zip(globals.iter_mut())
+                            .enumerate()
                         {
+                            if !entity_is_simulating(members.map(|m| &m[idx])) {
+                                continue;
+                            }
                             let world_mat = local.to_mat4();
                             *global = GlobalTransform::from_mat4(world_mat);
                             local_roots.push((entity, world_mat, true));
@@ -332,7 +352,12 @@ pub fn propagate_transforms_system(
             continue;
         };
         for &child in child_list.as_slice() {
-            if let Some((local, global, cache, _, child_has_children)) = transforms.get(child) {
+            if let Some((local, global, cache, member, _, child_has_children)) =
+                transforms.get(child)
+            {
+                if !entity_is_simulating(member) {
+                    continue;
+                }
                 let dirty = parent_dirty
                     || cache
                         .as_deref()

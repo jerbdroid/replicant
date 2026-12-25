@@ -22,7 +22,9 @@ use super::atlas::{AtlasRegionId, TextureAtlas};
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
-use crate::scene::manager::{SceneMember, camera_is_visible, entity_visible_to_layers};
+use crate::scene::manager::{
+    SceneManager, SceneMember, camera_is_visible, entity_is_simulating, entity_visible_to_layers,
+};
 use crate::scene::transform::GlobalTransform;
 use crate::time::Time;
 
@@ -1359,47 +1361,70 @@ impl SyncEmitterPtr {
 struct SyncCountSlot(UnsafeCell<u32>);
 unsafe impl Sync for SyncCountSlot {}
 
-/// Worker-eligible system that advances all [`ParticleEmitter2d`] components in `Update`,
-/// parallelizing across [`TaskPool`] when multiple emitters are active.
+/// Worker-eligible system that advances all simulating [`ParticleEmitter2d`] components in
+/// `Update` using each emitter's scene clock, parallelizing across [`TaskPool`] when multiple
+/// emitters are active.
 pub fn simulate_particles_2d_system(
-    time: Res<Time>,
+    (time, scene_manager): (Res<Time>, Res<SceneManager>),
     assets: Res<AssetServer>,
     pool: Res<TaskPool>,
-    mut query: QueryView<(&GlobalTransform, &mut ParticleEmitter2d)>,
+    mut query: QueryView<(
+        &GlobalTransform,
+        &mut ParticleEmitter2d,
+        Option<&SceneMember>,
+    )>,
     mut stats: ResMut<Particle2dStats>,
 ) {
-    let dt = time.delta_secs();
     stats.active_emitters = 0;
     stats.alive_particles = 0;
     let assets_ref: Option<&AssetServer> = Some(&*assets);
+    let time_ref: &Time = &time;
+    let mgr_ref: &SceneManager = &scene_manager;
 
-    query.for_each_slices(|_, (transforms, emitters)| {
+    query.for_each_slices(|_, (transforms, emitters, members)| {
         let len = emitters.len();
-        stats.active_emitters += len as u32;
 
         if len >= PARALLEL_PARTICLE_SIM_THRESHOLD && pool.thread_count() > 1 {
             let ptr = SyncEmitterPtr(emitters.as_mut_ptr());
             let counts: Vec<SyncCountSlot> =
                 (0..len).map(|_| SyncCountSlot(UnsafeCell::new(0))).collect();
+            let active_flags: Vec<SyncCountSlot> =
+                (0..len).map(|_| SyncCountSlot(UnsafeCell::new(0))).collect();
 
             pool.parallel_for(len, |i| {
                 // SAFETY: `i` is unique across all parallel workers and within `0..len`.
                 let emitter = unsafe { ptr.get_mut(i) };
-                let pos = transforms[i].translation().truncate();
-                emitter.step(dt, pos, assets_ref);
+                let member = members.map(|m| &m[i]);
+                if entity_is_simulating(member) {
+                    let dt = mgr_ref.delta_secs_for(member, time_ref);
+                    let pos = transforms[i].translation().truncate();
+                    emitter.step(dt, pos, assets_ref);
+                    // SAFETY: `i` is unique across all parallel workers.
+                    unsafe {
+                        *active_flags[i].0.get() = 1;
+                    }
+                }
                 // SAFETY: `i` is unique across all parallel workers.
                 unsafe {
                     *counts[i].0.get() = emitter.alive_count() as u32;
                 }
             });
 
+            for slot in active_flags {
+                stats.active_emitters += slot.0.into_inner();
+            }
             for slot in counts {
                 stats.alive_particles += slot.0.into_inner();
             }
         } else {
-            for (tf, emitter) in transforms.iter().zip(emitters.iter_mut()) {
-                let pos = tf.translation().truncate();
-                emitter.step(dt, pos, assets_ref);
+            for (idx, (tf, emitter)) in transforms.iter().zip(emitters.iter_mut()).enumerate() {
+                let member = members.map(|m| &m[idx]);
+                if entity_is_simulating(member) {
+                    let dt = mgr_ref.delta_secs_for(member, time_ref);
+                    let pos = tf.translation().truncate();
+                    emitter.step(dt, pos, assets_ref);
+                    stats.active_emitters += 1;
+                }
                 stats.alive_particles += emitter.alive_count() as u32;
             }
         }
