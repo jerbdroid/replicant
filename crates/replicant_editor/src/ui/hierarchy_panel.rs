@@ -14,6 +14,7 @@ use gpui::{
 use crate::commands::EntityPreset;
 use crate::host::{EngineHost, EntityKind};
 use crate::ui::EditorChanged;
+use crate::viewport::ViewportMode;
 
 /// Drag payload carried when dragging an entity row inside the Hierarchy panel.
 #[derive(Clone)]
@@ -61,8 +62,8 @@ fn entity_element_id(entity: Entity) -> u64 {
 fn badge_bg_for_kind(kind: EntityKind) -> gpui::Rgba {
     match kind {
         EntityKind::Sprite => rgb(0x1d4ed8),
-        EntityKind::Camera2d => rgb(0x0f766e),
-        EntityKind::Light2d => rgb(0xb45309),
+        EntityKind::Camera2d | EntityKind::Camera3d => rgb(0x0f766e),
+        EntityKind::Light2d | EntityKind::Light3d => rgb(0xb45309),
         EntityKind::Node => rgb(0x475569),
     }
 }
@@ -101,11 +102,12 @@ impl HierarchyPanel {
 
 impl Render for HierarchyPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (selected, is_edit, rows) = {
+        let (selected, is_edit, viewport_mode, rows) = {
             let host = self.host.borrow();
             (
                 host.selected_entity(),
                 host.editor_mode().is_edit(),
+                host.viewport_mode(),
                 host.hierarchy_snapshot(&self.collapsed),
             )
         };
@@ -115,40 +117,53 @@ impl Render for HierarchyPanel {
                 .is_some_and(|r| r.parent.is_some())
         });
 
-        let add_bar = div()
+        const PRESET_BUTTONS: &[(&str, &str, EntityPreset)] = &[
+            ("add-empty", "+Ent", EntityPreset::Empty),
+            ("add-sprite", "+Spr", EntityPreset::Sprite2d),
+            ("add-circle", "+Circ", EntityPreset::Circle2d),
+            ("add-triangle", "+Tri", EntityPreset::Triangle2d),
+            ("add-hexagon", "+Hex", EntityPreset::Hexagon2d),
+            ("add-light", "+Lgt", EntityPreset::PointLight2d),
+            ("add-spot-light", "+Spot", EntityPreset::SpotLight2d),
+            ("add-cam", "+Cam", EntityPreset::Camera2d),
+            ("add-dir-light", "+Dir", EntityPreset::DirectionalLight),
+            ("add-point-light-3d", "+Pt", EntityPreset::PointLight3d),
+            ("add-spot-light-3d", "+Spot", EntityPreset::SpotLight3d),
+            ("add-cam-3d", "+Cam", EntityPreset::Camera3d),
+        ];
+
+        let child_preset = match viewport_mode {
+            ViewportMode::Mode2D => EntityPreset::Sprite2d,
+            ViewportMode::Mode3D => EntityPreset::Empty,
+        };
+
+        let mut add_bar = div()
             .flex()
             .flex_wrap()
             .gap(px(4.0))
             .pb(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x2e3340))
-            .child(preset_btn("add-empty", "+Ent", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Empty, false, cx);
-            })))
-            .child(preset_btn("add-sprite", "+Spr", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Sprite2d, false, cx);
-            })))
-            .child(preset_btn("add-circle", "+Circ", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Circle2d, false, cx);
-            })))
-            .child(preset_btn("add-triangle", "+Tri", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Triangle2d, false, cx);
-            })))
-            .child(preset_btn("add-hexagon", "+Hex", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Hexagon2d, false, cx);
-            })))
-            .child(preset_btn("add-light", "+Lgt", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::PointLight2d, false, cx);
-            })))
-            .child(preset_btn("add-spot-light", "+Spot", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::SpotLight2d, false, cx);
-            })))
-            .child(preset_btn("add-cam", "+Cam", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Camera2d, false, cx);
-            })))
-            .child(preset_btn("add-child", "+Child", cx.listener(|this, _, _, cx| {
-                this.spawn_preset(EntityPreset::Sprite2d, true, cx);
-            })));
+            .border_color(rgb(0x2e3340));
+
+        for &(id, label, preset) in PRESET_BUTTONS {
+            if !preset.domain().matches_viewport(viewport_mode) {
+                continue;
+            }
+            add_bar = add_bar.child(preset_btn(
+                id,
+                label,
+                cx.listener(move |this, _, _, cx| {
+                    this.spawn_preset(preset, false, cx);
+                }),
+            ));
+        }
+        add_bar = add_bar.child(preset_btn(
+            "add-child",
+            "+Child",
+            cx.listener(move |this, _, _, cx| {
+                this.spawn_preset(child_preset, true, cx);
+            }),
+        ));
 
         let mut action_bar = div().flex().items_center().gap(px(4.0));
         if selected.is_some() {
@@ -202,12 +217,16 @@ impl Render for HierarchyPanel {
             .track_scroll(&self.scroll_handle);
 
         if rows.is_empty() {
+            let empty_hint = match viewport_mode {
+                ViewportMode::Mode2D => "Empty scene. Click +Spr or +Ent above.",
+                ViewportMode::Mode3D => "Empty scene. Click +Ent or a 3D preset above.",
+            };
             list = list.child(
                 div()
                     .pt(px(8.0))
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Empty scene. Click +Spr or +Ent above."),
+                    .child(empty_hint),
             );
         } else {
             for entry in rows {

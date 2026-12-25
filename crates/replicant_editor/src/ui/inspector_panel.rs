@@ -26,6 +26,7 @@ use crate::commands::{
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
+use crate::viewport::ViewportMode;
 
 type CommitFn = Rc<dyn Fn(&mut InspectorPanel, &str, &mut Context<InspectorPanel>)>;
 
@@ -192,7 +193,7 @@ impl ActiveEdit {
 pub struct InspectorPanel {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
-    show_3d_transform: bool,
+    transform_3d_override: Option<bool>,
     show_all_components: bool,
     collapsed_components: HashSet<String>,
     scroll_handle: ScrollHandle,
@@ -206,7 +207,7 @@ impl InspectorPanel {
         Self {
             host,
             focus_handle: cx.focus_handle(),
-            show_3d_transform: false,
+            transform_3d_override: None,
             show_all_components: false,
             collapsed_components: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
@@ -595,11 +596,17 @@ impl InspectorPanel {
         &self,
         entity: Entity,
         tf: Transform,
+        viewport_mode: ViewportMode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (_, _, rot_z_rad) = tf.rotation.to_euler(glam::EulerRot::XYZ);
+        let (rot_x_rad, rot_y_rad, rot_z_rad) = tf.rotation.to_euler(glam::EulerRot::XYZ);
+        let rot_x_deg = rot_x_rad.to_degrees();
+        let rot_y_deg = rot_y_rad.to_degrees();
         let rot_z_deg = rot_z_rad.to_degrees();
         let collapsed = self.collapsed_components.contains("Transform");
+        let show_3d = self
+            .transform_3d_override
+            .unwrap_or(viewport_mode == ViewportMode::Mode3D);
 
         let mut card = section_card(
             "tf-toggle",
@@ -612,10 +619,10 @@ impl InspectorPanel {
                     .gap(px(4.0))
                     .child(small_chip(
                         "tf-3d-toggle",
-                        if self.show_3d_transform { "2D+3D" } else { "2D" },
-                        self.show_3d_transform,
-                        cx.listener(|this, _, _, cx| {
-                            this.show_3d_transform = !this.show_3d_transform;
+                        if show_3d { "2D+3D" } else { "2D" },
+                        show_3d,
+                        cx.listener(move |this, _, _, cx| {
+                            this.transform_3d_override = Some(!show_3d);
                             cx.notify();
                         }),
                     ))
@@ -685,7 +692,109 @@ impl InspectorPanel {
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 },
                 cx,
-            ))
+            ));
+
+        if show_3d {
+            card = card
+                .child(self.float_stepper_row(
+                    "tf-pos-z",
+                    "Pos Z",
+                    entity,
+                    tf.translation.z,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.translation.z -= 0.25;
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.translation.z += 0.25;
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = tf;
+                        next.translation.z = val;
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    },
+                    cx,
+                ))
+                .child(self.float_stepper_row(
+                    "tf-rot-x",
+                    "Rot X°",
+                    entity,
+                    rot_x_deg,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            (rot_x_deg - 15.0).to_radians(),
+                            rot_y_rad,
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            (rot_x_deg + 15.0).to_radians(),
+                            rot_y_rad,
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            val.to_radians(),
+                            rot_y_rad,
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    },
+                    cx,
+                ))
+                .child(self.float_stepper_row(
+                    "tf-rot-y",
+                    "Rot Y°",
+                    entity,
+                    rot_y_deg,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            rot_x_rad,
+                            (rot_y_deg - 15.0).to_radians(),
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            rot_x_rad,
+                            (rot_y_deg + 15.0).to_radians(),
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = tf;
+                        next.rotation = Quat::from_euler(
+                            glam::EulerRot::XYZ,
+                            rot_x_rad,
+                            val.to_radians(),
+                            rot_z_rad,
+                        );
+                        this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
+                    },
+                    cx,
+                ));
+        }
+
+        card = card
             .child(self.float_stepper_row(
                 "tf-rot-z",
                 "Rot Z°",
@@ -693,17 +802,32 @@ impl InspectorPanel {
                 rot_z_deg,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
-                    next.rotation = Quat::from_rotation_z((rot_z_deg - 15.0).to_radians());
+                    next.rotation = Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        rot_x_rad,
+                        rot_y_rad,
+                        (rot_z_deg - 15.0).to_radians(),
+                    );
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
-                    next.rotation = Quat::from_rotation_z((rot_z_deg + 15.0).to_radians());
+                    next.rotation = Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        rot_x_rad,
+                        rot_y_rad,
+                        (rot_z_deg + 15.0).to_radians(),
+                    );
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
                 move |this, val, cx| {
                     let mut next = tf;
-                    next.rotation = Quat::from_rotation_z(val.to_radians());
+                    next.rotation = Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        rot_x_rad,
+                        rot_y_rad,
+                        val.to_radians(),
+                    );
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 },
                 cx,
@@ -753,25 +877,25 @@ impl InspectorPanel {
                 cx,
             ));
 
-        if self.show_3d_transform {
+        if show_3d {
             card = card.child(self.float_stepper_row(
-                "tf-pos-z",
-                "Pos Z",
+                "tf-scl-z",
+                "Scale Z",
                 entity,
-                tf.translation.z,
+                tf.scale.z,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
-                    next.translation.z -= 0.25;
+                    next.scale.z = (next.scale.z - 0.25).max(0.05);
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
                 cx.listener(move |this, _, _, cx| {
                     let mut next = tf;
-                    next.translation.z += 0.25;
+                    next.scale.z += 0.25;
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 }),
                 move |this, val, cx| {
                     let mut next = tf;
-                    next.translation.z = val;
+                    next.scale.z = val.max(0.05);
                     this.run_cmd(Box::new(SetTransformCommand::new(entity, tf, next)), cx);
                 },
                 cx,
@@ -4112,7 +4236,7 @@ impl Render for InspectorPanel {
             );
 
             if let Some(tf) = info.transform {
-                body = body.child(self.render_transform_card(entity, tf, cx));
+                body = body.child(self.render_transform_card(entity, tf, info.viewport_mode, cx));
             }
             if let Some(sprite) = info.sprite.clone() {
                 body = body.child(self.render_sprite_card(entity, sprite, cx));

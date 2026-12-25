@@ -4,6 +4,7 @@ use std::any::Any;
 
 use cerberus::ecs::{Entity, World};
 use glam::{Mat4, Vec2};
+use replicant::scene::{Camera, DirectionalLight, PointLight, SpotLight};
 use replicant::{
     AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name,
     Parent, PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager,
@@ -13,8 +14,9 @@ use replicant::{
 };
 
 use super::EditorCommand;
+use crate::registry::ComponentDomain;
 
-/// Built-in 2D/spatial entity creation presets for the Hierarchy toolbar.
+/// Built-in 2D, 3D, and shared entity creation presets for the Hierarchy toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityPreset {
     Empty,
@@ -25,6 +27,10 @@ pub enum EntityPreset {
     Camera2d,
     PointLight2d,
     SpotLight2d,
+    Camera3d,
+    DirectionalLight,
+    PointLight3d,
+    SpotLight3d,
 }
 
 impl EntityPreset {
@@ -39,6 +45,28 @@ impl EntityPreset {
             Self::Camera2d => "Camera2D",
             Self::PointLight2d => "PointLight2D",
             Self::SpotLight2d => "SpotLight2D",
+            Self::Camera3d => "Camera3D",
+            Self::DirectionalLight => "DirectionalLight",
+            Self::PointLight3d => "PointLight",
+            Self::SpotLight3d => "SpotLight",
+        }
+    }
+
+    #[must_use]
+    pub const fn domain(self) -> ComponentDomain {
+        match self {
+            Self::Empty => ComponentDomain::Shared,
+            Self::Sprite2d
+            | Self::Circle2d
+            | Self::Triangle2d
+            | Self::Hexagon2d
+            | Self::Camera2d
+            | Self::PointLight2d
+            | Self::SpotLight2d => ComponentDomain::Only2D,
+            Self::Camera3d
+            | Self::DirectionalLight
+            | Self::PointLight3d
+            | Self::SpotLight3d => ComponentDomain::Only3D,
         }
     }
 }
@@ -149,6 +177,28 @@ impl EditorCommand for SpawnEntityCommand {
             EntityPreset::SpotLight2d => {
                 world
                     .add_component(entity, PointLight2d::flashlight())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::Camera3d => {
+                let mut cam = Camera::default();
+                cam.active = false;
+                world
+                    .add_component(entity, cam)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::DirectionalLight => {
+                world
+                    .add_component(entity, DirectionalLight::default())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::PointLight3d => {
+                world
+                    .add_component(entity, PointLight::default())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::SpotLight3d => {
+                world
+                    .add_component(entity, SpotLight::default())
                     .map_err(|e| format!("{e:?}"))?;
             }
         }

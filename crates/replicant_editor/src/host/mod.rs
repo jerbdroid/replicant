@@ -167,6 +167,8 @@ pub enum EntityKind {
     Sprite,
     Camera2d,
     Light2d,
+    Camera3d,
+    Light3d,
     Node,
 }
 
@@ -175,8 +177,8 @@ impl EntityKind {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Sprite => "SPR",
-            Self::Camera2d => "CAM",
-            Self::Light2d => "LGT",
+            Self::Camera2d | Self::Camera3d => "CAM",
+            Self::Light2d | Self::Light3d => "LGT",
             Self::Node => "ENT",
         }
     }
@@ -2158,6 +2160,13 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             EntityKind::Camera2d
         } else if world.has::<PointLight2d>(entity) {
             EntityKind::Light2d
+        } else if world.has::<replicant::scene::Camera>(entity) {
+            EntityKind::Camera3d
+        } else if world.has::<replicant::scene::DirectionalLight>(entity)
+            || world.has::<replicant::scene::PointLight>(entity)
+            || world.has::<replicant::scene::SpotLight>(entity)
+        {
+            EntityKind::Light3d
         } else {
             EntityKind::Node
         };
@@ -3414,6 +3423,65 @@ mod tests {
                 .iter()
                 .any(|c| c.type_name == "game::TestVelocity")
         );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn entity_presets_respect_domains_and_spawn_3d_entities_with_badges_and_undo() {
+        assert_eq!(EntityPreset::Empty.domain(), ComponentDomain::Shared);
+        assert!(EntityPreset::Empty.domain().matches_viewport(ViewportMode::Mode2D));
+        assert!(EntityPreset::Empty.domain().matches_viewport(ViewportMode::Mode3D));
+
+        assert_eq!(EntityPreset::Sprite2d.domain(), ComponentDomain::Only2D);
+        assert!(EntityPreset::Sprite2d.domain().matches_viewport(ViewportMode::Mode2D));
+        assert!(!EntityPreset::Sprite2d.domain().matches_viewport(ViewportMode::Mode3D));
+
+        assert_eq!(EntityPreset::Camera3d.domain(), ComponentDomain::Only3D);
+        assert_eq!(EntityPreset::DirectionalLight.domain(), ComponentDomain::Only3D);
+        assert_eq!(EntityPreset::PointLight3d.domain(), ComponentDomain::Only3D);
+        assert_eq!(EntityPreset::SpotLight3d.domain(), ComponentDomain::Only3D);
+        assert!(!EntityPreset::Camera3d.domain().matches_viewport(ViewportMode::Mode2D));
+        assert!(EntityPreset::Camera3d.domain().matches_viewport(ViewportMode::Mode3D));
+
+        let mut host = EngineHost::new(EditorConfig::default()).unwrap();
+        host.set_viewport_mode(ViewportMode::Mode3D);
+
+        let cam_e = host.spawn_preset(EntityPreset::Camera3d, None).unwrap().unwrap();
+        let dir_e = host
+            .spawn_preset(EntityPreset::DirectionalLight, None)
+            .unwrap()
+            .unwrap();
+        let pt_e = host
+            .spawn_preset(EntityPreset::PointLight3d, None)
+            .unwrap()
+            .unwrap();
+        let spot_e = host
+            .spawn_preset(EntityPreset::SpotLight3d, None)
+            .unwrap()
+            .unwrap();
+
+        let rows = host.hierarchy_snapshot(&HashSet::new());
+        assert_eq!(
+            rows.iter().find(|r| r.entity == cam_e).unwrap().kind,
+            EntityKind::Camera3d
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.entity == dir_e).unwrap().kind,
+            EntityKind::Light3d
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.entity == pt_e).unwrap().kind,
+            EntityKind::Light3d
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.entity == spot_e).unwrap().kind,
+            EntityKind::Light3d
+        );
+
+        host.undo().unwrap();
+        let rows_after_undo = host.hierarchy_snapshot(&HashSet::new());
+        assert!(!rows_after_undo.iter().any(|r| r.entity == spot_e));
 
         host.shutdown();
     }
