@@ -10,6 +10,7 @@ pub mod behavior;
 pub mod schema;
 pub mod types;
 pub mod value;
+pub mod wasm_abi;
 pub mod world;
 
 pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
@@ -58,6 +59,72 @@ macro_rules! export_script_module {
         /// Registers this script module statically into a native host [`ScriptApp`].
         pub fn register_static(app: &mut $crate::ScriptApp) {
             $register_fn(app);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_alloc(len: u32) -> u32 {
+            $crate::wasm_abi::guest_alloc(len)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn replicant_dealloc(ptr: u32, len: u32) {
+            unsafe { $crate::wasm_abi::guest_dealloc(ptr, len) }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_init() -> i32 {
+            $crate::wasm_abi::guest_init($register_fn)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_manifest() -> u64 {
+            $crate::wasm_abi::guest_manifest()
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn replicant_sync_in(ptr: u32, len: u32) -> i32 {
+            unsafe { $crate::wasm_abi::guest_sync_in(ptr, len) }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_step_fixed(dt: f32) -> i32 {
+            $crate::wasm_abi::guest_step_fixed(dt)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_step_update(dt: f32) -> i32 {
+            $crate::wasm_abi::guest_step_update(dt)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_sync_out() -> u64 {
+            $crate::wasm_abi::guest_sync_out()
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_snapshot_state() -> u64 {
+            $crate::wasm_abi::guest_snapshot_state()
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn replicant_restore_state(ptr: u32, len: u32) -> i32 {
+            unsafe { $crate::wasm_abi::guest_restore_state(ptr, len) }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_last_error() -> u64 {
+            $crate::wasm_abi::guest_last_error()
         }
     };
 }

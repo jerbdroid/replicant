@@ -8,13 +8,16 @@ use std::sync::Mutex;
 use cerberus::ecs::{Entity, World};
 use cerberus::events::Events;
 use replicant_app::{
-    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, ScheduleLabel, Time, UpdateSet,
+    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
+    UpdateSet,
 };
+use replicant_assets::{AssetPath, AssetServer};
 use replicant_platform::{ActionMap, InputState};
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
-    ScriptLogLevel, ScriptRuntime, ScriptTime, ScriptTransform, StaticRuntime,
+    ScriptLogLevel, ScriptModuleAsset, ScriptModuleAssetLoader, ScriptRuntime, ScriptTime,
+    ScriptTransform, StaticRuntime, WasmRuntime,
 };
 
 use crate::console::{Console, ConsoleLevel};
@@ -64,11 +67,34 @@ impl ScriptPlugin {
         }
         self
     }
+
+    /// Registers a `.wasm` (or `.wat`) script module directly from raw bytes.
+    #[must_use]
+    pub fn with_wasm_bytes(
+        self,
+        name: impl Into<String>,
+        wasm_bytes: impl Into<Vec<u8>>,
+    ) -> Self {
+        let name = name.into();
+        let bytes = wasm_bytes.into();
+        if let Ok(mut list) = self.pending_modules.lock() {
+            list.push(Box::new(move |host| {
+                if let Err(err) = host.add_wasm_bytes(&name, &bytes) {
+                    log::error!("[script] failed to load wasm module '{name}': {err}");
+                }
+            }));
+        }
+        self
+    }
 }
 
 impl Plugin for ScriptPlugin {
     fn build(&self, app: &mut App) {
         app.add_event::<ScriptEvent>().init_resource::<ScriptHost>();
+
+        if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
+            server.register_loader(ScriptModuleAssetLoader::new());
+        }
 
         if let Ok(mut pending) = self.pending_modules.lock()
             && let Some(host) = app.world_mut().resource_mut::<ScriptHost>()
@@ -85,8 +111,70 @@ impl Plugin for ScriptPlugin {
         .add_systems(
             ScheduleLabel::Update,
             script_update_system.in_set(UpdateSet::Gameplay),
+        )
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            script_asset_instantiate_system.after(PostUpdateSet::AssetCommit),
         );
     }
+}
+
+/// Polls [`ScriptHost::pending_wasm_assets_mut`] after [`PostUpdateSet::AssetCommit`] and
+/// instantiates any newly loaded [`ScriptModuleAsset`] into a [`WasmRuntime`].
+pub fn script_asset_instantiate_system(world: &mut World) {
+    let Some(mut host) = world.remove_resource::<ScriptHost>() else {
+        return;
+    };
+    if host.pending_wasm_assets_mut().is_empty() {
+        world.insert_resource(host);
+        return;
+    }
+
+    let pending = std::mem::take(host.pending_wasm_assets_mut());
+    let mut still_pending = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for handle in pending {
+        let maybe_asset = world
+            .resource::<AssetServer>()
+            .and_then(|server| server.get(handle.id()).cloned());
+
+        match maybe_asset {
+            Some(asset) => {
+                let name = asset.path.to_string();
+                match WasmRuntime::from_bytes(&name, &asset.wasm_bytes) {
+                    Ok(rt) => {
+                        host.add_runtime(Box::new(rt));
+                        host.record_loaded_wasm_asset(name, handle);
+                    }
+                    Err(err) => {
+                        errors.push(format!("failed to instantiate '{name}': {err}"));
+                    }
+                }
+            }
+            None => {
+                still_pending.push(handle);
+            }
+        }
+    }
+
+    *host.pending_wasm_assets_mut() = still_pending;
+    world.insert_resource(host);
+
+    for msg in errors {
+        log_script_message(world, ScriptLogLevel::Error, msg);
+    }
+}
+
+/// Helper to load a `.wasm` script module via [`AssetServer`] and queue it on [`ScriptHost`].
+pub fn load_wasm_script_asset(world: &mut World, path: impl Into<AssetPath>) -> Option<()> {
+    let handle = world
+        .resource_mut::<AssetServer>()?
+        .load::<ScriptModuleAsset>(path.into());
+    world
+        .resource_mut::<ScriptHost>()?
+        .track_wasm_asset(handle);
+    Some(())
 }
 
 #[inline]
@@ -652,5 +740,78 @@ mod tests {
         let recorded = built.world().resource::<RecordedScriptEvents>().unwrap();
         assert_eq!(recorded.0.len(), 1);
         assert_eq!(recorded.0[0].channel, "mover::spawned");
+    }
+
+    #[test]
+    fn script_module_asset_loader_rejects_invalid_bytes_and_loads_valid_wasm() {
+        use std::sync::Arc;
+        use replicant_assets::{AssetServer, LoadState};
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain, VfsPath};
+        use replicant_scripting::ScriptModuleAsset;
+
+        // Minimal valid WASM binary compiled from WAT (exports the Replicant ABI with empty manifest).
+        let wat = r#"
+            (module
+                (memory (export "memory") 1)
+                (data (i32.const 16) "\00")
+                (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
+                (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_init") (result i32) (i32.const 0))
+                (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
+                (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_step_fixed") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_step_update") (param f32) (result i32) (i32.const 0))
+                (func (export "replicant_sync_out") (result i64) (i64.const 0))
+                (func (export "replicant_snapshot_state") (result i64) (i64.const 0))
+                (func (export "replicant_restore_state") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "replicant_last_error") (result i64) (i64.const 0))
+            )
+        "#;
+        let valid_wasm = WasmRuntime::parse_wat(wat).expect("parse wat");
+
+        let backend = Arc::new(MemoryBackend::new());
+        backend.insert_file(VfsPath::new("scripts/demo.wasm").unwrap(), valid_wasm);
+        backend.insert_file(
+            VfsPath::new("scripts/bad.wasm").unwrap(),
+            b"not-wasm".to_vec(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(ScriptPlugin::new());
+        app.world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend);
+
+        let mut built = app.build().expect("app build");
+        built.run_startup().expect("startup");
+
+        let bad_handle = built
+            .world_mut()
+            .resource_mut::<AssetServer>()
+            .unwrap()
+            .load::<ScriptModuleAsset>(AssetPath::assets("scripts/bad.wasm").unwrap());
+        load_wasm_script_asset(
+            built.world_mut(),
+            AssetPath::assets("scripts/demo.wasm").unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            built
+                .update_with_delta(Duration::from_millis(16))
+                .expect("update");
+        }
+
+        let server = built.world().resource::<AssetServer>().unwrap();
+        assert!(matches!(
+            server.state(bad_handle.id()),
+            Some(LoadState::Failed(_))
+        ));
+
+        let host = built.world().resource::<ScriptHost>().unwrap();
+        assert_eq!(host.runtimes().len(), 1);
+        assert!(host.runtimes()[0].name().contains("demo.wasm"));
     }
 }

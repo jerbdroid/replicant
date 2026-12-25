@@ -1,0 +1,13 @@
+[package]
+name = "guest_script"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+replicant_script_sdk = { path = "../../../../replicant_script_sdk" }
+serde = { version = "1", features = ["derive"] }

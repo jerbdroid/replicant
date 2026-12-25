@@ -4,11 +4,15 @@
 use std::collections::{HashMap, HashSet};
 
 use cerberus::ecs::Entity;
+use replicant_assets::Handle;
 use replicant_script_sdk::{
-    ScriptApp, ScriptEntity, ScriptEventEnvelope, ScriptModuleManifest, ScriptValue,
+    ScriptApp, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptModuleManifest, ScriptValue,
 };
 
+use crate::asset::ScriptModuleAsset;
 use crate::runtime::{ScriptRuntime, StaticRuntime};
+#[cfg(feature = "wasm")]
+use crate::wasm_runtime::WasmRuntime;
 
 /// Cerberus event emitted by scripts via `ctx.emit_event(...)` (or sent from host to scripts).
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +40,10 @@ pub struct ScriptHost {
     next_script_entity: u64,
     /// Events queued for delivery to scripts on the next tick.
     incoming_events: Vec<ScriptEventEnvelope>,
+    /// Managed `.wasm` module assets queued for instantiation once loaded by `AssetServer`.
+    pending_wasm_assets: Vec<Handle<ScriptModuleAsset>>,
+    /// Instantiated `.wasm` asset handles keyed by module name (for Phase 3 hot-reload tracking).
+    loaded_wasm_assets: HashMap<String, Handle<ScriptModuleAsset>>,
 }
 
 impl ScriptHost {
@@ -48,6 +56,8 @@ impl ScriptHost {
             hydrated_entities: HashSet::new(),
             next_script_entity: 1,
             incoming_events: Vec::new(),
+            pending_wasm_assets: Vec::new(),
+            loaded_wasm_assets: HashMap::new(),
         }
     }
 
@@ -72,6 +82,38 @@ impl ScriptHost {
         register: impl FnOnce(&mut ScriptApp),
     ) -> &mut Self {
         self.add_runtime(Box::new(StaticRuntime::new(name, register)))
+    }
+
+    /// Compiles and registers a WebAssembly `.wasm` (or `.wat`) script module directly from bytes.
+    #[cfg(feature = "wasm")]
+    pub fn add_wasm_bytes(
+        &mut self,
+        name: impl Into<String>,
+        wasm_bytes: &[u8],
+    ) -> Result<&mut Self, ScriptError> {
+        let rt = WasmRuntime::from_bytes(name, wasm_bytes)?;
+        self.add_runtime(Box::new(rt));
+        Ok(self)
+    }
+
+    /// Queues a [`Handle<ScriptModuleAsset>`] to be instantiated automatically once `AssetServer`
+    /// finishes loading it.
+    pub fn track_wasm_asset(&mut self, handle: Handle<ScriptModuleAsset>) -> &mut Self {
+        self.pending_wasm_assets.push(handle);
+        self
+    }
+
+    #[inline]
+    pub fn pending_wasm_assets_mut(&mut self) -> &mut Vec<Handle<ScriptModuleAsset>> {
+        &mut self.pending_wasm_assets
+    }
+
+    pub fn record_loaded_wasm_asset(
+        &mut self,
+        name: String,
+        handle: Handle<ScriptModuleAsset>,
+    ) {
+        self.loaded_wasm_assets.insert(name, handle);
     }
 
     /// Returns `true` if no script runtimes are loaded.

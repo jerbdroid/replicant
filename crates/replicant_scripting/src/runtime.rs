@@ -30,7 +30,9 @@ pub trait ScriptRuntime: Send + Sync + 'static {
     fn sync_out(&mut self) -> ScriptFrameOutput;
 
     /// Captures live guest state for hot-reload migration.
-    fn snapshot_state(&self) -> BTreeMap<ScriptEntity, ScriptEntitySnapshot>;
+    fn snapshot_state(
+        &mut self,
+    ) -> Result<BTreeMap<ScriptEntity, ScriptEntitySnapshot>, ScriptError>;
 
     /// Restores serialized state into this runtime instance.
     fn restore_state(
@@ -112,8 +114,10 @@ impl ScriptRuntime for StaticRuntime {
         self.instance.sync_out()
     }
 
-    fn snapshot_state(&self) -> BTreeMap<ScriptEntity, ScriptEntitySnapshot> {
-        self.instance.snapshot_state()
+    fn snapshot_state(
+        &mut self,
+    ) -> Result<BTreeMap<ScriptEntity, ScriptEntitySnapshot>, ScriptError> {
+        Ok(self.instance.snapshot_state())
     }
 
     fn restore_state(

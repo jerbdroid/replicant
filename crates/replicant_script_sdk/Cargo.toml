@@ -5,5 +5,6 @@ edition.workspace = true
 
 [dependencies]
 glam.workspace = true
+postcard.workspace = true
 replicant_script_macros = { path = "../replicant_script_macros" }
 serde.workspace = true
