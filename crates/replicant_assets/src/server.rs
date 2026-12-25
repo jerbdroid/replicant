@@ -479,6 +479,28 @@ impl AssetServer {
         self.assets::<T>()?.epoch(id)
     }
 
+    /// Returns the source [`AssetPath`] associated with `id`, if the asset was loaded from a path
+    /// (including handles queued for loading that have not yet been drained by [`Self::update`]).
+    #[must_use]
+    pub fn path<T: Asset>(&self, id: AssetId<T>) -> Option<AssetPath> {
+        self.path_untyped(id.untyped())
+    }
+
+    /// Returns the source [`AssetPath`] associated with an [`UntypedAssetId`], if any.
+    #[must_use]
+    pub fn path_untyped(&self, id: UntypedAssetId) -> Option<AssetPath> {
+        if let Some(path) = self.asset_paths.get(&id) {
+            return Some(path.clone());
+        }
+        let shared = self.shared.lock().expect("asset shared mutex poisoned");
+        shared.pending_commands.iter().rev().find_map(|cmd| match cmd {
+            ServerCommand::Load {
+                id: cmd_id, path, ..
+            } if *cmd_id == id => Some(path.clone()),
+            _ => None,
+        })
+    }
+
     /// Returns `true` if `id` and all its transitive managed asset dependencies are [`LoadState::Loaded`].
     #[must_use]
     pub fn is_loaded_with_deps<T: Asset>(&self, id: AssetId<T>) -> bool {

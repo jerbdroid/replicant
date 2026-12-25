@@ -273,6 +273,22 @@ impl TileChunk {
             self.tiles.len() as u32
         };
     }
+
+    /// Reconstructs a [`TileChunk`] from a flat row-major tile buffer, clamping or zero-padding
+    /// to `width * height` and recomputing `non_empty_count`.
+    #[must_use]
+    pub fn from_tiles(width: u32, height: u32, mut tiles: Vec<PackedTile>) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let len = (w as usize) * (h as usize);
+        tiles.resize(len, PackedTile::EMPTY);
+        let non_empty_count = tiles.iter().filter(|t| !t.is_empty()).count() as u32;
+        Self {
+            size: (w, h),
+            tiles,
+            non_empty_count,
+        }
+    }
 }
 
 /// Chunked 2D tilemap ECS component paired with [`GlobalTransform`] and [`SortOrder2d`].
@@ -401,6 +417,15 @@ impl Tilemap {
     #[must_use]
     pub fn chunks(&self) -> &HashMap<(i32, i32), TileChunk> {
         &self.chunks
+    }
+
+    /// Inserts or replaces a chunk at `coord` (removing it if `chunk.is_empty()`).
+    pub fn insert_chunk(&mut self, coord: (i32, i32), chunk: TileChunk) {
+        if chunk.is_empty() {
+            self.chunks.remove(&coord);
+        } else {
+            self.chunks.insert(coord, chunk);
+        }
     }
 }
 

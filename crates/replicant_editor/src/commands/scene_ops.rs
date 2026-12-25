@@ -5,10 +5,10 @@ use std::any::Any;
 use cerberus::ecs::{Entity, World};
 use glam::{Mat4, Vec2};
 use replicant::{
-    Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name, Parent,
-    PointLight2d, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue, SortOrder2d,
+    AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name,
+    Parent, PointLight2d, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue, SortOrder2d,
     SortingLayer, SpawnOptions, Sprite, Transform, UnknownTypePolicy, remove_parent, save_world,
-    set_parent, spawn_scene, spawn_spatial,
+    set_parent, spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
 use super::EditorCommand;
@@ -133,7 +133,6 @@ pub struct DeleteEntityCommand {
     target: Entity,
     parent: Option<Entity>,
     snapshot: Option<SceneDocument>,
-    sprite_snapshot: Option<Sprite>,
 }
 
 impl DeleteEntityCommand {
@@ -143,7 +142,6 @@ impl DeleteEntityCommand {
             target,
             parent: None,
             snapshot: None,
-            sprite_snapshot: None,
         }
     }
 }
@@ -158,7 +156,6 @@ impl EditorCommand for DeleteEntityCommand {
             return Err("Target entity is no longer alive".to_string());
         }
         self.parent = world.get::<Parent>(self.target).map(|p| p.entity());
-        self.sprite_snapshot = world.get::<Sprite>(self.target).cloned();
 
         let reg = world
             .resource::<SceneTypeRegistry>()
@@ -187,14 +184,15 @@ impl EditorCommand for DeleteEntityCommand {
         {
             opts = opts.with_parent(parent);
         }
-        let spawned = spawn_scene(world, &reg, doc, &opts).map_err(|e| e.to_string())?;
+        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
+            let res = spawn_scene_with_assets(world, &reg, doc, &opts, &asset_server, None, None);
+            world.insert_resource(asset_server);
+            res.map_err(|e| e.to_string())?
+        } else {
+            spawn_scene(world, &reg, doc, &opts).map_err(|e| e.to_string())?
+        };
         if let Some(&root) = spawned.roots.first() {
             self.target = root;
-            if let Some(sprite) = self.sprite_snapshot.clone()
-                && !world.has::<Sprite>(root)
-            {
-                let _ = world.add_component(root, sprite);
-            }
         }
         Ok(())
     }

@@ -10,7 +10,9 @@
 use std::any::TypeId;
 
 use cerberus::ecs::{Entity, World};
-use replicant_gfx::{DrawPhase, DrawPhaseMask, ViewId};
+use glam::Vec2;
+use replicant_assets::{Asset, AssetServer, Handle, TextureAsset, UntypedHandle};
+use replicant_gfx::{BlendMode2d, Color, DrawPhase, DrawPhaseMask, SpriteFilter, ViewId};
 use serde::{Deserialize, Serialize};
 
 use super::asset_refs::register_asset_ref_types;
@@ -19,10 +21,12 @@ use super::error::SceneError;
 use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegistry};
 use super::value::{SceneValue, from_scene_value, to_scene_value};
 use crate::scene::{
-    AmbientLight2d, Camera, Camera2d, DirectionalLight, GlobalTransform, LightOccluder2d, Name,
-    ParticleEffect2d, ParticleEffect2dFile, ParticleEffectSource, ParticleEmitter2d, PixelSnapMode,
-    PointLight, PointLight2d, Projection, ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d,
-    SpotLight, SpriteSheetAnimation, SpriteSlice, Transform, TransformCache,
+    AmbientLight2d, AtlasRegionId, Camera, Camera2d, DirectionalLight, GlobalTransform,
+    LightOccluder2d, Name, PackedTile, ParticleEffect2d, ParticleEffect2dFile,
+    ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight, PointLight2d, Projection,
+    ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite,
+    SpriteSheetAnimation, SpriteSlice, TextureAtlas, TileChunk, Tilemap, Tileset, Transform,
+    TransformCache,
 };
 
 pub const TYPE_NAME_NAME: &str = "replicant::Name";
@@ -30,9 +34,11 @@ pub const TYPE_NAME_PERSISTENT_ID: &str = "replicant::PersistentId";
 pub const TYPE_NAME_TRANSFORM: &str = "replicant::Transform";
 pub const TYPE_NAME_CAMERA: &str = "replicant::Camera";
 pub const TYPE_NAME_CAMERA_2D: &str = "replicant::Camera2d";
+pub const TYPE_NAME_SPRITE: &str = "replicant::Sprite";
 pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
 pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
 pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
+pub const TYPE_NAME_TILEMAP: &str = "replicant::Tilemap";
 pub const TYPE_NAME_PARTICLE_EMITTER_2D: &str = "replicant::ParticleEmitter2d";
 pub const TYPE_NAME_DIRECTIONAL_LIGHT: &str = "replicant::DirectionalLight";
 pub const TYPE_NAME_POINT_LIGHT: &str = "replicant::PointLight";
@@ -82,9 +88,27 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         remove: remove_camera_2d,
         remap_entities: None,
     })?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_SPRITE,
+        type_id: TypeId::of::<Sprite>(),
+        is_tag: false,
+        serialize: serialize_sprite,
+        deserialize: deserialize_sprite,
+        remove: remove_sprite,
+        remap_entities: None,
+    })?;
     registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
     registry.register::<SpriteSlice>(TYPE_NAME_SPRITE_SLICE)?;
     registry.register::<SpriteSheetAnimation>(TYPE_NAME_SPRITE_ANIMATION)?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_TILEMAP,
+        type_id: TypeId::of::<Tilemap>(),
+        is_tag: false,
+        serialize: serialize_tilemap,
+        deserialize: deserialize_tilemap,
+        remove: remove_tilemap,
+        remap_entities: None,
+    })?;
     registry.register_custom(ComponentRegistration {
         type_name: TYPE_NAME_PARTICLE_EMITTER_2D,
         type_id: TypeId::of::<ParticleEmitter2d>(),
@@ -471,16 +495,24 @@ fn serialize_particle_emitter_2d(
     let emitter = world.get::<ParticleEmitter2d>(entity)?;
     let source = match &emitter.source {
         ParticleEffectSource::Inline(effect) => {
-            ParticleEffectSourceProxy::Inline(Box::new(ParticleEffect2dFile::from_effect(effect)))
+            let mut file = ParticleEffect2dFile::from_effect(effect);
+            file.texture_path = resolve_handle_path(world, effect.texture.as_ref());
+            file.atlas_path = resolve_handle_path(world, effect.atlas.as_ref());
+            ParticleEffectSourceProxy::Inline(Box::new(file))
         }
         ParticleEffectSource::Asset(handle) => {
-            let server = world.resource::<replicant_assets::AssetServer>();
-            if let Some(effect) = server.and_then(|s| s.get::<ParticleEffect2d>(handle.id())) {
-                ParticleEffectSourceProxy::Inline(Box::new(ParticleEffect2dFile::from_effect(
-                    effect,
-                )))
+            if let Some(path) = resolve_handle_path(world, Some(handle)) {
+                ParticleEffectSourceProxy::AssetPath(path)
             } else {
-                ParticleEffectSourceProxy::Inline(Box::default())
+                let server = world.resource::<AssetServer>();
+                if let Some(effect) = server.and_then(|s| s.get::<ParticleEffect2d>(handle.id())) {
+                    let mut file = ParticleEffect2dFile::from_effect(effect);
+                    file.texture_path = resolve_handle_path(world, effect.texture.as_ref());
+                    file.atlas_path = resolve_handle_path(world, effect.atlas.as_ref());
+                    ParticleEffectSourceProxy::Inline(Box::new(file))
+                } else {
+                    ParticleEffectSourceProxy::Inline(Box::default())
+                }
             }
         }
     };
@@ -503,21 +535,12 @@ fn deserialize_particle_emitter_2d(
     let proxy: ParticleEmitter2dProxy = from_scene_value(value)?;
     let emitter = match proxy.source {
         ParticleEffectSourceProxy::Inline(file) => {
-            let texture = file.texture_path.as_deref().and_then(|p| {
-                ctx.asset_server
-                    .and_then(|s| s.load_str::<replicant_assets::TextureAsset>(p).ok())
-            });
-            let atlas = file.atlas_path.as_deref().and_then(|p| {
-                ctx.asset_server
-                    .and_then(|s| s.load_str::<crate::scene::TextureAtlas>(p).ok())
-            });
+            let texture = load_optional_asset::<TextureAsset>(file.texture_path.as_deref(), ctx)?;
+            let atlas = load_optional_asset::<TextureAtlas>(file.atlas_path.as_deref(), ctx)?;
             ParticleEmitter2d::new(file.into_effect(texture, atlas))
         }
         ParticleEffectSourceProxy::AssetPath(path) => {
-            if let Some(server) = ctx.asset_server {
-                let handle = server
-                    .load_str::<ParticleEffect2d>(&path)
-                    .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
+            if let Some(handle) = load_optional_asset::<ParticleEffect2d>(Some(&path), ctx)? {
                 ParticleEmitter2d::from_asset(handle)
             } else {
                 ParticleEmitter2d::new(ParticleEffect2d::default())
@@ -535,4 +558,333 @@ fn deserialize_particle_emitter_2d(
 
 fn remove_particle_emitter_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
     Ok(world.remove_component::<ParticleEmitter2d>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Asset handle helpers shared by 2D component proxies
+// ---------------------------------------------------------------------------
+
+fn resolve_handle_path<T: Asset>(world: &World, handle: Option<&Handle<T>>) -> Option<String> {
+    let handle = handle?;
+    let server = world.resource::<AssetServer>()?;
+    server.path(handle.id()).map(|p| p.to_string())
+}
+
+fn load_optional_asset<T: Asset>(
+    raw_path: Option<&str>,
+    ctx: &DeserializeContext<'_>,
+) -> Result<Option<Handle<T>>, SceneError> {
+    let Some(path_str) = raw_path else {
+        return Ok(None);
+    };
+    let Some(server) = ctx.asset_server else {
+        return Ok(None);
+    };
+    let asset_path = ctx.resolve_asset_path(path_str)?;
+    let handle = ctx
+        .dependencies
+        .and_then(|deps| deps.get(&asset_path))
+        .and_then(UntypedHandle::clone_typed::<T>)
+        .unwrap_or_else(|| server.load::<T>(asset_path));
+    Ok(Some(handle))
+}
+
+// ---------------------------------------------------------------------------
+// Sprite proxy (serializes asset paths & visual fields; excludes runtime bindless indices)
+// ---------------------------------------------------------------------------
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_sprite_anchor() -> Vec2 {
+    Vec2::splat(0.5)
+}
+
+const fn default_sprite_color() -> [u8; 4] {
+    [255, 255, 255, 255]
+}
+
+const fn default_parallax() -> Vec2 {
+    Vec2::ONE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum SerializedSpriteFilter {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+impl From<SpriteFilter> for SerializedSpriteFilter {
+    fn from(filter: SpriteFilter) -> Self {
+        match filter {
+            SpriteFilter::Nearest => Self::Nearest,
+            SpriteFilter::Linear => Self::Linear,
+        }
+    }
+}
+
+impl From<SerializedSpriteFilter> for SpriteFilter {
+    fn from(filter: SerializedSpriteFilter) -> Self {
+        match filter {
+            SerializedSpriteFilter::Nearest => Self::Nearest,
+            SerializedSpriteFilter::Linear => Self::Linear,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum SerializedBlendMode2d {
+    #[default]
+    Alpha,
+    Premultiplied,
+    Additive,
+    Multiply,
+}
+
+impl From<BlendMode2d> for SerializedBlendMode2d {
+    fn from(blend: BlendMode2d) -> Self {
+        match blend {
+            BlendMode2d::Alpha => Self::Alpha,
+            BlendMode2d::Premultiplied => Self::Premultiplied,
+            BlendMode2d::Additive => Self::Additive,
+            BlendMode2d::Multiply => Self::Multiply,
+        }
+    }
+}
+
+impl From<SerializedBlendMode2d> for BlendMode2d {
+    fn from(blend: SerializedBlendMode2d) -> Self {
+        match blend {
+            SerializedBlendMode2d::Alpha => Self::Alpha,
+            SerializedBlendMode2d::Premultiplied => Self::Premultiplied,
+            SerializedBlendMode2d::Additive => Self::Additive,
+            SerializedBlendMode2d::Multiply => Self::Multiply,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SpriteProxy {
+    #[serde(default)]
+    texture: Option<String>,
+    #[serde(default)]
+    normal_map: Option<String>,
+    #[serde(default)]
+    atlas: Option<String>,
+    #[serde(default)]
+    region: Option<AtlasRegionId>,
+    #[serde(default)]
+    uv_rect: Option<([f32; 2], [f32; 2])>,
+    #[serde(default)]
+    custom_size: Option<Vec2>,
+    #[serde(default = "default_sprite_anchor")]
+    anchor: Vec2,
+    #[serde(default = "default_sprite_color")]
+    color: [u8; 4],
+    #[serde(default)]
+    flip_x: bool,
+    #[serde(default)]
+    flip_y: bool,
+    #[serde(default)]
+    filter: SerializedSpriteFilter,
+    #[serde(default)]
+    blend: SerializedBlendMode2d,
+    #[serde(default = "default_true")]
+    visible: bool,
+}
+
+fn serialize_sprite(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let sprite = world.get::<Sprite>(entity)?;
+    let proxy = SpriteProxy {
+        texture: resolve_handle_path(world, sprite.texture.as_ref()),
+        normal_map: resolve_handle_path(world, sprite.normal_map.as_ref()),
+        atlas: resolve_handle_path(world, sprite.atlas.as_ref()),
+        region: sprite.region,
+        uv_rect: sprite.uv_rect,
+        custom_size: sprite.custom_size,
+        anchor: sprite.anchor,
+        color: sprite.color.to_rgba_u8(),
+        flip_x: sprite.flip_x,
+        flip_y: sprite.flip_y,
+        filter: sprite.filter.into(),
+        blend: sprite.blend.into(),
+        visible: sprite.visible,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_sprite(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: SpriteProxy = from_scene_value(value)?;
+    let texture = load_optional_asset::<TextureAsset>(proxy.texture.as_deref(), ctx)?;
+    let normal_map = load_optional_asset::<TextureAsset>(proxy.normal_map.as_deref(), ctx)?;
+    let atlas = load_optional_asset::<TextureAtlas>(proxy.atlas.as_deref(), ctx)?;
+
+    let sprite = Sprite {
+        texture,
+        bindless_texture: None,
+        normal_map,
+        bindless_normal_map: None,
+        atlas,
+        region: proxy.region,
+        uv_rect: proxy.uv_rect,
+        custom_size: proxy.custom_size,
+        anchor: proxy.anchor,
+        color: Color(proxy.color),
+        flip_x: proxy.flip_x,
+        flip_y: proxy.flip_y,
+        filter: proxy.filter.into(),
+        blend: proxy.blend.into(),
+        visible: proxy.visible,
+    };
+    world.add_component(entity, sprite)?;
+    Ok(())
+}
+
+fn remove_sprite(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<Sprite>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Tilemap proxy (serializes tileset asset path + deterministic sorted chunks)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TilesetProxy {
+    #[serde(default)]
+    texture: Option<String>,
+    texture_size: (u32, u32),
+    tile_pixel_size: (u32, u32),
+    columns: u32,
+    rows: u32,
+    #[serde(default)]
+    padding: (u32, u32),
+    #[serde(default)]
+    offset: (u32, u32),
+    #[serde(default)]
+    filter: SerializedSpriteFilter,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TileChunkProxy {
+    coord: (i32, i32),
+    size: (u32, u32),
+    tiles: Vec<PackedTile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TilemapProxy {
+    tileset: TilesetProxy,
+    tile_world_size: Vec2,
+    chunk_size: (u32, u32),
+    #[serde(default = "default_sprite_color")]
+    tint: [u8; 4],
+    #[serde(default = "default_parallax")]
+    parallax: Vec2,
+    #[serde(default)]
+    y_sort_tiles: bool,
+    #[serde(default)]
+    y_sort_offset: f32,
+    #[serde(default = "default_true")]
+    visible: bool,
+    #[serde(default)]
+    chunks: Vec<TileChunkProxy>,
+}
+
+fn serialize_tilemap(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let map = world.get::<Tilemap>(entity)?;
+    let mut chunks: Vec<TileChunkProxy> = map
+        .chunks()
+        .iter()
+        .filter(|(_, chunk)| !chunk.is_empty())
+        .map(|(&coord, chunk)| TileChunkProxy {
+            coord,
+            size: chunk.size(),
+            tiles: chunk.tiles().to_vec(),
+        })
+        .collect();
+    chunks.sort_by_key(|c| c.coord);
+
+    let proxy = TilemapProxy {
+        tileset: TilesetProxy {
+            texture: resolve_handle_path(world, map.tileset.texture.as_ref()),
+            texture_size: map.tileset.texture_size,
+            tile_pixel_size: map.tileset.tile_pixel_size,
+            columns: map.tileset.columns,
+            rows: map.tileset.rows,
+            padding: map.tileset.padding,
+            offset: map.tileset.offset,
+            filter: map.tileset.filter.into(),
+        },
+        tile_world_size: map.tile_world_size,
+        chunk_size: map.chunk_size,
+        tint: map.tint.to_rgba_u8(),
+        parallax: map.parallax,
+        y_sort_tiles: map.y_sort_tiles,
+        y_sort_offset: map.y_sort_offset,
+        visible: map.visible,
+        chunks,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_tilemap(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: TilemapProxy = from_scene_value(value)?;
+    let texture = load_optional_asset::<TextureAsset>(proxy.tileset.texture.as_deref(), ctx)?;
+    let tileset = Tileset {
+        texture,
+        bindless_texture: None,
+        texture_size: (
+            proxy.tileset.texture_size.0.max(1),
+            proxy.tileset.texture_size.1.max(1),
+        ),
+        tile_pixel_size: (
+            proxy.tileset.tile_pixel_size.0.max(1),
+            proxy.tileset.tile_pixel_size.1.max(1),
+        ),
+        columns: proxy.tileset.columns.max(1),
+        rows: proxy.tileset.rows.max(1),
+        padding: proxy.tileset.padding,
+        offset: proxy.tileset.offset,
+        filter: proxy.tileset.filter.into(),
+    };
+
+    let mut tilemap = Tilemap::new(tileset, proxy.tile_world_size)
+        .with_chunk_size(proxy.chunk_size.0, proxy.chunk_size.1)
+        .with_tint(Color(proxy.tint))
+        .with_parallax(proxy.parallax)
+        .with_y_sort_tiles(proxy.y_sort_tiles);
+    tilemap.y_sort_offset = proxy.y_sort_offset;
+    tilemap.visible = proxy.visible;
+
+    for chunk_proxy in proxy.chunks {
+        let chunk = TileChunk::from_tiles(chunk_proxy.size.0, chunk_proxy.size.1, chunk_proxy.tiles);
+        tilemap.insert_chunk(chunk_proxy.coord, chunk);
+    }
+
+    world.add_component(entity, tilemap)?;
+    Ok(())
+}
+
+fn remove_tilemap(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<Tilemap>(entity)?.is_some())
 }

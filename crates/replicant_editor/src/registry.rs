@@ -6,11 +6,11 @@
 use cerberus::ecs::{Entity, World};
 use glam::Vec2;
 use replicant::scene::{
-    Camera, DirectionalLight, ParticleEffect2d, PointLight, SpotLight,
-    TYPE_NAME_CAMERA, TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT,
-    TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT,
-    TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT,
-    TYPE_NAME_SPRITE_ANIMATION, TYPE_NAME_SPRITE_SLICE,
+    Camera, DirectionalLight, ParticleEffect2d, PointLight, SpotLight, TYPE_NAME_CAMERA,
+    TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
+    TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
+    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
+    TYPE_NAME_SPRITE_SLICE,
 };
 use replicant::{
     Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, SortOrder2d, Sprite,
@@ -71,7 +71,7 @@ impl EditorComponentRegistry {
 
         // 2D rendering & camera
         reg.register(EditorComponentDesc {
-            type_name: "replicant::Sprite",
+            type_name: TYPE_NAME_SPRITE,
             display_name: "Sprite",
             category: "2D",
             is_present: |w, e| w.has::<Sprite>(e),
@@ -301,7 +301,7 @@ mod tests {
             .unwrap();
 
         let available = reg.available_for(&world, entity);
-        assert!(!available.iter().any(|e| e.type_name == "replicant::Sprite"));
+        assert!(!available.iter().any(|e| e.type_name == TYPE_NAME_SPRITE));
         assert!(
             available
                 .iter()

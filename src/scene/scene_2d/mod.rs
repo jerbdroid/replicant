@@ -424,13 +424,33 @@ mod tests {
 
     #[test]
     fn scene_serialization_roundtrips_2d_components_and_ambient_light() {
+        use replicant_assets::{AssetServer, TextureAsset};
+        use replicant_gfx::SpriteFilter;
+
         use crate::scene::{
-            SaveOptions, SceneTypeRegistry, SpawnOptions, save_world_to_ron, spawn_scene_from_ron,
+            SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, save_world_to_ron,
+            spawn_scene_with_assets,
         };
 
         let mut src = EngineRuntime::new(Some(1));
         src.world_mut()
             .insert_resource(AmbientLight2d::new([0.2, 0.3, 0.4], 0.8));
+
+        let (tex_handle, normal_handle, atlas_handle, tile_tex_handle) = {
+            let server = src.world().resource::<AssetServer>().unwrap();
+            (
+                server.load_str::<TextureAsset>("textures/hero.png").unwrap(),
+                server
+                    .load_str::<TextureAsset>("textures/hero_n.png")
+                    .unwrap(),
+                server
+                    .load_str::<TextureAtlas>("atlases/hero.atlas.ron")
+                    .unwrap(),
+                server
+                    .load_str::<TextureAsset>("textures/tiles.png")
+                    .unwrap(),
+            )
+        };
 
         let cam = spawn_spatial(src.world_mut(), Transform::from_xyz(1.0, 2.0, 0.0));
         src.world_mut()
@@ -438,6 +458,17 @@ mod tests {
             .unwrap();
 
         let prop = spawn_spatial(src.world_mut(), Transform::from_xyz(3.0, -1.0, 0.0));
+        let sprite = Sprite::from_atlas(tex_handle, atlas_handle, AtlasRegionId(3))
+            .with_normal_map(normal_handle)
+            .with_size(Vec2::new(2.5, 1.5))
+            .with_anchor(Vec2::new(0.5, 0.0))
+            .with_color(Color::rgba(200, 150, 100, 240))
+            .with_flip_x(true)
+            .with_flip_y(false)
+            .with_filter(SpriteFilter::Linear)
+            .with_blend(BlendMode2d::Premultiplied)
+            .with_uv_rect([0.1, 0.2], [0.8, 0.9]);
+        src.world_mut().add_component(prop, sprite).unwrap();
         src.world_mut()
             .add_component(prop, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 5))
             .unwrap();
@@ -462,23 +493,46 @@ mod tests {
             .add_component(prop, ParticleEmitter2d::new(emitter_fx).with_seed(777))
             .unwrap();
 
-        let reg = src.world().resource::<SceneTypeRegistry>().unwrap().clone();
-        let ron = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
+        let tileset = Tileset::from_grid((64, 64), (16, 16), 4, 4)
+            .with_texture(tile_tex_handle)
+            .with_filter(SpriteFilter::Linear);
+        let mut tilemap = Tilemap::new(tileset, Vec2::new(1.0, 1.0))
+            .with_chunk_size(4, 4)
+            .with_tint(Color::rgba(255, 240, 220, 255))
+            .with_parallax(Vec2::new(0.5, 0.75))
+            .with_y_sort_tiles(true);
+        tilemap.set_tile(0, 0, PackedTile::new(2).with_flip_x(true));
+        tilemap.set_tile(-1, 3, PackedTile::new(5).with_rotation_90(1));
+        src.world_mut().add_component(prop, tilemap).unwrap();
 
+        let reg = src.world().resource::<SceneTypeRegistry>().unwrap().clone();
+        let ron_a = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
+        let ron_b = save_world_to_ron(src.world(), &reg, &SaveOptions::default()).unwrap();
+        assert_eq!(ron_a, ron_b);
+        assert!(ron_a.contains("replicant::Sprite"));
+        assert!(ron_a.contains("replicant::Tilemap"));
+
+        let doc = SceneDocument::from_ron(&ron_a).unwrap();
         let mut dst = EngineRuntime::new(Some(1));
-        let spawned = spawn_scene_from_ron(
+        let dst_server = dst.world_mut().remove_resource::<AssetServer>().unwrap();
+        let spawned = spawn_scene_with_assets(
             dst.world_mut(),
             &reg,
-            &ron,
+            &doc,
             &SpawnOptions::default(),
+            &dst_server,
+            None,
+            None,
         )
         .unwrap();
+        dst.world_mut().insert_resource(dst_server);
         assert_eq!(spawned.entity_map.len(), 2);
 
         let amb = dst.world().resource::<AmbientLight2d>().unwrap();
         assert!(amb.enabled);
         assert!((amb.intensity - 0.8).abs() < 1e-5);
 
+        let dst_server = dst.world().resource::<AssetServer>().unwrap();
         let mut found_cam = false;
         let mut found_prop = false;
         for (_, e) in spawned.entity_map.iter() {
@@ -495,6 +549,60 @@ mod tests {
             }
             if let Some(so) = dst.world().get::<SortOrder2d>(e) {
                 assert_eq!(so.order_in_layer, 5);
+                let sp = dst
+                    .world()
+                    .get::<Sprite>(e)
+                    .expect("Sprite must be deserialized");
+                assert_eq!(sp.custom_size, Some(Vec2::new(2.5, 1.5)));
+                assert_eq!(sp.anchor, Vec2::new(0.5, 0.0));
+                assert_eq!(sp.color, Color::rgba(200, 150, 100, 240));
+                assert!(sp.flip_x);
+                assert!(!sp.flip_y);
+                assert_eq!(sp.filter, SpriteFilter::Linear);
+                assert_eq!(sp.blend, BlendMode2d::Premultiplied);
+                assert_eq!(sp.region, Some(AtlasRegionId(3)));
+                assert_eq!(sp.uv_rect, Some(([0.1, 0.2], [0.8, 0.9])));
+                assert!(sp.visible);
+                assert_eq!(
+                    dst_server
+                        .path(sp.texture.as_ref().unwrap().id())
+                        .unwrap()
+                        .to_string(),
+                    "assets://textures/hero.png"
+                );
+                assert_eq!(
+                    dst_server
+                        .path(sp.normal_map.as_ref().unwrap().id())
+                        .unwrap()
+                        .to_string(),
+                    "assets://textures/hero_n.png"
+                );
+                assert_eq!(
+                    dst_server
+                        .path(sp.atlas.as_ref().unwrap().id())
+                        .unwrap()
+                        .to_string(),
+                    "assets://atlases/hero.atlas.ron"
+                );
+
+                let tm = dst
+                    .world()
+                    .get::<Tilemap>(e)
+                    .expect("Tilemap must be deserialized");
+                assert_eq!(tm.chunk_size, (4, 4));
+                assert_eq!(tm.tint, Color::rgba(255, 240, 220, 255));
+                assert_eq!(tm.parallax, Vec2::new(0.5, 0.75));
+                assert!(tm.y_sort_tiles);
+                assert_eq!(tm.get_tile(0, 0), PackedTile::new(2).with_flip_x(true));
+                assert_eq!(tm.get_tile(-1, 3), PackedTile::new(5).with_rotation_90(1));
+                assert_eq!(
+                    dst_server
+                        .path(tm.tileset.texture.as_ref().unwrap().id())
+                        .unwrap()
+                        .to_string(),
+                    "assets://textures/tiles.png"
+                );
+
                 assert!(dst.world().get::<SpriteSlice>(e).is_some());
                 assert!(dst.world().get::<SpriteSheetAnimation>(e).is_some());
                 assert!(dst.world().get::<PointLight2d>(e).is_some());

@@ -1,11 +1,9 @@
 //! Play-In-Editor (PIE) execution mode and world snapshot/restore support.
 
-use std::collections::HashMap;
-
 use cerberus::ecs::{Entity, World};
 use replicant::{
-    SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, Sprite, Transient,
-    UnknownTypePolicy, save_world, spawn_scene,
+    AssetServer, SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, UnknownTypePolicy,
+    save_world, spawn_scene, spawn_scene_with_assets,
 };
 
 /// Active editor simulation mode stored as an ECS resource.
@@ -46,9 +44,6 @@ impl EditorMode {
 /// In-memory snapshot of the edit-mode scene captured on Play start and restored on Stop.
 pub struct PlaySessionSnapshot {
     pub document: SceneDocument,
-    /// Runtime `Sprite` components keyed by entity index order in `document.entities`,
-    /// preserved across PIE since `Sprite` holds runtime handles outside `SceneTypeRegistry`.
-    pub sprites_by_order: HashMap<usize, Sprite>,
 }
 
 impl PlaySessionSnapshot {
@@ -60,27 +55,7 @@ impl PlaySessionSnapshot {
         let document =
             save_world(world, reg, &SaveOptions::default()).map_err(|e| e.to_string())?;
 
-        // Match `save_world`'s entity ordering (alive non-Transient entities in record order).
-        let mut sprites_by_order = HashMap::new();
-        let mut order_idx = 0usize;
-        for (idx, rec) in world.entity_records().iter().enumerate() {
-            if !rec.alive {
-                continue;
-            }
-            let e = Entity::new(idx as u32, rec.generation);
-            if world.has::<Transient>(e) {
-                continue;
-            }
-            if let Some(sprite) = world.get::<Sprite>(e) {
-                sprites_by_order.insert(order_idx, sprite.clone());
-            }
-            order_idx += 1;
-        }
-
-        Ok(Self {
-            document,
-            sprites_by_order,
-        })
+        Ok(Self { document })
     }
 
     /// Restores the snapshot into `world`, replacing all non-[`Transient`] entities.
@@ -90,16 +65,21 @@ impl PlaySessionSnapshot {
             .cloned()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
         let opts = SpawnOptions::replace().with_unknown_policy(UnknownTypePolicy::Ignore);
-        let spawned = spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?;
-
-        for (order_idx, serialized) in self.document.entities.iter().enumerate() {
-            if let Some(sprite) = self.sprites_by_order.get(&order_idx)
-                && let Some(entity) = spawned.entity_map.get_entity(serialized.id)
-                && !world.has::<Sprite>(entity)
-            {
-                let _ = world.add_component(entity, sprite.clone());
-            }
-        }
+        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
+            let res = spawn_scene_with_assets(
+                world,
+                &reg,
+                &self.document,
+                &opts,
+                &asset_server,
+                None,
+                None,
+            );
+            world.insert_resource(asset_server);
+            res.map_err(|e| e.to_string())?
+        } else {
+            spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?
+        };
 
         Ok(spawned.roots)
     }

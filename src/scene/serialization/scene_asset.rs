@@ -6,20 +6,21 @@ use std::collections::{HashMap, HashSet};
 use cerberus::ecs::{Entity, World};
 use replicant_assets::{
     Asset, AssetDependency, AssetError, AssetLoader, AssetPath, AssetServer, GpuUploadContext,
-    Handle, LoadContext, LoadState, LoadedDependencies, UntypedHandle,
+    Handle, LoadContext, LoadState, LoadedDependencies, TextureAsset, UntypedHandle,
 };
 
 use super::asset_refs::{
     GltfSceneRef, RenderAssetBinding, TYPE_NAME_GLTF_SCENE_REF, TYPE_NAME_RENDER_ASSET_BINDING,
 };
+use super::builtins::{TYPE_NAME_SPRITE, TYPE_NAME_TILEMAP};
 use super::entity_map::{EntityMap, Transient};
 use super::error::SceneError;
 use super::format::{SceneDocument, SerializedEntity};
 use super::prefab::PrefabAsset;
 use super::registry::SceneTypeRegistry;
-use super::value::from_scene_value;
+use super::value::{SceneValue, from_scene_value};
 use super::world_io::{SpawnMode, SpawnOptions, SpawnedScene, spawn_scene_with_assets};
-use crate::scene::Transform;
+use crate::scene::{TextureAtlas, Transform};
 
 /// Managed ECS scene asset loaded asynchronously via [`AssetServer`].
 ///
@@ -94,6 +95,34 @@ pub(crate) fn collect_entities_dependencies(
                 if seen.insert(dep.clone()) {
                     deps.push(dep);
                 }
+            }
+        }
+        if let Some(SceneValue::Map(map)) = entity.components.get(TYPE_NAME_SPRITE) {
+            for field in ["texture", "normal_map"] {
+                if let Some(SceneValue::String(path)) = map.get(field) {
+                    let uri = ctx.resolve_relative(path)?;
+                    let dep = AssetDependency::asset::<TextureAsset>(AssetPath::from_uri(uri));
+                    if seen.insert(dep.clone()) {
+                        deps.push(dep);
+                    }
+                }
+            }
+            if let Some(SceneValue::String(path)) = map.get("atlas") {
+                let uri = ctx.resolve_relative(path)?;
+                let dep = AssetDependency::asset::<TextureAtlas>(AssetPath::from_uri(uri));
+                if seen.insert(dep.clone()) {
+                    deps.push(dep);
+                }
+            }
+        }
+        if let Some(SceneValue::Map(map)) = entity.components.get(TYPE_NAME_TILEMAP)
+            && let Some(SceneValue::Map(tileset)) = map.get("tileset")
+            && let Some(SceneValue::String(path)) = tileset.get("texture")
+        {
+            let uri = ctx.resolve_relative(path)?;
+            let dep = AssetDependency::asset::<TextureAsset>(AssetPath::from_uri(uri));
+            if seen.insert(dep.clone()) {
+                deps.push(dep);
             }
         }
     }

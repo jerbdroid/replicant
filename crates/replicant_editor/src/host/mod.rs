@@ -23,17 +23,18 @@ use replicant::gfx::{
 use replicant::console::{CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line};
 use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
-    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_TRANSFORM,
+    TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
 };
 use replicant::{
     App, AppError, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
     DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
     IntoSystemConfigs, LightOccluder2d, Name, NativeFsBackend, Parent, Plugin, PluginGroup,
-    PointLight2d, RenderSet, SaveOptions, SceneTypeRegistry, SceneValue, ScheduleLabel,
-    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
-    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
-    ViewportScale, WindowPlugin, is_descendant_or_self, record_2d_viewport_graph,
-    save_world_to_ron, spawn_scene_from_ron, spawn_spatial,
+    PointLight2d, RenderSet, SaveOptions, SceneDocument, SceneTypeRegistry, SceneValue,
+    ScheduleLabel, SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
+    Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy,
+    ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
+    record_2d_viewport_graph, save_world_to_ron, spawn_scene, spawn_scene_with_assets,
+    spawn_spatial,
 };
 
 use crate::commands::{
@@ -1132,6 +1133,7 @@ impl EngineHost {
     /// Loads a `.rscene.ron` file, replacing all non-[`Transient`] entities.
     pub fn open_scene_from_path(&mut self, path: &Path) -> Result<(), String> {
         let ron = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let doc = SceneDocument::from_ron(&ron).map_err(|e| e.to_string())?;
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
@@ -1141,7 +1143,13 @@ impl EngineHost {
             .cloned()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
         let opts = SpawnOptions::replace().with_unknown_policy(UnknownTypePolicy::Ignore);
-        let spawned = spawn_scene_from_ron(world, &reg, &ron, &opts).map_err(|e| e.to_string())?;
+        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
+            let res = spawn_scene_with_assets(world, &reg, &doc, &opts, &asset_server, None, None);
+            world.insert_resource(asset_server);
+            res.map_err(|e| e.to_string())?
+        } else {
+            spawn_scene(world, &reg, &doc, &opts).map_err(|e| e.to_string())?
+        };
         self.selected = spawned.roots.first().copied();
         self.sync_gizmo_selection();
         self.scene_path = Some(path.to_path_buf());
@@ -1279,6 +1287,7 @@ impl EngineHost {
                         type_name.as_str(),
                         TYPE_NAME_NAME
                             | TYPE_NAME_TRANSFORM
+                            | TYPE_NAME_SPRITE
                             | TYPE_NAME_CAMERA_2D
                             | TYPE_NAME_SORT_ORDER_2D
                             | TYPE_NAME_POINT_LIGHT_2D
@@ -1597,9 +1606,20 @@ mod tests {
         host.open_scene_from_path(&tmp_path).unwrap();
         let rows = host.hierarchy_snapshot(&HashSet::new());
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            host.inspect_selected().unwrap().transform.unwrap().translation,
-            tf2.translation
+        assert_eq!(rows[0].kind, EntityKind::Sprite);
+        let inspected = host.inspect_selected().unwrap();
+        assert_eq!(inspected.transform.unwrap().translation, tf2.translation);
+        let loaded_sprite = inspected
+            .sprite
+            .expect("Sprite component must round-trip across save/open");
+        assert_eq!(loaded_sprite.custom_size, Some(Vec2::splat(1.0)));
+        assert_eq!(loaded_sprite.color, Color::rgba(120, 190, 250, 255));
+        assert!(
+            !inspected
+                .generic_components
+                .iter()
+                .any(|(name, _)| name == TYPE_NAME_SPRITE),
+            "Sprite should not be duplicated in generic_components"
         );
 
         let _ = std::fs::remove_file(&tmp_path);
