@@ -514,6 +514,57 @@ impl ScriptDocument {
         self.apply_edit(range, &normalized, EditKind::Other);
     }
 
+    /// Replaces the document with `formatted` as a single minimal undoable edit while
+    /// preserving the cursor's `(line, col)` clamped to the formatted buffer.
+    ///
+    /// Returns `false` (without bumping `version`, marking `dirty`, or pushing an undo
+    /// entry) when the normalized text is already identical to the current buffer.
+    pub fn replace_full_text_preserving_cursor(&mut self, formatted: &str) -> bool {
+        let normalized = if formatted.contains("\r\n") {
+            formatted.replace("\r\n", "\n")
+        } else {
+            formatted.to_owned()
+        };
+        let old = self.text();
+        if old == normalized {
+            return false;
+        }
+
+        let (prev_line, prev_col) = self.cursor_line_col();
+        let old_chars: Vec<char> = old.chars().collect();
+        let new_chars: Vec<char> = normalized.chars().collect();
+
+        let mut prefix = 0usize;
+        let min_len = old_chars.len().min(new_chars.len());
+        while prefix < min_len && old_chars[prefix] == new_chars[prefix] {
+            prefix += 1;
+        }
+
+        let mut suffix = 0usize;
+        while suffix < (old_chars.len() - prefix)
+            && suffix < (new_chars.len() - prefix)
+            && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+
+        let replace_end = old_chars.len() - suffix;
+        let inserted: String = new_chars[prefix..(new_chars.len() - suffix)]
+            .iter()
+            .collect();
+
+        self.apply_edit(prefix..replace_end, &inserted, EditKind::Other);
+
+        let restored = self.line_col_to_char(prev_line, prev_col);
+        self.anchor = restored;
+        self.head = restored;
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.after_anchor = restored;
+            last.after_head = restored;
+        }
+        true
+    }
+
     /// Inserts a newline and preserves (or increases after `{`/`(`/``[``) indentation.
     pub fn insert_newline_auto_indent(&mut self) {
         let (line, col) = self.cursor_line_col();
@@ -768,5 +819,43 @@ mod tests {
         doc.set_cursor(doc.len_chars(), false);
         doc.insert_newline_auto_indent();
         assert_eq!(doc.text(), "    fn foo() {\n        ");
+    }
+
+    #[test]
+    fn replace_full_text_is_noop_when_unchanged() {
+        let mut doc = ScriptDocument::from_str(PathBuf::from("a.rs"), "fn main() {}\n");
+        let v0 = doc.version();
+        assert!(!doc.replace_full_text_preserving_cursor("fn main() {}\r\n"));
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.version(), v0);
+        assert!(!doc.undo());
+    }
+
+    #[test]
+    fn replace_full_text_single_undo_and_preserves_cursor() {
+        let mut doc = ScriptDocument::from_str(
+            PathBuf::from("a.rs"),
+            "fn main(){\nlet   x=1;\n}\n",
+        );
+        // Place cursor on line 1, col 4
+        let pos = doc.line_col_to_char(1, 4);
+        doc.set_cursor(pos, false);
+
+        let formatted = "fn main() {\n    let x = 1;\n}\n";
+        assert!(doc.replace_full_text_preserving_cursor(formatted));
+        assert_eq!(doc.text(), formatted);
+        assert!(doc.is_dirty());
+        assert_eq!(doc.cursor_line_col(), (1, 4));
+
+        // Single undo reverts the entire format and restores original cursor.
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "fn main(){\nlet   x=1;\n}\n");
+        assert_eq!(doc.cursor_line_col(), (1, 4));
+        assert!(!doc.undo());
+
+        // Redo restores formatted text and preserved cursor.
+        assert!(doc.redo());
+        assert_eq!(doc.text(), formatted);
+        assert_eq!(doc.cursor_line_col(), (1, 4));
     }
 }

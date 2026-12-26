@@ -15,14 +15,15 @@ use lsp_types::{
     CompletionItemCapability, CompletionItemKind, CompletionParams, CompletionResponse,
     CompletionTextEdit, CompletionTriggerKind, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverClientCapabilities,
-    HoverContents, HoverParams, InitializeParams, InitializeResult, InsertTextFormat, MarkupKind,
-    Position, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    SemanticTokensClientCapabilities, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    DocumentFormattingParams, Documentation, DynamicRegistrationClientCapabilities,
+    FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse, Hover,
+    HoverClientCapabilities, HoverContents, HoverParams, InitializeParams, InitializeResult,
+    InsertTextFormat, MarkupKind, Position, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, SemanticTokensClientCapabilities, SemanticTokensFullOptions,
+    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, TextDocumentClientCapabilities,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TokenFormat, Uri,
+    TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TextEdit, TokenFormat, Uri,
     VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkspaceFolder,
 };
 use serde_json::{Value, json};
@@ -164,6 +165,10 @@ pub enum LspEvent {
         request_id: u64,
         location: Option<LspLocation>,
     },
+    Formatting {
+        request_id: u64,
+        edits: Result<Vec<LspTextEdit>, String>,
+    },
 }
 
 #[derive(Debug)]
@@ -173,6 +178,7 @@ enum PendingRequest {
     Completion,
     Hover,
     Definition,
+    Formatting,
 }
 
 /// Manages a background `rust-analyzer` process and JSON-RPC 2.0 stdio session.
@@ -514,6 +520,32 @@ impl LspClient {
         Some(self.send_request("textDocument/definition", params, PendingRequest::Definition))
     }
 
+    /// Requests full-document formatting via `textDocument/formatting`.
+    pub fn request_formatting(
+        &self,
+        path: &Path,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Option<u64> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let uri = path_to_lsp_uri(path)?;
+        let params = DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            options: FormattingOptions {
+                tab_size,
+                insert_spaces,
+                properties: HashMap::new(),
+                trim_trailing_whitespace: Some(true),
+                insert_final_newline: Some(true),
+                trim_final_newlines: Some(true),
+            },
+            work_done_progress_params: Default::default(),
+        };
+        Some(self.send_request("textDocument/formatting", params, PendingRequest::Formatting))
+    }
+
     /// Cancels an in-flight LSP request by ID.
     pub fn cancel_request(&self, id: u64) {
         if let Ok(mut map) = self.pending.lock() {
@@ -549,6 +581,9 @@ impl LspClient {
                 hover: Some(HoverClientCapabilities {
                     content_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
                     ..Default::default()
+                }),
+                formatting: Some(DynamicRegistrationClientCapabilities {
+                    dynamic_registration: Some(false),
                 }),
                 semantic_tokens: Some(SemanticTokensClientCapabilities {
                     dynamic_registration: Some(false),
@@ -727,6 +762,17 @@ fn handle_server_message(
                         location: None,
                     });
                 }
+                PendingRequest::Formatting => {
+                    let msg_str = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LSP formatting error")
+                        .to_string();
+                    let _ = tx_events.send(LspEvent::Formatting {
+                        request_id: id,
+                        edits: Err(msg_str),
+                    });
+                }
                 _ => {}
             }
             return;
@@ -805,6 +851,13 @@ fn handle_server_message(
                 let _ = tx_events.send(LspEvent::Definition {
                     request_id: id,
                     location,
+                });
+            }
+            PendingRequest::Formatting => {
+                let edits = convert_formatting_response(result);
+                let _ = tx_events.send(LspEvent::Formatting {
+                    request_id: id,
+                    edits,
                 });
             }
         }
@@ -1183,6 +1236,19 @@ fn lsp_range_to_text_range(r: lsp_types::Range) -> TextRange {
     }
 }
 
+fn convert_formatting_response(result: Value) -> Result<Vec<LspTextEdit>, String> {
+    let raw = serde_json::from_value::<Option<Vec<TextEdit>>>(result)
+        .map_err(|e| format!("Failed to decode LSP formatting edits: {e}"))?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| LspTextEdit {
+            range: lsp_range_to_text_range(e.range),
+            new_text: e.new_text,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,6 +1320,27 @@ mod tests {
         let uri = path_to_lsp_uri(&cwd).expect("cwd should convert to URI");
         let back = lsp_uri_to_path(&uri).expect("URI should convert back to path");
         assert_eq!(normalize_path(&cwd), normalize_path(&back));
+    }
+
+    #[test]
+    fn decodes_formatting_text_edits_response() {
+        let payload = json!([
+            {
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 9 }
+                },
+                "newText": "fn main() {"
+            }
+        ]);
+        let edits = convert_formatting_response(payload).expect("valid edits");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "fn main() {");
+        assert_eq!(edits[0].range.start, TextPosition { line: 0, col_utf16: 0 });
+        assert_eq!(edits[0].range.end, TextPosition { line: 0, col_utf16: 9 });
+
+        let empty = convert_formatting_response(Value::Null).expect("null means no edits");
+        assert!(empty.is_empty());
     }
 
     #[test]

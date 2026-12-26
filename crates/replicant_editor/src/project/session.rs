@@ -140,10 +140,16 @@ pub struct EditorSession {
     pub recent_projects: Vec<RecentProject>,
     #[serde(default)]
     pub layout: EditorLayoutPrefs,
+    #[serde(default = "default_format_on_save")]
+    pub format_on_save: bool,
 }
 
 fn default_session_version() -> u32 {
     SESSION_SCHEMA_VERSION
+}
+
+fn default_format_on_save() -> bool {
+    true
 }
 
 impl Default for EditorSession {
@@ -153,6 +159,7 @@ impl Default for EditorSession {
             last_project: None,
             recent_projects: Vec::new(),
             layout: EditorLayoutPrefs::default(),
+            format_on_save: default_format_on_save(),
         }
     }
 }

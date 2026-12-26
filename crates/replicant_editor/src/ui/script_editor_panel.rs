@@ -18,7 +18,8 @@ use gpui::{
 
 use crate::editor::highlight::utf16_col_to_byte;
 use crate::editor::{
-    RustHighlighter, ScriptDocument, apply_completion, filter_completions,
+    RustHighlighter, ScriptDocument, apply_completion, apply_lsp_text_edits, filter_completions,
+    format_rust_with_rustfmt,
 };
 use crate::host::EngineHost;
 use crate::lsp::{
@@ -39,6 +40,16 @@ const LINE_HEIGHT_PX: f32 = 20.0;
 const MAX_VISIBLE_COMPLETIONS: usize = 8;
 const HOVER_DWELL_MS: u64 = 350;
 const HOVER_DISMISS_GRACE_MS: u64 = 180;
+const FORMAT_ON_SAVE_LSP_TIMEOUT_SECS: u64 = 2;
+
+struct PendingFormatRequest {
+    id: u64,
+    path: PathBuf,
+    version: i32,
+    save_after_format: bool,
+    lsp_req_id: Option<u64>,
+    started_at: Instant,
+}
 
 struct CompletionState {
     trigger_line: usize,
@@ -102,6 +113,10 @@ pub struct ScriptEditorPanel {
     hover_mouse_inside_popup: bool,
     hover_dismiss_at: Option<Instant>,
     pending_mouse_hover: Option<PendingMouseHover>,
+    format_on_save: bool,
+    next_format_id: u64,
+    pending_format: Option<PendingFormatRequest>,
+    _format_task: Option<Task<()>>,
     _lsp_poll_task: Option<Task<()>>,
 }
 
@@ -135,8 +150,21 @@ impl ScriptEditorPanel {
             hover_mouse_inside_popup: false,
             hover_dismiss_at: None,
             pending_mouse_hover: None,
+            format_on_save: true,
+            next_format_id: 1,
+            pending_format: None,
+            _format_task: None,
             _lsp_poll_task: None,
         }
+    }
+
+    #[must_use]
+    pub const fn format_on_save(&self) -> bool {
+        self.format_on_save
+    }
+
+    pub fn set_format_on_save(&mut self, enabled: bool) {
+        self.format_on_save = enabled;
     }
 
     fn ensure_lsp_started(&mut self, file_path: &Path, cx: &mut Context<Self>) {
@@ -219,6 +247,26 @@ impl ScriptEditorPanel {
             pending.requested = true;
             let (line, col) = (pending.line, pending.col);
             self.trigger_hover_at(line, col);
+        }
+
+        // Guard format-on-save LSP requests against hanging if rust-analyzer is busy.
+        if let Some(req) = &self.pending_format
+            && req.save_after_format
+            && req.lsp_req_id.is_some()
+            && req.started_at.elapsed() >= Duration::from_secs(FORMAT_ON_SAVE_LSP_TIMEOUT_SECS)
+        {
+            let req = self.pending_format.take().unwrap();
+            if let Some(lsp_id) = req.lsp_req_id
+                && let Some(client) = self.lsp.as_ref()
+            {
+                client.cancel_request(lsp_id);
+            }
+            log::warn!(
+                "LSP formatting timed out after {}s during save; saving without formatting",
+                FORMAT_ON_SAVE_LSP_TIMEOUT_SECS
+            );
+            self.commit_save_and_build_path(&req.path, false, cx);
+            changed = true;
         }
 
         let events = match self.lsp.as_ref() {
@@ -315,6 +363,17 @@ impl ScriptEditorPanel {
                         changed = true;
                     }
                 }
+                LspEvent::Formatting { request_id, edits } => {
+                    if self
+                        .pending_format
+                        .as_ref()
+                        .is_some_and(|p| p.lsp_req_id == Some(request_id))
+                    {
+                        let req = self.pending_format.take().unwrap();
+                        self.handle_lsp_formatting_result(req, edits, cx);
+                        changed = true;
+                    }
+                }
             }
         }
 
@@ -382,6 +441,208 @@ impl ScriptEditorPanel {
         }
         let pos = tab.doc.char_to_lsp_position(tab.doc.cursor_char());
         self.active_def_req = client.request_definition(tab.doc.path(), pos);
+    }
+
+    fn cancel_pending_format(&mut self) {
+        if let Some(req) = self.pending_format.take()
+            && let Some(lsp_id) = req.lsp_req_id
+            && let Some(client) = self.lsp.as_ref()
+        {
+            client.cancel_request(lsp_id);
+        }
+        self._format_task = None;
+    }
+
+    /// Formats the active script tab asynchronously (LSP `textDocument/formatting` when
+    /// `rust-analyzer` is ready, falling back to `rustfmt` on a background thread).
+    pub fn format_active(&mut self, cx: &mut Context<Self>) {
+        self.trigger_format(false, cx);
+    }
+
+    fn trigger_format(&mut self, save_after_format: bool, cx: &mut Context<Self>) {
+        if self.pending_lsp_sync.take().is_some() {
+            self.flush_active_tab_to_lsp();
+        }
+        self.cancel_pending_format();
+
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let path = tab.doc.path().to_path_buf();
+        let version = tab.doc.version();
+        let source = tab.doc.text();
+        let format_id = self.next_format_id;
+        self.next_format_id = self.next_format_id.wrapping_add(1).max(1);
+
+        if self.lsp_status == LspStatus::Ready
+            && let Some(client) = self.lsp.as_ref()
+            && let Some(lsp_req_id) = client.request_formatting(&path, 4, true)
+        {
+            self.pending_format = Some(PendingFormatRequest {
+                id: format_id,
+                path,
+                version,
+                save_after_format,
+                lsp_req_id: Some(lsp_req_id),
+                started_at: Instant::now(),
+            });
+            cx.notify();
+            return;
+        }
+
+        self.start_rustfmt_fallback(format_id, path, version, source, save_after_format, cx);
+    }
+
+    fn start_rustfmt_fallback(
+        &mut self,
+        format_id: u64,
+        path: PathBuf,
+        version: i32,
+        source: String,
+        save_after_format: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_format = Some(PendingFormatRequest {
+            id: format_id,
+            path: path.clone(),
+            version,
+            save_after_format,
+            lsp_req_id: None,
+            started_at: Instant::now(),
+        });
+
+        let task = cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { format_rust_with_rustfmt(&source, &path) })
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.finish_rustfmt_format(format_id, result, cx);
+            });
+        });
+        self._format_task = Some(task);
+        cx.notify();
+    }
+
+    fn handle_lsp_formatting_result(
+        &mut self,
+        req: PendingFormatRequest,
+        edits: Result<Vec<crate::lsp::LspTextEdit>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = normalize_path(&req.path);
+        match edits {
+            Ok(edits) => {
+                if let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| normalize_path(t.doc.path()) == norm)
+                    && self.tabs[idx].doc.version() == req.version
+                {
+                    let tab = &mut self.tabs[idx];
+                    let changed = apply_lsp_text_edits(&mut tab.doc, &edits);
+                    if changed {
+                        tab.highlighter.sync(&tab.doc);
+                        if let Some(client) = self.lsp.as_ref() {
+                            client.did_change(
+                                tab.doc.path(),
+                                tab.doc.version(),
+                                tab.doc.text(),
+                            );
+                            client.request_semantic_tokens(tab.doc.path());
+                        }
+                        if idx == self.active_tab {
+                            self.ensure_cursor_visible();
+                        }
+                    }
+                    self.last_error = None;
+                }
+                if req.save_after_format {
+                    self.commit_save_and_build_path(&req.path, false, cx);
+                }
+            }
+            Err(err) => {
+                log::debug!("LSP formatting failed ({err}); falling back to rustfmt");
+                if let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| normalize_path(t.doc.path()) == norm)
+                    && tab.doc.version() == req.version
+                {
+                    let source = tab.doc.text();
+                    self.start_rustfmt_fallback(
+                        req.id,
+                        req.path,
+                        req.version,
+                        source,
+                        req.save_after_format,
+                        cx,
+                    );
+                } else if req.save_after_format {
+                    self.commit_save_and_build_path(&req.path, false, cx);
+                }
+            }
+        }
+    }
+
+    fn finish_rustfmt_format(
+        &mut self,
+        format_id: u64,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending_format
+            .as_ref()
+            .is_some_and(|p| p.id == format_id)
+        {
+            return;
+        }
+        let req = self.pending_format.take().unwrap();
+        self._format_task = None;
+
+        let norm = normalize_path(&req.path);
+        match result {
+            Ok(formatted) => {
+                if let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| normalize_path(t.doc.path()) == norm)
+                    && self.tabs[idx].doc.version() == req.version
+                {
+                    let tab = &mut self.tabs[idx];
+                    let changed = tab
+                        .doc
+                        .replace_full_text_preserving_cursor(&formatted);
+                    if changed {
+                        tab.highlighter.sync(&tab.doc);
+                        if let Some(client) = self.lsp.as_ref() {
+                            client.did_change(
+                                tab.doc.path(),
+                                tab.doc.version(),
+                                tab.doc.text(),
+                            );
+                            client.request_semantic_tokens(tab.doc.path());
+                        }
+                        if idx == self.active_tab {
+                            self.ensure_cursor_visible();
+                        }
+                    }
+                    self.last_error = None;
+                }
+                if req.save_after_format {
+                    self.commit_save_and_build_path(&req.path, false, cx);
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+                if req.save_after_format {
+                    // Format errors (e.g. syntax errors) must never block saving.
+                    self.commit_save_and_build_path(&req.path, true, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn dismiss_completion(&mut self) {
@@ -510,6 +771,7 @@ impl ScriptEditorPanel {
         self.hover_mouse_inside_popup = false;
         self.hover_dismiss_at = None;
         self.pending_mouse_hover = None;
+        self.cancel_pending_format();
         self._lsp_poll_task = None;
         cx.notify();
     }
@@ -576,11 +838,37 @@ impl ScriptEditorPanel {
     }
 
     /// Saves the active script tab to disk and triggers a background WASM script build.
+    /// When `format_on_save` is enabled, formats the buffer first before saving.
     pub fn save_active_and_build(&mut self, cx: &mut Context<Self>) {
+        if self.format_on_save && !self.tabs.is_empty() {
+            self.trigger_format(true, cx);
+            return;
+        }
+        let Some(path) = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.doc.path().to_path_buf())
+        else {
+            return;
+        };
+        self.commit_save_and_build_path(&path, false, cx);
+    }
+
+    fn commit_save_and_build_path(
+        &mut self,
+        path: &Path,
+        preserve_format_error: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending_lsp_sync.take().is_some() {
             self.flush_active_tab_to_lsp();
         }
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let norm = normalize_path(path);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| normalize_path(t.doc.path()) == norm)
+        else {
             return;
         };
         let file_name = tab.doc.file_name();
@@ -588,7 +876,9 @@ impl ScriptEditorPanel {
         let saved_text = tab.doc.text();
         match tab.doc.save() {
             Ok(()) => {
-                self.last_error = None;
+                if !preserve_format_error {
+                    self.last_error = None;
+                }
                 if let Some(client) = self.lsp.as_ref() {
                     client.did_save(&saved_path, Some(saved_text));
                     client.request_semantic_tokens(&saved_path);
@@ -614,6 +904,13 @@ impl ScriptEditorPanel {
             return;
         }
         let removed = self.tabs.remove(index);
+        if self
+            .pending_format
+            .as_ref()
+            .is_some_and(|p| normalize_path(&p.path) == normalize_path(removed.doc.path()))
+        {
+            self.cancel_pending_format();
+        }
         if let Some(client) = self.lsp.as_ref() {
             client.did_close(removed.doc.path());
         }
@@ -968,6 +1265,13 @@ impl ScriptEditorPanel {
             }
         }
 
+        // Format Document (Shift+Alt+F)
+        if ks.modifiers.alt && shift && !ctrl_or_cmd && ks.key.as_str() == "f" {
+            self.dismiss_completion();
+            self.format_active(cx);
+            return;
+        }
+
         if ks.modifiers.alt {
             return;
         }
@@ -1216,6 +1520,8 @@ impl Render for ScriptEditorPanel {
         let right_controls = if let Some(tab) = self.tabs.get(self.active_tab) {
             let (line, col) = tab.doc.cursor_line_col();
             let dirty = tab.doc.is_dirty();
+            let is_formatting = self.pending_format.is_some();
+            let format_on_save = self.format_on_save;
             div()
                 .flex()
                 .items_center()
@@ -1257,6 +1563,63 @@ impl Render for ScriptEditorPanel {
                             cx.notify();
                         }))
                         .child("F12:Def"),
+                )
+                .child(
+                    div()
+                        .id("script-format-btn")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if is_formatting {
+                            rgb(0x1e3a5f)
+                        } else {
+                            rgb(0x2b303b)
+                        })
+                        .text_color(if is_formatting {
+                            rgb(0x93c5fd)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_completion();
+                            this.format_active(cx);
+                        }))
+                        .child(if is_formatting {
+                            "Formatting..."
+                        } else {
+                            "Format"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("script-format-on-save-btn")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if format_on_save {
+                            rgb(0x1e3a34)
+                        } else {
+                            rgb(0x2b303b)
+                        })
+                        .text_color(if format_on_save {
+                            rgb(0x6ee7b7)
+                        } else {
+                            rgb(0x94a3b8)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.format_on_save = !this.format_on_save;
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child(if format_on_save {
+                            "Fmt:On"
+                        } else {
+                            "Fmt:Off"
+                        }),
                 )
                 .child(
                     div()

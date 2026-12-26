@@ -184,7 +184,11 @@ impl EditorWorkspace {
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
-        let script_editor = cx.new(|cx| ScriptEditorPanel::new(Rc::clone(&host), cx));
+        let script_editor = cx.new(|cx| {
+            let mut panel = ScriptEditorPanel::new(Rc::clone(&host), cx);
+            panel.set_format_on_save(session.format_on_save);
+            panel
+        });
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
@@ -222,6 +226,11 @@ impl EditorWorkspace {
             this.notify_all(cx);
         });
         let sub_s = cx.subscribe(&script_editor, |this, _, _: &EditorChanged, cx| {
+            let format_on_save = this.script_editor.read(cx).format_on_save();
+            if this.session.format_on_save != format_on_save {
+                this.session.format_on_save = format_on_save;
+                this.session.save();
+            }
             this.save_active_project_session(cx);
             this.notify_all(cx);
         });
