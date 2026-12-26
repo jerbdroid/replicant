@@ -2750,6 +2750,12 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
+    /// Returns the entity's raw [`Name`] component, if present.
+    #[must_use]
+    pub fn entity_name_component(&self, entity: Entity) -> Option<Name> {
+        self.app.as_ref()?.world().get::<Name>(entity).cloned()
+    }
+
     /// Snapshots all dedicated 2D components and generic [`SceneValue`] components for the
     /// currently selected entity.
     #[must_use]

@@ -75,6 +75,11 @@ struct LiveBehavior {
     instance: Box<dyn DynBehaviorInstance>,
 }
 
+struct BehaviorSlot {
+    entity: ScriptEntity,
+    entries: Option<Vec<(String, LiveBehavior)>>,
+}
+
 /// Builder passed to a script module's `register(app: &mut ScriptApp)` entry point.
 #[derive(Default)]
 pub struct ScriptApp {
@@ -189,7 +194,9 @@ impl ScriptApp {
             world: self.world,
             manifest: self.manifest,
             behavior_factories: self.behavior_factories,
-            behaviors: BTreeMap::new(),
+            behaviors: Vec::new(),
+            behavior_index: HashMap::new(),
+            has_pending_spawns: false,
             fixed_pre_systems: self.fixed_pre_systems,
             fixed_post_systems: self.fixed_post_systems,
             update_pre_systems: self.update_pre_systems,
@@ -203,7 +210,9 @@ pub struct ScriptModuleInstance {
     world: ScriptWorld,
     manifest: ScriptModuleManifest,
     behavior_factories: HashMap<&'static str, BehaviorFactoryFn>,
-    behaviors: BTreeMap<ScriptEntity, Vec<(String, LiveBehavior)>>,
+    behaviors: Vec<BehaviorSlot>,
+    behavior_index: HashMap<ScriptEntity, usize>,
+    has_pending_spawns: bool,
     fixed_pre_systems: Vec<ScriptSystemFn>,
     fixed_post_systems: Vec<ScriptSystemFn>,
     update_pre_systems: Vec<ScriptSystemFn>,
@@ -223,8 +232,8 @@ impl ScriptModuleInstance {
         &self.world
     }
 
-    /// Applies batched host Sync-In: updates time/input/events, despawns removed entities,
-    /// syncs mirrored transforms/names, and hydrates new script components and behaviors.
+    /// Applies batched delta host Sync-In: updates time/input/events, despawns removed entities,
+    /// hydrates new/edited entities, and applies changed mirrored transforms/names.
     pub fn sync_in(&mut self, frame: &ScriptFrameInput) -> Result<(), ScriptError> {
         self.world.set_frame_header(
             frame.time,
@@ -237,8 +246,8 @@ impl ScriptModuleInstance {
             self.despawn_entity(entity);
         }
 
-        // 2. Sync entity headers and hydrate initial components / behaviors.
-        for ent in &frame.entities {
+        // 2. Hydrate newly simulating or Inspector-edited entities.
+        for ent in &frame.hydrated_entities {
             self.world
                 .sync_entity_header(ent.entity, ent.name.clone(), ent.transform);
 
@@ -251,10 +260,13 @@ impl ScriptModuleInstance {
             }
 
             if let Some(ref behavior_specs) = ent.initial_behaviors {
-                let mut live_list = Vec::new();
+                let mut live_list = Vec::with_capacity(behavior_specs.len());
                 for spec in behavior_specs {
                     if let Some(&factory) = self.behavior_factories.get(spec.type_name.as_str()) {
                         let instance = factory(&spec.properties)?;
+                        if spec.enabled {
+                            self.has_pending_spawns = true;
+                        }
                         live_list.push((
                             spec.type_name.clone(),
                             LiveBehavior {
@@ -266,34 +278,75 @@ impl ScriptModuleInstance {
                     }
                 }
                 if !live_list.is_empty() {
-                    self.behaviors.insert(ent.entity, live_list);
+                    self.insert_behaviors(ent.entity, live_list);
                 }
             }
         }
 
-        // 3. Fire `on_spawn` for any newly hydrated behaviors.
-        self.fire_pending_spawns();
+        // 3. Apply delta mirrored Transform and Name updates.
+        for &(entity, transform) in &frame.transform_updates {
+            self.world.sync_transform(entity, transform);
+        }
+        for (entity, name) in &frame.name_updates {
+            self.world.sync_name(*entity, name.clone());
+        }
+
+        // 4. Fire `on_spawn` for any newly hydrated behaviors.
+        if self.has_pending_spawns {
+            self.fire_pending_spawns();
+        }
         Ok(())
     }
 
+    fn insert_behaviors(
+        &mut self,
+        entity: ScriptEntity,
+        list: Vec<(String, LiveBehavior)>,
+    ) {
+        if let Some(&idx) = self.behavior_index.get(&entity) {
+            self.behaviors[idx].entries = Some(list);
+        } else {
+            let idx = self.behaviors.len();
+            self.behaviors.push(BehaviorSlot {
+                entity,
+                entries: Some(list),
+            });
+            self.behavior_index.insert(entity, idx);
+        }
+    }
+
+    fn remove_behaviors(&mut self, entity: ScriptEntity) -> Option<Vec<(String, LiveBehavior)>> {
+        let idx = self.behavior_index.remove(&entity)?;
+        let last_idx = self.behaviors.len() - 1;
+        let removed = self.behaviors.swap_remove(idx);
+        if idx < last_idx {
+            let moved_entity = self.behaviors[idx].entity;
+            self.behavior_index.insert(moved_entity, idx);
+        }
+        removed.entries
+    }
+
     fn fire_pending_spawns(&mut self) {
-        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
-        for entity in entities {
-            if let Some(mut list) = self.behaviors.remove(&entity) {
-                for (_, entry) in &mut list {
-                    if entry.enabled && !entry.spawned {
-                        entry.spawned = true;
-                        let mut ctx = ScriptContext::new(entity, &mut self.world);
-                        entry.instance.on_spawn(&mut ctx);
-                    }
+        self.has_pending_spawns = false;
+        let len = self.behaviors.len();
+        for i in 0..len {
+            let entity = self.behaviors[i].entity;
+            let Some(mut list) = self.behaviors[i].entries.take() else {
+                continue;
+            };
+            for (_, entry) in &mut list {
+                if entry.enabled && !entry.spawned {
+                    entry.spawned = true;
+                    let mut ctx = ScriptContext::new(entity, &mut self.world);
+                    entry.instance.on_spawn(&mut ctx);
                 }
-                self.behaviors.insert(entity, list);
             }
+            self.behaviors[i].entries = Some(list);
         }
     }
 
     fn despawn_entity(&mut self, entity: ScriptEntity) {
-        if let Some(mut list) = self.behaviors.remove(&entity) {
+        if let Some(mut list) = self.remove_behaviors(entity) {
             for (_, entry) in &mut list {
                 if entry.spawned {
                     let mut ctx = ScriptContext::new(entity, &mut self.world);
@@ -310,22 +363,24 @@ impl ScriptModuleInstance {
             sys(&mut self.world);
         }
 
-        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
-        for entity in entities {
-            if let Some(mut list) = self.behaviors.remove(&entity) {
-                for (_, entry) in &mut list {
-                    if entry.enabled {
-                        if !entry.spawned {
-                            entry.spawned = true;
-                            let mut ctx = ScriptContext::new(entity, &mut self.world);
-                            entry.instance.on_spawn(&mut ctx);
-                        }
+        let len = self.behaviors.len();
+        for i in 0..len {
+            let entity = self.behaviors[i].entity;
+            let Some(mut list) = self.behaviors[i].entries.take() else {
+                continue;
+            };
+            for (_, entry) in &mut list {
+                if entry.enabled {
+                    if !entry.spawned {
+                        entry.spawned = true;
                         let mut ctx = ScriptContext::new(entity, &mut self.world);
-                        entry.instance.on_fixed_update(&mut ctx, dt);
+                        entry.instance.on_spawn(&mut ctx);
                     }
+                    let mut ctx = ScriptContext::new(entity, &mut self.world);
+                    entry.instance.on_fixed_update(&mut ctx, dt);
                 }
-                self.behaviors.insert(entity, list);
             }
+            self.behaviors[i].entries = Some(list);
         }
 
         for sys in &mut self.fixed_post_systems {
@@ -339,22 +394,24 @@ impl ScriptModuleInstance {
             sys(&mut self.world);
         }
 
-        let entities: Vec<ScriptEntity> = self.behaviors.keys().copied().collect();
-        for entity in entities {
-            if let Some(mut list) = self.behaviors.remove(&entity) {
-                for (_, entry) in &mut list {
-                    if entry.enabled {
-                        if !entry.spawned {
-                            entry.spawned = true;
-                            let mut ctx = ScriptContext::new(entity, &mut self.world);
-                            entry.instance.on_spawn(&mut ctx);
-                        }
+        let len = self.behaviors.len();
+        for i in 0..len {
+            let entity = self.behaviors[i].entity;
+            let Some(mut list) = self.behaviors[i].entries.take() else {
+                continue;
+            };
+            for (_, entry) in &mut list {
+                if entry.enabled {
+                    if !entry.spawned {
+                        entry.spawned = true;
                         let mut ctx = ScriptContext::new(entity, &mut self.world);
-                        entry.instance.on_update(&mut ctx, dt);
+                        entry.instance.on_spawn(&mut ctx);
                     }
+                    let mut ctx = ScriptContext::new(entity, &mut self.world);
+                    entry.instance.on_update(&mut ctx, dt);
                 }
-                self.behaviors.insert(entity, list);
             }
+            self.behaviors[i].entries = Some(list);
         }
 
         for sys in &mut self.update_post_systems {
@@ -379,8 +436,11 @@ impl ScriptModuleInstance {
             out.entry(entity).or_default().components = comps;
         }
 
-        for (&entity, list) in &self.behaviors {
-            let entry = out.entry(entity).or_default();
+        for slot in &self.behaviors {
+            let Some(ref list) = slot.entries else {
+                continue;
+            };
+            let entry = out.entry(slot.entity).or_default();
             for (type_name, live) in list {
                 if let Ok(props) = live.instance.serialize_state() {
                     entry.behaviors.push(ScriptBehaviorSync {
@@ -422,7 +482,7 @@ impl ScriptModuleInstance {
                 }
             }
             if !live_list.is_empty() {
-                self.behaviors.insert(entity, live_list);
+                self.insert_behaviors(entity, live_list);
             }
         }
         Ok(())
@@ -471,7 +531,7 @@ mod tests {
         let mut components = BTreeMap::new();
         components.insert("game::TestComp".into(), ScriptValue::Unit);
         let frame = ScriptFrameInput {
-            entities: vec![ScriptEntitySyncIn {
+            hydrated_entities: vec![ScriptEntitySyncIn {
                 entity,
                 name: Some("hero".into()),
                 transform: None,
@@ -488,7 +548,7 @@ mod tests {
         instance
             .sync_in(&frame)
             .expect("unit values should hydrate using defaults");
-        assert!(instance.behaviors.contains_key(&entity));
+        assert!(instance.behavior_index.contains_key(&entity));
         assert!(instance.world.get::<TestComp>(entity).is_some());
     }
 

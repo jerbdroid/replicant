@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use cerberus::ecs::Entity;
 use replicant_assets::{AssetId, AssetServer, Handle, LoadState};
 use replicant_script_sdk::{
-    ScriptApp, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptModuleManifest, ScriptValue,
+    ScriptApp, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptModuleManifest,
+    ScriptTransform, ScriptValue,
 };
 
 use crate::asset::ScriptModuleAsset;
@@ -44,6 +45,8 @@ pub struct ScriptHost {
     entity_to_script: HashMap<Entity, ScriptEntity>,
     script_to_entity: HashMap<ScriptEntity, Entity>,
     hydrated_entities: HashSet<Entity>,
+    last_synced_transforms: HashMap<Entity, ScriptTransform>,
+    last_synced_names: HashMap<Entity, String>,
     next_script_entity: u64,
     /// Events queued for delivery to scripts on the next tick.
     incoming_events: Vec<ScriptEventEnvelope>,
@@ -63,6 +66,8 @@ impl ScriptHost {
             entity_to_script: HashMap::new(),
             script_to_entity: HashMap::new(),
             hydrated_entities: HashSet::new(),
+            last_synced_transforms: HashMap::new(),
+            last_synced_names: HashMap::new(),
             next_script_entity: 1,
             incoming_events: Vec::new(),
             pending_wasm_assets: Vec::new(),
@@ -104,6 +109,9 @@ impl ScriptHost {
         } else {
             self.runtimes.push(runtime);
         }
+        // Ensure the newly added runtime receives mirrored transforms/names on the next tick.
+        self.last_synced_transforms.clear();
+        self.last_synced_names.clear();
         self.revision = self.revision.wrapping_add(1);
         self
     }
@@ -169,6 +177,8 @@ impl ScriptHost {
         self.entity_to_script.clear();
         self.script_to_entity.clear();
         self.hydrated_entities.clear();
+        self.last_synced_transforms.clear();
+        self.last_synced_names.clear();
         self.incoming_events.clear();
         self.pending_wasm_assets.clear();
         self.loaded_wasm_assets.clear();
@@ -186,6 +196,8 @@ impl ScriptHost {
         let removed = self.runtimes.len() < before || removed_asset;
         if removed {
             self.hydrated_entities.clear();
+            self.last_synced_transforms.clear();
+            self.last_synced_names.clear();
             self.revision = self.revision.wrapping_add(1);
         }
         removed
@@ -238,6 +250,9 @@ impl ScriptHost {
         }
         // Swap replaces and drops the old runtime (freeing the old wasmtime::Store completely).
         self.runtimes[idx] = new_runtime;
+        // Re-sync mirrored Transform & Name into the freshly instantiated runtime on the next tick.
+        self.last_synced_transforms.clear();
+        self.last_synced_names.clear();
         self.revision = self.revision.wrapping_add(1);
         Ok(count)
     }
@@ -326,6 +341,38 @@ impl ScriptHost {
     #[inline]
     pub fn mark_dirty_hydration(&mut self, entity: Entity) {
         self.hydrated_entities.remove(&entity);
+        self.last_synced_transforms.remove(&entity);
+        self.last_synced_names.remove(&entity);
+    }
+
+    /// Returns `true` if `transform` differs from the last transform synced for `entity`.
+    #[inline]
+    #[must_use]
+    pub fn needs_transform_sync(&self, entity: Entity, transform: ScriptTransform) -> bool {
+        self.last_synced_transforms
+            .get(&entity)
+            .is_none_or(|&prev| prev != transform)
+    }
+
+    /// Records `transform` as the latest transform synchronized between host and guest for `entity`.
+    #[inline]
+    pub fn record_synced_transform(&mut self, entity: Entity, transform: ScriptTransform) {
+        self.last_synced_transforms.insert(entity, transform);
+    }
+
+    /// Returns `true` if `name` differs from the last name synced for `entity`.
+    #[inline]
+    #[must_use]
+    pub fn needs_name_sync(&self, entity: Entity, name: &str) -> bool {
+        self.last_synced_names
+            .get(&entity)
+            .is_none_or(|prev| prev != name)
+    }
+
+    /// Records `name` as the latest name synchronized between host and guest for `entity`.
+    #[inline]
+    pub fn record_synced_name(&mut self, entity: Entity, name: String) {
+        self.last_synced_names.insert(entity, name);
     }
 
     /// Finds all previously hydrated entities that are no longer present in `active_entities`,
@@ -342,6 +389,8 @@ impl ScriptHost {
         let mut despawned = Vec::with_capacity(removed.len());
         for entity in removed {
             self.hydrated_entities.remove(&entity);
+            self.last_synced_transforms.remove(&entity);
+            self.last_synced_names.remove(&entity);
             if let Some(se) = self.entity_to_script.remove(&entity) {
                 self.script_to_entity.remove(&se);
                 despawned.push(se);

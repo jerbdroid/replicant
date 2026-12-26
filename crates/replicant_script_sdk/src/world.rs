@@ -438,6 +438,16 @@ impl ScriptWorld {
         }
     }
 
+    pub(crate) fn sync_transform(&mut self, entity: ScriptEntity, transform: ScriptTransform) {
+        let slot = self.entities.get_or_alloc(entity);
+        self.transforms.insert_clean(slot, entity, transform);
+    }
+
+    pub(crate) fn sync_name(&mut self, entity: ScriptEntity, name: String) {
+        let slot = self.entities.get_or_alloc(entity);
+        self.names.insert(slot, entity, name);
+    }
+
     pub(crate) fn insert_component_from_value(
         &mut self,
         entity: ScriptEntity,

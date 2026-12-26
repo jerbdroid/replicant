@@ -17,13 +17,14 @@ use gpui::{
 };
 use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
 use replicant::{
-    Camera2d, Color, LightOccluder2d, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
+    Camera2d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
     SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
     EditorCommand, SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand,
-    SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand, SetTransformCommand,
+    SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
+    SetTransformCommand,
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
@@ -88,6 +89,7 @@ enum EditMode {
     Float,
     Integer,
     HexColor,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -427,6 +429,125 @@ impl InspectorPanel {
 
         // Prevent workspace shortcuts (delete/backspace/q/w/e/r/f) while typing in a field.
         cx.stop_propagation();
+    }
+
+    fn render_entity_name_input(
+        &self,
+        entity: Entity,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let field = FieldKey::Static("entity-name");
+        let is_editing = self
+            .active_edit
+            .as_ref()
+            .is_some_and(|e| e.is_for(entity, &field));
+
+        if is_editing {
+            let edit = self.active_edit.as_ref().expect("checked above");
+            let content = if edit.select_all {
+                div()
+                    .px(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(0x2563eb))
+                    .text_color(rgb(0xffffff))
+                    .child(edit.buffer.clone())
+                    .into_any_element()
+            } else {
+                let cursor = edit.cursor.min(edit.buffer.len());
+                render_text_with_block_cursor(
+                    &edit.buffer,
+                    cursor,
+                    self.cursor_blink.is_visible(),
+                    rgb(0x60a5fa).into(),
+                    rgb(0x0f172a).into(),
+                )
+                .into_any_element()
+            };
+
+            div()
+                .id("inspector-entity-name")
+                .w_full()
+                .h(px(22.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x14161b))
+                .border_1()
+                .border_color(rgb(0x3b82f6))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0xf8fafc))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window);
+                        if let Some(ref mut e) = this.active_edit
+                            && e.select_all
+                        {
+                            e.select_all = false;
+                            e.cursor = e.buffer.len();
+                            this.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(content)
+                .into_any_element()
+        } else {
+            let edit_text = name.clone();
+            let commit: CommitFn = Rc::new(move |this, text, cx| {
+                let before = this.host.borrow().entity_name_component(entity);
+                if before.as_ref().map(Name::as_str) == Some(text) {
+                    return;
+                }
+                let after = Some(Name::new(text));
+                this.run_cmd(
+                    Box::new(
+                        SetNameCommand::new(entity, before, after).with_label("Rename Entity"),
+                    ),
+                    cx,
+                );
+            });
+
+            div()
+                .id("inspector-entity-name")
+                .w_full()
+                .h(px(22.0))
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(rgb(0x232732))
+                .hover(|s| s.bg(rgb(0x181b22)).border_color(rgb(0x475569)))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0xf8fafc))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.begin_edit(
+                            entity,
+                            field.clone(),
+                            edit_text.clone(),
+                            EditMode::Text,
+                            Rc::clone(&commit),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(name)
+                .into_any_element()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4963,25 +5084,15 @@ impl Render for InspectorPanel {
                     .rounded(px(4.0))
                     .bg(rgb(0x232732))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(self.render_entity_name_input(entity, info.name, cx))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf8fafc))
-                                    .child(info.name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x64748b))
-                                    .child(format!("Entity #{}", entity.index())),
-                            ),
+                            .px(px(4.0))
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child(format!("Entity #{}", entity.index())),
                     ),
             );
 
@@ -5196,6 +5307,7 @@ fn is_allowed_edit_char(c: char, mode: EditMode) -> bool {
         EditMode::Integer => c.is_ascii_digit() || c == '-' || c == '+',
         EditMode::Float => c.is_ascii_digit() || c == '-' || c == '+' || c == '.',
         EditMode::HexColor => c.is_ascii_hexdigit() || c == '#',
+        EditMode::Text => !c.is_control(),
     }
 }
 
@@ -5364,5 +5476,9 @@ mod tests {
         assert!(is_allowed_edit_char('f', EditMode::HexColor));
         assert!(is_allowed_edit_char('A', EditMode::HexColor));
         assert!(!is_allowed_edit_char('g', EditMode::HexColor));
+        assert!(is_allowed_edit_char('H', EditMode::Text));
+        assert!(is_allowed_edit_char(' ', EditMode::Text));
+        assert!(is_allowed_edit_char('_', EditMode::Text));
+        assert!(!is_allowed_edit_char('\n', EditMode::Text));
     }
 }

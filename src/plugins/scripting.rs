@@ -16,7 +16,7 @@ use replicant_app::{
 use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
 use replicant_scripting::{
-    ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntitySyncIn,
+    ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntityHydrate,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
     ScriptLogLevel, ScriptReloadEvent, ScriptRuntime, ScriptTime, ScriptTransform, StaticRuntime,
 };
@@ -279,13 +279,10 @@ fn sync_script_data_defaults(world: &mut World, host: &ScriptHost) {
     }
 
     let entities: Vec<Entity> = world
-        .entity_records()
+        .combos()
         .iter()
-        .enumerate()
-        .filter_map(|(idx, rec)| {
-            rec.alive
-                .then(|| Entity::new(idx as u32, rec.generation))
-        })
+        .filter(|combo| !combo.entities.is_empty() && world.combo_has::<ScriptData>(combo.combo_id))
+        .flat_map(|combo| combo.entities.iter().copied())
         .collect();
 
     for entity in entities {
@@ -395,65 +392,86 @@ fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
     let input = snapshot_input(world);
     let incoming_events = host.take_incoming_events();
 
-    // Collect all currently simulating entities with `ScriptData`.
+    // Collect only simulating entities in archetypes that contain `ScriptData`.
     let mut active_entities = HashSet::new();
-    let mut entities_sync = Vec::new();
+    let mut hydrated_entities = Vec::new();
+    let mut transform_updates = Vec::new();
+    let mut name_updates = Vec::new();
 
-    for (idx, rec) in world.entity_records().iter().enumerate() {
-        if !rec.alive {
+    for combo in world.combos() {
+        if combo.entities.is_empty() || !world.combo_has::<ScriptData>(combo.combo_id) {
             continue;
         }
-        let entity = Entity::new(idx as u32, rec.generation);
-        let Some(script_data) = world.get::<ScriptData>(entity) else {
-            continue;
-        };
-        if !entity_is_simulating(world.get::<SceneMember>(entity)) {
-            continue;
-        }
-        active_entities.insert(entity);
 
-        let script_entity = host.get_or_assign_entity(entity);
-        let needs_hydration = !host.is_hydrated(entity);
-        if needs_hydration {
-            host.mark_hydrated(entity);
-        }
-
-        let name = world.get::<Name>(entity).map(|n| n.as_str().to_owned());
-        let transform = world.get::<Transform>(entity).copied().map(to_script_transform);
-
-        let (initial_components, initial_behaviors) = if needs_hydration {
-            let comps = if script_data.components.is_empty() {
-                None
-            } else {
-                Some(script_data.components.clone())
+        for &entity in &combo.entities {
+            if !entity_is_simulating(world.get::<SceneMember>(entity)) {
+                continue;
+            }
+            let Some(script_data) = world.get::<ScriptData>(entity) else {
+                continue;
             };
-            let behaviors = if script_data.behaviors.is_empty() {
-                None
-            } else {
-                Some(
-                    script_data
-                        .behaviors
-                        .iter()
-                        .map(|b| ScriptBehaviorSync {
-                            type_name: b.type_name.clone(),
-                            enabled: b.enabled,
-                            properties: b.properties.clone(),
-                        })
-                        .collect(),
-                )
-            };
-            (comps, behaviors)
-        } else {
-            (None, None)
-        };
+            active_entities.insert(entity);
 
-        entities_sync.push(ScriptEntitySyncIn {
-            entity: script_entity,
-            name,
-            transform,
-            initial_components,
-            initial_behaviors,
-        });
+            let script_entity = host.get_or_assign_entity(entity);
+            let needs_hydration = !host.is_hydrated(entity);
+            let host_tf = world.get::<Transform>(entity).copied().map(to_script_transform);
+            let host_name = world.get::<Name>(entity).map(Name::as_str);
+
+            if needs_hydration {
+                host.mark_hydrated(entity);
+                if let Some(tf) = host_tf {
+                    host.record_synced_transform(entity, tf);
+                }
+                let owned_name = host_name.map(|n| {
+                    let s = n.to_owned();
+                    host.record_synced_name(entity, s.clone());
+                    s
+                });
+
+                let initial_components = if script_data.components.is_empty() {
+                    None
+                } else {
+                    Some(script_data.components.clone())
+                };
+                let initial_behaviors = if script_data.behaviors.is_empty() {
+                    None
+                } else {
+                    Some(
+                        script_data
+                            .behaviors
+                            .iter()
+                            .map(|b| ScriptBehaviorSync {
+                                type_name: b.type_name.clone(),
+                                enabled: b.enabled,
+                                properties: b.properties.clone(),
+                            })
+                            .collect(),
+                    )
+                };
+
+                hydrated_entities.push(ScriptEntityHydrate {
+                    entity: script_entity,
+                    name: owned_name,
+                    transform: host_tf,
+                    initial_components,
+                    initial_behaviors,
+                });
+            } else {
+                if let Some(tf) = host_tf
+                    && host.needs_transform_sync(entity, tf)
+                {
+                    host.record_synced_transform(entity, tf);
+                    transform_updates.push((script_entity, tf));
+                }
+                if let Some(n) = host_name
+                    && host.needs_name_sync(entity, n)
+                {
+                    let owned = n.to_owned();
+                    host.record_synced_name(entity, owned.clone());
+                    name_updates.push((script_entity, owned));
+                }
+            }
+        }
     }
 
     let despawned_entities = host.prune_inactive(&active_entities);
@@ -462,7 +480,9 @@ fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
         time,
         input,
         incoming_events,
-        entities: entities_sync,
+        hydrated_entities,
+        transform_updates,
+        name_updates,
         despawned_entities,
     }
 }
@@ -492,12 +512,13 @@ fn log_script_message(world: &mut World, level: ScriptLogLevel, message: String)
 fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFrameOutput) {
     let mut temp_to_real: HashMap<ScriptEntity, Entity> = HashMap::new();
 
-    // 1. Apply dirty transforms first.
+    // 1. Apply dirty transforms first and record them so we don't echo them back on next Sync-In.
     for (script_entity, script_tf) in output.dirty_transforms {
         if let Some(entity) = host.resolve_entity(script_entity)
             && let Some(tf) = world.get_mut::<Transform>(entity)
         {
             *tf = from_script_transform(script_tf);
+            host.record_synced_transform(entity, script_tf);
         }
     }
 
@@ -512,6 +533,7 @@ fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFr
                     && let Some(tf) = world.get_mut::<Transform>(e)
                 {
                     *tf = from_script_transform(transform);
+                    host.record_synced_transform(e, transform);
                 }
             }
             ScriptCommand::SpawnEmpty {
@@ -1205,5 +1227,74 @@ mod tests {
         assert_eq!(beh_map.get("speed"), Some(&ScriptValue::F64(4.5)));
         assert_eq!(beh_map.get("weight"), Some(&ScriptValue::F64(0.5)));
         assert!(!beh_map.contains_key("legacy"));
+    }
+
+    #[test]
+    fn delta_sync_suppresses_unchanged_and_script_echoed_transforms() {
+        let mut world = World::new();
+        let mut host = ScriptHost::new();
+
+        // Spawn non-scripted entities (should be skipped completely by combo scan).
+        for i in 0..10 {
+            let e = spawn_spatial(&mut world, Transform::from_xyz(i as f32, 0.0, 0.0));
+            world.add_component(e, Name::new("Decoy")).unwrap();
+        }
+
+        // Spawn a simulating scripted entity.
+        let hero = spawn_spatial(&mut world, Transform::from_xyz(1.0, 2.0, 3.0));
+        world.add_component(hero, Name::new("Hero")).unwrap();
+        world.add_component(hero, SceneSimulating).unwrap();
+        world.add_component(hero, ScriptData::new()).unwrap();
+
+        // 1. First tick hydrates the entity once.
+        let frame1 = build_frame_input(&world, &mut host);
+        assert_eq!(frame1.hydrated_entities.len(), 1);
+        assert!(frame1.transform_updates.is_empty());
+        assert!(frame1.name_updates.is_empty());
+        let se = frame1.hydrated_entities[0].entity;
+
+        // 2. Second tick with no host changes sends empty delta channels.
+        let frame2 = build_frame_input(&world, &mut host);
+        assert!(frame2.hydrated_entities.is_empty());
+        assert!(frame2.transform_updates.is_empty());
+        assert!(frame2.name_updates.is_empty());
+
+        // 3. Script writes a dirty transform back on Sync-Out -> host must NOT echo it back.
+        let script_tf = ScriptTransform::from_xyz(10.0, 2.0, 3.0);
+        apply_frame_output(
+            &mut world,
+            &mut host,
+            ScriptFrameOutput {
+                dirty_transforms: vec![(se, script_tf)],
+                commands: Vec::new(),
+            },
+        );
+        assert_eq!(world.get::<Transform>(hero).unwrap().translation.x, 10.0);
+
+        let frame3 = build_frame_input(&world, &mut host);
+        assert!(frame3.hydrated_entities.is_empty());
+        assert!(
+            frame3.transform_updates.is_empty(),
+            "script-originated transform should not be echoed back"
+        );
+        assert!(frame3.name_updates.is_empty());
+
+        // 4. External host edit (e.g. physics/gizmo) + Name change triggers delta updates.
+        world.get_mut::<Transform>(hero).unwrap().translation.y = 42.0;
+        *world.get_mut::<Name>(hero).unwrap() = Name::new("RenamedHero");
+
+        let frame4 = build_frame_input(&world, &mut host);
+        assert!(frame4.hydrated_entities.is_empty());
+        assert_eq!(frame4.transform_updates.len(), 1);
+        assert_eq!(frame4.transform_updates[0].1.translation.y, 42.0);
+        assert_eq!(
+            frame4.name_updates,
+            vec![(se, "RenamedHero".to_owned())]
+        );
+
+        // 5. Following tick is clean again.
+        let frame5 = build_frame_input(&world, &mut host);
+        assert!(frame5.transform_updates.is_empty());
+        assert!(frame5.name_updates.is_empty());
     }
 }

@@ -28,9 +28,9 @@ pub use schema::{
     ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
 };
 pub use types::{
-    ScriptBehaviorSync, ScriptCommand, ScriptEntity, ScriptEntitySnapshot, ScriptEntitySyncIn,
-    ScriptError, ScriptEventEnvelope, ScriptFrameInput, ScriptFrameOutput, ScriptInputSnapshot,
-    ScriptLogLevel, ScriptTime, ScriptTransform,
+    ScriptBehaviorSync, ScriptCommand, ScriptEntity, ScriptEntityHydrate, ScriptEntitySnapshot,
+    ScriptEntitySyncIn, ScriptError, ScriptEventEnvelope, ScriptFrameInput, ScriptFrameOutput,
+    ScriptInputSnapshot, ScriptLogLevel, ScriptTime, ScriptTransform,
 };
 pub use value::{ScriptValue, from_script_value, to_script_value};
 pub use world::ScriptWorld;

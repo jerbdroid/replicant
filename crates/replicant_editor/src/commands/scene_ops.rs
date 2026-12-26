@@ -548,6 +548,9 @@ impl<T: cerberus::ecs::Component + Clone + Send + 'static> EditorCommand for Set
     }
 }
 
+/// Updates an entity's [`Name`] component, coalescing consecutive edits on the same entity.
+pub type SetNameCommand = SetComponentCommand<Name>;
+
 /// Updates an entity's [`Sprite`] component, coalescing consecutive edits on the same entity.
 pub type SetSpriteCommand = SetComponentCommand<Sprite>;
 

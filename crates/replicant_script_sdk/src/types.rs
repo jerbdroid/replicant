@@ -162,9 +162,10 @@ pub struct ScriptBehaviorSync {
     pub properties: ScriptValue,
 }
 
-/// Entity payload sent from Host → Runtime during Sync-In.
+/// Entity hydration payload sent from Host → Runtime when an entity first enters
+/// active simulation or is edited in the Inspector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ScriptEntitySyncIn {
+pub struct ScriptEntityHydrate {
     pub entity: ScriptEntity,
     pub name: Option<String>,
     pub transform: Option<ScriptTransform>,
@@ -174,13 +175,22 @@ pub struct ScriptEntitySyncIn {
     pub initial_behaviors: Option<Vec<ScriptBehaviorSync>>,
 }
 
-/// Batched input frame sent from Host → Runtime before stepping fixed/update schedules.
+/// Backwards-compatible alias for [`ScriptEntityHydrate`].
+pub type ScriptEntitySyncIn = ScriptEntityHydrate;
+
+/// Batched delta input frame sent from Host → Runtime before stepping fixed/update schedules.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScriptFrameInput {
     pub time: ScriptTime,
     pub input: ScriptInputSnapshot,
     pub incoming_events: Vec<ScriptEventEnvelope>,
-    pub entities: Vec<ScriptEntitySyncIn>,
+    /// Newly simulating or Inspector-rehydrated entities.
+    pub hydrated_entities: Vec<ScriptEntityHydrate>,
+    /// Mirrored transforms that changed on the host since the last sync.
+    pub transform_updates: Vec<(ScriptEntity, ScriptTransform)>,
+    /// Mirrored entity names that changed on the host since the last sync.
+    pub name_updates: Vec<(ScriptEntity, String)>,
+    /// Entities despawned or deactivated since the last sync.
     pub despawned_entities: Vec<ScriptEntity>,
 }
 

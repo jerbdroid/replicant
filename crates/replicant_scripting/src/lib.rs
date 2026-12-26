@@ -23,9 +23,10 @@ pub use wasm_runtime::WasmRuntime;
 pub use replicant_script_sdk::{
     HasPropertySchema, Mut, PropertyFieldDesc, PropertyKind, PropertySchema, QueryIter,
     ReadOnlyWorldQuery, ScriptApp, ScriptBehavior, ScriptBehaviorSync, ScriptCommand,
-    ScriptComponent, ScriptComponentDomain, ScriptContext, ScriptEntity, ScriptEntitySnapshot,
-    ScriptEntitySyncIn, ScriptError, ScriptEventEnvelope, ScriptFrameInput, ScriptFrameOutput,
-    ScriptInputSnapshot, ScriptLogLevel, ScriptModuleInstance, ScriptModuleManifest, ScriptStage,
-    ScriptTime, ScriptTransform, ScriptTypeKind, ScriptTypeManifest, ScriptValue, ScriptWorld,
-    With, Without, WorldQuery, from_script_value, to_script_value,
+    ScriptComponent, ScriptComponentDomain, ScriptContext, ScriptEntity, ScriptEntityHydrate,
+    ScriptEntitySnapshot, ScriptEntitySyncIn, ScriptError, ScriptEventEnvelope, ScriptFrameInput,
+    ScriptFrameOutput, ScriptInputSnapshot, ScriptLogLevel, ScriptModuleInstance,
+    ScriptModuleManifest, ScriptStage, ScriptTime, ScriptTransform, ScriptTypeKind,
+    ScriptTypeManifest, ScriptValue, ScriptWorld, With, Without, WorldQuery, from_script_value,
+    to_script_value,
 };

@@ -79,13 +79,15 @@ fn wasm_guest_hybrid_behavior_ecs_system_and_state_snapshot_roundtrip() {
         },
         input: input.clone(),
         incoming_events: Vec::new(),
-        entities: vec![ScriptEntitySyncIn {
+        hydrated_entities: vec![ScriptEntitySyncIn {
             entity,
             name: Some("WasmHero".to_owned()),
             transform: Some(ScriptTransform::from_xyz(0.0, 0.0, 0.0)),
             initial_components: Some(initial_components),
             initial_behaviors: Some(initial_behaviors),
         }],
+        transform_updates: Vec::new(),
+        name_updates: Vec::new(),
         despawned_entities: Vec::new(),
     };
 
@@ -112,13 +114,9 @@ fn wasm_guest_hybrid_behavior_ecs_system_and_state_snapshot_roundtrip() {
         time: frame.time,
         input,
         incoming_events: Vec::new(),
-        entities: vec![ScriptEntitySyncIn {
-            entity,
-            name: Some("WasmHero".to_owned()),
-            transform: Some(out.dirty_transforms[0].1),
-            initial_components: None,
-            initial_behaviors: None,
-        }],
+        hydrated_entities: Vec::new(),
+        transform_updates: vec![(entity, out.dirty_transforms[0].1)],
+        name_updates: vec![(entity, "WasmHero".to_owned())],
         despawned_entities: Vec::new(),
     };
     rt2.sync_in(&frame2).expect("sync_in 2");
