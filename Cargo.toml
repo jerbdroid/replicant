@@ -8,6 +8,7 @@ members = [
     "crates/replicant_gfx",
     "crates/replicant_gltf",
     "crates/replicant_io",
+    "crates/replicant_kinematic",
     "crates/replicant_platform",
     "crates/replicant_player",
     "crates/replicant_project",
@@ -52,6 +53,7 @@ replicant_collision = { path = "crates/replicant_collision" }
 replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
 replicant_io = { path = "crates/replicant_io" }
+replicant_kinematic = { path = "crates/replicant_kinematic" }
 replicant_platform = { path = "crates/replicant_platform" }
 replicant_player = { path = "crates/replicant_player" }
 replicant_project = { path = "crates/replicant_project" }
@@ -86,6 +88,7 @@ replicant_collision.workspace = true
 replicant_gfx.workspace = true
 replicant_gltf.workspace = true
 replicant_io.workspace = true
+replicant_kinematic.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true
 replicant_script_sdk.workspace = true

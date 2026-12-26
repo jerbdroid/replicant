@@ -26,6 +26,7 @@ pub use replicant_collision as collision_core;
 pub use replicant_gfx as gfx;
 pub use replicant_gltf as gltf;
 pub use replicant_io as io;
+pub use replicant_kinematic as kinematic;
 pub use replicant_platform as platform;
 pub use replicant_rhi as rhi;
 pub use replicant_script_sdk as script_sdk;

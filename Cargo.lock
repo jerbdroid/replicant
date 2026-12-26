@@ -4719,6 +4719,7 @@ dependencies = [
  "replicant_gfx",
  "replicant_gltf",
  "replicant_io",
+ "replicant_kinematic",
  "replicant_platform",
  "replicant_rhi",
  "replicant_script_sdk",
@@ -4804,6 +4805,15 @@ name = "replicant_io"
 version = "0.1.0"
 dependencies = [
  "ruzstd",
+]
+
+[[package]]
+name = "replicant_kinematic"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "replicant_collision",
+ "serde",
 ]
 
 [[package]]

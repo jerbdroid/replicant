@@ -1,0 +1,10 @@
+[package]
+name = "replicant_kinematic"
+version.workspace = true
+edition.workspace = true
+description = "2D & 3D kinematic movement and game-feel layer built on replicant_collision."
+
+[dependencies]
+glam.workspace = true
+replicant_collision.workspace = true
+serde.workspace = true
