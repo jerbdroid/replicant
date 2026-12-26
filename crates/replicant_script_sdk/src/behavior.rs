@@ -144,14 +144,15 @@ impl<'a> ScriptContext<'a> {
         self.world.emit_event(channel, payload);
     }
 
-    /// Queues spawning an empty spatial entity on the host.
+    /// Queues spawning an empty spatial entity on the host attributed to this behavior's entity.
     #[inline]
     pub fn spawn_empty(
         &mut self,
         name: Option<String>,
         transform: ScriptTransform,
     ) -> ScriptEntity {
-        self.world.spawn_empty(name, transform)
+        self.world
+            .spawn_empty_from(Some(self.entity), name, transform)
     }
 
     /// Queues despawning `entity` on the host.

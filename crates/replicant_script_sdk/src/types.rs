@@ -154,6 +154,8 @@ pub enum ScriptCommand {
     },
     SpawnEmpty {
         temp_id: ScriptEntity,
+        #[serde(default)]
+        source_entity: Option<ScriptEntity>,
         name: Option<String>,
         transform: ScriptTransform,
     },

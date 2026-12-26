@@ -13,7 +13,7 @@ use super::context::SceneState;
 use super::isolation::{
     IsolationLayer, SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible,
 };
-use super::{SceneCommand, SceneEvent, SceneManager};
+use super::{SceneCommand, SceneEvent, SceneManager, SceneTransitionState};
 use crate::scene::hierarchy::{Children, Parent, remove_parent};
 use crate::scene::scene_2d::AmbientLight2d;
 use crate::scene::serialization::{
@@ -59,7 +59,34 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
         return;
     };
 
-    let mut emitted_events: Vec<SceneEvent> = Vec::new();
+    let mut emitted_events: Vec<SceneEvent> = std::mem::take(&mut manager.pending_events);
+
+    // 0. If a transition is waiting in `TearingDown` and has been acknowledged (or barrier is disabled),
+    //    complete teardown now: unload old scene(s), activate target scene, and emit TransitionCompleted.
+    if let SceneTransitionState::TearingDown {
+        request_id,
+        from,
+        to,
+        ref target_path,
+        session_tag,
+    } = manager.transition_state
+        && (!manager.teardown_barrier_enabled
+            || manager.teardown_acked_request == Some(request_id))
+    {
+        let target_path = target_path.clone();
+        manager.transition_state = SceneTransitionState::Idle;
+        manager.teardown_acked_request = None;
+        finish_transition_activation(
+            world,
+            &mut manager,
+            request_id,
+            from,
+            to,
+            target_path,
+            session_tag,
+            &mut emitted_events,
+        );
+    }
 
     // 1. Drain commands that start async loads first so inline AssetServer can resolve them.
     let commands: Vec<SceneCommand> = manager.pending_commands.drain(..).collect();
@@ -100,13 +127,12 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                             id,
                             error: err.clone(),
                         });
-                        if let Some(from) = manager.pending_transitions.remove(&id) {
-                            emitted_events.push(SceneEvent::TransitionFailed {
-                                from,
-                                to: id,
-                                error: err,
-                            });
-                        }
+                        fail_active_transition_if_matches(
+                            &mut manager,
+                            id,
+                            err,
+                            &mut emitted_events,
+                        );
                     }
                 }
             }
@@ -140,13 +166,12 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                         id,
                         error: err_msg.clone(),
                     });
-                    if let Some(from) = manager.pending_transitions.remove(&id) {
-                        emitted_events.push(SceneEvent::TransitionFailed {
-                            from,
-                            to: id,
-                            error: err_msg,
-                        });
-                    }
+                    fail_active_transition_if_matches(
+                        &mut manager,
+                        id,
+                        err_msg,
+                        &mut emitted_events,
+                    );
                     continue;
                 }
 
@@ -162,18 +187,21 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                     continue;
                 };
 
-                let pending_transition_from = manager.pending_transitions.remove(&id);
-                let activate_now = pending.options.activate_on_load || pending_transition_from.is_some();
+                let is_active_transition_target = matches!(
+                    manager.transition_state,
+                    SceneTransitionState::Loading { to, .. } if to == id
+                );
+
+                // Transitions always spawn into Inactive first so teardown barrier can run cleanly.
+                let activate_now =
+                    !is_active_transition_target && pending.options.activate_on_load;
                 let target_state = if activate_now {
                     SceneState::Active
                 } else {
                     SceneState::Inactive
                 };
-                let target_visible = if pending_transition_from.is_some() {
-                    true
-                } else {
-                    pending.options.visible_on_load && pending.options.activate_on_load
-                };
+                let target_visible =
+                    !is_active_transition_target && pending.options.visible_on_load && pending.options.activate_on_load;
                 let assignment = SceneAssignment::new(
                     id,
                     layer,
@@ -216,13 +244,12 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                         if target_state == SceneState::Active {
                             emitted_events.push(SceneEvent::Activated { id });
                         }
-                        if let Some(from_id) = pending_transition_from {
-                            apply_unload(world, &mut manager, from_id, &mut emitted_events);
-                            manager.active_scene = Some(id);
-                            emitted_events.push(SceneEvent::TransitionCompleted {
-                                from: from_id,
-                                to: id,
-                            });
+                        if is_active_transition_target {
+                            begin_or_finish_transition_teardown(
+                                world,
+                                &mut manager,
+                                &mut emitted_events,
+                            );
                         }
                     }
                     Err(err) => {
@@ -235,13 +262,12 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
                             id,
                             error: err_msg.clone(),
                         });
-                        if let Some(from_id) = pending_transition_from {
-                            emitted_events.push(SceneEvent::TransitionFailed {
-                                from: from_id,
-                                to: id,
-                                error: err_msg,
-                            });
-                        }
+                        fail_active_transition_if_matches(
+                            &mut manager,
+                            id,
+                            err_msg,
+                            &mut emitted_events,
+                        );
                     }
                 }
             }
@@ -278,6 +304,142 @@ pub fn scene_manager_lifecycle_system(world: &mut World) {
             events.send(ev);
         }
     }
+}
+
+fn fail_active_transition_if_matches(
+    manager: &mut SceneManager,
+    failed_to: SceneId,
+    error: String,
+    events: &mut Vec<SceneEvent>,
+) {
+    let matches_target = matches!(
+        manager.transition_state,
+        SceneTransitionState::Loading { to, .. } | SceneTransitionState::TearingDown { to, .. }
+            if to == failed_to
+    );
+    if !matches_target {
+        return;
+    }
+    let prev = std::mem::replace(&mut manager.transition_state, SceneTransitionState::Idle);
+    manager.teardown_acked_request = None;
+    if let SceneTransitionState::Loading {
+        request_id,
+        from,
+        to,
+        target_path,
+        session_tag,
+    }
+    | SceneTransitionState::TearingDown {
+        request_id,
+        from,
+        to,
+        target_path,
+        session_tag,
+    } = prev
+    {
+        events.push(SceneEvent::TransitionFailed {
+            request_id,
+            from,
+            to,
+            target_path,
+            error,
+            session_tag,
+        });
+    }
+}
+
+fn begin_or_finish_transition_teardown(
+    world: &mut World,
+    manager: &mut SceneManager,
+    events: &mut Vec<SceneEvent>,
+) {
+    let prev = std::mem::replace(&mut manager.transition_state, SceneTransitionState::Idle);
+    let SceneTransitionState::Loading {
+        request_id,
+        from,
+        to,
+        target_path,
+        session_tag,
+    } = prev
+    else {
+        manager.transition_state = prev;
+        return;
+    };
+
+    // Determine which scenes need to be deactivated/unloaded (explicit `from`, or all other
+    // loaded non-persistent scenes when `from` is `None` for strict replacement semantics).
+    let scenes_to_replace: Vec<SceneId> = match from {
+        Some(from_id) if manager.is_alive(from_id) && from_id != to => vec![from_id],
+        Some(_) => Vec::new(),
+        None => manager
+            .scenes()
+            .filter(|c| c.id != to && c.state.is_loaded())
+            .map(|c| c.id)
+            .collect(),
+    };
+
+    if manager.teardown_barrier_enabled && !scenes_to_replace.is_empty() {
+        // Barrier step 1: deactivate old scene(s) while keeping `to` Inactive so script runtimes
+        // observe the removal and run all `on_destroy` callbacks before `to` activates.
+        for old_id in scenes_to_replace {
+            apply_set_state(world, manager, old_id, SceneState::Inactive, events);
+        }
+        manager.teardown_acked_request = None;
+        manager.transition_state = SceneTransitionState::TearingDown {
+            request_id,
+            from,
+            to,
+            target_path,
+            session_tag,
+        };
+    } else {
+        finish_transition_activation(
+            world,
+            manager,
+            request_id,
+            from,
+            to,
+            target_path,
+            session_tag,
+            events,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_transition_activation(
+    world: &mut World,
+    manager: &mut SceneManager,
+    request_id: super::SceneTransitionId,
+    from: Option<SceneId>,
+    to: SceneId,
+    target_path: replicant_assets::AssetPath,
+    session_tag: Option<u64>,
+    events: &mut Vec<SceneEvent>,
+) {
+    let scenes_to_unload: Vec<SceneId> = match from {
+        Some(from_id) if from_id != to => vec![from_id],
+        Some(_) => Vec::new(),
+        None => manager
+            .scenes()
+            .filter(|c| c.id != to && c.id != SceneId::PERSISTENT)
+            .map(|c| c.id)
+            .collect(),
+    };
+
+    for old_id in scenes_to_unload {
+        apply_unload(world, manager, old_id, events);
+    }
+
+    apply_set_state(world, manager, to, SceneState::Active, events);
+    manager.active_scene = Some(to);
+    events.push(SceneEvent::TransitionCompleted {
+        request_id,
+        from,
+        to,
+        target_path,
+        session_tag,
+    });
 }
 
 /// Applies built-in scene-scoped resources from `document.resources` into `ctx` without

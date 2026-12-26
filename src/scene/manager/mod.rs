@@ -5,9 +5,11 @@ pub mod isolation;
 pub mod lifecycle;
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use cerberus::ecs::{Entity, World};
 use replicant_assets::{AssetPath, Handle};
+use replicant_io::StorageDomain;
 
 pub use context::{SceneContext, SceneResources, SceneState, SceneTime};
 pub use isolation::{
@@ -17,10 +19,130 @@ pub use isolation::{
 };
 pub use lifecycle::{scene_manager_lifecycle_system, scene_manager_tick_time_system};
 
+use crate::scene::hierarchy::spawn_spatial;
 use crate::scene::serialization::{
     SceneAsset, SceneDocument, SceneError, SceneTypeRegistry, SpawnMode, SpawnOptions,
     UnknownTypePolicy, spawn_scene,
 };
+use crate::scene::transform::Transform;
+
+/// Monotonic identifier assigned to every scene transition request in [`SceneManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SceneTransitionId(pub u64);
+
+impl fmt::Display for SceneTransitionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Transition({})", self.0)
+    }
+}
+
+/// Monotonic identifier for an active Play-In-Editor (PIE) session.
+///
+/// Attached as a `session_tag` to PIE-originated scene transitions so stopping PIE can
+/// cancel in-flight loads and ignore late events belonging to a stopped session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlaySessionId(pub u64);
+
+/// ECS resource holding the currently active [`PlaySessionId`], if a PIE session is running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivePlaySession(pub Option<PlaySessionId>);
+
+impl ActivePlaySession {
+    #[inline]
+    #[must_use]
+    pub const fn session_tag(&self) -> Option<u64> {
+        match self.0 {
+            Some(id) => Some(id.0),
+            None => None,
+        }
+    }
+}
+
+/// Policy controlling how [`SceneManager`] handles a transition request while another
+/// transition is already in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SceneTransitionPolicy {
+    /// Reject subsequent transition requests while a transition is in `Loading` or
+    /// `TearingDown`, returning [`SceneError::TransitionInProgress`].
+    #[default]
+    FirstWins,
+}
+
+/// Explicit state machine tracking the active scene transition owned by [`SceneManager`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SceneTransitionState {
+    #[default]
+    Idle,
+    /// Target scene and its transitive dependencies are preloading in an isolated
+    /// [`SceneState::Inactive`] layer while `from` continues running.
+    Loading {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        session_tag: Option<u64>,
+    },
+    /// Lifecycle barrier: `from` has been deactivated (removed from active simulation)
+    /// while `to` remains `Inactive`, waiting for script `on_destroy` teardown acknowledgement
+    /// before destroying `from` and activating `to`.
+    TearingDown {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        session_tag: Option<u64>,
+    },
+}
+
+impl SceneTransitionState {
+    #[inline]
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn request_id(&self) -> Option<SceneTransitionId> {
+        match self {
+            Self::Idle => None,
+            Self::Loading { request_id, .. } | Self::TearingDown { request_id, .. } => {
+                Some(*request_id)
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn target_scene(&self) -> Option<SceneId> {
+        match self {
+            Self::Idle => None,
+            Self::Loading { to, .. } | Self::TearingDown { to, .. } => Some(*to),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn target_path(&self) -> Option<&AssetPath> {
+        match self {
+            Self::Idle => None,
+            Self::Loading { target_path, .. } | Self::TearingDown { target_path, .. } => {
+                Some(target_path)
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn session_tag(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::Loading { session_tag, .. } | Self::TearingDown { session_tag, .. } => {
+                *session_tag
+            }
+        }
+    }
+}
 
 /// Configuration for loading or creating a managed scene via [`SceneManager`].
 #[derive(Debug, Clone)]
@@ -97,17 +219,56 @@ impl SceneLoadOptions {
 /// Lifecycle events emitted by [`scene_manager_lifecycle_system`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SceneEvent {
-    Loaded { id: SceneId, layer: IsolationLayer },
-    Activated { id: SceneId },
-    Paused { id: SceneId },
-    VisibilityChanged { id: SceneId, visible: bool },
-    Unloaded { id: SceneId, layer: IsolationLayer },
-    LoadFailed { id: SceneId, error: String },
-    TransitionCompleted { from: SceneId, to: SceneId },
-    TransitionFailed {
-        from: SceneId,
-        to: SceneId,
+    Loaded {
+        id: SceneId,
+        layer: IsolationLayer,
+    },
+    Activated {
+        id: SceneId,
+    },
+    Paused {
+        id: SceneId,
+    },
+    VisibilityChanged {
+        id: SceneId,
+        visible: bool,
+    },
+    Unloaded {
+        id: SceneId,
+        layer: IsolationLayer,
+    },
+    LoadFailed {
+        id: SceneId,
         error: String,
+    },
+    TransitionStarted {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        session_tag: Option<u64>,
+    },
+    TransitionCompleted {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        session_tag: Option<u64>,
+    },
+    TransitionFailed {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        error: String,
+        session_tag: Option<u64>,
+    },
+    TransitionCancelled {
+        request_id: SceneTransitionId,
+        from: Option<SceneId>,
+        to: SceneId,
+        target_path: AssetPath,
+        session_tag: Option<u64>,
     },
 }
 
@@ -153,9 +314,12 @@ pub struct SceneManager {
     pub(crate) active_scene: Option<SceneId>,
     pub(crate) pending_commands: VecDeque<SceneCommand>,
     pub(crate) pending_loads: HashMap<SceneId, PendingSceneLoad>,
-    /// Maps a preloading target `SceneId` to the `from` `SceneId` that will be atomically
-    /// unloaded once the target finishes loading.
-    pub(crate) pending_transitions: HashMap<SceneId, SceneId>,
+    pub(crate) pending_events: Vec<SceneEvent>,
+    transition_policy: SceneTransitionPolicy,
+    pub(crate) transition_state: SceneTransitionState,
+    next_transition_id: u64,
+    pub(crate) teardown_barrier_enabled: bool,
+    pub(crate) teardown_acked_request: Option<SceneTransitionId>,
 }
 
 impl Default for SceneManager {
@@ -172,6 +336,8 @@ impl std::fmt::Debug for SceneManager {
             .field("dedicated_layers", &self.layers.active_dedicated_count())
             .field("pending_commands", &self.pending_commands.len())
             .field("pending_loads", &self.pending_loads.len())
+            .field("transition_policy", &self.transition_policy)
+            .field("transition_state", &self.transition_state)
             .finish()
     }
 }
@@ -191,7 +357,12 @@ impl SceneManager {
             active_scene: None,
             pending_commands: VecDeque::new(),
             pending_loads: HashMap::new(),
-            pending_transitions: HashMap::new(),
+            pending_events: Vec::new(),
+            transition_policy: SceneTransitionPolicy::default(),
+            transition_state: SceneTransitionState::Idle,
+            next_transition_id: 1,
+            teardown_barrier_enabled: false,
+            teardown_acked_request: None,
         }
     }
 
@@ -318,25 +489,246 @@ impl SceneManager {
         self.load_async(asset_path, options)
     }
 
-    /// Starts an atomic scene transition from `from` to `to_path`:
+    /// Centralized scene asset path validation and normalization.
     ///
-    /// 1. Preloads `to_path` in the background as an isolated [`SceneState::Inactive`] scene
+    /// Rejects empty paths, absolute OS paths, path traversal (`..`), non-`Assets` storage
+    /// domains, and paths not ending in `.rscene.ron`.
+    pub fn resolve_scene_path(raw: &str) -> Result<AssetPath, SceneError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(SceneError::InvalidScenePath(
+                "scene path cannot be empty".to_string(),
+            ));
+        }
+
+        let normalized = trimmed.replace('\\', "/");
+
+        // Reject Windows drive-letter paths (e.g. "C:/foo.rscene.ron") or rooted OS paths
+        // ("/etc/foo.rscene.ron") while allowing explicit VFS schemes like "assets://...".
+        if !normalized.contains("://") {
+            if normalized.starts_with('/') {
+                return Err(SceneError::InvalidScenePath(format!(
+                    "scene path '{raw}' must be relative to the assets root or use 'assets://'"
+                )));
+            }
+            if normalized.as_bytes().get(1) == Some(&b':') {
+                return Err(SceneError::InvalidScenePath(format!(
+                    "scene path '{raw}' cannot be an absolute filesystem path"
+                )));
+            }
+        }
+
+        let asset_path = AssetPath::parse(&normalized)
+            .map_err(|e| SceneError::InvalidScenePath(format!("'{raw}': {e}")))?;
+
+        if asset_path.domain() != StorageDomain::Assets {
+            return Err(SceneError::InvalidScenePath(format!(
+                "scene path '{raw}' must belong to the 'assets://' domain"
+            )));
+        }
+
+        let path_str = asset_path.path().as_str();
+        if !path_str.to_ascii_lowercase().ends_with(".rscene.ron") {
+            return Err(SceneError::InvalidScenePath(format!(
+                "scene path '{raw}' must have a '.rscene.ron' extension"
+            )));
+        }
+
+        Ok(asset_path)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn transition_policy(&self) -> SceneTransitionPolicy {
+        self.transition_policy
+    }
+
+    #[inline]
+    pub fn set_transition_policy(&mut self, policy: SceneTransitionPolicy) {
+        self.transition_policy = policy;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn transition_state(&self) -> &SceneTransitionState {
+        &self.transition_state
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_active_transition(&self) -> bool {
+        !self.transition_state.is_idle()
+    }
+
+    /// Enables or disables the two-step `TearingDown` lifecycle barrier used by `ScriptPlugin`
+    /// to ensure all old-scene `on_destroy` callbacks finish before new-scene `on_spawn` runs.
+    #[inline]
+    pub fn set_teardown_barrier_enabled(&mut self, enabled: bool) {
+        self.teardown_barrier_enabled = enabled;
+    }
+
+    /// Returns `(request_id, from_scene)` if [`SceneManager`] is currently waiting in
+    /// [`SceneTransitionState::TearingDown`] for script teardown acknowledgement.
+    #[inline]
+    #[must_use]
+    pub const fn pending_teardown(&self) -> Option<(SceneTransitionId, Option<SceneId>)> {
+        match self.transition_state {
+            SceneTransitionState::TearingDown {
+                request_id, from, ..
+            } => Some((request_id, from)),
+            _ => None,
+        }
+    }
+
+    /// Acknowledges that all script `on_destroy` hooks for the tearing-down transition
+    /// `request_id` have executed, allowing [`scene_manager_lifecycle_system`] to finish
+    /// destroying the old scene and activating the preloaded target scene.
+    pub fn ack_teardown_complete(&mut self, request_id: SceneTransitionId) {
+        if let SceneTransitionState::TearingDown {
+            request_id: active_id,
+            ..
+        } = self.transition_state
+            && active_id == request_id
+        {
+            self.teardown_acked_request = Some(request_id);
+        }
+    }
+
+    /// Requests an atomic, policy-governed scene transition to `to_path`:
+    ///
+    /// 1. Enforces [`Self::transition_policy`] (under `FirstWins`, rejects requests while another
+    ///    transition is in `Loading` or `TearingDown`).
+    /// 2. Preloads `to_path` in the background as an isolated [`SceneState::Inactive`] scene
     ///    while `from` keeps running undisturbed.
-    /// 2. On the frame `to_path` (and all transitive dependencies) finishes spawning,
-    ///    atomically activates the new scene, unloads `from`, and emits
-    ///    [`SceneEvent::TransitionCompleted`].
-    /// 3. If loading fails, `from` remains untouched and [`SceneEvent::TransitionFailed`] is
-    ///    emitted.
+    /// 3. Once loaded, runs the teardown barrier (deactivating `from`, flushing script
+    ///    `on_destroy` when enabled, then unloading `from`—or all other non-persistent scenes
+    ///    when `from` is `None`—and activating `to`).
+    /// 4. Emits [`SceneEvent::TransitionStarted`] immediately and
+    ///    [`SceneEvent::TransitionCompleted`] / [`SceneEvent::TransitionFailed`] /
+    ///    [`SceneEvent::TransitionCancelled`] on resolution.
+    pub fn request_transition(
+        &mut self,
+        from: Option<SceneId>,
+        to_path: AssetPath,
+        mut options: SceneLoadOptions,
+        session_tag: Option<u64>,
+    ) -> Result<(SceneTransitionId, SceneId), SceneError> {
+        match self.transition_policy {
+            SceneTransitionPolicy::FirstWins => {
+                if !self.transition_state.is_idle() {
+                    let active_request_id = self
+                        .transition_state
+                        .request_id()
+                        .map_or(0, |id| id.0);
+                    let active_target = self
+                        .transition_state
+                        .target_path()
+                        .map_or_else(String::new, ToString::to_string);
+                    return Err(SceneError::TransitionInProgress {
+                        active_request_id,
+                        active_target,
+                    });
+                }
+            }
+        }
+
+        options.activate_on_load = false;
+        options.visible_on_load = false;
+        let to_id = self.load_async(to_path.clone(), options)?;
+
+        let request_id = SceneTransitionId(self.next_transition_id);
+        self.next_transition_id = self.next_transition_id.wrapping_add(1).max(1);
+        self.teardown_acked_request = None;
+        self.transition_state = SceneTransitionState::Loading {
+            request_id,
+            from,
+            to: to_id,
+            target_path: to_path.clone(),
+            session_tag,
+        };
+        self.pending_events.push(SceneEvent::TransitionStarted {
+            request_id,
+            from,
+            to: to_id,
+            target_path: to_path,
+            session_tag,
+        });
+        Ok((request_id, to_id))
+    }
+
+    /// Validated string-path convenience wrapper around [`Self::request_transition`].
+    pub fn request_transition_str(
+        &mut self,
+        from: Option<SceneId>,
+        raw_path: &str,
+        options: SceneLoadOptions,
+        session_tag: Option<u64>,
+    ) -> Result<(SceneTransitionId, SceneId), SceneError> {
+        let asset_path = Self::resolve_scene_path(raw_path)?;
+        self.request_transition(from, asset_path, options, session_tag)
+    }
+
+    /// Cancels an active transition matching `request_id`, unloading its preloading target
+    /// scene, resetting [`SceneTransitionState`] to `Idle`, and emitting
+    /// [`SceneEvent::TransitionCancelled`].
+    pub fn cancel_transition(&mut self, request_id: SceneTransitionId) -> bool {
+        if self.transition_state.request_id() != Some(request_id) {
+            return false;
+        }
+        self.cancel_active_transition_inner();
+        true
+    }
+
+    /// Cancels any active transition whose `session_tag` matches `session_tag` (used when
+    /// stopping a Play-In-Editor session mid-load).
+    pub fn cancel_transitions_for_session(&mut self, session_tag: u64) -> bool {
+        if self.transition_state.session_tag() != Some(session_tag) {
+            return false;
+        }
+        self.cancel_active_transition_inner();
+        true
+    }
+
+    fn cancel_active_transition_inner(&mut self) {
+        let prev = std::mem::replace(&mut self.transition_state, SceneTransitionState::Idle);
+        self.teardown_acked_request = None;
+        let (request_id, from, to, target_path, session_tag) = match prev {
+            SceneTransitionState::Idle => return,
+            SceneTransitionState::Loading {
+                request_id,
+                from,
+                to,
+                target_path,
+                session_tag,
+            }
+            | SceneTransitionState::TearingDown {
+                request_id,
+                from,
+                to,
+                target_path,
+                session_tag,
+            } => (request_id, from, to, target_path, session_tag),
+        };
+        self.pending_loads.remove(&to);
+        self.unload(to);
+        self.pending_events.push(SceneEvent::TransitionCancelled {
+            request_id,
+            from,
+            to,
+            target_path,
+            session_tag,
+        });
+    }
+
+    /// Starts an atomic scene transition from `from` to `to_path` using the active
+    /// [`SceneTransitionPolicy`].
     pub fn transition(
         &mut self,
         from: SceneId,
         to_path: impl Into<AssetPath>,
-        mut options: SceneLoadOptions,
+        options: SceneLoadOptions,
     ) -> Result<SceneId, SceneError> {
-        options.activate_on_load = false;
-        options.visible_on_load = false;
-        let to_id = self.load_async(to_path, options)?;
-        self.pending_transitions.insert(to_id, from);
+        let (_, to_id) = self.request_transition(Some(from), to_path.into(), options, None)?;
         Ok(to_id)
     }
 
@@ -347,9 +739,39 @@ impl SceneManager {
         to_path: &str,
         options: SceneLoadOptions,
     ) -> Result<SceneId, SceneError> {
-        let asset_path = AssetPath::parse(to_path)
-            .map_err(|e| SceneError::AssetResolution(e.to_string()))?;
-        self.transition(from, asset_path, options)
+        let (_, to_id) = self.request_transition_str(Some(from), to_path, options, None)?;
+        Ok(to_id)
+    }
+
+    /// Centralized scene-aware entity creation: spawns a new bare entity and stamps
+    /// [`SceneMember`], [`SceneSimulating`], and [`SceneVisible`] according to `scene`.
+    pub fn spawn_entity(
+        &mut self,
+        world: &mut World,
+        scene: SceneId,
+    ) -> Result<Entity, SceneError> {
+        if !scene.is_persistent() && !self.is_alive(scene) {
+            return Err(SceneError::InvalidScene(scene));
+        }
+        let entity = world.spawn();
+        self.register_entity(world, entity, scene)?;
+        Ok(entity)
+    }
+
+    /// Centralized scene-aware spatial entity creation: spawns a spatial entity
+    /// (`Transform` + `GlobalTransform` + `TransformCache`) and registers it with `scene`.
+    pub fn spawn_spatial_in_scene(
+        &mut self,
+        world: &mut World,
+        scene: SceneId,
+        transform: Transform,
+    ) -> Result<Entity, SceneError> {
+        if !scene.is_persistent() && !self.is_alive(scene) {
+            return Err(SceneError::InvalidScene(scene));
+        }
+        let entity = spawn_spatial(world, transform);
+        self.register_entity(world, entity, scene)?;
+        Ok(entity)
     }
 
     /// Computes the effective per-frame delta seconds for `member` using its owning scene's
@@ -1632,10 +2054,11 @@ mod tests {
             assert_eq!(mgr.active_scene(), Some(lvl2));
         }
         let recorded = &built.world().resource::<RecordedEvents>().unwrap().0;
-        assert!(recorded.contains(&SceneEvent::TransitionCompleted {
-            from: lvl1,
-            to: lvl2,
-        }));
+        assert!(recorded.iter().any(|ev| matches!(
+            ev,
+            SceneEvent::TransitionCompleted { from, to, .. }
+                if *from == Some(lvl1) && *to == lvl2
+        )));
 
         // 3. Failing transition Level 2 -> missing file keeps Level 2 alive & active.
         let bad_lvl = built
@@ -1661,9 +2084,217 @@ mod tests {
         let recorded = &built.world().resource::<RecordedEvents>().unwrap().0;
         assert!(recorded.iter().any(|ev| matches!(
             ev,
-            SceneEvent::TransitionFailed { from, to, .. } if *from == lvl2 && *to == bad_lvl
+            SceneEvent::TransitionFailed { from, to, .. }
+                if *from == Some(lvl2) && *to == bad_lvl
         )));
 
         built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p0_scene_path_validation_rejects_invalid_and_normalizes_valid() {
+        let ok1 = SceneManager::resolve_scene_path("levels/stage_1.rscene.ron").unwrap();
+        assert_eq!(ok1.to_string(), "assets://levels/stage_1.rscene.ron");
+
+        let ok2 = SceneManager::resolve_scene_path(r"  levels\stage_2.rscene.ron  ").unwrap();
+        assert_eq!(ok2.to_string(), "assets://levels/stage_2.rscene.ron");
+
+        let ok3 = SceneManager::resolve_scene_path("assets://scenes/main.rscene.ron").unwrap();
+        assert_eq!(ok3.to_string(), "assets://scenes/main.rscene.ron");
+
+        // Reject empty, absolute OS paths, traversal, wrong domain, and wrong extension.
+        assert!(matches!(
+            SceneManager::resolve_scene_path(""),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+        assert!(matches!(
+            SceneManager::resolve_scene_path("/scenes/main.rscene.ron"),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+        assert!(matches!(
+            SceneManager::resolve_scene_path(r"C:\scenes\main.rscene.ron"),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+        assert!(matches!(
+            SceneManager::resolve_scene_path("../outside.rscene.ron"),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+        assert!(matches!(
+            SceneManager::resolve_scene_path("savedata://scenes/main.rscene.ron"),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+        assert!(matches!(
+            SceneManager::resolve_scene_path("scenes/not_a_scene.ron"),
+            Err(SceneError::InvalidScenePath(_))
+        ));
+    }
+
+    #[test]
+    fn p0_transition_first_wins_policy_cancellation_and_no_active_scene_replacement() {
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let make_ron = |label: &str, pid: u64| {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new(label)).unwrap();
+            w.add_component(e, PersistentId::new(pid)).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/a.rscene.ron", make_ron("A", 1))
+                .unwrap()
+                .with_file("levels/b.rscene.ron", make_ron("B", 2))
+                .unwrap()
+                .with_file("levels/c.rscene.ron", make_ron("C", 3))
+                .unwrap(),
+        );
+
+        #[derive(Default)]
+        struct RecordedEvents(Vec<SceneEvent>);
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .init_resource::<RecordedEvents>()
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            |mut reader: EventReader<SceneEvent>, mut log: ResMut<RecordedEvents>| {
+                for ev in reader.read() {
+                    log.0.push(ev.clone());
+                }
+            },
+        );
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        // 1. Transition when no active scene exists (`from: None`) loads and activates Scene A.
+        let (req1, scene_a) = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(None, "levels/a.rscene.ron", SceneLoadOptions::default(), Some(42))
+            .unwrap();
+        assert!(matches!(
+            built.world().resource::<SceneManager>().unwrap().transition_state(),
+            SceneTransitionState::Loading { request_id, session_tag: Some(42), .. }
+                if *request_id == req1
+        ));
+
+        // 2. FirstWins rejects competing transition to B while A is still Loading.
+        let conflict = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(Some(scene_a), "levels/b.rscene.ron", SceneLoadOptions::default(), Some(42));
+        assert!(matches!(
+            conflict,
+            Err(SceneError::TransitionInProgress { active_request_id, .. })
+                if active_request_id == req1.0
+        ));
+
+        // Step until A completes.
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert!(mgr.transition_state().is_idle());
+            assert_eq!(mgr.active_scene(), Some(scene_a));
+            assert_eq!(mgr.state(scene_a), Some(SceneState::Active));
+        }
+
+        // 3. Start A -> B tagged with session 99, then cancel by session before stepping.
+        let (req2, scene_b) = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(
+                Some(scene_a),
+                "levels/b.rscene.ron",
+                SceneLoadOptions::default(),
+                Some(99),
+            )
+            .unwrap();
+        assert!(
+            built
+                .world_mut()
+                .resource_mut::<SceneManager>()
+                .unwrap()
+                .cancel_transitions_for_session(99)
+        );
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert!(mgr.transition_state().is_idle());
+            assert_eq!(mgr.active_scene(), Some(scene_a));
+            assert!(!mgr.is_alive(scene_b));
+        }
+        let recorded = &built.world().resource::<RecordedEvents>().unwrap().0;
+        assert!(recorded.iter().any(|ev| matches!(
+            ev,
+            SceneEvent::TransitionCancelled { request_id, session_tag: Some(99), .. }
+                if *request_id == req2
+        )));
+
+        // 4. Transition A -> C with `from: None` replaces A cleanly.
+        let (_req3, scene_c) = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(None, "levels/c.rscene.ron", SceneLoadOptions::default(), None)
+            .unwrap();
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert_eq!(mgr.active_scene(), Some(scene_c));
+            assert!(!mgr.is_alive(scene_a));
+            assert_eq!(mgr.scene_count(), 1);
+        }
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p0_spawn_spatial_in_scene_registers_entity_and_unloads_with_scene() {
+        let mut world = World::new();
+        let mut mgr = SceneManager::new();
+        let scene = mgr
+            .create_empty("Gameplay", IsolationPolicy::Dedicated)
+            .unwrap();
+        let layer = mgr.layer_of(scene).unwrap();
+
+        let spawned = mgr
+            .spawn_spatial_in_scene(&mut world, scene, Transform::from_xyz(4.0, 5.0, 6.0))
+            .unwrap();
+
+        assert_eq!(
+            world.get::<SceneMember>(spawned),
+            Some(&SceneMember::with_flags(scene, layer, true, true))
+        );
+        assert!(world.has::<SceneSimulating>(spawned));
+        assert!(world.has::<SceneVisible>(spawned));
+
+        mgr.unload(scene);
+        world.insert_resource(mgr);
+        scene_manager_lifecycle_system(&mut world);
+        assert!(!world.is_alive(spawned));
     }
 }

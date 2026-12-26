@@ -65,6 +65,14 @@ pub enum SceneError {
         parent: Entity,
         parent_scene: SceneId,
     },
+    /// A scene transition is already in flight and the active [`crate::scene::SceneTransitionPolicy`]
+    /// rejected the new request.
+    TransitionInProgress {
+        active_request_id: u64,
+        active_target: String,
+    },
+    /// A scene asset path failed validation (empty, non-assets domain, invalid segments, or wrong extension).
+    InvalidScenePath(String),
 }
 
 impl fmt::Display for SceneError {
@@ -133,6 +141,14 @@ impl fmt::Display for SceneError {
                 f,
                 "cannot parent {child:?} (in {child_scene}) under {parent:?} (in {parent_scene})"
             ),
+            Self::TransitionInProgress {
+                active_request_id,
+                active_target,
+            } => write!(
+                f,
+                "scene transition #{active_request_id} to '{active_target}' is already in progress"
+            ),
+            Self::InvalidScenePath(msg) => write!(f, "invalid scene asset path: {msg}"),
         }
     }
 }

@@ -48,7 +48,9 @@ pub use render_2d::{
     Render2dPlugin, Sprite2dGpuState, Sprite2dPlugin, record_2d_viewport_graph,
     render_2d_viewport_system, upload_sprites_2d_system,
 };
-pub use scripting::{ScriptPlugin, script_fixed_update_system, script_update_system};
+pub use scripting::{
+    ScriptCommandContext, ScriptPlugin, script_fixed_update_system, script_update_system,
+};
 #[cfg(feature = "wasm-scripting")]
 pub use scripting::{
     load_wasm_script_asset, script_asset_instantiate_system, script_hot_reload_system,

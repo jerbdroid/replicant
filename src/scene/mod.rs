@@ -39,9 +39,10 @@ pub use lighting::{
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use manager::{
-    IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
-    SceneAssignment, SceneContext, SceneEvent, SceneId, SceneLoadOptions, SceneManager,
-    SceneMember, SceneResources, SceneSimulating, SceneState, SceneTime, SceneVisible,
+    ActivePlaySession, IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask,
+    MAX_ISOLATION_LAYERS, PlaySessionId, SceneAssignment, SceneContext, SceneEvent, SceneId,
+    SceneLoadOptions, SceneManager, SceneMember, SceneResources, SceneSimulating, SceneState,
+    SceneTime, SceneTransitionId, SceneTransitionPolicy, SceneTransitionState, SceneVisible,
     camera_is_visible, entity_is_simulating, entity_visible_to_layers,
     scene_manager_lifecycle_system, scene_manager_tick_time_system,
 };

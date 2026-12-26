@@ -366,6 +366,17 @@ impl ScriptWorld {
         name: Option<String>,
         transform: ScriptTransform,
     ) -> ScriptEntity {
+        self.spawn_empty_from(None, name, transform)
+    }
+
+    /// Queues spawning a new spatial entity attributed to `source_entity` so the host
+    /// registers it in the originating scene's isolation layer.
+    pub(crate) fn spawn_empty_from(
+        &mut self,
+        source_entity: Option<ScriptEntity>,
+        name: Option<String>,
+        transform: ScriptTransform,
+    ) -> ScriptEntity {
         let temp_id = ScriptEntity(self.next_temp_entity);
         self.next_temp_entity = self.next_temp_entity.wrapping_add(1);
         let slot = self.entities.get_or_alloc(temp_id);
@@ -375,6 +386,7 @@ impl ScriptWorld {
         }
         self.commands.push(ScriptCommand::SpawnEmpty {
             temp_id,
+            source_entity,
             name,
             transform,
         });

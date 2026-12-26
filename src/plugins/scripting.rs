@@ -27,9 +27,17 @@ use replicant_scripting::{ScriptModuleAsset, ScriptModuleAssetLoader, WasmRuntim
 
 use crate::console::{Console, ConsoleLevel};
 use crate::scene::{
-    Name, SceneMember, SceneSimulating, SceneVisible, Transform, entity_is_simulating,
-    spawn_spatial,
+    ActivePlaySession, Name, SceneId, SceneManager, SceneMember, SceneSimulating, SceneVisible,
+    Transform, entity_is_simulating, spawn_spatial,
 };
+
+/// Provenance context resolved on the host when executing a deferred [`ScriptCommand`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptCommandContext {
+    pub runtime_name: String,
+    pub source_scene: Option<SceneId>,
+    pub session_tag: Option<u64>,
+}
 
 type PendingModuleFactory = Box<dyn FnOnce(&mut ScriptHost) + Send>;
 
@@ -98,7 +106,8 @@ impl Plugin for ScriptPlugin {
     fn build(&self, app: &mut App) {
         app.add_event::<ScriptEvent>()
             .add_event::<ScriptReloadEvent>()
-            .init_resource::<ScriptHost>();
+            .init_resource::<ScriptHost>()
+            .init_resource::<ActivePlaySession>();
 
         #[cfg(feature = "wasm-scripting")]
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
@@ -129,6 +138,13 @@ impl Plugin for ScriptPlugin {
                 .chain()
                 .after(PostUpdateSet::AssetCommit),
         );
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), replicant_app::AppError> {
+        if let Some(manager) = app.world_mut().resource_mut::<SceneManager>() {
+            manager.set_teardown_barrier_enabled(true);
+        }
+        Ok(())
     }
 }
 
@@ -518,7 +534,75 @@ fn log_script_message(world: &mut World, level: ScriptLogLevel, message: String)
     }
 }
 
-fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFrameOutput) {
+/// Resolves the provenance of a deferred script command from its originating entity
+/// (when issued from a `ScriptBehavior`'s `ScriptContext`) or active runtime scene.
+pub(crate) fn resolve_command_context(
+    world: &World,
+    host: &ScriptHost,
+    runtime_name: &str,
+    source_entity: Option<ScriptEntity>,
+) -> ScriptCommandContext {
+    let entity_scene = source_entity
+        .and_then(|se| host.resolve_entity(se))
+        .and_then(|entity| world.get::<SceneMember>(entity))
+        .map(|member| member.scene)
+        .filter(|scene| !scene.is_persistent());
+
+    let source_scene = entity_scene.or_else(|| {
+        world
+            .resource::<SceneManager>()
+            .and_then(SceneManager::active_scene)
+    });
+
+    let session_tag = world
+        .resource::<ActivePlaySession>()
+        .and_then(ActivePlaySession::session_tag);
+
+    ScriptCommandContext {
+        runtime_name: runtime_name.to_owned(),
+        source_scene,
+        session_tag,
+    }
+}
+
+fn spawn_script_entity(
+    world: &mut World,
+    cmd_ctx: &ScriptCommandContext,
+    name: Option<String>,
+    transform: Transform,
+) -> Entity {
+    let entity = if let Some(scene_id) = cmd_ctx.source_scene
+        && let Some(mut manager) = world.remove_resource::<SceneManager>()
+    {
+        let spawned = manager
+            .spawn_spatial_in_scene(world, scene_id, transform)
+            .unwrap_or_else(|_| {
+                let e = spawn_spatial(world, transform);
+                let _ = world.add_component(e, SceneSimulating);
+                let _ = world.add_component(e, SceneVisible);
+                e
+            });
+        world.insert_resource(manager);
+        spawned
+    } else {
+        let e = spawn_spatial(world, transform);
+        let _ = world.add_component(e, SceneSimulating);
+        let _ = world.add_component(e, SceneVisible);
+        e
+    };
+
+    if let Some(n) = name {
+        let _ = world.add_component(entity, Name::new(n));
+    }
+    entity
+}
+
+fn apply_frame_output(
+    world: &mut World,
+    host: &mut ScriptHost,
+    runtime_name: &str,
+    output: ScriptFrameOutput,
+) {
     let mut temp_to_real: HashMap<ScriptEntity, Entity> = HashMap::new();
 
     // 1. Apply dirty transforms first and record them so we don't echo them back on next Sync-In.
@@ -547,15 +631,12 @@ fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFr
             }
             ScriptCommand::SpawnEmpty {
                 temp_id,
+                source_entity,
                 name,
                 transform,
             } => {
-                let e = spawn_spatial(world, from_script_transform(transform));
-                if let Some(n) = name {
-                    let _ = world.add_component(e, Name::new(n));
-                }
-                let _ = world.add_component(e, SceneSimulating);
-                let _ = world.add_component(e, SceneVisible);
+                let cmd_ctx = resolve_command_context(world, host, runtime_name, source_entity);
+                let e = spawn_script_entity(world, &cmd_ctx, name, from_script_transform(transform));
                 temp_to_real.insert(temp_id, e);
             }
             ScriptCommand::Despawn { entity } => {
@@ -579,15 +660,26 @@ fn apply_frame_output(world: &mut World, host: &mut ScriptHost, output: ScriptFr
     }
 }
 
+fn ack_pending_scene_teardown(world: &mut World) {
+    if let Some(manager) = world.resource_mut::<SceneManager>()
+        && let Some((request_id, _)) = manager.pending_teardown()
+    {
+        manager.ack_teardown_complete(request_id);
+    }
+}
+
 fn step_all_runtimes(world: &mut World, is_fixed: bool) {
     if world.resource::<Time>().is_some_and(Time::is_paused) {
+        ack_pending_scene_teardown(world);
         return;
     }
     let Some(mut host) = world.remove_resource::<ScriptHost>() else {
+        ack_pending_scene_teardown(world);
         return;
     };
     if host.is_empty() {
         world.insert_resource(host);
+        ack_pending_scene_teardown(world);
         return;
     }
 
@@ -598,7 +690,7 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
         frame.time.delta_seconds
     };
 
-    let mut outputs = Vec::with_capacity(host.runtimes().len());
+    let mut outputs: Vec<(String, ScriptFrameOutput)> = Vec::with_capacity(host.runtimes().len());
     let mut errors: Vec<(String, String)> = Vec::new();
 
     for runtime in host.runtimes_mut() {
@@ -616,7 +708,7 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
             errors.push((mod_name, err.to_string()));
             continue;
         }
-        outputs.push(runtime.sync_out());
+        outputs.push((mod_name, runtime.sync_out()));
     }
 
     for (mod_name, msg) in errors {
@@ -627,11 +719,14 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
         );
     }
 
-    for output in outputs {
-        apply_frame_output(world, &mut host, output);
+    for (mod_name, output) in outputs {
+        apply_frame_output(world, &mut host, &mod_name, output);
     }
 
     world.insert_resource(host);
+    // All runtimes have processed `despawned_entities` (`on_destroy`), so any pending
+    // `SceneTransitionState::TearingDown` barrier can now proceed to unload + activate.
+    ack_pending_scene_teardown(world);
 }
 
 /// Exclusive system registered in [`FixedUpdateSet::Simulation`] that steps all loaded
@@ -1273,6 +1368,7 @@ mod tests {
         apply_frame_output(
             &mut world,
             &mut host,
+            "test",
             ScriptFrameOutput {
                 dirty_transforms: vec![(se, script_tf)],
                 commands: Vec::new(),
@@ -1305,5 +1401,245 @@ mod tests {
         let frame5 = build_frame_input(&world, &mut host);
         assert!(frame5.transform_updates.is_empty());
         assert!(frame5.name_updates.is_empty());
+    }
+
+    #[test]
+    fn p0_spawn_empty_uses_command_provenance_and_unloads_with_originating_scene() {
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct SpawnerBehavior {
+            #[serde(skip)]
+            spawned: bool,
+        }
+
+        impl ScriptBehavior for SpawnerBehavior {
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if !self.spawned {
+                    self.spawned = true;
+                    ctx.spawn_empty(
+                        Some("SpawnedBullet".into()),
+                        ScriptTransform::from_xyz(7.0, 8.0, 0.0),
+                    );
+                }
+            }
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).add_plugins(
+            ScriptPlugin::new().with_static_module("spawner_test", |sapp| {
+                sapp.register_behavior::<SpawnerBehavior>("test::SpawnerBehavior");
+            }),
+        );
+
+        let mut built = app.build().unwrap();
+        built.run_startup().unwrap();
+
+        // Create two active scenes: Scene A (contains the spawner) and Scene B (set as active_scene!).
+        let (scene_a, scene_b, layer_a) = {
+            let world = built.world_mut();
+            let mut mgr = world.remove_resource::<SceneManager>().unwrap();
+            let a = mgr
+                .create_empty("SceneA", IsolationPolicy::Dedicated)
+                .unwrap();
+            let b = mgr
+                .create_empty("SceneB", IsolationPolicy::Dedicated)
+                .unwrap();
+            let layer_a = mgr.layer_of(a).unwrap();
+
+            let spawner = mgr
+                .spawn_spatial_in_scene(world, a, Transform::IDENTITY)
+                .unwrap();
+            world.add_component(spawner, Name::new("Spawner")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior("test::SpawnerBehavior", &SpawnerBehavior::default())
+                .unwrap();
+            world.add_component(spawner, data).unwrap();
+
+            // Explicitly make Scene B the active_scene to prove provenance uses Scene A, not active_scene.
+            mgr.set_active_scene(Some(b));
+            world.insert_resource(mgr);
+            (a, b, layer_a)
+        };
+
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+
+        // Locate the spawned bullet and verify it belongs to Scene A (not Scene B).
+        let bullet = built
+            .world()
+            .entity_records()
+            .iter()
+            .enumerate()
+            .find_map(|(idx, rec)| {
+                if !rec.alive {
+                    return None;
+                }
+                let e = Entity::new(idx as u32, rec.generation);
+                built
+                    .world()
+                    .get::<Name>(e)
+                    .filter(|n| n.as_str() == "SpawnedBullet")
+                    .map(|_| e)
+            })
+            .expect("SpawnedBullet should exist");
+
+        let member = built
+            .world()
+            .get::<SceneMember>(bullet)
+            .expect("SpawnedBullet must have SceneMember");
+        assert_eq!(member.scene, scene_a);
+        assert_eq!(member.layer, layer_a);
+        assert_ne!(member.scene, scene_b);
+
+        // Unloading Scene A must cleanly destroy SpawnedBullet.
+        built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .unload(scene_a);
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(!built.world().is_alive(bullet));
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p0_teardown_barrier_orders_all_old_on_destroy_before_any_new_on_spawn() {
+        use std::sync::{Arc, Mutex};
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::{AssetPlugin, TaskPoolPlugin};
+        use crate::scene::{SceneLoadOptions, register_builtin_scene_types};
+
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if let Ok(mut g) = LOG.lock() {
+            g.clear();
+        }
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct LifecycleProbe {
+            label: String,
+        }
+
+        impl ScriptBehavior for LifecycleProbe {
+            fn on_spawn(&mut self, _ctx: &mut ScriptContext<'_>) {
+                if let Ok(mut g) = LOG.lock() {
+                    g.push(format!("on_spawn:{}", self.label));
+                }
+            }
+
+            fn on_destroy(&mut self, _ctx: &mut ScriptContext<'_>) {
+                if let Ok(mut g) = LOG.lock() {
+                    g.push(format!("on_destroy:{}", self.label));
+                }
+            }
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let make_scene_ron = |labels: &[&str]| {
+            let mut w = World::new();
+            for &lbl in labels {
+                let e = spawn_spatial(&mut w, Transform::IDENTITY);
+                w.add_component(e, Name::new(lbl)).unwrap();
+                let data = ScriptData::new()
+                    .with_behavior(
+                        "test::LifecycleProbe",
+                        &LifecycleProbe {
+                            label: lbl.to_string(),
+                        },
+                    )
+                    .unwrap();
+                w.add_component(e, data).unwrap();
+            }
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/old.rscene.ron", make_scene_ron(&["OldA", "OldB"]))
+                .unwrap()
+                .with_file("levels/new.rscene.ron", make_scene_ron(&["NewC", "NewD"]))
+                .unwrap(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .add_plugins(ScriptPlugin::new().with_static_module("probe", |sapp| {
+            sapp.register_behavior::<LifecycleProbe>("test::LifecycleProbe");
+        }));
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        // 1. Load Old scene and let OldA/OldB spawn.
+        let old_scene = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/old.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+        for _ in 0..4 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        // Clear initial spawn log so we inspect only the transition callbacks.
+        if let Ok(mut g) = LOG.lock() {
+            assert_eq!(g.len(), 2);
+            g.clear();
+        }
+
+        // 2. Transition Old -> New with ScriptPlugin's teardown barrier active.
+        let (_req, new_scene) = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(
+                Some(old_scene),
+                "levels/new.rscene.ron",
+                SceneLoadOptions::default(),
+                None,
+            )
+            .unwrap();
+
+        for _ in 0..8 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        assert_eq!(
+            built.world().resource::<SceneManager>().unwrap().active_scene(),
+            Some(new_scene)
+        );
+        assert!(
+            !built
+                .world()
+                .resource::<SceneManager>()
+                .unwrap()
+                .is_alive(old_scene)
+        );
+
+        let events = LOG.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            4,
+            "expected 2 on_destroy + 2 on_spawn callbacks, got {events:?}"
+        );
+        // Strictly all on_destroy callbacks must precede all on_spawn callbacks.
+        assert!(events[0].starts_with("on_destroy:"), "got {events:?}");
+        assert!(events[1].starts_with("on_destroy:"), "got {events:?}");
+        assert!(events[2].starts_with("on_spawn:"), "got {events:?}");
+        assert!(events[3].starts_with("on_spawn:"), "got {events:?}");
+
+        built.shutdown().unwrap();
     }
 }
