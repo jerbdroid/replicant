@@ -27,6 +27,7 @@ rust_library(
         "src/ui/console_panel.rs",
         "src/ui/cursor.rs",
         "src/ui/hierarchy_panel.rs",
+        "src/ui/inline_text_input.rs",
         "src/ui/inspector_panel.rs",
         "src/ui/mod.rs",
         "src/ui/quick_input/command_registry.rs",

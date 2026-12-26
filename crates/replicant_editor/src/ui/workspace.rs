@@ -35,8 +35,8 @@ use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel,
     InspectorPanel, OpenInputMapFile, OpenScriptFile, QuickInputEvent, QuickInputMode,
-    QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow, ScriptEditorPanel, TitleBar,
-    TitleBarAction, ViewportPanel,
+    QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow, ScriptEditorPanel,
+    ScriptFileRenamed, TitleBar, TitleBarAction, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -214,7 +214,7 @@ impl EditorWorkspace {
         });
         let action_map_editor = cx.new(|cx| ActionMapEditorPanel::new(Rc::clone(&host), cx));
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
-        let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
+        let asset_browser = cx.new(|cx| AssetBrowserPanel::new(Rc::clone(&host), cx));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
         let quick_input = cx.new(QuickInputPanel::new);
 
@@ -297,6 +297,21 @@ impl EditorWorkspace {
                 this.save_active_project_session(cx);
                 this.notify_all(cx);
             }
+        });
+        let sub_ren_a = cx.subscribe(&asset_browser, |this, _, ev: &ScriptFileRenamed, cx| {
+            let old_path = ev.old_path.clone();
+            let new_path = ev.new_path.clone();
+            cx.update_entity(&this.script_editor, |ed, cx| {
+                ed.handle_file_renamed(&old_path, &new_path, cx);
+            });
+            this.refresh_workspace_files(cx);
+            this.save_active_project_session(cx);
+            this.notify_all(cx);
+        });
+        let sub_ren_s = cx.subscribe(&script_editor, |this, _, _: &ScriptFileRenamed, cx| {
+            this.refresh_workspace_files(cx);
+            this.save_active_project_session(cx);
+            this.notify_all(cx);
         });
         let sub_inp = cx.subscribe(&action_map_editor, |this, _, _: &EditorChanged, cx| {
             this.refresh_workspace_files(cx);
@@ -410,6 +425,8 @@ impl EditorWorkspace {
                 sub_a,
                 sub_open,
                 sub_open_inp,
+                sub_ren_a,
+                sub_ren_s,
                 sub_inp,
                 sub_c,
                 sub_qi,

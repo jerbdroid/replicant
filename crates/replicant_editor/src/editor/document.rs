@@ -137,6 +137,11 @@ impl ScriptDocument {
         &self.path
     }
 
+    /// Updates the document's backing file path (e.g. after renaming the script file on disk).
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
     #[must_use]
     pub fn file_name(&self) -> String {
         self.path

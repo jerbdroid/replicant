@@ -3,7 +3,7 @@
 //! for any other component registered in `SceneTypeRegistry`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use cerberus::ecs::Entity;
@@ -15,7 +15,7 @@ use gpui::{
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
     rgb, size,
 };
-use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
+use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     Camera2d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
     SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
@@ -4228,6 +4228,7 @@ impl InspectorPanel {
         id_base: usize,
         root_data: &ScriptData,
         value: &ScriptValue,
+        schema: Option<&PropertySchema>,
         target: ScriptFieldTarget,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4237,20 +4238,25 @@ impl InspectorPanel {
                 .text_color(rgb(0x64748b))
                 .child("No editable properties")
                 .into_any_element(),
-            ScriptValue::Map(map) if map.is_empty() => div()
-                .text_xs()
-                .text_color(rgb(0x64748b))
-                .child("No editable properties")
-                .into_any_element(),
             ScriptValue::Map(map) => {
+                let fields = visible_script_fields(map, schema);
+                if fields.is_empty() {
+                    return div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No editable properties")
+                        .into_any_element();
+                }
                 let mut col = div().flex().flex_col().gap(px(3.0));
-                for (f_idx, (key, field_val)) in map.iter().enumerate() {
+                for (f_idx, (key, display_name, field_val, kind)) in fields.into_iter().enumerate() {
                     col = col.child(self.render_script_value_field(
                         entity,
                         id_base + f_idx,
                         root_data,
                         key,
+                        display_name,
                         field_val,
+                        kind,
                         target.clone(),
                         cx,
                     ));
@@ -4262,7 +4268,9 @@ impl InspectorPanel {
                 id_base,
                 root_data,
                 "value",
+                "value",
                 value,
+                None,
                 target,
                 cx,
             ),
@@ -4276,7 +4284,9 @@ impl InspectorPanel {
         id_hash: usize,
         root_data: &ScriptData,
         key: &str,
+        display_name: &str,
         val: &ScriptValue,
+        kind: Option<&PropertyKind>,
         target: ScriptFieldTarget,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4303,7 +4313,7 @@ impl InspectorPanel {
                         div()
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
-                            .child(key.to_string()),
+                            .child(display_name.to_string()),
                     )
                     .child(
                         div()
@@ -4335,6 +4345,10 @@ impl InspectorPanel {
             }
             ScriptValue::F64(f) => {
                 let f_val = *f;
+                let step = f64_step(kind);
+                let kind_cloned = kind.cloned();
+                let kind_dec = kind.cloned();
+                let kind_inc = kind.cloned();
                 let before1 = root_data.clone();
                 let before2 = root_data.clone();
                 let before3 = root_data.clone();
@@ -4348,7 +4362,8 @@ impl InspectorPanel {
                     if let Ok(parsed) = text.parse::<f64>()
                         && parsed.is_finite()
                     {
-                        let after = apply3(&before3, &k3, ScriptValue::F64(parsed));
+                        let clamped = clamp_f64(parsed, kind_cloned.as_ref());
+                        let after = apply3(&before3, &k3, ScriptValue::F64(clamped));
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
@@ -4381,7 +4396,7 @@ impl InspectorPanel {
                         div()
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
-                            .child(key.to_string()),
+                            .child(display_name.to_string()),
                     )
                     .child(
                         div()
@@ -4397,8 +4412,9 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = clamp_f64(f_val - step, kind_dec.as_ref());
                                         let after =
-                                            apply1(&before1, &k1, ScriptValue::F64(f_val - 0.1));
+                                            apply1(&before1, &k1, ScriptValue::F64(next));
                                         this.run_cmd(
                                             Box::new(
                                                 SetComponentCommand::new(
@@ -4423,8 +4439,9 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = clamp_f64(f_val + step, kind_inc.as_ref());
                                         let after =
-                                            apply2(&before2, &k2, ScriptValue::F64(f_val + 0.1));
+                                            apply2(&before2, &k2, ScriptValue::F64(next));
                                         this.run_cmd(
                                             Box::new(
                                                 SetComponentCommand::new(
@@ -4444,6 +4461,9 @@ impl InspectorPanel {
             }
             ScriptValue::I64(i) => {
                 let i_val = *i;
+                let kind_cloned = kind.cloned();
+                let kind_dec = kind.cloned();
+                let kind_inc = kind.cloned();
                 let before1 = root_data.clone();
                 let before2 = root_data.clone();
                 let before3 = root_data.clone();
@@ -4455,7 +4475,8 @@ impl InspectorPanel {
                 let apply3 = apply_change;
                 let commit: CommitFn = Rc::new(move |this, text, cx| {
                     if let Ok(parsed) = text.parse::<i64>() {
-                        let after = apply3(&before3, &k3, ScriptValue::I64(parsed));
+                        let clamped = clamp_i64(parsed, kind_cloned.as_ref());
+                        let after = apply3(&before3, &k3, ScriptValue::I64(clamped));
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
@@ -4488,7 +4509,7 @@ impl InspectorPanel {
                         div()
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
-                            .child(key.to_string()),
+                            .child(display_name.to_string()),
                     )
                     .child(
                         div()
@@ -4504,8 +4525,10 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next =
+                                            clamp_i64(i_val.saturating_sub(1), kind_dec.as_ref());
                                         let after =
-                                            apply1(&before1, &k1, ScriptValue::I64(i_val - 1));
+                                            apply1(&before1, &k1, ScriptValue::I64(next));
                                         this.run_cmd(
                                             Box::new(
                                                 SetComponentCommand::new(
@@ -4530,8 +4553,10 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next =
+                                            clamp_i64(i_val.saturating_add(1), kind_inc.as_ref());
                                         let after =
-                                            apply2(&before2, &k2, ScriptValue::I64(i_val + 1));
+                                            apply2(&before2, &k2, ScriptValue::I64(next));
                                         this.run_cmd(
                                             Box::new(
                                                 SetComponentCommand::new(
@@ -4551,6 +4576,9 @@ impl InspectorPanel {
             }
             ScriptValue::U64(u) => {
                 let u_val = *u;
+                let kind_cloned = kind.cloned();
+                let kind_dec = kind.cloned();
+                let kind_inc = kind.cloned();
                 let before1 = root_data.clone();
                 let before2 = root_data.clone();
                 let before3 = root_data.clone();
@@ -4562,7 +4590,8 @@ impl InspectorPanel {
                 let apply3 = apply_change;
                 let commit: CommitFn = Rc::new(move |this, text, cx| {
                     if let Ok(parsed) = text.parse::<u64>() {
-                        let after = apply3(&before3, &k3, ScriptValue::U64(parsed));
+                        let clamped = clamp_u64(parsed, kind_cloned.as_ref());
+                        let after = apply3(&before3, &k3, ScriptValue::U64(clamped));
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
@@ -4595,7 +4624,7 @@ impl InspectorPanel {
                         div()
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
-                            .child(key.to_string()),
+                            .child(display_name.to_string()),
                     )
                     .child(
                         div()
@@ -4611,10 +4640,12 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next =
+                                            clamp_u64(u_val.saturating_sub(1), kind_dec.as_ref());
                                         let after = apply1(
                                             &before1,
                                             &k1,
-                                            ScriptValue::U64(u_val.saturating_sub(1)),
+                                            ScriptValue::U64(next),
                                         );
                                         this.run_cmd(
                                             Box::new(
@@ -4640,10 +4671,12 @@ impl InspectorPanel {
                                     .bg(rgb(0x2b303b))
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next =
+                                            clamp_u64(u_val.saturating_add(1), kind_inc.as_ref());
                                         let after = apply2(
                                             &before2,
                                             &k2,
-                                            ScriptValue::U64(u_val.saturating_add(1)),
+                                            ScriptValue::U64(next),
                                         );
                                         this.run_cmd(
                                             Box::new(
@@ -4671,7 +4704,7 @@ impl InspectorPanel {
                     div()
                         .text_xs()
                         .text_color(rgb(0x94a3b8))
-                        .child(key.to_string()),
+                        .child(display_name.to_string()),
                 )
                 .child(
                     div()
@@ -4690,6 +4723,7 @@ impl InspectorPanel {
         root_data: &ScriptData,
         type_name: &str,
         value: &ScriptValue,
+        schema: Option<&PropertySchema>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains(type_name);
@@ -4744,6 +4778,7 @@ impl InspectorPanel {
             (1 << 20) + comp_idx * 256,
             root_data,
             value,
+            schema,
             ScriptFieldTarget::Component(type_name.to_string()),
             cx,
         ));
@@ -4756,6 +4791,7 @@ impl InspectorPanel {
         entity: Entity,
         script_data: Option<ScriptData>,
         available_types: &[(String, ScriptTypeKind, bool)],
+        script_schemas: &HashMap<String, PropertySchema>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut header_actions = div().flex().items_center().gap(px(4.0)).child(
@@ -4865,6 +4901,7 @@ impl InspectorPanel {
                     b_idx * 256,
                     data,
                     &beh.properties,
+                    script_schemas.get(&beh.type_name),
                     ScriptFieldTarget::Behavior(b_idx),
                     cx,
                 );
@@ -5126,7 +5163,13 @@ impl Render for InspectorPanel {
             if let Some(ref sd) = info.script_data {
                 for (comp_idx, (cname, cval)) in sd.components.iter().enumerate() {
                     body = body.child(self.render_script_component_card(
-                        entity, comp_idx, sd, cname, cval, cx,
+                        entity,
+                        comp_idx,
+                        sd,
+                        cname,
+                        cval,
+                        info.script_schemas.get(cname),
+                        cx,
                     ));
                 }
             }
@@ -5141,6 +5184,7 @@ impl Render for InspectorPanel {
                 entity,
                 info.script_data.clone(),
                 &info.available_script_types,
+                &info.script_schemas,
                 cx,
             ));
 
@@ -5311,6 +5355,88 @@ fn is_allowed_edit_char(c: char, mode: EditMode) -> bool {
     }
 }
 
+fn visible_script_fields<'a>(
+    map: &'a BTreeMap<String, ScriptValue>,
+    schema: Option<&'a PropertySchema>,
+) -> Vec<(&'a str, &'a str, &'a ScriptValue, Option<&'a PropertyKind>)> {
+    if let Some(schema) = schema {
+        schema
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let value = map.get(&field.name)?;
+                let display_name = if field.display_name.is_empty() {
+                    field.name.as_str()
+                } else {
+                    field.display_name.as_str()
+                };
+                Some((field.name.as_str(), display_name, value, Some(&field.kind)))
+            })
+            .collect()
+    } else {
+        map.iter()
+            .map(|(k, v)| (k.as_str(), k.as_str(), v, None))
+            .collect()
+    }
+}
+
+fn f64_step(kind: Option<&PropertyKind>) -> f64 {
+    match kind {
+        Some(PropertyKind::F64 {
+            step: Some(step), ..
+        }) if step.is_finite() && *step > 0.0 => *step,
+        _ => 0.1,
+    }
+}
+
+fn clamp_f64(value: f64, kind: Option<&PropertyKind>) -> f64 {
+    match kind {
+        Some(PropertyKind::F64 { min, max, .. }) => {
+            let mut out = value;
+            if let Some(lo) = min {
+                out = out.max(*lo);
+            }
+            if let Some(hi) = max {
+                out = out.min(*hi);
+            }
+            out
+        }
+        _ => value,
+    }
+}
+
+fn clamp_i64(value: i64, kind: Option<&PropertyKind>) -> i64 {
+    match kind {
+        Some(PropertyKind::I64 { min, max }) => {
+            let mut out = value;
+            if let Some(lo) = min {
+                out = out.max(*lo);
+            }
+            if let Some(hi) = max {
+                out = out.min(*hi);
+            }
+            out
+        }
+        _ => value,
+    }
+}
+
+fn clamp_u64(value: u64, kind: Option<&PropertyKind>) -> u64 {
+    match kind {
+        Some(PropertyKind::U64 { min, max }) => {
+            let mut out = value;
+            if let Some(lo) = min {
+                out = out.max(*lo);
+            }
+            if let Some(hi) = max {
+                out = out.min(*hi);
+            }
+            out
+        }
+        _ => value,
+    }
+}
+
 fn format_float_edit(v: f64) -> String {
     if !v.is_finite() {
         return "0".to_string();
@@ -5462,6 +5588,85 @@ mod tests {
         assert_eq!(format_float_edit(0.25), "0.25");
         assert_eq!(format_float_edit(-12.345), "-12.345");
         assert_eq!(format_float_edit(f64::NAN), "0");
+    }
+
+    #[test]
+    fn visible_script_fields_filters_and_orders_by_schema() {
+        use replicant::script_sdk::PropertyFieldDesc;
+
+        let mut map = BTreeMap::new();
+        map.insert("internal_timer".to_string(), ScriptValue::F64(1.5));
+        map.insert("speed".to_string(), ScriptValue::F64(5.0));
+        map.insert("enabled".to_string(), ScriptValue::Bool(true));
+
+        let schema = PropertySchema {
+            fields: vec![
+                PropertyFieldDesc {
+                    name: "speed".to_string(),
+                    display_name: "Move Speed".to_string(),
+                    kind: PropertyKind::F64 {
+                        min: Some(0.0),
+                        max: Some(10.0),
+                        step: Some(0.5),
+                    },
+                },
+                PropertyFieldDesc {
+                    name: "enabled".to_string(),
+                    display_name: String::new(),
+                    kind: PropertyKind::Bool,
+                },
+                PropertyFieldDesc {
+                    name: "missing_in_map".to_string(),
+                    display_name: "Missing".to_string(),
+                    kind: PropertyKind::Bool,
+                },
+            ],
+        };
+
+        let fields = visible_script_fields(&map, Some(&schema));
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].0, "speed");
+        assert_eq!(fields[0].1, "Move Speed");
+        assert_eq!(fields[1].0, "enabled");
+        assert_eq!(fields[1].1, "enabled");
+        assert!(fields.iter().all(|(k, _, _, _)| *k != "internal_timer"));
+
+        // Empty schema (e.g., all fields marked #[prop(skip)]) hides everything.
+        let empty = PropertySchema::default();
+        assert!(visible_script_fields(&map, Some(&empty)).is_empty());
+
+        // Missing schema falls back to showing all map keys.
+        let fallback = visible_script_fields(&map, None);
+        assert_eq!(fallback.len(), 3);
+        assert!(fallback.iter().all(|(k, d, _, kind)| k == d && kind.is_none()));
+    }
+
+    #[test]
+    fn script_numeric_helpers_apply_step_and_bounds() {
+        let f_kind = PropertyKind::F64 {
+            min: Some(0.0),
+            max: Some(10.0),
+            step: Some(0.5),
+        };
+        assert_eq!(f64_step(Some(&f_kind)), 0.5);
+        assert_eq!(f64_step(None), 0.1);
+        assert_eq!(clamp_f64(-2.0, Some(&f_kind)), 0.0);
+        assert_eq!(clamp_f64(12.0, Some(&f_kind)), 10.0);
+        assert_eq!(clamp_f64(4.5, Some(&f_kind)), 4.5);
+
+        let i_kind = PropertyKind::I64 {
+            min: Some(-5),
+            max: Some(5),
+        };
+        assert_eq!(clamp_i64(-10, Some(&i_kind)), -5);
+        assert_eq!(clamp_i64(10, Some(&i_kind)), 5);
+
+        let u_kind = PropertyKind::U64 {
+            min: Some(1),
+            max: Some(4),
+        };
+        assert_eq!(clamp_u64(0, Some(&u_kind)), 1);
+        assert_eq!(clamp_u64(9, Some(&u_kind)), 4);
     }
 
     #[test]

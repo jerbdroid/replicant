@@ -6,18 +6,27 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::host::{AssetKind, EngineHost};
-use crate::ui::{EditorChanged, OpenInputMapFile, OpenScriptFile};
+use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
+use crate::ui::{EditorChanged, OpenInputMapFile, OpenScriptFile, ScriptFileRenamed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BrowseRoot {
     #[default]
     Assets,
     Scripts,
+}
+
+struct RenameState {
+    rel_path: PathBuf,
+    in_scripts_root: bool,
+    input: InlineTextInput,
+    error: Option<String>,
 }
 
 /// GPUI panel listing project assets and scripts with directory navigation, scene opening,
@@ -27,19 +36,24 @@ pub struct AssetBrowserPanel {
     browse_root: BrowseRoot,
     current_dir: PathBuf,
     scroll_handle: ScrollHandle,
+    rename_focus_handle: FocusHandle,
+    rename_state: Option<RenameState>,
 }
 
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
 impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
 impl EventEmitter<OpenInputMapFile> for AssetBrowserPanel {}
+impl EventEmitter<ScriptFileRenamed> for AssetBrowserPanel {}
 
 impl AssetBrowserPanel {
-    pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
+    pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
         Self {
             host,
             browse_root: BrowseRoot::Assets,
             current_dir: PathBuf::new(),
             scroll_handle: ScrollHandle::new(),
+            rename_focus_handle: cx.focus_handle(),
+            rename_state: None,
         }
     }
 
@@ -47,7 +61,112 @@ impl AssetBrowserPanel {
     pub fn reset_for_project(&mut self, cx: &mut Context<Self>) {
         self.browse_root = BrowseRoot::Assets;
         self.current_dir.clear();
+        self.rename_state = None;
         cx.notify();
+    }
+
+    fn begin_rename(
+        &mut self,
+        rel_path: PathBuf,
+        current_name: String,
+        in_scripts_root: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_state = Some(RenameState {
+            rel_path,
+            in_scripts_root,
+            input: InlineTextInput::for_filename(current_name),
+            error: None,
+        });
+        window.focus(&self.rename_focus_handle);
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.rename_state.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.rename_state.as_ref() else {
+            return;
+        };
+        let rel_path = state.rel_path.clone();
+        let in_scripts_root = state.in_scripts_root;
+        let new_name = state.input.text().to_owned();
+
+        let old_path = {
+            let h = self.host.borrow();
+            if in_scripts_root {
+                h.resolve_script_path(&rel_path)
+            } else {
+                h.resolve_asset_path(&rel_path)
+            }
+        };
+
+        let result = self
+            .host
+            .borrow_mut()
+            .rename_script_file(&rel_path, in_scripts_root, &new_name);
+        match result {
+            Ok(new_path) => {
+                self.rename_state = None;
+                if let Some(old_path) = old_path
+                    && old_path != new_path
+                {
+                    cx.emit(ScriptFileRenamed { old_path, new_path });
+                }
+                cx.emit(EditorChanged);
+            }
+            Err(err) => {
+                log::error!("Failed to rename script: {err}");
+                if let Some(s) = self.rename_state.as_mut() {
+                    s.error = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rename_state.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && event.keystroke.key.as_str() == "v"
+        {
+            cx.read_from_clipboard().and_then(|i| i.text())
+        } else {
+            None
+        };
+        let (action, clip_out) = {
+            let Some(s) = self.rename_state.as_mut() else {
+                return;
+            };
+            s.input.handle_key_down(event, clip_in)
+        };
+        if let Some(txt) = clip_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Commit => self.commit_rename(cx),
+            InlineInputAction::Cancel => self.cancel_rename(cx),
+            InlineInputAction::Changed => {
+                if let Some(s) = self.rename_state.as_mut() {
+                    s.error = None;
+                }
+                cx.notify();
+            }
+            InlineInputAction::None => cx.notify(),
+        }
     }
 }
 
@@ -118,6 +237,7 @@ impl Render for AssetBrowserPanel {
                                 if this.browse_root != BrowseRoot::Assets {
                                     this.browse_root = BrowseRoot::Assets;
                                     this.current_dir.clear();
+                                    this.rename_state = None;
                                     cx.notify();
                                 }
                             }))
@@ -145,6 +265,7 @@ impl Render for AssetBrowserPanel {
                                 if this.browse_root != BrowseRoot::Scripts {
                                     this.browse_root = BrowseRoot::Scripts;
                                     this.current_dir.clear();
+                                    this.rename_state = None;
                                     cx.notify();
                                 }
                             }))
@@ -170,6 +291,7 @@ impl Render for AssetBrowserPanel {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.current_dir.pop() {
+                                    this.rename_state = None;
                                     cx.notify();
                                 }
                             }))
@@ -229,9 +351,14 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Other => rgb(0x334155),
                 };
                 let rel_path = entry.rel_path.clone();
+                let rel_rename = entry.rel_path.clone();
+                let rel_rename_ctx = entry.rel_path.clone();
                 let rel_delete = entry.rel_path.clone();
+                let entry_name = entry.name.clone();
+                let entry_name_rename = entry.name.clone();
+                let entry_name_ctx = entry.name.clone();
                 let kind = entry.kind;
-                let can_delete_script = kind == AssetKind::Script
+                let can_manage_script = kind == AssetKind::Script
                     && !matches!(entry.name.as_str(), "lib.rs" | "main.rs")
                     && entry
                         .rel_path
@@ -240,6 +367,9 @@ impl Render for AssetBrowserPanel {
                         .is_some_and(|e| {
                             e.eq_ignore_ascii_case("rs") || e.eq_ignore_ascii_case("wasm")
                         });
+                let is_renaming_this = self.rename_state.as_ref().is_some_and(|s| {
+                    s.in_scripts_root == in_scripts_root && s.rel_path == entry.rel_path
+                });
 
                 let mut chip = div()
                     .px(px(8.0))
@@ -248,71 +378,142 @@ impl Render for AssetBrowserPanel {
                     .bg(rgb(0x232732))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id(("asset-item", idx))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(move |this, _, _, cx| match kind {
-                                AssetKind::Directory => {
-                                    this.current_dir = rel_path.clone();
-                                    cx.notify();
-                                }
-                                AssetKind::Scene => {
-                                    if let Err(err) =
-                                        this.host.borrow_mut().open_asset_scene(&rel_path)
-                                    {
-                                        log::error!("Failed to open scene asset: {err}");
-                                    }
-                                    cx.emit(EditorChanged);
-                                    cx.notify();
-                                }
-                                AssetKind::InputMap => {
-                                    if let Some(full_path) =
-                                        this.host.borrow().resolve_asset_path(&rel_path)
-                                    {
-                                        cx.emit(OpenInputMapFile(full_path));
-                                    }
-                                    cx.notify();
-                                }
-                                AssetKind::Texture => {
-                                    if let Err(err) =
-                                        this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
-                                    {
-                                        log::error!("Failed to spawn sprite from asset: {err}");
-                                    }
-                                    cx.emit(EditorChanged);
-                                    cx.notify();
-                                }
-                                AssetKind::Script => {
-                                    let is_rust_source = rel_path
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-                                    if is_rust_source {
-                                        let full_path = if in_scripts_root {
-                                            this.host.borrow().resolve_script_path(&rel_path)
-                                        } else {
-                                            this.host.borrow().resolve_asset_path(&rel_path)
-                                        };
-                                        if let Some(full_path) = full_path {
-                                            cx.emit(OpenScriptFile(full_path));
+                    .gap(px(6.0));
+
+                if is_renaming_this {
+                    let styled = self
+                        .rename_state
+                        .as_ref()
+                        .map(|s| s.input.styled_text());
+                    chip = chip
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(badge_bg)
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child(entry.kind.badge()),
+                        )
+                        .child(
+                            div()
+                                .id(("asset-script-rename-input", idx))
+                                .track_focus(&self.rename_focus_handle)
+                                .cursor(CursorStyle::IBeam)
+                                .on_key_down(cx.listener(Self::on_rename_key_down))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.rename_focus_handle);
+                                        if let Some(s) = this.rename_state.as_mut() {
+                                            s.input.set_cursor_from_mouse(
+                                                event.position,
+                                                event.modifiers.shift,
+                                            );
+                                            cx.notify();
                                         }
+                                    }),
+                                )
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    this.cancel_rename(cx);
+                                }))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .min_w(px(120.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(0x14171f))
+                                .border_1()
+                                .border_color(rgb(0x3b82f6))
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .children(styled),
+                        );
+                } else {
+                    let mut item_el = div()
+                        .id(("asset-item", idx))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| match kind {
+                            AssetKind::Directory => {
+                                this.current_dir = rel_path.clone();
+                                this.rename_state = None;
+                                cx.notify();
+                            }
+                            AssetKind::Scene => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().open_asset_scene(&rel_path)
+                                {
+                                    log::error!("Failed to open scene asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            AssetKind::InputMap => {
+                                if let Some(full_path) =
+                                    this.host.borrow().resolve_asset_path(&rel_path)
+                                {
+                                    cx.emit(OpenInputMapFile(full_path));
+                                }
+                                cx.notify();
+                            }
+                            AssetKind::Texture => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
+                                {
+                                    log::error!("Failed to spawn sprite from asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            AssetKind::Script => {
+                                let is_rust_source = rel_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+                                if is_rust_source {
+                                    let full_path = if in_scripts_root {
+                                        this.host.borrow().resolve_script_path(&rel_path)
                                     } else {
-                                        if let Err(err) =
-                                            this.host.borrow_mut().load_script_asset(&rel_path)
-                                        {
-                                            log::warn!("Script asset action: {err}");
-                                        }
-                                        cx.emit(EditorChanged);
+                                        this.host.borrow().resolve_asset_path(&rel_path)
+                                    };
+                                    if let Some(full_path) = full_path {
+                                        cx.emit(OpenScriptFile(full_path));
                                     }
-                                    cx.notify();
+                                } else {
+                                    if let Err(err) =
+                                        this.host.borrow_mut().load_script_asset(&rel_path)
+                                    {
+                                        log::warn!("Script asset action: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
                                 }
-                                _ => {}
-                            }))
+                                cx.notify();
+                            }
+                            _ => {}
+                        }));
+
+                    if can_manage_script {
+                        item_el = item_el.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_rename(
+                                    rel_rename_ctx.clone(),
+                                    entry_name_ctx.clone(),
+                                    in_scripts_root,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        );
+                    }
+
+                    chip = chip.child(
+                        item_el
                             .child(
                                 div()
                                     .px(px(4.0))
@@ -327,47 +528,85 @@ impl Render for AssetBrowserPanel {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0xd8dee9))
-                                    .child(entry.name),
+                                    .child(entry_name),
                             ),
                     );
 
-                if can_delete_script {
-                    chip = chip.child(
-                        div()
-                            .id(("asset-script-rm", idx))
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(2.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(rgb(0x7f1d1d))
-                            .text_color(rgb(0xfecaca))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) = this
-                                    .host
-                                    .borrow_mut()
-                                    .delete_script_file(&rel_delete, in_scripts_root)
-                                {
-                                    log::error!("Failed to remove script: {err}");
-                                }
-                                cx.emit(EditorChanged);
-                                cx.notify();
-                            }))
-                            .child("x"),
-                    );
+                    if can_manage_script {
+                        chip = chip
+                            .child(
+                                div()
+                                    .id(("asset-script-ren", idx))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(2.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(0x334155))
+                                    .text_color(rgb(0xe2e8f0))
+                                    .hover(|s| s.bg(rgb(0x3b82f6)).text_color(rgb(0xffffff)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_rename(
+                                            rel_rename.clone(),
+                                            entry_name_rename.clone(),
+                                            in_scripts_root,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("rename"),
+                            )
+                            .child(
+                                div()
+                                    .id(("asset-script-rm", idx))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(2.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(0x7f1d1d))
+                                    .text_color(rgb(0xfecaca))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .host
+                                            .borrow_mut()
+                                            .delete_script_file(&rel_delete, in_scripts_root)
+                                        {
+                                            log::error!("Failed to remove script: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("x"),
+                            );
+                    }
                 }
 
                 grid = grid.child(chip);
             }
         }
 
-        div()
+        let rename_error = self.rename_state.as_ref().and_then(|s| s.error.clone());
+        let mut root = div()
             .size_full()
             .p(px(8.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(header)
-            .child(grid)
+            .child(header);
+        if let Some(err) = rename_error {
+            root = root.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(0x450a0a))
+                    .text_xs()
+                    .text_color(rgb(0xfecaca))
+                    .child(err),
+            );
+        }
+        root.child(grid)
     }
 }

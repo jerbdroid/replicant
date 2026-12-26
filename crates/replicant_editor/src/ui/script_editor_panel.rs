@@ -26,8 +26,9 @@ use crate::lsp::{
     CompletionKind, DiagnosticSeverity, LspClient, LspCompletionItem, LspDiagnostic, LspEvent,
     LspStatus,
 };
-use crate::ui::EditorChanged;
+use crate::ui::{EditorChanged, ScriptFileRenamed};
 use crate::ui::cursor::CursorBlink;
+use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 
 #[cfg(target_os = "windows")]
 const MONO_FONT: &str = "Consolas";
@@ -72,6 +73,11 @@ struct PendingMouseHover {
     requested: bool,
 }
 
+struct TabRenameState {
+    tab_index: usize,
+    input: InlineTextInput,
+}
+
 struct OpenScriptTab {
     doc: ScriptDocument,
     highlighter: RustHighlighter,
@@ -90,6 +96,8 @@ impl OpenScriptTab {
 pub struct ScriptEditorPanel {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
+    rename_focus_handle: FocusHandle,
+    tab_rename: Option<TabRenameState>,
     tabs: Vec<OpenScriptTab>,
     active_tab: usize,
     scroll_handle: UniformListScrollHandle,
@@ -125,12 +133,15 @@ pub struct ScriptEditorPanel {
 }
 
 impl EventEmitter<EditorChanged> for ScriptEditorPanel {}
+impl EventEmitter<ScriptFileRenamed> for ScriptEditorPanel {}
 
 impl ScriptEditorPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
         Self {
             host,
             focus_handle: cx.focus_handle(),
+            rename_focus_handle: cx.focus_handle(),
+            tab_rename: None,
             tabs: Vec::new(),
             active_tab: 0,
             scroll_handle: UniformListScrollHandle::new(),
@@ -925,6 +936,7 @@ impl ScriptEditorPanel {
             }
         }
         self.tabs.clear();
+        self.tab_rename = None;
         self.active_tab = 0;
         self.line_layouts.borrow_mut().clear();
         self.is_selecting = false;
@@ -1094,6 +1106,13 @@ impl ScriptEditorPanel {
         }
         let closing_active = index == self.active_tab;
         let removed = self.tabs.remove(index);
+        if let Some(ren) = &mut self.tab_rename {
+            if ren.tab_index == index {
+                self.tab_rename = None;
+            } else if ren.tab_index > index {
+                ren.tab_index -= 1;
+            }
+        }
         if self
             .pending_format
             .as_ref()
@@ -1116,6 +1135,157 @@ impl ScriptEditorPanel {
         }
         self.line_layouts.borrow_mut().clear();
         cx.notify();
+    }
+
+    /// Updates an open tab (and its diagnostics/LSP state) after its backing file is renamed
+    /// on disk (e.g. from the Asset Browser panel).
+    pub fn handle_file_renamed(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let old_norm = normalize_path(old_path);
+        let new_norm = normalize_path(new_path);
+
+        if let Some(diags) = self.diagnostics.remove(&old_norm) {
+            self.diagnostics.insert(new_norm.clone(), diags);
+        }
+        if let Some((cached_path, ver, syms)) = self.cached_lsp_symbols.take() {
+            if cached_path == old_norm {
+                self.cached_lsp_symbols = Some((new_norm.clone(), ver, syms));
+            } else {
+                self.cached_lsp_symbols = Some((cached_path, ver, syms));
+            }
+        }
+        if let Some(req) = self.pending_format.as_mut()
+            && normalize_path(&req.path) == old_norm
+        {
+            req.path = new_path.to_path_buf();
+        }
+
+        let mut updated = false;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if normalize_path(tab.doc.path()) == old_norm {
+                let prev_path = tab.doc.path().to_path_buf();
+                tab.doc.set_path(new_path.to_path_buf());
+                if let Some(client) = self.lsp.as_ref()
+                    && client.is_initialized()
+                {
+                    client.did_close(&prev_path);
+                    client.did_open(tab.doc.path(), tab.doc.version(), tab.doc.text());
+                    client.request_semantic_tokens(tab.doc.path());
+                }
+                if self.tab_rename.as_ref().is_some_and(|r| r.tab_index == idx) {
+                    self.tab_rename = None;
+                }
+                updated = true;
+            }
+        }
+
+        if updated {
+            cx.notify();
+        }
+    }
+
+    fn begin_tab_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let file_name = tab.doc.file_name();
+        if matches!(file_name.as_str(), "lib.rs" | "main.rs") {
+            self.last_error = Some(format!("Cannot rename crate entry point '{file_name}'"));
+            cx.notify();
+            return;
+        }
+        self.active_tab = index;
+        self.tab_rename = Some(TabRenameState {
+            tab_index: index,
+            input: InlineTextInput::for_filename(file_name),
+        });
+        self.last_error = None;
+        window.focus(&self.rename_focus_handle);
+        cx.notify();
+    }
+
+    fn cancel_tab_rename(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.tab_rename.take().is_some() {
+            if let Some(win) = window {
+                win.focus(&self.focus_handle);
+            }
+            cx.notify();
+        }
+    }
+
+    fn commit_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.tab_rename.as_ref() else {
+            return;
+        };
+        let tab_index = state.tab_index;
+        let new_name = state.input.text().to_owned();
+        let Some(old_path) = self.tabs.get(tab_index).map(|t| t.doc.path().to_path_buf()) else {
+            self.tab_rename = None;
+            cx.notify();
+            return;
+        };
+
+        let result = self
+            .host
+            .borrow_mut()
+            .rename_script_file_at(&old_path, &new_name);
+        match result {
+            Ok(new_path) => {
+                self.tab_rename = None;
+                self.last_error = None;
+                if old_path != new_path {
+                    self.handle_file_renamed(&old_path, &new_path, cx);
+                    cx.emit(ScriptFileRenamed { old_path, new_path });
+                }
+                cx.emit(EditorChanged);
+                window.focus(&self.focus_handle);
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_tab_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_rename.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && event.keystroke.key.as_str() == "v"
+        {
+            cx.read_from_clipboard().and_then(|i| i.text())
+        } else {
+            None
+        };
+        let (action, clip_out) = {
+            let Some(s) = self.tab_rename.as_mut() else {
+                return;
+            };
+            s.input.handle_key_down(event, clip_in)
+        };
+        if let Some(txt) = clip_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Commit => self.commit_tab_rename(window, cx),
+            InlineInputAction::Cancel => self.cancel_tab_rename(Some(window), cx),
+            InlineInputAction::Changed => {
+                self.last_error = None;
+                cx.notify();
+            }
+            InlineInputAction::None => cx.notify(),
+        }
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut OpenScriptTab> {
@@ -1383,7 +1553,7 @@ impl ScriptEditorPanel {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1526,6 +1696,14 @@ impl ScriptEditorPanel {
             self.dismiss_completion();
             self.trigger_definition();
             cx.notify();
+            return;
+        }
+
+        // Rename active script tab (F2)
+        if ks.key.as_str() == "f2" {
+            let idx = self.active_tab;
+            self.dismiss_completion();
+            self.begin_tab_rename(idx, window, cx);
             return;
         }
 
@@ -1719,6 +1897,50 @@ impl Render for ScriptEditorPanel {
 
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
+            let is_renaming = self
+                .tab_rename
+                .as_ref()
+                .is_some_and(|r| r.tab_index == idx);
+            if is_renaming {
+                let styled = self.tab_rename.as_ref().map(|r| r.input.styled_text());
+                tabs_row = tabs_row.child(
+                    div()
+                        .id(("script-tab-rename", idx))
+                        .track_focus(&self.rename_focus_handle)
+                        .cursor(CursorStyle::IBeam)
+                        .on_key_down(cx.listener(Self::on_tab_rename_key_down))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.rename_focus_handle);
+                                if let Some(r) = this.tab_rename.as_mut() {
+                                    r.input.set_cursor_from_mouse(
+                                        event.position,
+                                        event.modifiers.shift,
+                                    );
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            this.cancel_tab_rename(Some(window), cx);
+                        }))
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .min_w(px(110.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x14171f))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .children(styled),
+                );
+                continue;
+            }
             let label = if tab.doc.is_dirty() {
                 format!("{}*", tab.doc.file_name())
             } else {
@@ -1739,7 +1961,24 @@ impl Render for ScriptEditorPanel {
                     .text_xs()
                     .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
                     .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count == 2 {
+                                cx.stop_propagation();
+                                this.begin_tab_rename(idx, window, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_tab_rename(idx, window, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tab_rename = None;
                         this.active_tab = idx;
                         this.ctrl_hover_symbol = None;
                         this.last_mouse_line_col = None;

@@ -5,7 +5,7 @@
 pub mod mode;
 pub mod viewport_sink;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,7 @@ use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
 };
-use replicant::script_sdk::{ScriptLogLevel, ScriptTypeKind};
+use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, App, AppError, AssetPath, AssetServer, BuiltApp,
     Camera2d, Children, Color, ConsolePlugin, DebugDrawPlugin, DefaultPlugins, EntityMap,
@@ -227,6 +227,8 @@ pub struct InspectedEntity {
     pub script_data: Option<ScriptData>,
     /// Exported script types (`(type_name, ScriptTypeKind, allow_multiple)`) from currently loaded script modules.
     pub available_script_types: Vec<(String, ScriptTypeKind, bool)>,
+    /// Property schemas keyed by script type name from currently loaded script modules.
+    pub script_schemas: HashMap<String, PropertySchema>,
     /// All other registered components on this entity serialized via [`SceneTypeRegistry`].
     pub generic_components: Vec<(String, SceneValue)>,
     /// Components from [`EditorComponentRegistry`] not yet attached to this entity.
@@ -1818,6 +1820,158 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(())
     }
 
+    /// Renames a script file (`.rs` or `.wasm`) relative to either the project's `assets/` or
+    /// `scripts/` directory, returning the new full path on disk.
+    pub fn rename_script_file(
+        &mut self,
+        rel_path: &Path,
+        in_scripts_root: bool,
+        new_name: &str,
+    ) -> Result<PathBuf, String> {
+        if rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return Err("Refusing to rename path outside project root".to_string());
+        }
+        let base_dir = if in_scripts_root {
+            self.scripts_root()
+                .ok_or_else(|| "No active project scripts root".to_string())?
+        } else {
+            self.assets_root
+                .clone()
+                .ok_or_else(|| "No active project assets root".to_string())?
+        };
+        let full_path = base_dir.join(rel_path);
+        self.rename_script_file_at(&full_path, new_name)
+    }
+
+    /// Renames a script file (`.rs` or `.wasm`) in place given its full path on disk.
+    ///
+    /// For `.rs` source files under `scripts/src/`, this also updates `mod` declarations and
+    /// `<old_mod>::` references in `lib.rs` (when not using `auto_script_module!`), then triggers
+    /// a background script rebuild if the scripts crate exists.
+    pub fn rename_script_file_at(
+        &mut self,
+        full_path: &Path,
+        new_name: &str,
+    ) -> Result<PathBuf, String> {
+        let ext = full_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "rs" && ext != "wasm" {
+            return Err(format!(
+                "'{}' is not a .rs or .wasm script file",
+                full_path.display()
+            ));
+        }
+        let old_file_name = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if ext == "rs" && (old_file_name == "lib.rs" || old_file_name == "main.rs") {
+            return Err(format!("Cannot rename crate entry point '{old_file_name}'"));
+        }
+        if !full_path.is_file() {
+            return Err(format!(
+                "Script file '{}' does not exist",
+                full_path.display()
+            ));
+        }
+        let parent = full_path
+            .parent()
+            .ok_or_else(|| "Script file has no parent directory".to_string())?;
+
+        // Ensure target stays inside the active project's assets/ or scripts/ root.
+        let in_assets = self
+            .assets_root
+            .as_ref()
+            .is_some_and(|root| full_path.starts_with(root));
+        let in_scripts = self
+            .scripts_root()
+            .as_ref()
+            .is_some_and(|root| full_path.starts_with(root));
+        if !in_assets && !in_scripts {
+            return Err("Refusing to rename script outside active project".to_string());
+        }
+
+        let new_file_name = validate_script_rename_target(&ext, new_name)?;
+        if new_file_name == old_file_name {
+            return Ok(full_path.to_path_buf());
+        }
+
+        let new_path = parent.join(&new_file_name);
+        let is_case_only = new_file_name.eq_ignore_ascii_case(&old_file_name);
+        if !is_case_only && new_path.exists() {
+            return Err(format!("A file named '{new_file_name}' already exists"));
+        }
+
+        // Perform the rename on disk (handle case-only rename safely on case-insensitive FS).
+        if is_case_only {
+            let tmp_path = parent.join(format!(".{new_file_name}.replicant_rename_tmp"));
+            std::fs::rename(full_path, &tmp_path)
+                .map_err(|e| format!("Failed to rename '{}': {e}", full_path.display()))?;
+            if let Err(err) = std::fs::rename(&tmp_path, &new_path) {
+                let _ = std::fs::rename(&tmp_path, full_path);
+                return Err(format!(
+                    "Failed to finalize rename to '{new_file_name}': {err}"
+                ));
+            }
+        } else {
+            std::fs::rename(full_path, &new_path)
+                .map_err(|e| format!("Failed to rename '{}': {e}", full_path.display()))?;
+        }
+
+        let mut rebuilt = false;
+        let mut unloaded = 0usize;
+        if ext == "wasm" {
+            if let Some(assets_root) = self.assets_root.as_ref()
+                && let Ok(rel) = full_path.strip_prefix(assets_root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Some(app) = self.app.as_mut()
+                    && let Some(script_host) = app.world_mut().resource_mut::<ScriptHost>()
+                {
+                    unloaded = script_host.remove_runtime_by_path(&rel_str);
+                }
+            }
+        } else if ext == "rs"
+            && let Some(old_stem) = full_path.file_stem().and_then(|s| s.to_str())
+            && let Some(new_stem) = new_path.file_stem().and_then(|s| s.to_str())
+        {
+            let lib_path = parent.join("lib.rs");
+            if lib_path.is_file() {
+                if !uses_auto_script_module(&lib_path) {
+                    rename_in_scripts_lib(&lib_path, old_stem, new_stem)?;
+                }
+                if parent.parent().is_some_and(|p| p.join("Cargo.toml").is_file()) {
+                    let _ = self.build_scripts();
+                    rebuilt = true;
+                }
+            }
+        }
+
+        let msg = if rebuilt {
+            format!("Renamed script '{old_file_name}' to '{new_file_name}' and queued rebuild")
+        } else if unloaded > 0 {
+            format!(
+                "Renamed script '{old_file_name}' to '{new_file_name}' and unloaded {unloaded} runtime(s)"
+            )
+        } else {
+            format!("Renamed script '{old_file_name}' to '{new_file_name}'")
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[script] {msg}"));
+        }
+        self.last_status = Some(msg);
+        Ok(new_path)
+    }
+
     /// Attaches a registered script behavior (with its manifest default properties) to the
     /// currently selected entity via an undoable command.
     pub fn attach_script_behavior_to_selected(&mut self, type_name: &str) -> Result<(), String> {
@@ -1830,15 +1984,23 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 .as_ref()
                 .ok_or_else(|| "EngineHost not initialized".to_string())?
                 .world();
-            let (default_props, allow_multiple) = world
+            let (mut default_props, schema, allow_multiple) = world
                 .resource::<ScriptHost>()
                 .and_then(|h| {
                     h.manifests().into_iter().find_map(|(_, m)| {
-                        m.find(type_name)
-                            .map(|t| (t.default_value.clone(), t.allow_multiple))
+                        m.find(type_name).map(|t| {
+                            (
+                                t.default_value.clone(),
+                                Some(t.schema.clone()),
+                                t.allow_multiple,
+                            )
+                        })
                     })
                 })
                 .unwrap_or_default();
+            if let Some(ref schema) = schema {
+                clamp_script_value_to_schema(&mut default_props, schema);
+            }
             let prev = world.get::<ScriptData>(entity).cloned();
             if !allow_multiple
                 && prev
@@ -1876,14 +2038,18 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 .as_ref()
                 .ok_or_else(|| "EngineHost not initialized".to_string())?
                 .world();
-            let default_val = world
+            let (mut default_val, schema) = world
                 .resource::<ScriptHost>()
                 .and_then(|h| {
-                    h.manifests()
-                        .into_iter()
-                        .find_map(|(_, m)| m.find(type_name).map(|t| t.default_value.clone()))
+                    h.manifests().into_iter().find_map(|(_, m)| {
+                        m.find(type_name)
+                            .map(|t| (t.default_value.clone(), Some(t.schema.clone())))
+                    })
                 })
                 .unwrap_or_default();
+            if let Some(ref schema) = schema {
+                clamp_script_value_to_schema(&mut default_val, schema);
+            }
             let prev = world.get::<ScriptData>(entity).cloned();
             let mut next = prev.clone().unwrap_or_default();
             next.components.insert(type_name.to_owned(), default_val);
@@ -3058,6 +3224,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let script_data = world.get::<ScriptData>(entity).cloned();
 
         let mut available_script_types = Vec::new();
+        let mut script_schemas = HashMap::new();
         let mut script_component_domains = std::collections::HashMap::new();
         if let Some(script_host) = world.resource::<ScriptHost>() {
             for (_, manifest) in script_host.manifests() {
@@ -3067,6 +3234,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                         entry.kind,
                         entry.allow_multiple,
                     ));
+                    script_schemas.insert(entry.type_name.clone(), entry.schema.clone());
                     if entry.kind == ScriptTypeKind::Component {
                         script_component_domains.insert(
                             entry.type_name.clone(),
@@ -3149,6 +3317,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             light_occluder_2d,
             script_data,
             available_script_types,
+            script_schemas,
             generic_components,
             addable_components,
             viewport_mode,
@@ -3658,6 +3827,150 @@ fn unregister_from_scripts_lib(lib_path: &Path, mod_name: &str) -> Result<(), St
     }
     std::fs::write(lib_path, out)
         .map_err(|e| format!("Failed to update '{}': {e}", lib_path.display()))
+}
+
+fn validate_script_rename_target(expected_ext: &str, raw_name: &str) -> Result<String, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Script name cannot be empty".to_string());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Script name must not contain path separators".to_string());
+    }
+
+    let suffix = format!(".{expected_ext}");
+    let stem = if trimmed.len() >= suffix.len()
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+    {
+        &trimmed[..trimmed.len() - suffix.len()]
+    } else if Path::new(trimmed).extension().is_some() {
+        return Err(format!("Script file must keep '.{expected_ext}' extension"));
+    } else {
+        trimmed
+    };
+
+    if stem.is_empty() {
+        return Err("Script name cannot be empty".to_string());
+    }
+
+    if expected_ext == "rs" {
+        if stem == "lib" || stem == "main" {
+            return Err(format!("Cannot rename script to crate entry point '{stem}.rs'"));
+        }
+        let mut chars = stem.chars();
+        let first_ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !first_ok || !rest_ok {
+            return Err(
+                "Rust script name must be a valid identifier (letters, digits, underscores; cannot start with a digit)"
+                    .to_string(),
+            );
+        }
+    } else if stem
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("Script name contains invalid filename characters".to_string());
+    }
+
+    Ok(format!("{stem}.{expected_ext}"))
+}
+
+fn rename_in_scripts_lib(lib_path: &Path, old_mod: &str, new_mod: &str) -> Result<(), String> {
+    let contents = std::fs::read_to_string(lib_path)
+        .map_err(|e| format!("Failed to read '{}': {e}", lib_path.display()))?;
+    let old_decl = format!("mod {old_mod};");
+    let new_decl = format!("mod {new_mod};");
+    let old_pub_decl = format!("pub mod {old_mod};");
+    let new_pub_decl = format!("pub mod {new_mod};");
+
+    let mut out_lines = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed == old_decl {
+            out_lines.push(line.replacen(&old_decl, &new_decl, 1));
+        } else if trimmed == old_pub_decl {
+            out_lines.push(line.replacen(&old_pub_decl, &new_pub_decl, 1));
+        } else {
+            out_lines.push(replace_module_path_refs(line, old_mod, new_mod));
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    if contents.ends_with('\n') {
+        out.push('\n');
+    }
+    std::fs::write(lib_path, out)
+        .map_err(|e| format!("Failed to update '{}': {e}", lib_path.display()))
+}
+
+fn replace_module_path_refs(line: &str, old_mod: &str, new_mod: &str) -> String {
+    let needle = format!("{old_mod}::");
+    let replacement = format!("{new_mod}::");
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find(&needle) {
+        let before_ok = rest[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if before_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(&replacement);
+            rest = &rest[pos + needle.len()..];
+        } else {
+            out.push_str(&rest[..pos + needle.len()]);
+            rest = &rest[pos + needle.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clamp_script_value_to_schema(value: &mut ScriptValue, schema: &PropertySchema) {
+    let ScriptValue::Map(map) = value else {
+        return;
+    };
+    for field in &schema.fields {
+        if let Some(field_val) = map.get_mut(&field.name) {
+            clamp_script_field_value(field_val, &field.kind);
+        }
+    }
+}
+
+fn clamp_script_field_value(value: &mut ScriptValue, kind: &PropertyKind) {
+    match (value, kind) {
+        (ScriptValue::F64(v), PropertyKind::F64 { min, max, .. }) => {
+            if let Some(lo) = min {
+                *v = v.max(*lo);
+            }
+            if let Some(hi) = max {
+                *v = v.min(*hi);
+            }
+        }
+        (ScriptValue::I64(v), PropertyKind::I64 { min, max }) => {
+            if let Some(lo) = min {
+                *v = (*v).max(*lo);
+            }
+            if let Some(hi) = max {
+                *v = (*v).min(*hi);
+            }
+        }
+        (ScriptValue::U64(v), PropertyKind::U64 { min, max }) => {
+            if let Some(lo) = min {
+                *v = (*v).max(*lo);
+            }
+            if let Some(hi) = max {
+                *v = (*v).min(*hi);
+            }
+        }
+        (ScriptValue::Option(Some(inner)), PropertyKind::Option(inner_kind)) => {
+            clamp_script_field_value(inner, inner_kind);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -4337,6 +4650,8 @@ mod tests {
             .expect("ECS script component should appear in addable_components");
         assert_eq!(vel_entry.display_name, "TestVelocity");
         assert_eq!(vel_entry.domain, ComponentDomain::Shared);
+        assert!(inspected.script_schemas.contains_key("game::TestBehavior"));
+        assert!(inspected.script_schemas.contains_key("game::TestVelocity"));
 
         // Built-in 2D/3D domains and viewport_mode snapshot stay in sync with mode switches.
         assert_eq!(inspected.viewport_mode, ViewportMode::Mode2D);
@@ -4459,5 +4774,116 @@ mod tests {
         assert!(!rows_after_undo.iter().any(|r| r.entity == spot_e));
 
         host.shutdown();
+    }
+
+    #[test]
+    fn validate_script_rename_target_enforces_extension_and_identifier() {
+        assert_eq!(
+            validate_script_rename_target("rs", "enemy_ai").unwrap(),
+            "enemy_ai.rs"
+        );
+        assert_eq!(
+            validate_script_rename_target("rs", "enemy_ai.rs").unwrap(),
+            "enemy_ai.rs"
+        );
+        assert!(validate_script_rename_target("rs", "").is_err());
+        assert!(validate_script_rename_target("rs", "lib.rs").is_err());
+        assert!(validate_script_rename_target("rs", "main").is_err());
+        assert!(validate_script_rename_target("rs", "123bad").is_err());
+        assert!(validate_script_rename_target("rs", "a/b").is_err());
+        assert!(validate_script_rename_target("rs", "enemy.wasm").is_err());
+        assert_eq!(
+            validate_script_rename_target("wasm", "game-mod").unwrap(),
+            "game-mod.wasm"
+        );
+    }
+
+    #[test]
+    fn rename_in_scripts_lib_updates_mod_and_qualified_refs() {
+        let dir = std::env::temp_dir().join(format!("replicant_rename_lib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_path = dir.join("lib.rs");
+        std::fs::write(
+            &lib_path,
+            "mod enemy;\nmod my_enemy;\npub mod enemy;\nfn reg(app: &mut App) {\n    app.register::<enemy::Enemy>();\n    app.register::<my_enemy::Other>();\n}\n",
+        )
+        .unwrap();
+
+        rename_in_scripts_lib(&lib_path, "enemy", "boss").unwrap();
+        let updated = std::fs::read_to_string(&lib_path).unwrap();
+        assert_eq!(
+            updated,
+            "mod boss;\nmod my_enemy;\npub mod boss;\nfn reg(app: &mut App) {\n    app.register::<boss::Enemy>();\n    app.register::<my_enemy::Other>();\n}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_script_value_to_schema_clamps_default_bounds() {
+        use std::collections::BTreeMap;
+        use replicant::script_sdk::PropertyFieldDesc;
+
+        let mut map = BTreeMap::new();
+        map.insert("cooldown".to_string(), ScriptValue::F64(0.0));
+        map.insert("max_stacks".to_string(), ScriptValue::I64(0));
+        map.insert("charges".to_string(), ScriptValue::U64(99));
+        map.insert(
+            "opt_delay".to_string(),
+            ScriptValue::Option(Some(Box::new(ScriptValue::F64(0.0)))),
+        );
+        let mut val = ScriptValue::Map(map);
+
+        let schema = PropertySchema {
+            fields: vec![
+                PropertyFieldDesc {
+                    name: "cooldown".to_string(),
+                    display_name: "Cooldown (s)".to_string(),
+                    kind: PropertyKind::F64 {
+                        min: Some(0.1),
+                        max: Some(10.0),
+                        step: Some(0.1),
+                    },
+                },
+                PropertyFieldDesc {
+                    name: "max_stacks".to_string(),
+                    display_name: "Max Stacks".to_string(),
+                    kind: PropertyKind::I64 {
+                        min: Some(1),
+                        max: Some(5),
+                    },
+                },
+                PropertyFieldDesc {
+                    name: "charges".to_string(),
+                    display_name: "Charges".to_string(),
+                    kind: PropertyKind::U64 {
+                        min: Some(1),
+                        max: Some(10),
+                    },
+                },
+                PropertyFieldDesc {
+                    name: "opt_delay".to_string(),
+                    display_name: "Delay".to_string(),
+                    kind: PropertyKind::Option(Box::new(PropertyKind::F64 {
+                        min: Some(0.25),
+                        max: Some(5.0),
+                        step: None,
+                    })),
+                },
+            ],
+        };
+
+        clamp_script_value_to_schema(&mut val, &schema);
+        let ScriptValue::Map(map) = val else {
+            panic!("expected map");
+        };
+        assert_eq!(map.get("cooldown"), Some(&ScriptValue::F64(0.1)));
+        assert_eq!(map.get("max_stacks"), Some(&ScriptValue::I64(1)));
+        assert_eq!(map.get("charges"), Some(&ScriptValue::U64(10)));
+        assert_eq!(
+            map.get("opt_delay"),
+            Some(&ScriptValue::Option(Some(Box::new(ScriptValue::F64(0.25)))))
+        );
     }
 }
