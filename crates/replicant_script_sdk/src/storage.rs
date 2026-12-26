@@ -14,8 +14,9 @@ use crate::types::{ScriptEntity, ScriptTransform};
 pub(crate) const SPARSE_NONE: u32 = u32::MAX;
 
 /// Compact, recycled internal index for an active [`ScriptEntity`] inside [`crate::ScriptWorld`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct EntitySlot(pub(crate) u32);
+pub struct EntitySlot(pub(crate) u32);
 
 impl EntitySlot {
     #[inline]
@@ -114,6 +115,13 @@ impl EntityTable {
         Some(slot)
     }
 
+    /// Returns the raw slot-to-entity table (`ScriptEntity::INVALID` for free slots).
+    #[inline]
+    #[must_use]
+    pub(crate) fn slot_to_entity(&self) -> &[ScriptEntity] {
+        &self.slot_to_entity
+    }
+
     #[cfg(test)]
     #[inline]
     #[must_use]
@@ -147,6 +155,7 @@ impl<T> SparseSet<T> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
@@ -241,6 +250,30 @@ impl<T> SparseSet<T> {
     }
 
     #[inline]
+    #[must_use]
+    pub(crate) fn slots(&self) -> &[EntitySlot] {
+        &self.dense_slots
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn sparse(&self) -> &[u32] {
+        &self.sparse
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn values(&self) -> &[T] {
+        &self.dense_values
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_parts_mut(&mut self) -> (&[u32], &[EntitySlot], *mut T) {
+        (&self.sparse, &self.dense_slots, self.dense_values.as_mut_ptr())
+    }
+
+    #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (ScriptEntity, &T)> {
         self.dense_entities
             .iter()
@@ -254,28 +287,6 @@ impl<T> SparseSet<T> {
             .iter()
             .copied()
             .zip(self.dense_values.iter_mut())
-    }
-
-    #[inline]
-    pub(crate) fn iter_with_slots(&self) -> impl Iterator<Item = (EntitySlot, ScriptEntity, &T)> {
-        self.dense_slots
-            .iter()
-            .copied()
-            .zip(self.dense_entities.iter().copied())
-            .zip(self.dense_values.iter())
-            .map(|((slot, entity), value)| (slot, entity, value))
-    }
-
-    #[inline]
-    pub(crate) fn iter_with_slots_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (EntitySlot, ScriptEntity, &mut T)> {
-        self.dense_slots
-            .iter()
-            .copied()
-            .zip(self.dense_entities.iter().copied())
-            .zip(self.dense_values.iter_mut())
-            .map(|((slot, entity), value)| (slot, entity, value))
     }
 }
 
@@ -305,22 +316,41 @@ impl TransformStorage {
 
     #[inline]
     #[must_use]
-    pub(crate) fn get(&self, slot: EntitySlot) -> Option<&ScriptTransform> {
-        self.inner.get(slot)
+    pub(crate) fn slots(&self) -> &[EntitySlot] {
+        self.inner.slots()
     }
 
-    /// Returns disjoint mutable references to the entity's transform, its per-element dirty flag,
-    /// and the shared `any_dirty` fast-path flag.
     #[inline]
     #[must_use]
-    pub(crate) fn get_mut_with_dirty(
+    pub(crate) fn sparse(&self) -> &[u32] {
+        self.inner.sparse()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn values(&self) -> &[ScriptTransform] {
+        self.inner.values()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_parts_mut(
         &mut self,
-        slot: EntitySlot,
-    ) -> Option<(&mut ScriptTransform, &mut bool, &AtomicBool)> {
-        let idx = self.inner.dense_index(slot)?;
-        let tf = &mut self.inner.dense_values[idx];
-        let dirty = &mut self.dense_dirty[idx];
-        Some((tf, dirty, &self.any_dirty))
+    ) -> (&[u32], &[EntitySlot], *mut ScriptTransform, *mut bool, &AtomicBool) {
+        let (sparse, slots, values_ptr) = self.inner.raw_parts_mut();
+        (
+            sparse,
+            slots,
+            values_ptr,
+            self.dense_dirty.as_mut_ptr(),
+            &self.any_dirty,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, slot: EntitySlot) -> Option<&ScriptTransform> {
+        self.inner.get(slot)
     }
 
     /// Inserts or updates a transform synced from the host (clears its dirty flag).
@@ -384,8 +414,6 @@ impl TransformStorage {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use super::*;
 
     #[test]
@@ -475,11 +503,8 @@ mod tests {
         // Second drain hits O(1) fast-path and returns empty.
         assert!(storage.drain_dirty().is_empty());
 
-        // Mutating via get_mut_with_dirty marks only e2 dirty.
-        let (tf, flag, any) = storage.get_mut_with_dirty(s2).unwrap();
-        tf.translation.y = 5.0;
-        *flag = true;
-        any.store(true, Ordering::Relaxed);
+        // Marking e2 dirty via insert_dirty returns only e2.
+        storage.insert_dirty(s2, e2, ScriptTransform::from_xyz(2.0, 5.0, 0.0));
 
         let dirty2 = storage.drain_dirty();
         assert_eq!(dirty2, vec![(e2, ScriptTransform::from_xyz(2.0, 5.0, 0.0))]);

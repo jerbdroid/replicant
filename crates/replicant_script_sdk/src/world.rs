@@ -4,10 +4,10 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 
+use crate::query::{QueryIter, QueryWorldPtr, ReadOnlyWorldQuery, WorldQuery, validate_access};
 use crate::schema::ScriptComponent;
 use crate::storage::{EntitySlot, EntityTable, SparseSet, TransformStorage};
 use crate::types::{
@@ -42,6 +42,16 @@ impl<C: ScriptComponent> ComponentColumn<C> {
             type_name,
             values: SparseSet::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> &SparseSet<C> {
+        &self.values
+    }
+
+    #[inline]
+    pub(crate) fn values_mut(&mut self) -> &mut SparseSet<C> {
+        &mut self.values
     }
 }
 
@@ -236,6 +246,61 @@ impl ScriptWorld {
     // ECS-Style Queries
     // -------------------------------------------------------------------------
 
+    /// Runs a read-only typed ECS query over [`ScriptWorld`].
+    ///
+    /// Automatically drives iteration from the smallest required dense column and joins
+    /// remaining components in O(1).
+    ///
+    /// ```ignore
+    /// for (entity, tf, vel) in world.query::<(ScriptEntity, &ScriptTransform, &Velocity)>() {
+    ///     ...
+    /// }
+    /// ```
+    #[must_use]
+    pub fn query<Q: ReadOnlyWorldQuery>(&self) -> QueryIter<'_, Q> {
+        // SAFETY: `ReadOnlyWorldQuery` performs only shared reads.
+        unsafe { QueryIter::new(QueryWorldPtr::from_world_ref(self)) }
+    }
+
+    /// Runs a read-only typed ECS query filtered by `F` (e.g. `With<C>`, `Without<C>`).
+    pub fn query_filtered<Q: ReadOnlyWorldQuery, F: ReadOnlyWorldQuery>(
+        &self,
+    ) -> impl Iterator<Item = Q::Item<'_>> {
+        self.query::<(Q, F)>().map(|(item, _)| item)
+    }
+
+    /// Runs a mutable typed ECS query over [`ScriptWorld`].
+    ///
+    /// Mutable [`ScriptTransform`] terms yield [`crate::Mut<ScriptTransform>`], which
+    /// automatically marks the transform dirty on `DerefMut`.
+    ///
+    /// # Panics
+    /// Panics if multiple terms alias the same storage with at least one mutable access
+    /// (e.g. `(&mut Velocity, &Velocity)` or `(&mut ScriptTransform, &mut ScriptTransform)`).
+    ///
+    /// ```ignore
+    /// for (mut tf, vel) in world.query_mut::<(&mut ScriptTransform, &Velocity)>() {
+    ///     tf.translation.x += vel.x * dt;
+    /// }
+    /// ```
+    #[must_use]
+    pub fn query_mut<Q: WorldQuery>(&mut self) -> QueryIter<'_, Q> {
+        validate_access::<Q>();
+        // SAFETY: `validate_access` verified no aliasing mutable borrows across terms,
+        // and `QueryIter` yields each `EntitySlot` at most once.
+        unsafe { QueryIter::new(QueryWorldPtr::from_world_mut(self)) }
+    }
+
+    /// Runs a mutable typed ECS query filtered by `F` (e.g. `With<C>`, `Without<C>`).
+    ///
+    /// # Panics
+    /// Panics if `Q` and `F` conflict on mutable component access.
+    pub fn query_filtered_mut<Q: WorldQuery, F: ReadOnlyWorldQuery>(
+        &mut self,
+    ) -> impl Iterator<Item = Q::Item<'_>> {
+        self.query_mut::<(Q, F)>().map(|(item, _)| item)
+    }
+
     /// Iterates over all `(ScriptEntity, &C)` pairs.
     pub fn iter<C: ScriptComponent>(&self) -> impl Iterator<Item = (ScriptEntity, &C)> {
         self.column::<C>()
@@ -254,22 +319,7 @@ impl ScriptWorld {
     pub fn query_2<A: ScriptComponent, B: ScriptComponent>(
         &self,
     ) -> Vec<(ScriptEntity, &A, &B)> {
-        let (Some(col_a), Some(col_b)) = (self.column::<A>(), self.column::<B>()) else {
-            return Vec::new();
-        };
-        if col_a.values.len() <= col_b.values.len() {
-            col_a
-                .values
-                .iter_with_slots()
-                .filter_map(|(slot, e, a)| col_b.values.get(slot).map(|b| (e, a, b)))
-                .collect()
-        } else {
-            col_b
-                .values
-                .iter_with_slots()
-                .filter_map(|(slot, e, b)| col_a.values.get(slot).map(|a| (e, a, b)))
-                .collect()
-        }
+        self.query::<(ScriptEntity, &A, &B)>().collect()
     }
 
     /// Runs `f(entity, &mut ScriptTransform, &C)` for every entity that has both a
@@ -279,23 +329,11 @@ impl ScriptWorld {
         &mut self,
         mut f: impl FnMut(ScriptEntity, &mut ScriptTransform, &C),
     ) {
-        let Some(&col_idx) = self.type_id_to_col.get(&TypeId::of::<C>()) else {
-            return;
-        };
-        let Some(col) = self.columns[col_idx]
-            .as_any()
-            .downcast_ref::<ComponentColumn<C>>()
-        else {
-            return;
-        };
-        for (slot, entity, comp) in col.values.iter_with_slots() {
-            if let Some((tf, dirty, any_dirty)) = self.transforms.get_mut_with_dirty(slot) {
-                let before = *tf;
-                f(entity, tf, comp);
-                if *tf != before {
-                    *dirty = true;
-                    any_dirty.store(true, Ordering::Relaxed);
-                }
+        for (entity, mut tf, comp) in self.query_mut::<(ScriptEntity, &mut ScriptTransform, &C)>() {
+            let before = *tf;
+            f(entity, tf.bypass_change_detection(), comp);
+            if *tf != before {
+                let _ = &mut *tf;
             }
         }
     }
@@ -307,23 +345,13 @@ impl ScriptWorld {
         &mut self,
         mut f: impl FnMut(ScriptEntity, &mut ScriptTransform, &mut C),
     ) {
-        let Some(&col_idx) = self.type_id_to_col.get(&TypeId::of::<C>()) else {
-            return;
-        };
-        let Some(col) = self.columns[col_idx]
-            .as_any_mut()
-            .downcast_mut::<ComponentColumn<C>>()
-        else {
-            return;
-        };
-        for (slot, entity, comp) in col.values.iter_with_slots_mut() {
-            if let Some((tf, dirty, any_dirty)) = self.transforms.get_mut_with_dirty(slot) {
-                let before = *tf;
-                f(entity, tf, comp);
-                if *tf != before {
-                    *dirty = true;
-                    any_dirty.store(true, Ordering::Relaxed);
-                }
+        for (entity, mut tf, comp) in
+            self.query_mut::<(ScriptEntity, &mut ScriptTransform, &mut C)>()
+        {
+            let before = *tf;
+            f(entity, tf.bypass_change_detection(), comp);
+            if *tf != before {
+                let _ = &mut *tf;
             }
         }
     }
@@ -456,6 +484,26 @@ impl ScriptWorld {
             }
         }
         out
+    }
+
+    pub(crate) fn as_query_world_ptr(&mut self) -> QueryWorldPtr<'_> {
+        QueryWorldPtr {
+            slot_to_entity: self.entities.slot_to_entity(),
+            transforms: &raw mut self.transforms,
+            names: &raw const self.names,
+            columns_ptr: self.columns.as_mut_ptr(),
+            type_id_to_col: &self.type_id_to_col,
+        }
+    }
+
+    pub(crate) fn as_query_world_ptr_ref(&self) -> QueryWorldPtr<'_> {
+        QueryWorldPtr {
+            slot_to_entity: self.entities.slot_to_entity(),
+            transforms: (&raw const self.transforms).cast_mut(),
+            names: &raw const self.names,
+            columns_ptr: self.columns.as_ptr().cast_mut(),
+            type_id_to_col: &self.type_id_to_col,
+        }
     }
 
     fn get_or_create_column_index<C: ScriptComponent>(&mut self) -> usize {

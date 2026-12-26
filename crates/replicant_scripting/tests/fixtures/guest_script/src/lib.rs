@@ -31,10 +31,12 @@ impl ScriptBehavior for GuestMover {
 
 fn integrate_velocity(world: &mut ScriptWorld) {
     let dt = world.time().fixed_delta_seconds;
-    world.for_each_transform_mut_and::<Velocity>(|_entity, tf, vel| {
-        tf.translation.x += vel.x * dt;
-        tf.translation.y += vel.y * dt;
-    });
+    for (mut tf, vel) in world.query_mut::<(&mut ScriptTransform, &Velocity)>() {
+        if vel.x != 0.0 || vel.y != 0.0 {
+            tf.translation.x += vel.x * dt;
+            tf.translation.y += vel.y * dt;
+        }
+    }
 }
 
 fn register(app: &mut ScriptApp) {

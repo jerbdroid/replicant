@@ -10,6 +10,7 @@ extern crate self as replicant_script_sdk;
 
 pub mod app;
 pub mod behavior;
+pub mod query;
 pub mod schema;
 pub(crate) mod storage;
 pub mod types;
@@ -20,6 +21,7 @@ pub mod world;
 pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
 pub use behavior::{ScriptBehavior, ScriptContext};
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+pub use query::{Mut, QueryIter, ReadOnlyWorldQuery, With, Without, WorldQuery};
 pub use replicant_script_macros::{ScriptComponent as DeriveScriptComponent, ScriptProperties};
 pub use schema::{
     HasPropertySchema, PropertyFieldDesc, PropertyKind, PropertySchema, ScriptComponent,
@@ -37,6 +39,7 @@ pub use world::ScriptWorld;
 pub mod prelude {
     pub use crate::app::{ScriptApp, ScriptStage};
     pub use crate::behavior::{ScriptBehavior, ScriptContext};
+    pub use crate::query::{Mut, With, Without};
     pub use crate::schema::{HasPropertySchema, ScriptComponent, ScriptComponentDomain};
     pub use crate::types::{
         ScriptEntity, ScriptEventEnvelope, ScriptInputSnapshot, ScriptLogLevel, ScriptTime,
