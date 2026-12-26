@@ -22,7 +22,9 @@ pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
 pub use behavior::{ScriptBehavior, ScriptContext};
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use query::{Mut, QueryIter, ReadOnlyWorldQuery, With, Without, WorldQuery};
-pub use replicant_script_macros::{ScriptComponent as DeriveScriptComponent, ScriptProperties};
+pub use replicant_script_macros::{
+    ScriptComponent as DeriveScriptComponent, ScriptProperties, script_system,
+};
 pub use schema::{
     HasPropertySchema, PropertyFieldDesc, PropertyKind, PropertySchema, ScriptComponent,
     ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
@@ -48,7 +50,7 @@ pub mod prelude {
     pub use crate::value::{ScriptValue, from_script_value, to_script_value};
     pub use crate::world::ScriptWorld;
     pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-    pub use replicant_script_macros::{ScriptComponent, ScriptProperties};
+    pub use replicant_script_macros::{ScriptComponent, ScriptProperties, script_system};
     pub use serde::{Deserialize, Serialize};
 }
 
@@ -133,5 +135,41 @@ macro_rules! export_script_module {
         pub extern "C" fn replicant_last_error() -> u64 {
             $crate::wasm_abi::guest_last_error()
         }
+    };
+}
+
+/// Includes the `replicant_script_build`-generated module declarations and registration
+/// function, then exports the script module for both Static Native and WASM targets.
+///
+/// With this macro in `scripts/src/lib.rs` and `replicant_script_build::generate()` in
+/// `scripts/build.rs`, adding, removing, or renaming script files, `ScriptComponent`s,
+/// `ScriptBehavior`s, and `#[script_system]` functions requires no manual edits to `lib.rs`.
+///
+/// ```ignore
+/// // scripts/src/lib.rs
+/// replicant_script_sdk::auto_script_module!();
+/// ```
+///
+/// You can also pass an optional extra registration function to run after auto-registration:
+///
+/// ```ignore
+/// fn extra_register(app: &mut replicant_script_sdk::ScriptApp) {
+///     // custom manual registration
+/// }
+/// replicant_script_sdk::auto_script_module!(extra_register);
+/// ```
+#[macro_export]
+macro_rules! auto_script_module {
+    () => {
+        include!(concat!(env!("OUT_DIR"), "/replicant_auto_registry.rs"));
+        $crate::export_script_module!(__replicant_auto_register);
+    };
+    ($extra_register:path) => {
+        include!(concat!(env!("OUT_DIR"), "/replicant_auto_registry.rs"));
+        fn __replicant_combined_register(app: &mut $crate::ScriptApp) {
+            __replicant_auto_register(app);
+            $extra_register(app);
+        }
+        $crate::export_script_module!(__replicant_combined_register);
     };
 }

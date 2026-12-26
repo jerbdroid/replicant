@@ -1,10 +1,10 @@
-//! Procedural macros for Replicant Rust scripting (`#[derive(ScriptProperties)]`
-//! and `#[derive(ScriptComponent)]`).
+//! Procedural macros for Replicant Rust scripting (`#[derive(ScriptProperties)]`,
+//! `#[derive(ScriptComponent)]`, and `#[script_system]`).
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
-    Data, DeriveInput, Expr, Fields, GenericArgument, Lit, Meta, PathArguments, Type,
+    Data, DeriveInput, Expr, Fields, GenericArgument, ItemFn, Lit, Meta, PathArguments, Type,
     parse_macro_input,
 };
 
@@ -12,7 +12,8 @@ use syn::{
 /// optional `#[prop(...)]` attributes (`min`, `max`, `step`, `display`, `skip`).
 ///
 /// Fields annotated with `#[serde(skip)]` or `#[prop(skip)]` are excluded from the schema.
-#[proc_macro_derive(ScriptProperties, attributes(prop))]
+/// Also accepts struct-level `#[script(name = "...")]` for custom registered type names.
+#[proc_macro_derive(ScriptProperties, attributes(prop, script))]
 pub fn derive_script_properties(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_schema_impl(&input, false)
@@ -23,14 +24,100 @@ pub fn derive_script_properties(input: TokenStream) -> TokenStream {
 /// Derives both `replicant_script_sdk::HasPropertySchema` and
 /// `replicant_script_sdk::ScriptComponent` for a user-defined ECS script component.
 ///
-/// Supports an optional struct-level `#[script(domain = "2d" | "3d" | "shared")]` attribute
-/// (defaults to `"shared"`).
+/// Supports optional struct-level `#[script(domain = "2d" | "3d" | "shared", name = "...")]`
+/// attributes (`domain` defaults to `"shared"`).
 #[proc_macro_derive(ScriptComponent, attributes(prop, script))]
 pub fn derive_script_component(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_schema_impl(&input, true)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+/// Marks a public function as an ECS script system for automatic discovery by
+/// `replicant_script_build` + `replicant_script_sdk::auto_script_module!`.
+///
+/// Supported arguments (all optional):
+/// - `fixed` (default) or `update`
+/// - `stage = "pre"` or `stage = "post"` (default `"post"`)
+/// - `order = <i32>` (default `0`; lower runs earlier)
+///
+/// ```ignore
+/// #[script_system(fixed)]
+/// pub fn integrate_velocity(world: &mut ScriptWorld) { ... }
+///
+/// #[script_system(update, stage = "pre", order = -10)]
+/// pub fn prepare_frame(world: &mut ScriptWorld) { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn script_system(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if let Err(err) = validate_script_system_attr(attr) {
+        return err.to_compile_error().into();
+    }
+    let func = parse_macro_input!(item as ItemFn);
+    quote!(#func).into()
+}
+
+fn validate_script_system_attr(attr: TokenStream) -> syn::Result<()> {
+    if attr.is_empty() {
+        return Ok(());
+    }
+    let mut saw_phase = false;
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("fixed") || meta.path.is_ident("update") {
+            if saw_phase {
+                return Err(meta.error("duplicate system phase; specify only one of `fixed` or `update`"));
+            }
+            saw_phase = true;
+            return Ok(());
+        }
+        if meta.path.is_ident("stage") {
+            let value: Expr = meta.value()?.parse()?;
+            if let Expr::Lit(expr_lit) = value
+                && let Lit::Str(s) = expr_lit.lit
+            {
+                match s.value().to_ascii_lowercase().as_str() {
+                    "pre" | "prebehavior" | "pre_behavior" | "post" | "postbehavior" | "post_behavior" => {
+                        return Ok(());
+                    }
+                    other => {
+                        return Err(syn::Error::new_spanned(
+                            s,
+                            format!(
+                                "unknown #[script_system(stage = \"{other}\")] value; expected \"pre\" or \"post\""
+                            ),
+                        ));
+                    }
+                }
+            }
+            return Err(meta.error("expected string literal for `stage`"));
+        }
+        if meta.path.is_ident("order") {
+            let value: Expr = meta.value()?.parse()?;
+            parse_i32_expr(&value)?;
+            return Ok(());
+        }
+        Err(meta.error(
+            "unknown #[script_system(...)] argument; expected `fixed`, `update`, `stage = \"pre\"|\"post\"`, or `order = <i32>`",
+        ))
+    });
+    syn::parse::Parser::parse(parser, attr)
+}
+
+fn parse_i32_expr(expr: &Expr) -> syn::Result<i32> {
+    match expr {
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Int(i) => i.base10_parse::<i32>(),
+            _ => Err(syn::Error::new_spanned(expr, "expected integer literal for `order`")),
+        },
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            parse_i32_expr(&unary.expr).and_then(|v| {
+                v.checked_neg()
+                    .ok_or_else(|| syn::Error::new_spanned(expr, "integer overflow in `order`"))
+            })
+        }
+        _ => Err(syn::Error::new_spanned(expr, "expected integer literal for `order`")),
+    }
 }
 
 fn parse_script_domain_attr(attrs: &[syn::Attribute]) -> syn::Result<proc_macro2::TokenStream> {
@@ -69,7 +156,22 @@ fn parse_script_domain_attr(attrs: &[syn::Attribute]) -> syn::Result<proc_macro2
                 }
                 return Err(meta.error("expected string literal for `domain`"));
             }
-            Err(meta.error("unknown #[script(...)] attribute; expected `domain`"))
+            if meta.path.is_ident("name") {
+                let value: Expr = meta.value()?.parse()?;
+                if let Expr::Lit(expr_lit) = value
+                    && let Lit::Str(s) = expr_lit.lit
+                {
+                    if s.value().trim().is_empty() {
+                        return Err(syn::Error::new_spanned(
+                            s,
+                            "#[script(name = \"...\")] cannot be empty",
+                        ));
+                    }
+                    return Ok(());
+                }
+                return Err(meta.error("expected string literal for `name`"));
+            }
+            Err(meta.error("unknown #[script(...)] attribute; expected `domain` or `name`"))
         })?;
     }
 

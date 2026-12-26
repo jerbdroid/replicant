@@ -183,3 +183,160 @@ fn cargo_script_build_runner_compiles_and_atomically_copies_wasm() {
     let rt = WasmRuntime::from_bytes("guest_script", &bytes).expect("instantiate copied wasm");
     assert!(rt.manifest().find("guest::GuestMover").is_some());
 }
+
+#[test]
+fn auto_script_module_discovers_components_behaviors_and_systems_without_editing_lib_rs() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sdk_path = manifest_dir
+        .join("../replicant_script_sdk")
+        .canonicalize()
+        .unwrap();
+    let build_path = manifest_dir
+        .join("../replicant_script_build")
+        .canonicalize()
+        .unwrap();
+    let sdk_str = sdk_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let build_str = build_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+
+    let tmp_crate = std::env::temp_dir().join(format!(
+        "replicant_auto_reg_wasm_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_crate);
+    std::fs::create_dir_all(tmp_crate.join("src")).unwrap();
+
+    std::fs::write(
+        tmp_crate.join("Cargo.toml"),
+        format!(
+            "[package]\n\
+name = \"auto_guest\"\n\
+version = \"0.1.0\"\n\
+edition = \"2024\"\n\
+\n\
+[workspace]\n\
+\n\
+[lib]\n\
+crate-type = [\"cdylib\", \"rlib\"]\n\
+\n\
+[dependencies]\n\
+replicant_script_sdk = {{ path = \"{sdk_str}\" }}\n\
+serde = {{ version = \"1\", features = [\"derive\"] }}\n\
+\n\
+[build-dependencies]\n\
+replicant_script_build = {{ path = \"{build_str}\" }}\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_crate.join("build.rs"),
+        "fn main() {\n    replicant_script_build::generate();\n}\n",
+    )
+    .unwrap();
+
+    // `lib.rs` never lists any modules, components, behaviors, or systems.
+    std::fs::write(
+        tmp_crate.join("src/lib.rs"),
+        "replicant_script_sdk::auto_script_module!();\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_crate.join("src/motion.rs"),
+        r#"
+use replicant_script_sdk::prelude::*;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptComponent)]
+pub struct AutoVelocity {
+    pub x: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+#[script(name = "game::CustomAutoMover")]
+pub struct AutoMover {
+    pub boost: f32,
+}
+
+impl ScriptBehavior for AutoMover {
+    fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+        if let Some(vel) = ctx.get_mut::<AutoVelocity>() {
+            vel.x = self.boost;
+        }
+    }
+}
+
+#[script_system(fixed, stage = "post", order = 5)]
+pub fn apply_auto_velocity(world: &mut ScriptWorld) {
+    let dt = world.time().fixed_delta_seconds;
+    for (mut tf, vel) in world.query_mut::<(&mut ScriptTransform, &AutoVelocity)>() {
+        tf.translation.x += vel.x * dt;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let target_dir = manifest_dir.join("../../target/wasm_fixture_target");
+    let output_dir = tmp_crate.join("out");
+    let cfg = ScriptBuildConfig::new(tmp_crate.join("Cargo.toml"), &output_dir)
+        .with_target_dir(&target_dir);
+    let result = ScriptBuildRunner::build_sync(&cfg).expect("build_sync should run");
+    assert!(
+        result.success,
+        "auto_guest wasm build failed: {:?}",
+        result.diagnostics
+    );
+    assert_eq!(result.wasm_outputs.len(), 1);
+
+    let bytes = std::fs::read(&result.wasm_outputs[0]).expect("read auto_guest.wasm");
+    let mut rt = WasmRuntime::from_bytes("auto_guest", &bytes).expect("instantiate auto_guest");
+
+    assert!(rt.manifest().find("game::AutoVelocity").is_some());
+    assert!(rt.manifest().find("game::CustomAutoMover").is_some());
+
+    let entity = ScriptEntity(42);
+    let mut comps = BTreeMap::new();
+    comps.insert("game::AutoVelocity".to_owned(), ScriptValue::Unit);
+    let frame = ScriptFrameInput {
+        time: ScriptTime {
+            delta_seconds: 0.5,
+            elapsed_seconds: 0.0,
+            fixed_delta_seconds: 0.5,
+            frame_count: 1,
+            paused: false,
+        },
+        input: ScriptInputSnapshot::default(),
+        incoming_events: Vec::new(),
+        hydrated_entities: vec![ScriptEntitySyncIn {
+            entity,
+            name: Some("AutoEntity".into()),
+            transform: Some(ScriptTransform::from_xyz(0.0, 0.0, 0.0)),
+            initial_components: Some(comps),
+            initial_behaviors: Some(vec![ScriptBehaviorSync {
+                type_name: "game::CustomAutoMover".into(),
+                enabled: true,
+                properties: ScriptValue::Map(BTreeMap::from([(
+                    "boost".into(),
+                    ScriptValue::F64(10.0),
+                )])),
+            }]),
+        }],
+        transform_updates: Vec::new(),
+        name_updates: Vec::new(),
+        despawned_entities: Vec::new(),
+    };
+
+    rt.sync_in(&frame).expect("sync_in");
+    rt.step_fixed(0.5).expect("step_fixed");
+    let out = rt.sync_out();
+    assert_eq!(out.dirty_transforms.len(), 1);
+    assert!((out.dirty_transforms[0].1.translation.x - 5.0).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp_crate);
+}

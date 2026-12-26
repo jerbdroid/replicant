@@ -353,6 +353,12 @@ assets/scripts/*.wasm.tmp
             .trim_start_matches(r"\\?\")
             .replace('\\', "/");
 
+        let script_build_path = self.resolve_script_build_path();
+        let script_build_str = script_build_path
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+
         let cargo_toml = format!(
             "[package]\n\
 name = \"game_scripts\"\n\
@@ -368,6 +374,9 @@ crate-type = [\"cdylib\", \"rlib\"]\n\
 replicant_script_sdk = {{ path = \"{sdk_str}\" }}\n\
 serde = {{ version = \"1\", features = [\"derive\"] }}\n\
 \n\
+[build-dependencies]\n\
+replicant_script_build = {{ path = \"{script_build_str}\" }}\n\
+\n\
 [profile.dev]\n\
 debug = false\n\
 opt-level = 1\n"
@@ -375,17 +384,19 @@ opt-level = 1\n"
         std::fs::write(&manifest_path, cargo_toml)
             .map_err(|e| format!("Failed to write '{}': {e}", manifest_path.display()))?;
 
-        let lib_rs = "\
-use replicant_script_sdk::prelude::*;
-
-// [replicant:mods]
-
-fn register(app: &mut ScriptApp) {
-    let _ = app;
-    // [replicant:register]
+        let build_rs = "\
+fn main() {
+    replicant_script_build::generate();
 }
+";
+        let build_path = scripts_dir.join("build.rs");
+        if !build_path.exists() {
+            std::fs::write(&build_path, build_rs)
+                .map_err(|e| format!("Failed to write '{}': {e}", build_path.display()))?;
+        }
 
-replicant_script_sdk::export_script_module!(register);
+        let lib_rs = "\
+replicant_script_sdk::auto_script_module!();
 ";
         let lib_path = src_dir.join("lib.rs");
         if !lib_path.exists() {
@@ -438,6 +449,19 @@ replicant_script_sdk::export_script_module!(register);
             return canonicalize_clean(Path::new(&env_sdk));
         }
         let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replicant_script_sdk");
+        canonicalize_clean(&fallback)
+    }
+
+    /// Resolves `replicant_script_build` as a sibling crate of [`Self::resolve_sdk_path`].
+    #[must_use]
+    pub fn resolve_script_build_path(&self) -> PathBuf {
+        if let Some(parent) = self.resolve_sdk_path().parent() {
+            let sibling = parent.join("replicant_script_build");
+            if sibling.is_dir() {
+                return canonicalize_clean(&sibling);
+            }
+        }
+        let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replicant_script_build");
         canonicalize_clean(&fallback)
     }
 

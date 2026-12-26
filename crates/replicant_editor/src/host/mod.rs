@@ -1353,11 +1353,14 @@ impl ScriptBehavior for {pascal} {{\n\
         std::fs::write(&file_path, source)
             .map_err(|e| format!("Failed to write '{}': {e}", file_path.display()))?;
 
-        register_in_scripts_lib(
-            &src_dir.join("lib.rs"),
-            &format!("mod {snake};"),
-            &format!("    app.register_behavior::<{snake}::{pascal}>(\"{type_name}\");"),
-        )?;
+        let lib_path = src_dir.join("lib.rs");
+        if !uses_auto_script_module(&lib_path) {
+            register_in_scripts_lib(
+                &lib_path,
+                &format!("mod {snake};"),
+                &format!("    app.register_behavior::<{snake}::{pascal}>(\"{type_name}\");"),
+            )?;
+        }
 
         self.attach_script_behavior_to_selected(&type_name)?;
         self.last_created_script_path = Some(file_path.clone());
@@ -1401,6 +1404,7 @@ pub struct {comp_name} {{\n\
     pub speed: f32,\n\
 }}\n\
 \n\
+#[script_system(fixed)]\n\
 pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     let dt = world.time().fixed_delta_seconds;\n\
     world.for_each_transform_mut_and::<{comp_name}>(|_entity, tf, data| {{\n\
@@ -1411,14 +1415,17 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         std::fs::write(&file_path, source)
             .map_err(|e| format!("Failed to write '{}': {e}", file_path.display()))?;
 
-        register_in_scripts_lib(
-            &src_dir.join("lib.rs"),
-            &format!("mod {snake};"),
-            &format!(
-                "    app.register_component::<{snake}::{comp_name}>(\"{type_name}\")\n\
+        let lib_path = src_dir.join("lib.rs");
+        if !uses_auto_script_module(&lib_path) {
+            register_in_scripts_lib(
+                &lib_path,
+                &format!("mod {snake};"),
+                &format!(
+                    "    app.register_component::<{snake}::{comp_name}>(\"{type_name}\")\n\
         .add_fixed_system({snake}::{snake}_system);"
-            ),
-        )?;
+                ),
+            )?;
+        }
 
         self.last_created_script_path = Some(file_path.clone());
         let _ = self.build_scripts();
@@ -1782,7 +1789,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         {
             let lib_path = parent.join("lib.rs");
             if lib_path.is_file() {
-                unregister_from_scripts_lib(&lib_path, stem)?;
+                if !uses_auto_script_module(&lib_path) {
+                    unregister_from_scripts_lib(&lib_path, stem)?;
+                }
                 if parent.parent().is_some_and(|p| p.join("Cargo.toml").is_file()) {
                     let _ = self.build_scripts();
                     rebuilt = true;
@@ -3572,6 +3581,12 @@ fn allocate_unique_script_names(
     }
 }
 
+fn uses_auto_script_module(lib_path: &Path) -> bool {
+    std::fs::read_to_string(lib_path)
+        .map(|contents| contents.contains("auto_script_module!"))
+        .unwrap_or(false)
+}
+
 fn register_in_scripts_lib(
     lib_path: &Path,
     mod_line: &str,
@@ -4138,11 +4153,14 @@ mod tests {
         assert_eq!(ecs_type, "game::EcsSystemData");
         assert!(scripts_dir.join("src/ecs_system.rs").is_file());
 
+        assert!(scripts_dir.join("build.rs").is_file());
         let lib_rs = std::fs::read_to_string(scripts_dir.join("src/lib.rs")).unwrap();
-        assert!(lib_rs.contains("mod hero_behavior;"));
-        assert!(lib_rs.contains("mod ecs_system;"));
-        assert!(lib_rs.contains("register_behavior::<hero_behavior::HeroBehavior>"));
-        assert!(lib_rs.contains("add_fixed_system(ecs_system::ecs_system_system)"));
+        assert!(lib_rs.contains("auto_script_module!()"));
+        assert!(!lib_rs.contains("mod hero_behavior;"));
+        assert!(!lib_rs.contains("mod ecs_system;"));
+
+        let ecs_rs = std::fs::read_to_string(scripts_dir.join("src/ecs_system.rs")).unwrap();
+        assert!(ecs_rs.contains("#[script_system(fixed)]"));
 
         // 3. Wait for background build handle if running, then clean up.
         if let Some(handle) = host.script_build_handle.take() {
