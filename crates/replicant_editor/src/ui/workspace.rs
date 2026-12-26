@@ -25,9 +25,11 @@ use crate::project::{
     default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
+use crate::ui::quick_input::fuzzy::fuzzy_match;
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
+    QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
     ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
@@ -149,6 +151,9 @@ pub struct EditorWorkspace {
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
+    quick_input: Entity<QuickInputPanel>,
+    quick_input_prev_focus: Option<FocusHandle>,
+    pending_restore_focus: Option<FocusHandle>,
     center_mode: CenterViewMode,
     bottom_tab: BottomTab,
     hierarchy_width: f32,
@@ -192,6 +197,7 @@ impl EditorWorkspace {
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
+        let quick_input = cx.new(QuickInputPanel::new);
 
         let sub_t = cx.subscribe(&title_bar, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
@@ -244,6 +250,26 @@ impl EditorWorkspace {
         let sub_c = cx.subscribe(&console, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
+        let sub_qi = cx.subscribe(&quick_input, |this, _, event: &QuickInputEvent, cx| {
+            match event {
+                QuickInputEvent::QueryChanged { mode, query, .. } => {
+                    this.handle_quick_input_query(*mode, query, cx);
+                }
+                QuickInputEvent::ActiveItemChanged { .. } => {
+                    // Reserved for Phase 4 live symbol preview.
+                }
+                QuickInputEvent::Accepted {
+                    mode,
+                    query,
+                    item_id,
+                } => {
+                    this.handle_quick_input_accept(*mode, query, item_id.as_deref(), cx);
+                }
+                QuickInputEvent::Dismissed => {
+                    this.schedule_restore_focus_after_quick_input(cx);
+                }
+            }
+        });
 
         let prefs = session.layout.clamped();
 
@@ -291,6 +317,9 @@ impl EditorWorkspace {
             inspector,
             asset_browser,
             console,
+            quick_input,
+            quick_input_prev_focus: None,
+            pending_restore_focus: None,
             center_mode: CenterViewMode::Scene,
             bottom_tab: BottomTab::Assets,
             hierarchy_width: prefs.hierarchy_width,
@@ -305,7 +334,7 @@ impl EditorWorkspace {
             publish_modal: None,
             project_error: startup_error,
             _subscriptions: vec![
-                sub_t, sub_ta, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c,
+                sub_t, sub_ta, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c, sub_qi,
             ],
             _build_poll_task: build_poll_task,
         };
@@ -813,6 +842,169 @@ impl EditorWorkspace {
         self.notify_all(cx);
     }
 
+    fn has_blocking_modal(&self) -> bool {
+        self.new_project_modal.is_some()
+            || self.delete_project_modal.is_some()
+            || self.publish_modal.is_some()
+    }
+
+    fn open_quick_input(&mut self, initial_prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus(cx);
+        if !self.quick_input.read(cx).is_open() {
+            self.quick_input_prev_focus = window.focused(cx);
+        }
+        cx.update_entity(&self.quick_input, |qi, cx| {
+            qi.open(initial_prefix, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn schedule_restore_focus_after_quick_input(&mut self, cx: &mut Context<Self>) {
+        self.pending_restore_focus = self
+            .quick_input_prev_focus
+            .take()
+            .or_else(|| Some(self.focus_handle.clone()));
+        cx.notify();
+    }
+
+    fn handle_quick_input_query(
+        &mut self,
+        mode: QuickInputMode,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // Phase 1 scaffold: mode-switcher items + fuzzy-matching verification until
+        // Phases 2–4 plug in Command Palette, Workspace Files, and Document Symbols.
+        let (rows, empty_message) = match mode {
+            QuickInputMode::Files => {
+                let hints = [
+                    (
+                        "mode:commands",
+                        "CMD",
+                        0x7c3aed,
+                        "Open Command Palette",
+                        "Type > to search editor commands",
+                        Some("Ctrl+Shift+P"),
+                    ),
+                    (
+                        "mode:symbols",
+                        "SYM",
+                        0x0f766e,
+                        "Go to Symbol in Editor",
+                        "Type @ (or @: for grouped) to jump to symbols",
+                        Some("Ctrl+Shift+O"),
+                    ),
+                    (
+                        "mode:line",
+                        "LN",
+                        0xb45309,
+                        "Go to Line",
+                        "Type : followed by a line number",
+                        None,
+                    ),
+                ];
+                let mut scored: Vec<(i32, QuickPickRow)> = Vec::new();
+                for (id, badge, bg, label, detail, shortcut) in hints {
+                    if let Some(m) = fuzzy_match(query, label) {
+                        let mut item = QuickPickItem::new(id, label)
+                            .with_badge(QuickPickBadge::new(badge, bg, 0xffffff))
+                            .with_detail(detail)
+                            .with_match_indices(m.indices);
+                        if let Some(sc) = shortcut {
+                            item = item.with_shortcut(sc);
+                        }
+                        scored.push((m.score, QuickPickRow::Item(item)));
+                    }
+                }
+                scored.sort_by(|(a, _), (b, _)| b.cmp(a));
+                let rows = scored.into_iter().map(|(_, r)| r).collect();
+                (
+                    rows,
+                    Some("Workspace file search will be populated in Phase 3".to_string()),
+                )
+            }
+            QuickInputMode::Commands => (
+                Vec::new(),
+                Some("Command Palette registry will be populated in Phase 2".to_string()),
+            ),
+            QuickInputMode::Symbols { group_by_category } => (
+                Vec::new(),
+                Some(if group_by_category {
+                    "Grouped editor symbols (@:) will be populated in Phase 4".to_string()
+                } else {
+                    "Editor symbols (@) will be populated in Phase 4".to_string()
+                }),
+            ),
+            QuickInputMode::GoToLine => (
+                Vec::new(),
+                Some("Enter a line number and press Enter".to_string()),
+            ),
+        };
+
+        cx.update_entity(&self.quick_input, |qi, cx| {
+            qi.set_rows(rows, empty_message, cx);
+        });
+    }
+
+    fn handle_quick_input_accept(
+        &mut self,
+        _mode: QuickInputMode,
+        _query: &str,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = item_id {
+            match id {
+                "mode:commands" => {
+                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input(">", cx));
+                    return;
+                }
+                "mode:symbols" => {
+                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input("@", cx));
+                    return;
+                }
+                "mode:line" => {
+                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input(":", cx));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+        self.schedule_restore_focus_after_quick_input(cx);
+    }
+
+    fn on_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_modal() {
+            return;
+        }
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        if !ctrl_or_cmd || ks.modifiers.alt {
+            return;
+        }
+        match ks.key.as_str() {
+            "p" if ks.modifiers.shift => {
+                cx.stop_propagation();
+                self.open_quick_input(">", window, cx);
+            }
+            "p" if !ks.modifiers.shift => {
+                cx.stop_propagation();
+                self.open_quick_input("", window, cx);
+            }
+            "o" if ks.modifiers.shift => {
+                cx.stop_propagation();
+                self.open_quick_input("@", window, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
@@ -834,18 +1026,13 @@ impl EditorWorkspace {
                 return;
             }
         }
-        if ctrl_or_cmd && ks.modifiers.shift {
-            match ks.key.as_str() {
-                "n" => {
-                    self.open_new_project_modal(Some(window), cx);
-                    return;
-                }
-                "o" => {
-                    self.prompt_open_project_dialog(cx);
-                    return;
-                }
-                _ => {}
-            }
+        if ctrl_or_cmd && ks.modifiers.shift && ks.key == "n" {
+            self.open_new_project_modal(Some(window), cx);
+            return;
+        }
+        if ctrl_or_cmd && ks.modifiers.alt && !ks.modifiers.shift && ks.key == "o" {
+            self.prompt_open_project_dialog(cx);
+            return;
         }
         if !self.host.borrow().has_active_project() {
             return;
@@ -910,7 +1097,10 @@ impl EditorWorkspace {
 }
 
 impl Render for EditorWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(handle) = self.pending_restore_focus.take() {
+            window.focus(&handle);
+        }
         let (
             stats,
             show_grid,
@@ -1334,6 +1524,7 @@ impl Render for EditorWorkspace {
             .flex_col()
             .bg(rgb(0x15171c))
             .text_color(rgb(0xe5e9f0))
+            .capture_key_down(cx.listener(Self::on_capture_key_down))
             .on_mouse_move(cx.listener(Self::on_resize_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_resize_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_resize_up));
@@ -1623,6 +1814,10 @@ impl Render for EditorWorkspace {
             root = root.child(self.render_hamburger_menu(has_project, is_edit, cx));
         } else if self.active_menu == ActiveMenu::ProjectSwitcher {
             root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
+        }
+
+        if self.quick_input.read(cx).is_open() {
+            root = root.child(self.quick_input.clone());
         }
 
         if self.new_project_modal.is_some() {
@@ -1916,7 +2111,7 @@ impl EditorWorkspace {
             .child(menu_item(
                 "menu-open-project",
                 "Open Project...",
-                Some("Ctrl+Shift+O"),
+                Some("Ctrl+Alt+O"),
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.prompt_open_project_dialog(cx);

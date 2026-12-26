@@ -39,7 +39,8 @@ pub use registry::{
 };
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
-    InspectorPanel, OpenScriptFile, ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
+    InspectorPanel, OpenScriptFile, QuickInputEvent, QuickInputMode, QuickInputPanel,
+    ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,

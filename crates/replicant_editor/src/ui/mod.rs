@@ -4,6 +4,7 @@ pub mod console_panel;
 pub mod cursor;
 pub mod hierarchy_panel;
 pub mod inspector_panel;
+pub mod quick_input;
 pub mod script_editor_panel;
 pub mod title_bar;
 pub mod viewport_panel;
@@ -24,6 +25,9 @@ pub use asset_browser::AssetBrowserPanel;
 pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::HierarchyPanel;
 pub use inspector_panel::InspectorPanel;
+pub use quick_input::{
+    QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
+};
 pub use script_editor_panel::ScriptEditorPanel;
 pub use title_bar::{TitleBar, TitleBarAction};
 pub use viewport_panel::ViewportPanel;
