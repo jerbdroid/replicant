@@ -10,6 +10,7 @@ rust_library(
         "src/editor/format.rs",
         "src/editor/highlight.rs",
         "src/editor/mod.rs",
+        "src/editor/symbols.rs",
         "src/host/mod.rs",
         "src/host/mode.rs",
         "src/host/viewport_sink.rs",

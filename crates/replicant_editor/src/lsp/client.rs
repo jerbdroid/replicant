@@ -15,13 +15,15 @@ use lsp_types::{
     CompletionItemCapability, CompletionItemKind, CompletionParams, CompletionResponse,
     CompletionTextEdit, CompletionTriggerKind, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, Documentation, DynamicRegistrationClientCapabilities,
-    FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse, Hover,
-    HoverClientCapabilities, HoverContents, HoverParams, InitializeParams, InitializeResult,
-    InsertTextFormat, MarkupKind, Position, PublishDiagnosticsClientCapabilities,
-    PublishDiagnosticsParams, SemanticTokensClientCapabilities, SemanticTokensFullOptions,
-    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
-    SemanticTokensServerCapabilities, TextDocumentClientCapabilities,
+    DocumentFormattingParams, DocumentSymbol, DocumentSymbolClientCapabilities,
+    DocumentSymbolParams, DocumentSymbolResponse, Documentation,
+    DynamicRegistrationClientCapabilities, FormattingOptions, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverClientCapabilities, HoverContents, HoverParams,
+    InitializeParams, InitializeResult, InsertTextFormat, MarkupKind, Position,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    SemanticTokensClientCapabilities, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    SemanticTokensServerCapabilities, SymbolKind, TextDocumentClientCapabilities,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TextEdit, TokenFormat, Uri,
     VersionedTextDocumentIdentifier, WindowClientCapabilities, WorkspaceFolder,
@@ -29,7 +31,9 @@ use lsp_types::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::editor::{TextPosition, TextRange, TokenKind};
+use crate::editor::{
+    DocumentSymbolCategory, DocumentSymbolItem, TextPosition, TextRange, TokenKind,
+};
 use crate::lsp::transport::{read_message, write_message};
 
 #[cfg(target_os = "windows")]
@@ -169,6 +173,11 @@ pub enum LspEvent {
         request_id: u64,
         edits: Result<Vec<LspTextEdit>, String>,
     },
+    DocumentSymbols {
+        request_id: u64,
+        path: PathBuf,
+        symbols: Vec<DocumentSymbolItem>,
+    },
 }
 
 #[derive(Debug)]
@@ -179,6 +188,7 @@ enum PendingRequest {
     Hover,
     Definition,
     Formatting,
+    DocumentSymbols(PathBuf),
 }
 
 /// Manages a background `rust-analyzer` process and JSON-RPC 2.0 stdio session.
@@ -546,6 +556,24 @@ impl LspClient {
         Some(self.send_request("textDocument/formatting", params, PendingRequest::Formatting))
     }
 
+    /// Requests full-document symbols via `textDocument/documentSymbol`.
+    pub fn request_document_symbols(&self, path: &Path) -> Option<u64> {
+        if !self.is_initialized() {
+            return None;
+        }
+        let uri = path_to_lsp_uri(path)?;
+        let params = DocumentSymbolParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        Some(self.send_request(
+            "textDocument/documentSymbol",
+            params,
+            PendingRequest::DocumentSymbols(normalize_path(path)),
+        ))
+    }
+
     /// Cancels an in-flight LSP request by ID.
     pub fn cancel_request(&self, id: u64) {
         if let Ok(mut map) = self.pending.lock() {
@@ -584,6 +612,11 @@ impl LspClient {
                 }),
                 formatting: Some(DynamicRegistrationClientCapabilities {
                     dynamic_registration: Some(false),
+                }),
+                document_symbol: Some(DocumentSymbolClientCapabilities {
+                    dynamic_registration: Some(false),
+                    hierarchical_document_symbol_support: Some(true),
+                    ..Default::default()
                 }),
                 semantic_tokens: Some(SemanticTokensClientCapabilities {
                     dynamic_registration: Some(false),
@@ -773,6 +806,13 @@ fn handle_server_message(
                         edits: Err(msg_str),
                     });
                 }
+                PendingRequest::DocumentSymbols(path) => {
+                    let _ = tx_events.send(LspEvent::DocumentSymbols {
+                        request_id: id,
+                        path,
+                        symbols: Vec::new(),
+                    });
+                }
                 _ => {}
             }
             return;
@@ -858,6 +898,14 @@ fn handle_server_message(
                 let _ = tx_events.send(LspEvent::Formatting {
                     request_id: id,
                     edits,
+                });
+            }
+            PendingRequest::DocumentSymbols(path) => {
+                let symbols = convert_document_symbols_response(result);
+                let _ = tx_events.send(LspEvent::DocumentSymbols {
+                    request_id: id,
+                    path,
+                    symbols,
                 });
             }
         }
@@ -1249,6 +1297,76 @@ fn convert_formatting_response(result: Value) -> Result<Vec<LspTextEdit>, String
         .collect())
 }
 
+fn map_lsp_symbol_kind(kind: SymbolKind) -> DocumentSymbolCategory {
+    match kind {
+        SymbolKind::MODULE | SymbolKind::NAMESPACE | SymbolKind::PACKAGE => {
+            DocumentSymbolCategory::Module
+        }
+        SymbolKind::STRUCT | SymbolKind::CLASS => DocumentSymbolCategory::Struct,
+        SymbolKind::ENUM => DocumentSymbolCategory::Enum,
+        SymbolKind::INTERFACE => DocumentSymbolCategory::Trait,
+        SymbolKind::OBJECT => DocumentSymbolCategory::Impl,
+        SymbolKind::FUNCTION => DocumentSymbolCategory::Function,
+        SymbolKind::METHOD | SymbolKind::CONSTRUCTOR => DocumentSymbolCategory::Method,
+        SymbolKind::FIELD | SymbolKind::PROPERTY | SymbolKind::ENUM_MEMBER => {
+            DocumentSymbolCategory::Field
+        }
+        SymbolKind::CONSTANT => DocumentSymbolCategory::Constant,
+        SymbolKind::TYPE_PARAMETER => DocumentSymbolCategory::TypeAlias,
+        _ => DocumentSymbolCategory::Other,
+    }
+}
+
+fn flatten_document_symbols(
+    symbols: Vec<DocumentSymbol>,
+    container: Option<&str>,
+    out: &mut Vec<DocumentSymbolItem>,
+) {
+    for sym in symbols {
+        let range = lsp_range_to_text_range(sym.range);
+        let sel = lsp_range_to_text_range(sym.selection_range).start;
+        let category = map_lsp_symbol_kind(sym.kind);
+        let name = sym.name;
+        out.push(DocumentSymbolItem {
+            name: name.clone(),
+            detail: sym.detail.filter(|d| !d.is_empty()),
+            container_name: container.map(str::to_string),
+            category,
+            selection_pos: sel,
+            range,
+        });
+        if let Some(children) = sym.children {
+            flatten_document_symbols(children, Some(&name), out);
+        }
+    }
+}
+
+fn convert_document_symbols_response(result: Value) -> Vec<DocumentSymbolItem> {
+    let Ok(Some(resp)) = serde_json::from_value::<Option<DocumentSymbolResponse>>(result) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match resp {
+        DocumentSymbolResponse::Nested(nested) => {
+            flatten_document_symbols(nested, None, &mut out);
+        }
+        DocumentSymbolResponse::Flat(flat) => {
+            for info in flat {
+                let range = lsp_range_to_text_range(info.location.range);
+                out.push(DocumentSymbolItem {
+                    name: info.name,
+                    detail: None,
+                    container_name: info.container_name.filter(|c| !c.is_empty()),
+                    category: map_lsp_symbol_kind(info.kind),
+                    selection_pos: range.start,
+                    range,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,6 +1456,54 @@ mod tests {
         assert_eq!(edits[0].new_text, "fn main() {");
         assert_eq!(edits[0].range.start, TextPosition { line: 0, col_utf16: 0 });
         assert_eq!(edits[0].range.end, TextPosition { line: 0, col_utf16: 9 });
+    }
+
+    #[test]
+    fn decodes_nested_document_symbols_with_container_names() {
+        let payload = json!([
+            {
+                "name": "Player",
+                "kind": 23,
+                "range": {
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 12, "character": 1 }
+                },
+                "selectionRange": {
+                    "start": { "line": 2, "character": 11 },
+                    "end": { "line": 2, "character": 17 }
+                },
+                "children": [
+                    {
+                        "name": "on_update",
+                        "detail": "fn(&mut self, f32)",
+                        "kind": 6,
+                        "range": {
+                            "start": { "line": 5, "character": 4 },
+                            "end": { "line": 9, "character": 5 }
+                        },
+                        "selectionRange": {
+                            "start": { "line": 5, "character": 11 },
+                            "end": { "line": 5, "character": 20 }
+                        }
+                    }
+                ]
+            }
+        ]);
+        let syms = convert_document_symbols_response(payload);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "Player");
+        assert_eq!(syms[0].category, DocumentSymbolCategory::Struct);
+        assert_eq!(syms[0].container_name, None);
+        assert_eq!(syms[1].name, "on_update");
+        assert_eq!(syms[1].category, DocumentSymbolCategory::Method);
+        assert_eq!(syms[1].container_name.as_deref(), Some("Player"));
+        assert_eq!(
+            syms[1].selection_pos,
+            TextPosition {
+                line: 5,
+                col_utf16: 11
+            }
+        );
 
         let empty = convert_formatting_response(Value::Null).expect("null means no edits");
         assert!(empty.is_empty());

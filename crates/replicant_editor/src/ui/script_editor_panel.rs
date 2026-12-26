@@ -18,8 +18,8 @@ use gpui::{
 
 use crate::editor::highlight::utf16_col_to_byte;
 use crate::editor::{
-    RustHighlighter, ScriptDocument, TextPosition, apply_completion, apply_lsp_text_edits,
-    filter_completions, format_rust_with_rustfmt,
+    DocumentSymbolItem, RustHighlighter, ScriptDocument, TextPosition, apply_completion,
+    apply_lsp_text_edits, extract_local_symbols, filter_completions, format_rust_with_rustfmt,
 };
 use crate::host::EngineHost;
 use crate::lsp::{
@@ -108,6 +108,8 @@ pub struct ScriptEditorPanel {
     active_hover_req: Option<u64>,
     active_hover_target: Option<(usize, usize)>,
     active_def_req: Option<u64>,
+    active_doc_symbols_req: Option<u64>,
+    cached_lsp_symbols: Option<(PathBuf, i32, Vec<DocumentSymbolItem>)>,
     hover: Option<HoverPopupState>,
     hover_scroll_handle: ScrollHandle,
     hover_mouse_inside_popup: bool,
@@ -147,6 +149,8 @@ impl ScriptEditorPanel {
             active_hover_req: None,
             active_hover_target: None,
             active_def_req: None,
+            active_doc_symbols_req: None,
+            cached_lsp_symbols: None,
             hover: None,
             hover_scroll_handle: ScrollHandle::new(),
             hover_mouse_inside_popup: false,
@@ -376,6 +380,23 @@ impl ScriptEditorPanel {
                         let req = self.pending_format.take().unwrap();
                         self.handle_lsp_formatting_result(req, edits, cx);
                         changed = true;
+                    }
+                }
+                LspEvent::DocumentSymbols {
+                    request_id,
+                    path,
+                    symbols,
+                } => {
+                    if self.active_doc_symbols_req == Some(request_id) {
+                        self.active_doc_symbols_req = None;
+                        if let Some(tab) = self.tabs.get(self.active_tab)
+                            && normalize_path(tab.doc.path()) == path
+                            && !symbols.is_empty()
+                        {
+                            self.cached_lsp_symbols = Some((path, tab.doc.version(), symbols));
+                            cx.emit(EditorChanged);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -752,6 +773,104 @@ impl ScriptEditorPanel {
         self.tabs.get(self.active_tab).map(|t| t.doc.len_lines())
     }
 
+    #[must_use]
+    pub fn active_file_path(&self) -> Option<PathBuf> {
+        self.tabs
+            .get(self.active_tab)
+            .map(|t| normalize_path(t.doc.path()))
+    }
+
+    #[must_use]
+    pub fn active_cursor_char(&self) -> Option<usize> {
+        self.tabs.get(self.active_tab).map(|t| t.doc.cursor_char())
+    }
+
+    /// Restores the active tab's cursor to a previously saved char index and scrolls it into view.
+    pub fn restore_cursor_char(&mut self, char_idx: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.doc.set_cursor(char_idx, false);
+            self.ensure_cursor_visible();
+            cx.notify();
+        }
+    }
+
+    /// Moves the active tab's cursor to `pos` and centers it in view without stealing focus
+    /// (used for live symbol preview while navigating `Ctrl+Shift+O`).
+    pub fn preview_position(&mut self, pos: TextPosition, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut() {
+            let target = tab.doc.lsp_position_to_char(pos);
+            tab.doc.set_cursor(target, false);
+            self.ensure_cursor_visible();
+            cx.notify();
+        }
+    }
+
+    /// Jumps to `pos` in the active tab, optionally focusing the script editor.
+    pub fn jump_to_position(
+        &mut self,
+        pos: TextPosition,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let target = tab.doc.lsp_position_to_char(pos);
+        tab.doc.set_cursor(target, false);
+        self.ensure_cursor_visible();
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
+        if let Some(win) = window {
+            win.focus(&self.focus_handle);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Returns the best currently available symbols for the active tab (cached LSP symbols
+    /// for the current version, or an instant local fallback scan) and triggers an async
+    /// `textDocument/documentSymbol` LSP request when `rust-analyzer` is ready.
+    pub fn request_active_document_symbols(&mut self) -> Vec<DocumentSymbolItem> {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return Vec::new();
+        };
+        let norm_path = normalize_path(tab.doc.path());
+        let version = tab.doc.version();
+
+        if let Some((cached_path, cached_ver, syms)) = &self.cached_lsp_symbols
+            && *cached_path == norm_path
+            && *cached_ver == version
+        {
+            return syms.clone();
+        }
+
+        // Kick off async LSP documentSymbol request if initialized.
+        if let Some(client) = self.lsp.as_ref()
+            && client.is_initialized()
+        {
+            if let Some(prev_id) = self.active_doc_symbols_req.take() {
+                client.cancel_request(prev_id);
+            }
+            self.active_doc_symbols_req = client.request_document_symbols(tab.doc.path());
+        }
+
+        // Return immediate local fallback symbols so Ctrl+Shift+O is never blocked.
+        let text = tab.doc.text();
+        extract_local_symbols(tab.doc.path(), &text)
+    }
+
+    /// Returns cached LSP symbols for the active tab if they match the current file & version.
+    #[must_use]
+    pub fn cached_lsp_symbols_for_active(&self) -> Option<Vec<DocumentSymbolItem>> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let norm_path = normalize_path(tab.doc.path());
+        let (cached_path, cached_ver, syms) = self.cached_lsp_symbols.as_ref()?;
+        if *cached_path == norm_path && *cached_ver == tab.doc.version() {
+            Some(syms.clone())
+        } else {
+            None
+        }
+    }
+
     /// Moves the active tab's cursor to a 1-based `(line, optional col)` and scrolls it into view.
     pub fn jump_to_line_col(
         &mut self,
@@ -821,6 +940,8 @@ impl ScriptEditorPanel {
         self.active_hover_req = None;
         self.active_hover_target = None;
         self.active_def_req = None;
+        self.active_doc_symbols_req = None;
+        self.cached_lsp_symbols = None;
         self.hover = None;
         self.hover_mouse_inside_popup = false;
         self.hover_dismiss_at = None;

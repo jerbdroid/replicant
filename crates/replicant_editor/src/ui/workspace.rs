@@ -17,6 +17,7 @@ use gpui::{
 use replicant_project::AssetBundleMode;
 use replicant_publish::PublishOptions;
 
+use crate::editor::{DocumentSymbolItem, filter_document_symbols, parse_symbol_item_id};
 use crate::host::{EditorMode, EngineHost};
 use crate::project::{
     EditorLayoutPrefs, EditorSession, LoadedProject, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH,
@@ -163,6 +164,9 @@ pub struct EditorWorkspace {
     workspace_files_scanning: bool,
     recent_files: Vec<String>,
     _file_index_task: Option<Task<()>>,
+    active_symbols: Vec<DocumentSymbolItem>,
+    active_symbols_path: Option<PathBuf>,
+    symbol_preview_origin: Option<(PathBuf, usize)>,
     center_mode: CenterViewMode,
     bottom_tab: BottomTab,
     hierarchy_width: f32,
@@ -246,6 +250,27 @@ impl EditorWorkspace {
                 this.session.format_on_save = format_on_save;
                 this.session.save();
             }
+            // If Quick Input is open in Symbols mode and LSP just delivered richer symbols,
+            // refresh the list live.
+            if this.quick_input.read(cx).is_open() {
+                let parsed = this.quick_input.read(cx).parsed();
+                if let QuickInputMode::Symbols { group_by_category } = parsed.mode {
+                    let query = parsed.query.to_string();
+                    if let Some(lsp_syms) =
+                        this.script_editor.read(cx).cached_lsp_symbols_for_active()
+                    {
+                        this.active_symbols = lsp_syms;
+                        let rows = filter_document_symbols(
+                            &query,
+                            group_by_category,
+                            &this.active_symbols,
+                        );
+                        cx.update_entity(&this.quick_input, |qi, cx| {
+                            qi.set_rows(rows, Some("No matching symbols".to_string()), cx);
+                        });
+                    }
+                }
+            }
             this.save_active_project_session(cx);
             this.notify_all(cx);
         });
@@ -264,8 +289,8 @@ impl EditorWorkspace {
                 QuickInputEvent::QueryChanged { mode, query, .. } => {
                     this.handle_quick_input_query(*mode, query, cx);
                 }
-                QuickInputEvent::ActiveItemChanged { .. } => {
-                    // Reserved for Phase 4 live symbol preview.
+                QuickInputEvent::ActiveItemChanged { item_id } => {
+                    this.handle_quick_input_active_item_changed(item_id.as_deref(), cx);
                 }
                 QuickInputEvent::Accepted {
                     mode,
@@ -275,6 +300,9 @@ impl EditorWorkspace {
                     this.handle_quick_input_accept(*mode, query, item_id.as_deref(), cx);
                 }
                 QuickInputEvent::Dismissed => {
+                    this.restore_symbol_preview_origin(cx);
+                    this.active_symbols.clear();
+                    this.active_symbols_path = None;
                     this.schedule_restore_focus_after_quick_input(cx);
                 }
             }
@@ -334,6 +362,9 @@ impl EditorWorkspace {
             workspace_files_scanning: false,
             recent_files: Vec::new(),
             _file_index_task: None,
+            active_symbols: Vec::new(),
+            active_symbols_path: None,
+            symbol_preview_origin: None,
             center_mode: CenterViewMode::Scene,
             bottom_tab: BottomTab::Assets,
             hierarchy_width: prefs.hierarchy_width,
@@ -957,12 +988,48 @@ impl EditorWorkspace {
         cx.notify();
     }
 
+    fn restore_symbol_preview_origin(&mut self, cx: &mut Context<Self>) {
+        if let Some((origin_path, origin_char)) = self.symbol_preview_origin.take()
+            && self.script_editor.read(cx).active_file_path().as_ref() == Some(&origin_path)
+        {
+            cx.update_entity(&self.script_editor, |ed, cx| {
+                ed.restore_cursor_char(origin_char, cx);
+            });
+        }
+    }
+
+    fn handle_quick_input_active_item_changed(
+        &mut self,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = item_id else {
+            return;
+        };
+        let Some(sym_idx) = parse_symbol_item_id(id) else {
+            return;
+        };
+        let Some(sym) = self.active_symbols.get(sym_idx) else {
+            return;
+        };
+        let pos = sym.selection_pos;
+        cx.update_entity(&self.script_editor, |ed, cx| {
+            ed.preview_position(pos, cx);
+        });
+    }
+
     fn handle_quick_input_query(
         &mut self,
         mode: QuickInputMode,
         query: &str,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(mode, QuickInputMode::Symbols { .. }) {
+            self.restore_symbol_preview_origin(cx);
+            self.active_symbols.clear();
+            self.active_symbols_path = None;
+        }
+
         let (rows, empty_message) = match mode {
             QuickInputMode::Files => {
                 self.ensure_workspace_files_fresh(cx);
@@ -1006,14 +1073,38 @@ impl EditorWorkspace {
                 let rows = filter_commands(query, &cmd_ctx, &self.session.recent_commands);
                 (rows, Some("No matching commands".to_string()))
             }
-            QuickInputMode::Symbols { group_by_category } => (
-                Vec::new(),
-                Some(if group_by_category {
-                    "Grouped editor symbols (@:) will be populated in Phase 4".to_string()
+            QuickInputMode::Symbols { group_by_category } => {
+                let active_path = self.script_editor.read(cx).active_file_path();
+                if let Some(path) = active_path {
+                    if self.symbol_preview_origin.is_none()
+                        && let Some(cursor) = self.script_editor.read(cx).active_cursor_char()
+                    {
+                        self.symbol_preview_origin = Some((path.clone(), cursor));
+                    }
+                    if self.active_symbols_path.as_ref() != Some(&path) {
+                        self.active_symbols = cx.update_entity(&self.script_editor, |ed, _| {
+                            ed.request_active_document_symbols()
+                        });
+                        self.active_symbols_path = Some(path);
+                    }
+                    let rows =
+                        filter_document_symbols(query, group_by_category, &self.active_symbols);
+                    let empty = if self.active_symbols.is_empty() {
+                        "No symbols found in active document"
+                    } else {
+                        "No matching symbols"
+                    };
+                    (rows, Some(empty.to_string()))
                 } else {
-                    "Editor symbols (@) will be populated in Phase 4".to_string()
-                }),
-            ),
+                    (
+                        Vec::new(),
+                        Some(
+                            "No active script tab — open a script first (or press Backspace for files)"
+                                .to_string(),
+                        ),
+                    )
+                }
+            }
             QuickInputMode::GoToLine => {
                 let total_lines = self.script_editor.read(cx).active_line_count();
                 match total_lines {
@@ -1415,7 +1506,32 @@ impl EditorWorkspace {
                 self.schedule_restore_focus_after_quick_input(cx);
             }
             QuickInputMode::Symbols { .. } => {
+                let target_pos = item_id
+                    .and_then(parse_symbol_item_id)
+                    .and_then(|idx| self.active_symbols.get(idx))
+                    .map(|sym| sym.selection_pos);
+
+                // Commit jump: discard saved preview origin so we don't snap back.
+                self.symbol_preview_origin = None;
+                self.active_symbols.clear();
+                self.active_symbols_path = None;
+
                 cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+                if let Some(pos) = target_pos {
+                    let jumped = cx.update_entity(&self.script_editor, |ed, cx| {
+                        ed.jump_to_position(pos, None, cx)
+                    });
+                    if jumped {
+                        if self.center_mode == CenterViewMode::Scene {
+                            self.center_mode = CenterViewMode::Code;
+                        }
+                        self.quick_input_prev_focus = None;
+                        self.pending_restore_focus =
+                            Some(self.script_editor.read(cx).focus_handle().clone());
+                        cx.notify();
+                        return;
+                    }
+                }
                 self.schedule_restore_focus_after_quick_input(cx);
             }
         }
