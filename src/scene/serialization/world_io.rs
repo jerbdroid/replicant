@@ -6,7 +6,8 @@ use cerberus::ecs::{Entity, World};
 use replicant_assets::{AssetPath, AssetServer, UntypedHandle};
 
 use super::builtins::{
-    TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_SCENE_ENVIRONMENT, scene_environment_to_value,
+    TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_CAMERA, TYPE_NAME_CAMERA_2D, TYPE_NAME_SCENE_ENVIRONMENT,
+    scene_environment_to_value,
 };
 use super::entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
@@ -15,7 +16,7 @@ use super::error::SceneError;
 use super::format::{PrefabRef, SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
 use super::prefab::{PrefabInstance, instantiate_prefab_recursive};
 use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
-use super::value::to_scene_value;
+use super::value::{SceneValue, to_scene_value};
 use crate::scene::manager::{
     IsolationLayer, LayerMask, SceneAssignment, SceneId, SceneManager, SceneMember,
     SceneSimulating, SceneVisible,
@@ -197,6 +198,17 @@ pub fn save_world(
 
     let ser_ctx = SerializeContext::new(&entity_map);
 
+    // When saving a specific managed scene, normalize its transient IsolationLayer bit back to
+    // LayerMask::DEFAULT on cameras so serialized .rscene.ron files are layer-agnostic while
+    // preserving any explicitly authored custom/shared render-layer bits.
+    let saved_scene_layer = match options.scope {
+        SaveScope::Scene(scene_id) => world
+            .resource::<SceneManager>()
+            .and_then(|m| m.layer_of(scene_id))
+            .filter(|&layer| layer != IsolationLayer::DEFAULT),
+        _ => None,
+    };
+
     let mut entities = Vec::with_capacity(final_order.len());
     for &(scene_id, entity) in &final_order {
         let parent = world
@@ -216,7 +228,10 @@ pub fn save_world(
                 components: prefab_inst.root_overrides.clone(),
             });
         } else {
-            let components = registry.serialize_entity(world, entity, &ser_ctx)?;
+            let mut components = registry.serialize_entity(world, entity, &ser_ctx)?;
+            if let Some(scene_layer) = saved_scene_layer {
+                normalize_serialized_camera_layers(&mut components, scene_layer);
+            }
             entities.push(SerializedEntity {
                 id: scene_id,
                 parent,
@@ -441,21 +456,56 @@ fn spawn_scene_inner(
                 let _ = world.add_component(e, SceneVisible);
             }
             if assign.layer != IsolationLayer::DEFAULT {
+                // Remap ONLY the scene-default bit to the scene's allocated IsolationLayer,
+                // preserving any explicitly authored custom/shared render-layer bits.
                 if let Some(cam) = world.get_mut::<Camera>(e)
-                    && cam.render_layers == LayerMask::DEFAULT
+                    && cam.render_layers.contains(IsolationLayer::DEFAULT)
                 {
-                    cam.render_layers = assign.layer.mask();
+                    cam.render_layers = cam
+                        .render_layers
+                        .without(IsolationLayer::DEFAULT)
+                        .with(assign.layer);
                 }
                 if let Some(cam2d) = world.get_mut::<Camera2d>(e)
-                    && cam2d.render_layers == LayerMask::DEFAULT
+                    && cam2d.render_layers.contains(IsolationLayer::DEFAULT)
                 {
-                    cam2d.render_layers = assign.layer.mask();
+                    cam2d.render_layers = cam2d
+                        .render_layers
+                        .without(IsolationLayer::DEFAULT)
+                        .with(assign.layer);
                 }
             }
         }
     }
 
     Ok(SpawnedScene { roots, entity_map })
+}
+
+/// Replaces only the scene's transient `scene_layer` bit with `IsolationLayer::DEFAULT`
+/// inside serialized `Camera` / `Camera2d` `render_layers` fields, preserving any other
+/// explicitly configured render-layer bits.
+fn normalize_serialized_camera_layers(
+    components: &mut BTreeMap<String, SceneValue>,
+    scene_layer: IsolationLayer,
+) {
+    for key in [TYPE_NAME_CAMERA, TYPE_NAME_CAMERA_2D] {
+        if let Some(SceneValue::Map(fields)) = components.get_mut(key)
+            && let Some(val) = fields.get_mut("render_layers")
+        {
+            let maybe_bits = match *val {
+                SceneValue::U64(b) => Some(b),
+                SceneValue::I64(b) if b >= 0 => Some(b as u64),
+                _ => None,
+            };
+            if let Some(bits) = maybe_bits {
+                let mask = LayerMask(bits);
+                if mask.contains(scene_layer) {
+                    let normalized = mask.without(scene_layer).with(IsolationLayer::DEFAULT);
+                    *val = SceneValue::U64(normalized.0);
+                }
+            }
+        }
+    }
 }
 
 /// Convenience helper: saves `world` directly into a pretty-printed RON string.

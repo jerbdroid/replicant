@@ -2,7 +2,7 @@
 
 use cerberus::ecs::{Entity, World};
 use replicant::{
-    AssetServer, IsolationPolicy, SaveOptions, SceneAssignment, SceneDocument, SceneId,
+    AssetPath, AssetServer, IsolationPolicy, SaveOptions, SceneAssignment, SceneDocument, SceneId,
     SceneManager, SceneTypeRegistry, SpawnOptions, UnknownTypePolicy, save_world,
     scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
 };
@@ -78,6 +78,7 @@ impl PlaySessionSnapshot {
         &self,
         world: &mut World,
         source_scene: SceneId,
+        source_path: Option<AssetPath>,
     ) -> Result<(SceneId, Vec<Entity>), String> {
         let reg = world
             .resource::<SceneTypeRegistry>()
@@ -95,6 +96,7 @@ impl PlaySessionSnapshot {
                 .create_empty("PIE", IsolationPolicy::Dedicated)
                 .map_err(|e| e.to_string())?;
             if let Some(ctx) = mgr.context_mut(pie) {
+                ctx.source_path = source_path;
                 if let Some(env) = src_env {
                     ctx.environment_3d = env;
                 }

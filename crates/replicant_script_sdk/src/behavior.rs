@@ -4,7 +4,8 @@ use serde::Serialize;
 
 use crate::schema::ScriptComponent;
 use crate::types::{
-    ScriptEntity, ScriptInputSnapshot, ScriptLogLevel, ScriptTime, ScriptTransform,
+    ScriptEntity, ScriptInputSnapshot, ScriptLogLevel, ScriptSceneState, ScriptTime,
+    ScriptTransform,
 };
 use crate::value::ScriptValue;
 use crate::world::ScriptWorld;
@@ -56,6 +57,20 @@ impl<'a> ScriptContext<'a> {
     #[must_use]
     pub fn input(&self) -> &ScriptInputSnapshot {
         self.world.input()
+    }
+
+    /// Returns the frame-synced snapshot of the active scene and transition state.
+    #[inline]
+    #[must_use]
+    pub fn scene(&self) -> &ScriptSceneState {
+        self.world.scene()
+    }
+
+    /// Returns `true` if a scene transition is currently in flight (`Loading` or `TearingDown`).
+    #[inline]
+    #[must_use]
+    pub fn is_scene_transitioning(&self) -> bool {
+        self.world.is_scene_transitioning()
     }
 
     #[inline]
@@ -179,6 +194,18 @@ impl<'a> ScriptContext<'a> {
     #[inline]
     pub fn log_error(&mut self, message: impl Into<String>) {
         self.world.log_error(message);
+    }
+
+    /// Queues an atomic scene transition from this entity's owning scene to `path`.
+    #[inline]
+    pub fn change_scene(&mut self, path: impl Into<String>) {
+        self.world.change_scene_from(Some(self.entity), path);
+    }
+
+    /// Queues reloading this entity's owning scene from its original asset source.
+    #[inline]
+    pub fn reload_scene(&mut self) {
+        self.world.reload_scene_from(Some(self.entity));
     }
 }
 

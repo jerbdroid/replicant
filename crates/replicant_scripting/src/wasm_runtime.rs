@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use replicant_script_sdk::wasm_abi::unpack_ptr_len;
 use replicant_script_sdk::{
-    ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput, ScriptFrameOutput,
-    ScriptModuleManifest,
+    SCRIPT_PROTOCOL_VERSION, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
+    ScriptFrameOutput, ScriptModuleManifest,
 };
 use wasmtime::{Engine, Instance, Memory, Module, Store, Trap, TypedFunc};
 
@@ -103,6 +103,19 @@ impl WasmRuntime {
         let mut store = Store::new(engine, ());
         let instance = Instance::new(&mut store, module, &[])
             .map_err(|e| ScriptError::Runtime(format!("failed to instantiate wasm module: {e}")))?;
+
+        // Negotiate wire protocol version before invoking any postcard-serialized exports.
+        // Modules compiled before v2 do not export `replicant_protocol_version` (treated as v1).
+        let guest_protocol = match instance.get_typed_func::<(), u32>(&mut store, "replicant_protocol_version") {
+            Ok(fn_ver) => fn_ver.call(&mut store, ()).map_err(map_wasm_error)?,
+            Err(_) => 1,
+        };
+        if guest_protocol != SCRIPT_PROTOCOL_VERSION {
+            return Err(ScriptError::ProtocolMismatch {
+                host: SCRIPT_PROTOCOL_VERSION,
+                guest: guest_protocol,
+            });
+        }
 
         let memory = instance
             .get_memory(&mut store, "memory")

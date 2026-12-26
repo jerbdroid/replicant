@@ -87,7 +87,9 @@ pub enum UnknownTypePolicy {
     /// Return [`SceneError::UnknownComponentType`] / [`SceneError::UnknownResourceType`].
     #[default]
     Error,
-    /// Ignore unregistered component/resource entries during deserialization.
+    /// Log a warning for each unregistered component/resource entry and continue deserializing.
+    Warn,
+    /// Silently ignore unregistered component/resource entries during deserialization.
     Ignore,
 }
 
@@ -343,6 +345,12 @@ impl SceneTypeRegistry {
                     UnknownTypePolicy::Error => {
                         return Err(SceneError::UnknownComponentType(type_name.clone()));
                     }
+                    UnknownTypePolicy::Warn => {
+                        log::warn!(
+                            "[scene] skipping unknown component type '{type_name}' on {entity:?}"
+                        );
+                        continue;
+                    }
                     UnknownTypePolicy::Ignore => continue,
                 }
             };
@@ -363,6 +371,12 @@ impl SceneTypeRegistry {
             return match unknown_policy {
                 UnknownTypePolicy::Error => {
                     Err(SceneError::UnknownComponentType(type_name.to_string()))
+                }
+                UnknownTypePolicy::Warn => {
+                    log::warn!(
+                        "[scene] skipping removal of unknown component type '{type_name}' on {entity:?}"
+                    );
+                    Ok(false)
                 }
                 UnknownTypePolicy::Ignore => Ok(false),
             };
@@ -416,6 +430,10 @@ impl SceneTypeRegistry {
                 match unknown_policy {
                     UnknownTypePolicy::Error => {
                         return Err(SceneError::UnknownResourceType(type_name.clone()));
+                    }
+                    UnknownTypePolicy::Warn => {
+                        log::warn!("[scene] skipping unknown resource type '{type_name}'");
+                        continue;
                     }
                     UnknownTypePolicy::Ignore => continue,
                 }

@@ -10,7 +10,9 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::app::{ScriptApp, ScriptModuleInstance};
-use crate::types::{ScriptEntity, ScriptEntitySnapshot, ScriptFrameInput};
+use crate::types::{
+    SCRIPT_PROTOCOL_VERSION, ScriptEntity, ScriptEntitySnapshot, ScriptFrameInput,
+};
 
 static INSTANCE: Mutex<Option<ScriptModuleInstance>> = Mutex::new(None);
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
@@ -89,6 +91,13 @@ unsafe fn read_guest_slice<'a>(ptr: u32, len: u32) -> &'a [u8] {
         return &[];
     }
     unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, len as usize) }
+}
+
+/// Returns the wire protocol version compiled into this guest script module.
+#[inline]
+#[must_use]
+pub const fn guest_protocol_version() -> u32 {
+    SCRIPT_PROTOCOL_VERSION
 }
 
 /// Initializes the guest module singleton using `register`. Returns `0` on success.

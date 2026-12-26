@@ -6,15 +6,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use cerberus::ecs::{Entity, World};
-use cerberus::events::Events;
-#[cfg(feature = "wasm-scripting")]
-use replicant_app::PostUpdateSet;
+use cerberus::events::{EventReader, Events};
+use cerberus::scheduler::{Res, ResMut};
 use replicant_app::{
-    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, ScheduleLabel, Time, UpdateSet,
+    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
+    UpdateSet,
 };
 #[cfg(feature = "wasm-scripting")]
 use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
+use replicant_script_sdk::{
+    SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
+    SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, ScriptSceneState,
+    ScriptSceneTransition, ScriptSceneTransitionEvent, ScriptSceneTransitionStatus,
+    to_script_value,
+};
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntityHydrate,
     ScriptEvent, ScriptFrameInput, ScriptFrameOutput, ScriptHost, ScriptInputSnapshot,
@@ -27,8 +33,9 @@ use replicant_scripting::{ScriptModuleAsset, ScriptModuleAssetLoader, WasmRuntim
 
 use crate::console::{Console, ConsoleLevel};
 use crate::scene::{
-    ActivePlaySession, Name, SceneId, SceneManager, SceneMember, SceneSimulating, SceneVisible,
-    Transform, entity_is_simulating, spawn_spatial,
+    ActivePlaySession, Name, SceneError, SceneEvent, SceneId, SceneLoadOptions, SceneManager,
+    SceneMember, SceneSimulating, SceneTransitionState, SceneVisible, Transform, UnknownTypePolicy,
+    entity_is_simulating, spawn_spatial,
 };
 
 /// Provenance context resolved on the host when executing a deferred [`ScriptCommand`].
@@ -129,6 +136,10 @@ impl Plugin for ScriptPlugin {
         .add_systems(
             ScheduleLabel::Update,
             script_update_system.in_set(UpdateSet::Gameplay),
+        )
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            script_bridge_scene_events_system.after(PostUpdateSet::SceneSpawn),
         );
 
         #[cfg(feature = "wasm-scripting")]
@@ -412,9 +423,51 @@ fn snapshot_input(world: &World) -> ScriptInputSnapshot {
     snap
 }
 
+fn snapshot_scene_state(world: &World) -> ScriptSceneState {
+    let Some(manager) = world.resource::<SceneManager>() else {
+        return ScriptSceneState::default();
+    };
+    let (active_name, active_path) = manager
+        .active_scene()
+        .and_then(|id| manager.context(id))
+        .map_or((None, None), |ctx| {
+            (
+                Some(ctx.name.clone()),
+                ctx.source_path.as_ref().map(ToString::to_string),
+            )
+        });
+    let transition = match manager.transition_state() {
+        SceneTransitionState::Idle => None,
+        SceneTransitionState::Loading {
+            request_id,
+            target_path,
+            ..
+        } => Some(ScriptSceneTransition {
+            request_id: request_id.0,
+            target_path: target_path.to_string(),
+            status: ScriptSceneTransitionStatus::Loading,
+        }),
+        SceneTransitionState::TearingDown {
+            request_id,
+            target_path,
+            ..
+        } => Some(ScriptSceneTransition {
+            request_id: request_id.0,
+            target_path: target_path.to_string(),
+            status: ScriptSceneTransitionStatus::TearingDown,
+        }),
+    };
+    ScriptSceneState {
+        active_name,
+        active_path,
+        transition,
+    }
+}
+
 fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
     let time = snapshot_time(world);
     let input = snapshot_input(world);
+    let scene = snapshot_scene_state(world);
     let incoming_events = host.take_incoming_events();
 
     // Collect only simulating entities in archetypes that contain `ScriptData`.
@@ -509,6 +562,7 @@ fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
         transform_updates,
         name_updates,
         despawned_entities,
+        scene,
     }
 }
 
@@ -656,6 +710,238 @@ fn apply_frame_output(
             ScriptCommand::Log { level, message } => {
                 log_script_message(world, level, message);
             }
+            ScriptCommand::ChangeScene {
+                source_entity,
+                path,
+            } => {
+                let cmd_ctx = resolve_command_context(world, host, runtime_name, source_entity);
+                handle_script_change_scene(world, host, &cmd_ctx, &path);
+            }
+            ScriptCommand::ReloadScene { source_entity } => {
+                let cmd_ctx = resolve_command_context(world, host, runtime_name, source_entity);
+                handle_script_reload_scene(world, host, &cmd_ctx);
+            }
+        }
+    }
+}
+
+fn emit_transition_failure_event(
+    world: &mut World,
+    host: &mut ScriptHost,
+    from: Option<String>,
+    to: String,
+    error: String,
+) {
+    let payload = ScriptSceneTransitionEvent {
+        request_id: 0,
+        from,
+        to,
+        error: Some(error),
+    };
+    if let Ok(val) = to_script_value(&payload) {
+        host.send_event(SCENE_EVENT_TRANSITION_FAILED, val.clone());
+        if let Some(events) = world.resource_mut::<Events<ScriptEvent>>() {
+            events.send(ScriptEvent {
+                channel: SCENE_EVENT_TRANSITION_FAILED.to_owned(),
+                payload: val,
+            });
+        }
+    }
+}
+
+fn handle_script_change_scene(
+    world: &mut World,
+    host: &mut ScriptHost,
+    cmd_ctx: &ScriptCommandContext,
+    raw_path: &str,
+) {
+    let from_label = cmd_ctx.source_scene.and_then(|id| {
+        world
+            .resource::<SceneManager>()
+            .and_then(|m| m.context(id))
+            .and_then(|c| c.source_path.as_ref().map(ToString::to_string).or_else(|| Some(c.name.clone())))
+    });
+
+    let options = SceneLoadOptions::default().with_unknown_policy(UnknownTypePolicy::Warn);
+    let result = match world.resource_mut::<SceneManager>() {
+        Some(manager) => {
+            manager.request_transition_str(cmd_ctx.source_scene, raw_path, options, cmd_ctx.session_tag)
+        }
+        None => {
+            let err = "SceneManager resource missing".to_string();
+            log_script_message(world, ScriptLogLevel::Error, err.clone());
+            emit_transition_failure_event(world, host, from_label, raw_path.to_owned(), err);
+            return;
+        }
+    };
+
+    match result {
+        Ok((_req_id, _to_id)) => {}
+        Err(SceneError::TransitionInProgress {
+            active_request_id,
+            active_target,
+        }) => {
+            log::debug!(
+                "[script] ignoring ChangeScene('{raw_path}') from module '{}': transition #{active_request_id} to '{active_target}' already in progress",
+                cmd_ctx.runtime_name
+            );
+        }
+        Err(err) => {
+            let msg = format!(
+                "ChangeScene('{raw_path}') failed (module '{}'): {err}",
+                cmd_ctx.runtime_name
+            );
+            log_script_message(world, ScriptLogLevel::Error, msg.clone());
+            emit_transition_failure_event(world, host, from_label, raw_path.to_owned(), msg);
+        }
+    }
+}
+
+fn handle_script_reload_scene(
+    world: &mut World,
+    host: &mut ScriptHost,
+    cmd_ctx: &ScriptCommandContext,
+) {
+    let source_path = cmd_ctx.source_scene.and_then(|id| {
+        world
+            .resource::<SceneManager>()
+            .and_then(|m| m.context(id))
+            .and_then(|c| c.source_path.clone())
+    });
+
+    let Some(path) = source_path else {
+        let msg = format!(
+            "ReloadScene() ignored (module '{}'): current scene has no backing asset path",
+            cmd_ctx.runtime_name
+        );
+        log_script_message(world, ScriptLogLevel::Warn, msg.clone());
+        emit_transition_failure_event(world, host, None, String::new(), msg);
+        return;
+    };
+
+    let path_str = path.to_string();
+    let options = SceneLoadOptions::default().with_unknown_policy(UnknownTypePolicy::Warn);
+    let result = match world.resource_mut::<SceneManager>() {
+        Some(manager) => {
+            manager.request_transition(cmd_ctx.source_scene, path, options, cmd_ctx.session_tag)
+        }
+        None => return,
+    };
+
+    match result {
+        Ok(_) => {}
+        Err(SceneError::TransitionInProgress {
+            active_request_id,
+            active_target,
+        }) => {
+            log::debug!(
+                "[script] ignoring ReloadScene() from module '{}': transition #{active_request_id} to '{active_target}' already in progress",
+                cmd_ctx.runtime_name
+            );
+        }
+        Err(err) => {
+            let msg = format!(
+                "ReloadScene('{path_str}') failed (module '{}'): {err}",
+                cmd_ctx.runtime_name
+            );
+            log_script_message(world, ScriptLogLevel::Error, msg.clone());
+            emit_transition_failure_event(
+                world,
+                host,
+                Some(path_str.clone()),
+                path_str,
+                msg,
+            );
+        }
+    }
+}
+
+/// Bridges `SceneManager` transition lifecycle [`SceneEvent`]s into [`ScriptHost`] incoming
+/// events and [`Events<ScriptEvent>`] on well-known `replicant::scene::transition_*` channels.
+pub fn script_bridge_scene_events_system(
+    mut reader: EventReader<SceneEvent>,
+    manager: Res<SceneManager>,
+    mut host: ResMut<ScriptHost>,
+    mut script_events: ResMut<Events<ScriptEvent>>,
+) {
+    let label_for = |id: Option<SceneId>| -> Option<String> {
+        id.and_then(|sid| {
+            manager.context(sid).map(|ctx| {
+                ctx.source_path
+                    .as_ref()
+                    .map_or_else(|| ctx.name.clone(), ToString::to_string)
+            })
+        })
+    };
+
+    for ev in reader.read() {
+        let (channel, payload) = match ev {
+            SceneEvent::TransitionStarted {
+                request_id,
+                from,
+                target_path,
+                ..
+            } => (
+                SCENE_EVENT_TRANSITION_STARTED,
+                ScriptSceneTransitionEvent {
+                    request_id: request_id.0,
+                    from: label_for(*from),
+                    to: target_path.to_string(),
+                    error: None,
+                },
+            ),
+            SceneEvent::TransitionCompleted {
+                request_id,
+                from,
+                target_path,
+                ..
+            } => (
+                SCENE_EVENT_TRANSITION_COMPLETED,
+                ScriptSceneTransitionEvent {
+                    request_id: request_id.0,
+                    from: label_for(*from),
+                    to: target_path.to_string(),
+                    error: None,
+                },
+            ),
+            SceneEvent::TransitionFailed {
+                request_id,
+                from,
+                target_path,
+                error,
+                ..
+            } => (
+                SCENE_EVENT_TRANSITION_FAILED,
+                ScriptSceneTransitionEvent {
+                    request_id: request_id.0,
+                    from: label_for(*from),
+                    to: target_path.to_string(),
+                    error: Some(error.clone()),
+                },
+            ),
+            SceneEvent::TransitionCancelled {
+                request_id,
+                from,
+                target_path,
+                ..
+            } => (
+                SCENE_EVENT_TRANSITION_CANCELLED,
+                ScriptSceneTransitionEvent {
+                    request_id: request_id.0,
+                    from: label_for(*from),
+                    to: target_path.to_string(),
+                    error: None,
+                },
+            ),
+            _ => continue,
+        };
+
+        if let Ok(val) = to_script_value(&payload) {
+            host.send_event(channel, val.clone());
+            script_events.send(ScriptEvent {
+                channel: channel.to_owned(),
+                payload: val,
+            });
         }
     }
 }
@@ -1049,6 +1335,7 @@ mod tests {
                 (data (i32.const 16) "\00")
                 (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
                 (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_protocol_version") (result i32) (i32.const 2))
                 (func (export "replicant_init") (result i32) (i32.const 0))
                 (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
                 (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
@@ -1127,6 +1414,7 @@ mod tests {
                 (data (i32.const 16) "\00")
                 (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
                 (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_protocol_version") (result i32) (i32.const 2))
                 (func (export "replicant_init") (result i32) (i32.const 0))
                 (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
                 (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
@@ -1145,6 +1433,7 @@ mod tests {
                 (global (export "version") i32 (i32.const 2))
                 (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
                 (func (export "replicant_dealloc") (param i32 i32))
+                (func (export "replicant_protocol_version") (result i32) (i32.const 2))
                 (func (export "replicant_init") (result i32) (i32.const 0))
                 (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
                 (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))

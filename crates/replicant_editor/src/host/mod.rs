@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerberus::ecs::{Entity, World};
+use cerberus::events::EventReader;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use glam::{Mat4, Vec2};
 use gpui::RenderImage;
@@ -27,18 +28,19 @@ use replicant::scene::{
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
-    ActionMap, ActionMapDocument, ActiveActionMap, App, AppError, AssetPath, AssetServer, BuiltApp,
-    Camera2d, Children, Color, ConsolePlugin, DebugDrawPlugin, DefaultPlugins, EntityMap,
-    FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState, IntoSystemConfigs,
-    IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend, Parent, Plugin,
-    PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment, SceneDocument, SceneId,
-    SceneManager, SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment,
-    ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin,
-    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
-    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
-    ViewportScale, WindowPlugin, is_descendant_or_self, load_wasm_script_asset, parent_world_mat4,
-    record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
-    spawn_scene_with_assets, spawn_spatial,
+    ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, App, AppError, AssetPath,
+    AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin, DebugDrawPlugin,
+    DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState,
+    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
+    Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
+    SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
+    SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
+    ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
+    SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
+    Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
+    is_descendant_or_self, load_wasm_script_asset, parent_world_mat4, record_2d_viewport_graph,
+    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
+    spawn_spatial,
 };
 
 use replicant_publish::{
@@ -244,6 +246,51 @@ struct EditorViewportState {
     latest_image: Option<Arc<RenderImage>>,
 }
 
+/// ECS resource synchronized by [`pie_scene_transition_sync_system`] when a script transitions
+/// scenes during an active Play-In-Editor session.
+#[derive(Debug, Default)]
+struct PieTransitionState {
+    pie_scene: Option<SceneId>,
+    transitioned: bool,
+}
+
+/// Centralized `PostUpdate` system (after `PostUpdateSet::SceneSpawn`) that tracks
+/// [`SceneEvent::TransitionCompleted`] for the active [`PlaySessionId`] regardless of which
+/// frame-stepping path (`step_frame` vs `step_play_frame`) is executing.
+fn pie_scene_transition_sync_system(
+    mut reader: EventReader<SceneEvent>,
+    mode: Res<EditorMode>,
+    active_session: Res<ActivePlaySession>,
+    manager: Res<SceneManager>,
+    mut pie_state: ResMut<PieTransitionState>,
+    mut editor_cam: ResMut<EditorCamera2d>,
+) {
+    let expected_tag = active_session.session_tag();
+    for ev in reader.read() {
+        let SceneEvent::TransitionCompleted {
+            from,
+            to,
+            session_tag,
+            ..
+        } = ev
+        else {
+            continue;
+        };
+
+        if !mode.is_playing_or_paused() || expected_tag.is_none() || *session_tag != expected_tag {
+            continue;
+        }
+
+        if *from == pie_state.pie_scene || from.is_none() {
+            pie_state.pie_scene = Some(*to);
+            pie_state.transitioned = true;
+            if let Some(layer) = manager.layer_of(*to) {
+                editor_cam.render_layers = layer.mask();
+            }
+        }
+    }
+}
+
 /// Plugin registered by [`EngineHost`] to wire offscreen 2D/3D viewport rendering and
 /// editor camera/grid systems into Replicant's schedules.
 struct EditorHostPlugin {
@@ -257,6 +304,8 @@ impl Plugin for EditorHostPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.initial_mode)
             .init_resource::<EditorMode>()
+            .init_resource::<ActivePlaySession>()
+            .init_resource::<PieTransitionState>()
             .init_resource::<EditorCamera2d>()
             .init_resource::<EditorGizmoState>()
             .add_systems(
@@ -266,6 +315,10 @@ impl Plugin for EditorHostPlugin {
                     draw_editor_2d_grid_system,
                     draw_editor_2d_gizmos_system,
                 ),
+            )
+            .add_systems(
+                ScheduleLabel::PostUpdate,
+                pie_scene_transition_sync_system.after(PostUpdateSet::SceneSpawn),
             )
             .add_systems(
                 ScheduleLabel::Render,
@@ -446,6 +499,7 @@ pub struct EngineHost {
     next_untitled_index: usize,
     pie_scene: Option<SceneId>,
     pie_selected: Option<Entity>,
+    next_play_session_id: u64,
     active_project: Option<LoadedProject>,
     assets_root: Option<PathBuf>,
     assets_mount_id: Option<MountId>,
@@ -553,6 +607,7 @@ impl EngineHost {
             next_untitled_index: 2,
             pie_scene: None,
             pie_selected: None,
+            next_play_session_id: 1,
             active_project: None,
             assets_root: initial_assets_root,
             assets_mount_id,
@@ -1402,6 +1457,10 @@ impl EngineHost {
         if let Some(input) = app.world_mut().resource_mut::<InputState>() {
             input.begin_frame();
         }
+        self.sync_pie_transition_state();
+        let Some(app) = self.app.as_ref() else {
+            return Ok(());
+        };
         let world = app.world();
         if let Some(script_host) = world.resource::<ScriptHost>() {
             let rev = script_host.revision();
@@ -2654,6 +2713,37 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .unwrap_or(EditorMode::Edit)
     }
 
+    /// Synchronizes `self.pie_scene` and editor selection if a script completed a scene
+    /// transition during Play-In-Editor mode.
+    fn sync_pie_transition_state(&mut self) {
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let transitioned_to = app
+            .world_mut()
+            .resource_mut::<PieTransitionState>()
+            .and_then(|state| {
+                if state.transitioned {
+                    state.transitioned = false;
+                    state.pie_scene
+                } else {
+                    None
+                }
+            });
+
+        if let Some(new_pie_scene) = transitioned_to {
+            self.pie_scene = Some(new_pie_scene);
+            self.pie_selected = app
+                .world()
+                .resource::<SceneManager>()
+                .and_then(|m| m.context(new_pie_scene))
+                .and_then(|ctx| ctx.roots.first().copied());
+            self.sync_editor_camera_layers();
+            self.sync_gizmo_selection();
+            self.ui_dirty = true;
+        }
+    }
+
     /// Captures the edit-mode scene and enters live Play-In-Editor simulation inside a
     /// dedicated [`SceneId`] isolation layer, leaving the Edit scene intact and frozen in memory.
     pub fn enter_play_mode(&mut self) -> Result<(), String> {
@@ -2661,6 +2751,12 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return Ok(());
         }
         let edit_scene = self.edit_scene_id();
+        let tab_source_path = self.active_tab().path.as_ref().and_then(|abs| {
+            let root = self.assets_root.as_ref()?;
+            let rel = abs.strip_prefix(root).ok()?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            AssetPath::parse(&rel_str).ok()
+        });
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
@@ -2673,11 +2769,21 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         scene_manager_lifecycle_system(app.world_mut());
 
         // Spawn the live PIE session into its own dedicated IsolationLayer.
-        let (pie_scene, pie_roots) = snapshot.spawn_isolated_pie(app.world_mut(), edit_scene)?;
+        let (pie_scene, pie_roots) =
+            snapshot.spawn_isolated_pie(app.world_mut(), edit_scene, tab_source_path)?;
+        let session_id = PlaySessionId(self.next_play_session_id);
+        self.next_play_session_id = self.next_play_session_id.wrapping_add(1).max(1);
         self.pie_scene = Some(pie_scene);
         self.pie_selected = pie_roots.first().copied();
         self.gizmo_drag = None;
 
+        if let Some(active) = app.world_mut().resource_mut::<ActivePlaySession>() {
+            active.0 = Some(session_id);
+        }
+        if let Some(pie_state) = app.world_mut().resource_mut::<PieTransitionState>() {
+            pie_state.pie_scene = Some(pie_scene);
+            pie_state.transitioned = false;
+        }
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Play;
         }
@@ -2735,21 +2841,48 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             time.pause();
         }
         res.map_err(|e| e.to_string())?;
+        self.sync_pie_transition_state();
         self.last_status = Some("Stepped 1 frame (16ms)".to_string());
         Ok(())
     }
 
-    /// Exits Play-In-Editor mode, unloading the isolated PIE scene and re-activating the
-    /// untouched Edit scene (preserving all original entity handles and undo history).
+    /// Exits Play-In-Editor mode, cancelling any in-flight transitions belonging to the PIE
+    /// session, unloading the isolated PIE scene, and re-activating the untouched Edit scene.
     pub fn stop_play_mode(&mut self) -> Result<(), String> {
         if self.editor_mode().is_edit() {
             return Ok(());
         }
+        self.sync_pie_transition_state();
         let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
-        if let Some(pie_id) = self.pie_scene.take()
+
+        // 1. Invalidate the active PlaySessionId so late events are ignored.
+        let stopped_session = app
+            .world_mut()
+            .resource_mut::<ActivePlaySession>()
+            .and_then(|active| active.0.take());
+
+        // 2. Cancel any in-flight scene transitions owned by the stopping PIE session.
+        if let Some(session_id) = stopped_session
+            && let Some(mgr) = app.world_mut().resource_mut::<SceneManager>()
+        {
+            mgr.cancel_transitions_for_session(session_id.0);
+        }
+
+        // 3. Unload the active PIE scene (preferring the latest tracked PieTransitionState).
+        let pie_from_state = app
+            .world_mut()
+            .resource_mut::<PieTransitionState>()
+            .and_then(|state| {
+                state.transitioned = false;
+                state.pie_scene.take()
+            });
+        let pie_id = pie_from_state.or(self.pie_scene);
+        self.pie_scene = None;
+
+        if let Some(pie_id) = pie_id
             && let Some(mgr) = app.world_mut().resource_mut::<SceneManager>()
         {
             mgr.unload(pie_id);

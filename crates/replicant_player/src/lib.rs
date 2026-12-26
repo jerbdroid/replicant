@@ -12,14 +12,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use replicant::cerberus::ecs::{Entity, World};
+use replicant::cerberus::events::EventReader;
+use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
     ActionMapAsset, ActiveActionMap, App, AppError, AssetPlugin, AssetServer, Camera, Camera2d,
     ConsolePlugin, DefaultPlugins, DesktopStoragePaths, FileSystem, HdrForwardPlugin,
-    IsolationLayer, LogicalSize, MinimalPlugins, Name, NativeFsBackend, PakBackend,
-    PendingSceneInstance, PluginGroup, Render2dPlugin, ScalingMode2d, SceneAsset, SceneInstance,
-    SceneLoadError, SceneSimulating, SceneVisible, ScheduleLabel, ScriptPlugin, Sprite2dPlugin,
-    StorageDomain, TextureAssetLoader, Transform, ViewportRenderPlugin, WindowDesc, WindowMode,
-    WindowPlugin, spawn_spatial,
+    IntoSystemConfigs, IsolationLayer, LogicalSize, MinimalPlugins, Name, NativeFsBackend,
+    PakBackend, PluginGroup, PostUpdateSet, Render2dPlugin, ScalingMode2d, SceneEvent, SceneId,
+    SceneLoadOptions, SceneManager, SceneMember, SceneState, ScheduleLabel, ScriptPlugin,
+    Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform, UnknownTypePolicy,
+    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
 use replicant_script_sdk::ScriptApp;
@@ -165,15 +167,13 @@ impl From<AppError> for PlayerError {
     }
 }
 
-/// ECS resource tracking the initial boot scene anchor so spawned entities are marked
-/// `SceneSimulating` + `SceneVisible` as soon as the scene finishes loading, and ensuring a
-/// default camera exists if the scene did not author one.
+/// ECS resource tracking the standalone player's boot scene configuration and scenes that
+/// need camera verification after loading or transitioning.
 struct BootSceneState {
     scene_path: Option<String>,
     input_map_path: Option<String>,
     render_pipeline: RenderPipelinePreset,
-    anchor: Option<Entity>,
-    activated: bool,
+    pending_camera_scenes: Vec<SceneId>,
 }
 
 /// Runs a standalone Replicant game using CLI options from `std::env::args()`.
@@ -262,11 +262,18 @@ pub fn run_with_options(
         scene_path: config.default_scene.clone(),
         input_map_path: config.default_input_map.clone(),
         render_pipeline: config.render_pipeline,
-        anchor: None,
-        activated: false,
+        pending_camera_scenes: Vec::new(),
     });
     app.add_systems(ScheduleLabel::Startup, boot_scene_startup_system);
-    app.add_systems(ScheduleLabel::Update, activate_boot_scene_system);
+    app.add_systems(
+        ScheduleLabel::PostUpdate,
+        (
+            collect_player_scene_events_system,
+            ensure_player_scene_cameras_system,
+        )
+            .chain()
+            .after(PostUpdateSet::SceneSpawn),
+    );
 
     app.run()?;
     Ok(())
@@ -293,11 +300,18 @@ fn run_headless(
         scene_path: config.default_scene.clone(),
         input_map_path: config.default_input_map.clone(),
         render_pipeline: config.render_pipeline,
-        anchor: None,
-        activated: false,
+        pending_camera_scenes: Vec::new(),
     });
     app.add_systems(ScheduleLabel::Startup, boot_scene_startup_system);
-    app.add_systems(ScheduleLabel::Update, activate_boot_scene_system);
+    app.add_systems(
+        ScheduleLabel::PostUpdate,
+        (
+            collect_player_scene_events_system,
+            ensure_player_scene_cameras_system,
+        )
+            .chain()
+            .after(PostUpdateSet::SceneSpawn),
+    );
 
     let mut built = app.build()?;
     built.run_startup()?;
@@ -493,69 +507,88 @@ fn boot_scene_startup_system(world: &mut World) {
         .trim_start_matches('/')
         .to_owned();
 
-    let handle = {
-        let Some(server) = world.resource_mut::<AssetServer>() else {
-            return;
-        };
-        match server.load_str::<SceneAsset>(&path) {
-            Ok(h) => h,
-            Err(err) => {
-                eprintln!("[replicant_player] Failed to queue default scene '{path}': {err}");
-                log::error!("Failed to queue default scene '{path}': {err}");
-                return;
+    let Some(manager) = world.resource_mut::<SceneManager>() else {
+        eprintln!("[replicant_player] SceneManager resource missing");
+        log::error!("SceneManager resource missing");
+        return;
+    };
+    let options = SceneLoadOptions::default().with_unknown_policy(UnknownTypePolicy::Warn);
+    if let Err(err) = manager.load_async_str(&path, options) {
+        eprintln!("[replicant_player] Failed to queue default scene '{path}': {err}");
+        log::error!("Failed to queue default scene '{path}': {err}");
+    }
+}
+
+fn collect_player_scene_events_system(
+    mut reader: EventReader<SceneEvent>,
+    manager: Res<SceneManager>,
+    mut state: ResMut<BootSceneState>,
+) {
+    for ev in reader.read() {
+        match ev {
+            SceneEvent::Loaded { id, .. } => {
+                if manager.state(*id) == Some(SceneState::Active)
+                    && !state.pending_camera_scenes.contains(id)
+                {
+                    state.pending_camera_scenes.push(*id);
+                }
             }
+            SceneEvent::Activated { id } => {
+                if !state.pending_camera_scenes.contains(id) {
+                    state.pending_camera_scenes.push(*id);
+                }
+            }
+            SceneEvent::TransitionCompleted { to, .. } => {
+                if !state.pending_camera_scenes.contains(to) {
+                    state.pending_camera_scenes.push(*to);
+                }
+            }
+            SceneEvent::LoadFailed { id, error } => {
+                eprintln!("[replicant_player] Scene {id} failed to load: {error}");
+                log::error!("Scene {id} failed to load: {error}");
+            }
+            SceneEvent::TransitionFailed {
+                target_path, error, ..
+            } => {
+                eprintln!(
+                    "[replicant_player] Scene transition to '{target_path}' failed: {error}"
+                );
+                log::error!("Scene transition to '{target_path}' failed: {error}");
+            }
+            _ => {}
         }
-    };
-
-    let anchor = world.spawn();
-    let _ = world.add_component(anchor, PendingSceneInstance::new(handle));
-    if let Some(state) = world.resource_mut::<BootSceneState>() {
-        state.anchor = Some(anchor);
     }
 }
 
-fn activate_boot_scene_system(world: &mut World) {
-    let (anchor, already_activated, render_pipeline) = match world.resource::<BootSceneState>() {
-        Some(s) => (s.anchor, s.activated, s.render_pipeline),
-        None => return,
-    };
-    if already_activated {
-        return;
-    }
-    let Some(anchor) = anchor else {
-        return;
+fn ensure_player_scene_cameras_system(world: &mut World) {
+    let (scenes, pipeline) = match world.resource_mut::<BootSceneState>() {
+        Some(state) if !state.pending_camera_scenes.is_empty() => (
+            std::mem::take(&mut state.pending_camera_scenes),
+            state.render_pipeline,
+        ),
+        _ => return,
     };
 
-    if let Some(err) = world.get::<SceneLoadError>(anchor).cloned() {
-        eprintln!("[replicant_player] Boot scene failed to load: {}", err.0);
-        log::error!("Boot scene failed to load: {}", err.0);
-        if let Some(state) = world.resource_mut::<BootSceneState>() {
-            state.activated = true;
-        }
-        return;
-    }
-
-    let spawned_entities: Vec<Entity> = match world.get::<SceneInstance>(anchor) {
-        Some(inst) => inst.entity_map.iter().map(|(_, e)| e).collect(),
-        None => return,
-    };
-
-    for entity in spawned_entities {
-        let _ = world.add_component(entity, SceneSimulating);
-        let _ = world.add_component(entity, SceneVisible);
-    }
-
-    ensure_active_camera(world, render_pipeline);
-
-    if let Some(state) = world.resource_mut::<BootSceneState>() {
-        state.activated = true;
+    for scene_id in scenes {
+        ensure_active_camera_for_scene(world, scene_id, pipeline);
     }
 }
 
-/// Ensures at least one camera is active and renders `IsolationLayer::DEFAULT` (normalizing
-/// editor-isolated `Camera2d`/`Camera` entities that were saved with `active: false` or a
-/// dedicated editor `render_layers` mask), or spawns a fallback camera if the scene has none.
-fn ensure_active_camera(world: &mut World, pipeline: RenderPipelinePreset) {
+/// Ensures at least one active camera exists inside `scene_id` (activating the first authored
+/// camera if none is active, or spawning a scene-owned fallback camera targeting `scene_id`'s
+/// `IsolationLayer` so it is cleanly destroyed when the scene unloads).
+fn ensure_active_camera_for_scene(
+    world: &mut World,
+    scene_id: SceneId,
+    pipeline: RenderPipelinePreset,
+) {
+    let Some(scene_layer) = world
+        .resource::<SceneManager>()
+        .and_then(|m| m.layer_of(scene_id))
+    else {
+        return;
+    };
+
     match pipeline {
         RenderPipelinePreset::Mode2d => {
             let cam_entities: Vec<Entity> = world
@@ -567,39 +600,46 @@ fn ensure_active_camera(world: &mut World, pipeline: RenderPipelinePreset) {
                         return None;
                     }
                     let e = Entity::new(idx as u32, rec.generation);
-                    world.has::<Camera2d>(e).then_some(e)
+                    let in_scene = world
+                        .get::<SceneMember>(e)
+                        .is_some_and(|m| m.scene == scene_id);
+                    (in_scene && world.has::<Camera2d>(e)).then_some(e)
                 })
                 .collect();
 
-            let mut any_active = false;
-            for &entity in &cam_entities {
-                if let Some(cam) = world.get_mut::<Camera2d>(entity) {
-                    if !cam.render_layers.contains(IsolationLayer::DEFAULT) {
-                        cam.render_layers = cam.render_layers.with(IsolationLayer::DEFAULT);
-                    }
-                    if cam.active {
-                        any_active = true;
-                    }
-                }
-            }
+            let any_active = cam_entities.iter().any(|&entity| {
+                world
+                    .get::<Camera2d>(entity)
+                    .is_some_and(|cam| cam.active)
+            });
 
             if !any_active {
                 if let Some(&first_cam) = cam_entities.first() {
                     if let Some(cam) = world.get_mut::<Camera2d>(first_cam) {
                         cam.active = true;
+                        if cam.render_layers.is_empty() {
+                            cam.render_layers = scene_layer.mask();
+                        }
                     }
-                } else {
-                    let cam_entity = spawn_spatial(world, Transform::IDENTITY);
-                    let mut cam = Camera2d::default();
-                    cam.scaling = ScalingMode2d::PixelsPerUnit {
-                        ppu: 32.0,
-                        zoom: 1.0,
-                        use_dpi_scale: true,
-                    };
-                    let _ = world.add_component(cam_entity, cam);
-                    let _ = world.add_component(cam_entity, Name::new("DefaultCamera2D"));
-                    let _ = world.add_component(cam_entity, SceneVisible);
-                    let _ = world.add_component(cam_entity, SceneSimulating);
+                } else if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+                    if let Ok(cam_entity) =
+                        mgr.spawn_spatial_in_scene(world, scene_id, Transform::IDENTITY)
+                    {
+                        let mut cam = Camera2d::default();
+                        cam.render_layers = if scene_layer == IsolationLayer::DEFAULT {
+                            cam.render_layers
+                        } else {
+                            scene_layer.mask()
+                        };
+                        cam.scaling = ScalingMode2d::PixelsPerUnit {
+                            ppu: 32.0,
+                            zoom: 1.0,
+                            use_dpi_scale: true,
+                        };
+                        let _ = world.add_component(cam_entity, cam);
+                        let _ = world.add_component(cam_entity, Name::new("DefaultCamera2D"));
+                    }
+                    world.insert_resource(mgr);
                 }
             }
         }
@@ -613,40 +653,44 @@ fn ensure_active_camera(world: &mut World, pipeline: RenderPipelinePreset) {
                         return None;
                     }
                     let e = Entity::new(idx as u32, rec.generation);
-                    world.has::<Camera>(e).then_some(e)
+                    let in_scene = world
+                        .get::<SceneMember>(e)
+                        .is_some_and(|m| m.scene == scene_id);
+                    (in_scene && world.has::<Camera>(e)).then_some(e)
                 })
                 .collect();
 
-            let mut any_active = false;
-            for &entity in &cam_entities {
-                if let Some(cam) = world.get_mut::<Camera>(entity) {
-                    if !cam.render_layers.contains(IsolationLayer::DEFAULT) {
-                        cam.render_layers = cam.render_layers.with(IsolationLayer::DEFAULT);
-                    }
-                    if cam.active {
-                        any_active = true;
-                    }
-                }
-            }
+            let any_active = cam_entities.iter().any(|&entity| {
+                world
+                    .get::<Camera>(entity)
+                    .is_some_and(|cam| cam.active)
+            });
 
             if !any_active {
                 if let Some(&first_cam) = cam_entities.first() {
                     if let Some(cam) = world.get_mut::<Camera>(first_cam) {
                         cam.active = true;
+                        if cam.render_layers.is_empty() {
+                            cam.render_layers = scene_layer.mask();
+                        }
                     }
-                } else {
-                    let cam_entity = spawn_spatial(
-                        world,
-                        Transform::from_xyz(0.0, 2.0, 6.0)
-                            .looking_at(replicant::Vec3::ZERO, replicant::Vec3::Y),
-                    );
-                    let _ = world.add_component(
-                        cam_entity,
-                        Camera::perspective(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0),
-                    );
-                    let _ = world.add_component(cam_entity, Name::new("DefaultCamera3D"));
-                    let _ = world.add_component(cam_entity, SceneVisible);
-                    let _ = world.add_component(cam_entity, SceneSimulating);
+                } else if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+                    let tf = Transform::from_xyz(0.0, 2.0, 6.0)
+                        .looking_at(replicant::Vec3::ZERO, replicant::Vec3::Y);
+                    if let Ok(cam_entity) = mgr.spawn_spatial_in_scene(world, scene_id, tf) {
+                        let mut cam = Camera::perspective(
+                            60.0_f32.to_radians(),
+                            16.0 / 9.0,
+                            0.1,
+                            1000.0,
+                        );
+                        if scene_layer != IsolationLayer::DEFAULT {
+                            cam.render_layers = scene_layer.mask();
+                        }
+                        let _ = world.add_component(cam_entity, cam);
+                        let _ = world.add_component(cam_entity, Name::new("DefaultCamera3D"));
+                    }
+                    world.insert_resource(mgr);
                 }
             }
         }

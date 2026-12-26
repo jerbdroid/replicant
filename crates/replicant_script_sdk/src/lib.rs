@@ -30,9 +30,12 @@ pub use schema::{
     ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
 };
 pub use types::{
+    SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
+    SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, SCRIPT_PROTOCOL_VERSION,
     ScriptBehaviorSync, ScriptCommand, ScriptEntity, ScriptEntityHydrate, ScriptEntitySnapshot,
     ScriptEntitySyncIn, ScriptError, ScriptEventEnvelope, ScriptFrameInput, ScriptFrameOutput,
-    ScriptInputSnapshot, ScriptLogLevel, ScriptTime, ScriptTransform,
+    ScriptInputSnapshot, ScriptLogLevel, ScriptSceneState, ScriptSceneTransition,
+    ScriptSceneTransitionEvent, ScriptSceneTransitionStatus, ScriptTime, ScriptTransform,
 };
 pub use value::{ScriptValue, from_script_value, to_script_value};
 pub use world::ScriptWorld;
@@ -44,7 +47,10 @@ pub mod prelude {
     pub use crate::query::{Mut, With, Without};
     pub use crate::schema::{HasPropertySchema, ScriptComponent, ScriptComponentDomain};
     pub use crate::types::{
-        ScriptEntity, ScriptEventEnvelope, ScriptInputSnapshot, ScriptLogLevel, ScriptTime,
+        SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
+        SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, ScriptEntity,
+        ScriptEventEnvelope, ScriptInputSnapshot, ScriptLogLevel, ScriptSceneState,
+        ScriptSceneTransition, ScriptSceneTransitionEvent, ScriptSceneTransitionStatus, ScriptTime,
         ScriptTransform,
     };
     pub use crate::value::{ScriptValue, from_script_value, to_script_value};
@@ -80,6 +86,12 @@ macro_rules! export_script_module {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn replicant_dealloc(ptr: u32, len: u32) {
             unsafe { $crate::wasm_abi::guest_dealloc(ptr, len) }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn replicant_protocol_version() -> u32 {
+            $crate::wasm_abi::guest_protocol_version()
         }
 
         #[cfg(target_arch = "wasm32")]

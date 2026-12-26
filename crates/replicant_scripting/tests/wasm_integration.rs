@@ -89,6 +89,7 @@ fn wasm_guest_hybrid_behavior_ecs_system_and_state_snapshot_roundtrip() {
         transform_updates: Vec::new(),
         name_updates: Vec::new(),
         despawned_entities: Vec::new(),
+        scene: Default::default(),
     };
 
     rt.sync_in(&frame).expect("sync_in");
@@ -118,6 +119,7 @@ fn wasm_guest_hybrid_behavior_ecs_system_and_state_snapshot_roundtrip() {
         transform_updates: vec![(entity, out.dirty_transforms[0].1)],
         name_updates: vec![(entity, "WasmHero".to_owned())],
         despawned_entities: Vec::new(),
+        scene: Default::default(),
     };
     rt2.sync_in(&frame2).expect("sync_in 2");
     rt2.step_fixed(1.0 / 60.0).expect("step_fixed 2");
@@ -141,6 +143,7 @@ fn wasm_trap_is_isolated_as_script_error_panic() {
             (data (i32.const 16) "\00")
             (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
             (func (export "replicant_dealloc") (param i32 i32))
+            (func (export "replicant_protocol_version") (result i32) (i32.const 2))
             (func (export "replicant_init") (result i32) (i32.const 0))
             (func (export "replicant_manifest") (result i64)
                 ;; ptr = 16, len = 1 -> (16 << 32) | 1 = 68719476737
@@ -330,6 +333,7 @@ pub fn apply_auto_velocity(world: &mut ScriptWorld) {
         transform_updates: Vec::new(),
         name_updates: Vec::new(),
         despawned_entities: Vec::new(),
+        scene: Default::default(),
     };
 
     rt.sync_in(&frame).expect("sync_in");

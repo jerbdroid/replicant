@@ -239,6 +239,7 @@ impl ScriptModuleInstance {
             frame.time,
             frame.input.clone(),
             frame.incoming_events.clone(),
+            frame.scene.clone(),
         );
 
         // 1. Destroy despawned entities (running on_destroy hooks first).

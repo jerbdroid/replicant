@@ -8,6 +8,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::ScriptValue;
 
+/// Wire protocol version for `postcard`-encoded host <-> guest messages (`ScriptFrameInput`,
+/// `ScriptFrameOutput`, `ScriptModuleManifest`).
+///
+/// Bumped whenever the binary layout of serialized ABI structs changes so `WasmRuntime` can
+/// detect stale compiled `.wasm` modules cleanly instead of silently mis-decoding bytes.
+pub const SCRIPT_PROTOCOL_VERSION: u32 = 2;
+
+/// Well-known script event channels emitted by `ScriptPlugin` when `SceneManager` reports
+/// scene transition lifecycle events.
+pub const SCENE_EVENT_TRANSITION_STARTED: &str = "replicant::scene::transition_started";
+pub const SCENE_EVENT_TRANSITION_COMPLETED: &str = "replicant::scene::transition_completed";
+pub const SCENE_EVENT_TRANSITION_FAILED: &str = "replicant::scene::transition_failed";
+pub const SCENE_EVENT_TRANSITION_CANCELLED: &str = "replicant::scene::transition_cancelled";
+
 /// Opaque entity handle passed across the host-script boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -145,7 +159,45 @@ pub enum ScriptLogLevel {
     Error,
 }
 
+/// Status of an in-flight scene transition reported in [`ScriptSceneState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptSceneTransitionStatus {
+    /// Target scene asset and its dependencies are loading in isolation.
+    Loading,
+    /// Old scene is tearing down (`on_destroy`) before the new scene activates.
+    TearingDown,
+}
+
+/// Snapshot of an active scene transition in [`ScriptSceneState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSceneTransition {
+    pub request_id: u64,
+    pub target_path: String,
+    pub status: ScriptSceneTransitionStatus,
+}
+
+/// Read-only per-frame snapshot of the active scene and any in-flight scene transition.
+///
+/// This is a frame snapshot synced from the host, not a live reference to `SceneManager`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSceneState {
+    pub active_name: Option<String>,
+    pub active_path: Option<String>,
+    pub transition: Option<ScriptSceneTransition>,
+}
+
+/// Structured payload for `replicant::scene::transition_*` events delivered to scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSceneTransitionEvent {
+    pub request_id: u64,
+    pub from: Option<String>,
+    pub to: String,
+    pub error: Option<String>,
+}
+
 /// Deferred command emitted by a script during a tick and applied to Cerberus `World` on Sync-Out.
+///
+/// IMPORTANT: Always append new variants at the end to preserve `postcard` discriminant stability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ScriptCommand {
     SetTransform {
@@ -169,6 +221,15 @@ pub enum ScriptCommand {
     Log {
         level: ScriptLogLevel,
         message: String,
+    },
+    ChangeScene {
+        #[serde(default)]
+        source_entity: Option<ScriptEntity>,
+        path: String,
+    },
+    ReloadScene {
+        #[serde(default)]
+        source_entity: Option<ScriptEntity>,
     },
 }
 
@@ -210,6 +271,9 @@ pub struct ScriptFrameInput {
     pub name_updates: Vec<(ScriptEntity, String)>,
     /// Entities despawned or deactivated since the last sync.
     pub despawned_entities: Vec<ScriptEntity>,
+    /// Per-frame snapshot of active scene metadata and transition status.
+    #[serde(default)]
+    pub scene: ScriptSceneState,
 }
 
 /// Batched output returned from Runtime → Host after stepping a phase.
@@ -233,6 +297,7 @@ pub enum ScriptError {
     UnknownType(String),
     Panic(String),
     Runtime(String),
+    ProtocolMismatch { host: u32, guest: u32 },
 }
 
 impl fmt::Display for ScriptError {
@@ -242,6 +307,10 @@ impl fmt::Display for ScriptError {
             Self::UnknownType(name) => write!(f, "unknown script type '{name}'"),
             Self::Panic(msg) => write!(f, "script panic: {msg}"),
             Self::Runtime(msg) => write!(f, "script runtime error: {msg}"),
+            Self::ProtocolMismatch { host, guest } => write!(
+                f,
+                "script protocol mismatch: host requires v{host}, guest module compiled with v{guest} (rebuild scripts)"
+            ),
         }
     }
 }

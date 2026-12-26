@@ -12,7 +12,7 @@ use crate::schema::ScriptComponent;
 use crate::storage::{EntitySlot, EntityTable, SparseSet, TransformStorage};
 use crate::types::{
     ScriptCommand, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptInputSnapshot,
-    ScriptLogLevel, ScriptTime, ScriptTransform,
+    ScriptLogLevel, ScriptSceneState, ScriptTime, ScriptTransform,
 };
 use crate::value::{ScriptValue, from_script_value, to_script_value};
 
@@ -97,6 +97,7 @@ impl<C: ScriptComponent> DynComponentColumn for ComponentColumn<C> {
 pub struct ScriptWorld {
     time: ScriptTime,
     input: ScriptInputSnapshot,
+    scene: ScriptSceneState,
     entities: EntityTable,
     transforms: TransformStorage,
     names: SparseSet<String>,
@@ -120,6 +121,7 @@ impl ScriptWorld {
         Self {
             time: ScriptTime::default(),
             input: ScriptInputSnapshot::default(),
+            scene: ScriptSceneState::default(),
             entities: EntityTable::new(),
             transforms: TransformStorage::new(),
             names: SparseSet::new(),
@@ -162,6 +164,20 @@ impl ScriptWorld {
     #[must_use]
     pub const fn input(&self) -> &ScriptInputSnapshot {
         &self.input
+    }
+
+    /// Returns the frame-synced snapshot of the active scene and transition state.
+    #[inline]
+    #[must_use]
+    pub const fn scene(&self) -> &ScriptSceneState {
+        &self.scene
+    }
+
+    /// Returns `true` if a scene transition is currently in flight (`Loading` or `TearingDown`).
+    #[inline]
+    #[must_use]
+    pub const fn is_scene_transitioning(&self) -> bool {
+        self.scene.transition.is_some()
     }
 
     /// Iterates over incoming events matching `channel` for the current frame.
@@ -417,6 +433,33 @@ impl ScriptWorld {
         self.log(ScriptLogLevel::Error, message);
     }
 
+    /// Queues an atomic scene transition to `path` (e.g. `"scenes/level_2.rscene.ron"`).
+    ///
+    /// Executed by `SceneManager` according to its active transition policy (`FirstWins`).
+    pub fn change_scene(&mut self, path: impl Into<String>) {
+        self.change_scene_from(None, path);
+    }
+
+    pub(crate) fn change_scene_from(
+        &mut self,
+        source_entity: Option<ScriptEntity>,
+        path: impl Into<String>,
+    ) {
+        self.commands.push(ScriptCommand::ChangeScene {
+            source_entity,
+            path: path.into(),
+        });
+    }
+
+    /// Queues reloading the current active scene from its original asset source.
+    pub fn reload_scene(&mut self) {
+        self.reload_scene_from(None);
+    }
+
+    pub(crate) fn reload_scene_from(&mut self, source_entity: Option<ScriptEntity>) {
+        self.commands.push(ScriptCommand::ReloadScene { source_entity });
+    }
+
     // -------------------------------------------------------------------------
     // Internal Sync / Snapshot helpers used by ScriptModuleInstance
     // -------------------------------------------------------------------------
@@ -426,10 +469,12 @@ impl ScriptWorld {
         time: ScriptTime,
         input: ScriptInputSnapshot,
         incoming_events: Vec<ScriptEventEnvelope>,
+        scene: ScriptSceneState,
     ) {
         self.time = time;
         self.input = input;
         self.incoming_events = incoming_events;
+        self.scene = scene;
     }
 
     pub(crate) fn sync_entity_header(
