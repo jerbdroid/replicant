@@ -1,8 +1,9 @@
-//! 2D collision geometry, immutable shape storage, and narrowphase (analytic, GJK/EPA, manifolds, sweeps).
+//! 2D collision geometry, immutable shape storage, narrowphase, and `CollisionWorld2d`.
 
 pub mod narrowphase;
 pub mod pose;
 pub mod shape;
+pub mod world;
 
 pub use narrowphase::analytic::{
     LocalRayHit2d, analytic_contact_2d, closest_point_shape_2d, contains_point_shape_2d,
@@ -18,3 +19,4 @@ pub use shape::{
     Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d, ShapeInstance2d, ShapeSource2d,
     ShapeStore2d,
 };
+pub use world::{ColliderDesc2d, ColliderRecord2d, CollisionWorld2d};
