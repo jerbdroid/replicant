@@ -554,6 +554,89 @@ pub type SetNameCommand = SetComponentCommand<Name>;
 /// Updates an entity's [`Sprite`] component, coalescing consecutive edits on the same entity.
 pub type SetSpriteCommand = SetComponentCommand<Sprite>;
 
+/// Atomically updates an entity's [`Transform`] and [`Sprite::custom_size`] as a single undoable
+/// operation (used by opposite-edge-pinned 2D sprite resize gizmos).
+pub struct ResizeSpriteCommand {
+    entity: Entity,
+    before_tf: Transform,
+    after_tf: Transform,
+    before_size: Option<Vec2>,
+    after_size: Option<Vec2>,
+}
+
+impl ResizeSpriteCommand {
+    #[must_use]
+    pub fn new(
+        entity: Entity,
+        before_tf: Transform,
+        after_tf: Transform,
+        before_size: Option<Vec2>,
+        after_size: Option<Vec2>,
+    ) -> Self {
+        Self {
+            entity,
+            before_tf,
+            after_tf,
+            before_size,
+            after_size,
+        }
+    }
+
+    fn apply_state(
+        world: &mut World,
+        entity: Entity,
+        tf_val: Transform,
+        size_val: Option<Vec2>,
+    ) -> Result<(), String> {
+        if !world.is_alive(entity) {
+            return Err("Entity is no longer alive".to_string());
+        }
+        let mut updated = false;
+        if let Some(tf) = world.get_mut::<Transform>(entity) {
+            *tf = tf_val;
+            updated = true;
+        }
+        if let Some(sprite) = world.get_mut::<Sprite>(entity) {
+            sprite.custom_size = size_val;
+            updated = true;
+        }
+        if updated {
+            Ok(())
+        } else {
+            Err("Entity has neither Transform nor Sprite component".to_string())
+        }
+    }
+}
+
+impl EditorCommand for ResizeSpriteCommand {
+    fn description(&self) -> &str {
+        "Resize Sprite"
+    }
+
+    fn apply(&mut self, world: &mut World) -> Result<(), String> {
+        Self::apply_state(world, self.entity, self.after_tf, self.after_size)
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        Self::apply_state(world, self.entity, self.before_tf, self.before_size)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn try_merge(&mut self, newer: &mut dyn EditorCommand) -> bool {
+        if let Some(other) = newer.as_any_mut().downcast_mut::<Self>()
+            && other.entity == self.entity
+        {
+            self.after_tf = other.after_tf;
+            self.after_size = other.after_size;
+            return true;
+        }
+        false
+    }
+}
+
 /// Updates an entity's [`SortOrder2d`] component.
 pub type SetSortOrder2dCommand = SetComponentCommand<SortOrder2d>;
 

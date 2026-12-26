@@ -46,16 +46,16 @@ use replicant_publish::{
 };
 
 use crate::commands::{
-    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetComponentCommand,
-    SetTransformCommand, SpawnEntityCommand, UndoStack,
+    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, ResizeSpriteCommand,
+    SetComponentCommand, SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
 use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
-    GizmoTool, ViewportMode, apply_gizmo_drag_2d, draw_editor_2d_gizmos_system,
-    draw_editor_2d_grid_system, hit_test_gizmo_2d, pick_entity_2d_in_layers,
-    sync_editor_camera_2d_system,
+    GizmoTool, ViewportMode, apply_gizmo_drag_2d, apply_sprite_size_drag_2d,
+    draw_editor_2d_gizmos_system, draw_editor_2d_grid_system, hit_test_gizmo_2d,
+    is_primitive_sprite, pick_entity_2d_in_layers, sync_editor_camera_2d_system,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -383,16 +383,30 @@ impl Default for EditorStats {
     }
 }
 
-/// Active 2D gizmo drag state committed as a single undoable [`SetTransformCommand`] on release.
-struct GizmoDragSession {
-    entity: Entity,
-    tool: GizmoTool,
-    axis: GizmoAxis,
-    initial_tf: Transform,
-    parent_world_mat: Mat4,
-    frame: GizmoFrame2d,
-    drag_start_world: Vec2,
-    latest_tf: Transform,
+/// Active 2D gizmo drag state committed as a single undoable command on release.
+enum GizmoDragSession {
+    Transform {
+        entity: Entity,
+        tool: GizmoTool,
+        axis: GizmoAxis,
+        initial_tf: Transform,
+        parent_world_mat: Mat4,
+        frame: GizmoFrame2d,
+        drag_start_world: Vec2,
+        latest_tf: Transform,
+    },
+    SpriteSize {
+        entity: Entity,
+        axis: GizmoAxis,
+        initial_tf: Transform,
+        parent_world_mat: Mat4,
+        initial_custom_size: Option<Vec2>,
+        initial_size: Vec2,
+        anchor: Vec2,
+        drag_start_world: Vec2,
+        latest_tf: Transform,
+        latest_size: Vec2,
+    },
 }
 
 /// Snapshot of an open editor scene tab for rendering the scene tab bar.
@@ -2086,25 +2100,51 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 && let Some(initial_tf) = app.world().get::<Transform>(sel).copied()
             {
                 let parent_world_mat = parent_world_mat4(app.world(), sel);
-                let entity_global = replicant::GlobalTransform::from_mat4(
-                    parent_world_mat * initial_tf.to_mat4(),
-                );
-                let frame = GizmoFrame2d::from_global(&entity_global, tool, space);
                 let drag_start_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
-                if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
-                    gizmo.active_axis = axis;
+                if tool == GizmoTool::Size {
+                    if let Some(sprite) = app.world().get::<Sprite>(sel)
+                        && is_primitive_sprite(sprite)
+                    {
+                        let initial_custom_size = sprite.custom_size;
+                        let initial_size = initial_custom_size.unwrap_or(Vec2::ONE);
+                        let anchor = sprite.anchor;
+                        if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
+                            gizmo.active_axis = axis;
+                        }
+                        self.gizmo_drag = Some(GizmoDragSession::SpriteSize {
+                            entity: sel,
+                            axis,
+                            initial_tf,
+                            parent_world_mat,
+                            initial_custom_size,
+                            initial_size,
+                            anchor,
+                            drag_start_world,
+                            latest_tf: initial_tf,
+                            latest_size: initial_size,
+                        });
+                        return true;
+                    }
+                } else {
+                    let entity_global = replicant::GlobalTransform::from_mat4(
+                        parent_world_mat * initial_tf.to_mat4(),
+                    );
+                    let frame = GizmoFrame2d::from_global(&entity_global, tool, space);
+                    if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
+                        gizmo.active_axis = axis;
+                    }
+                    self.gizmo_drag = Some(GizmoDragSession::Transform {
+                        entity: sel,
+                        tool,
+                        axis,
+                        initial_tf,
+                        parent_world_mat,
+                        frame,
+                        drag_start_world,
+                        latest_tf: initial_tf,
+                    });
+                    return true;
                 }
-                self.gizmo_drag = Some(GizmoDragSession {
-                    entity: sel,
-                    tool,
-                    axis,
-                    initial_tf,
-                    parent_world_mat,
-                    frame,
-                    drag_start_world,
-                    latest_tf: initial_tf,
-                });
-                return true;
             }
         }
 
@@ -2137,23 +2177,66 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return false;
         };
         let cursor_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
-        let next_tf = apply_gizmo_drag_2d(
-            drag.tool,
-            drag.axis,
-            drag.initial_tf,
-            drag.parent_world_mat,
-            drag.frame,
-            drag.drag_start_world,
-            cursor_world,
-        );
-        drag.latest_tf = next_tf;
-        if let Some(tf) = app.world_mut().get_mut::<Transform>(drag.entity) {
-            *tf = next_tf;
+        match drag {
+            GizmoDragSession::Transform {
+                entity,
+                tool,
+                axis,
+                initial_tf,
+                parent_world_mat,
+                frame,
+                drag_start_world,
+                latest_tf,
+            } => {
+                let next_tf = apply_gizmo_drag_2d(
+                    *tool,
+                    *axis,
+                    *initial_tf,
+                    *parent_world_mat,
+                    *frame,
+                    *drag_start_world,
+                    cursor_world,
+                );
+                *latest_tf = next_tf;
+                if let Some(tf) = app.world_mut().get_mut::<Transform>(*entity) {
+                    *tf = next_tf;
+                }
+            }
+            GizmoDragSession::SpriteSize {
+                entity,
+                axis,
+                initial_tf,
+                parent_world_mat,
+                initial_size,
+                anchor,
+                drag_start_world,
+                latest_tf,
+                latest_size,
+                ..
+            } => {
+                let (next_size, next_tf) = apply_sprite_size_drag_2d(
+                    *axis,
+                    *initial_tf,
+                    *parent_world_mat,
+                    *initial_size,
+                    *anchor,
+                    *drag_start_world,
+                    cursor_world,
+                );
+                *latest_size = next_size;
+                *latest_tf = next_tf;
+                if let Some(tf) = app.world_mut().get_mut::<Transform>(*entity) {
+                    *tf = next_tf;
+                }
+                if let Some(sprite) = app.world_mut().get_mut::<Sprite>(*entity) {
+                    sprite.custom_size = Some(next_size);
+                }
+            }
         }
         true
     }
 
-    /// Completes the active 2D gizmo drag, committing a single undoable [`SetTransformCommand`].
+    /// Completes the active 2D gizmo drag, committing a single undoable command.
     pub fn end_viewport_lmb_drag_2d(&mut self) -> bool {
         let Some(drag) = self.gizmo_drag.take() else {
             return false;
@@ -2163,13 +2246,40 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         {
             gizmo.active_axis = GizmoAxis::None;
         }
-        if drag.latest_tf != drag.initial_tf {
-            let _ = self.execute_command(Box::new(SetTransformCommand::new(
-                drag.entity,
-                drag.initial_tf,
-                drag.latest_tf,
-            )));
-            self.active_tab_mut().undo.break_merge();
+        match drag {
+            GizmoDragSession::Transform {
+                entity,
+                initial_tf,
+                latest_tf,
+                ..
+            } => {
+                if latest_tf != initial_tf {
+                    let _ = self.execute_command(Box::new(SetTransformCommand::new(
+                        entity, initial_tf, latest_tf,
+                    )));
+                    self.active_tab_mut().undo.break_merge();
+                }
+            }
+            GizmoDragSession::SpriteSize {
+                entity,
+                initial_tf,
+                initial_custom_size,
+                initial_size,
+                latest_tf,
+                latest_size,
+                ..
+            } => {
+                if latest_tf != initial_tf || latest_size != initial_size {
+                    let _ = self.execute_command(Box::new(ResizeSpriteCommand::new(
+                        entity,
+                        initial_tf,
+                        latest_tf,
+                        initial_custom_size,
+                        Some(latest_size),
+                    )));
+                    self.active_tab_mut().undo.break_merge();
+                }
+            }
         }
         true
     }

@@ -878,6 +878,10 @@ impl EditorWorkspace {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
                 cx.notify();
             }
+            "t" if !ctrl_or_cmd => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
+                cx.notify();
+            }
             "x" if !ctrl_or_cmd => {
                 self.host.borrow_mut().toggle_gizmo_space();
                 self.save_active_project_session(cx);
@@ -1019,6 +1023,16 @@ impl Render for EditorWorkspace {
                         is_edit,
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "tool-size",
+                        "T:Size",
+                        gizmo_tool == GizmoTool::Size,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
                             cx.notify();
                         }),
                     ))

@@ -23,6 +23,7 @@ pub enum GizmoTool {
     Move,
     Rotate,
     Scale,
+    Size,
 }
 
 impl GizmoTool {
@@ -33,6 +34,7 @@ impl GizmoTool {
             Self::Move => "Move",
             Self::Rotate => "Rotate",
             Self::Scale => "Scale",
+            Self::Size => "Size",
         }
     }
 }
@@ -95,9 +97,9 @@ impl GizmoFrame2d {
     #[must_use]
     pub fn from_global(gtf: &GlobalTransform, tool: GizmoTool, space: GizmoSpace) -> Self {
         let origin_world = gtf.translation().truncate();
-        // Scale always operates along the entity's local axes because TRS cannot represent shear.
+        // Scale and Size always operate along the entity's local axes because TRS cannot represent shear.
         let effective_space = match tool {
-            GizmoTool::Scale => GizmoSpace::Local,
+            GizmoTool::Scale | GizmoTool::Size => GizmoSpace::Local,
             _ => space,
         };
         let (axis_x_world, axis_y_world) = match effective_space {
@@ -124,6 +126,50 @@ pub enum GizmoAxis {
     Y,
     XY,
     RotateRing,
+    SizeLeft,
+    SizeRight,
+    SizeTop,
+    SizeBottom,
+    SizeTopLeft,
+    SizeTopRight,
+    SizeBottomLeft,
+    SizeBottomRight,
+}
+
+/// Returns `true` if `sprite` is an untextured/primitive sprite eligible for the Size gizmo.
+#[inline]
+#[must_use]
+pub fn is_primitive_sprite(sprite: &Sprite) -> bool {
+    sprite.texture.is_none() && sprite.bindless_texture.is_none() && sprite.atlas.is_none()
+}
+
+/// Logical pixel half-size of primitive sprite resize handles.
+const GIZMO_SIZE_HANDLE_HALF_PX: f32 = 5.0;
+/// Minimum world-space width/height when resizing a primitive sprite via the Size gizmo.
+pub const MIN_SPRITE_SIZE: f32 = 0.1;
+
+/// Returns the 8 world-space resize handle positions (4 corners, 4 edge midpoints) for a sprite.
+fn sprite_size_handles_world(gtf: &GlobalTransform, sprite: &Sprite) -> [(GizmoAxis, Vec2); 8] {
+    let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+    let min_x = -sprite.anchor.x * size.x;
+    let max_x = (1.0 - sprite.anchor.x) * size.x;
+    let min_y = -sprite.anchor.y * size.y;
+    let max_y = (1.0 - sprite.anchor.y) * size.y;
+    let mid_x = (min_x + max_x) * 0.5;
+    let mid_y = (min_y + max_y) * 0.5;
+    let mat = gtf.to_mat4();
+    let to_world = |x: f32, y: f32| mat.transform_point3(Vec3::new(x, y, 0.0)).truncate();
+    [
+        // Corners first so they win hit-testing over adjacent edges.
+        (GizmoAxis::SizeTopLeft, to_world(min_x, max_y)),
+        (GizmoAxis::SizeTopRight, to_world(max_x, max_y)),
+        (GizmoAxis::SizeBottomLeft, to_world(min_x, min_y)),
+        (GizmoAxis::SizeBottomRight, to_world(max_x, min_y)),
+        (GizmoAxis::SizeLeft, to_world(min_x, mid_y)),
+        (GizmoAxis::SizeRight, to_world(max_x, mid_y)),
+        (GizmoAxis::SizeTop, to_world(mid_x, max_y)),
+        (GizmoAxis::SizeBottom, to_world(mid_x, min_y)),
+    ]
 }
 
 /// ECS resource tracking active gizmo tool, coordinate space, selection mirror, and drag/hover handle.
@@ -220,7 +266,94 @@ pub fn hit_test_gizmo_2d(
                 GizmoAxis::None
             }
         }
+        GizmoTool::Size => {
+            let Some(sprite) = world.get::<Sprite>(selected) else {
+                return GizmoAxis::None;
+            };
+            if !is_primitive_sprite(sprite) {
+                return GizmoAxis::None;
+            }
+            for (axis, handle_world) in sprite_size_handles_world(gtf, sprite) {
+                let handle_px = editor_cam.world_to_screen(handle_world, viewport_logical);
+                if (cursor_logical - handle_px).length() <= GIZMO_HIT_TOLERANCE_PX {
+                    return axis;
+                }
+            }
+            GizmoAxis::None
+        }
     }
+}
+
+/// Computes the updated `(custom_size, Transform)` for an opposite-edge-pinned drag on a
+/// primitive sprite's `Size` gizmo handle.
+#[must_use]
+pub fn apply_sprite_size_drag_2d(
+    axis: GizmoAxis,
+    initial_tf: Transform,
+    parent_world_mat: Mat4,
+    initial_size: Vec2,
+    anchor: Vec2,
+    drag_start_world: Vec2,
+    cursor_world: Vec2,
+) -> (Vec2, Transform) {
+    let initial_world = parent_world_mat * initial_tf.to_mat4();
+    if initial_world.determinant().abs() <= 1e-8 {
+        return (initial_size, initial_tf);
+    }
+    let inv = initial_world.inverse();
+    let z = initial_world.w_axis.z;
+    let start_local = inv.transform_point3(Vec3::new(drag_start_world.x, drag_start_world.y, z));
+    let cur_local = inv.transform_point3(Vec3::new(cursor_world.x, cursor_world.y, z));
+    let delta_local = (cur_local - start_local).truncate();
+    if !delta_local.is_finite() {
+        return (initial_size, initial_tf);
+    }
+
+    let min_x = -anchor.x * initial_size.x;
+    let max_x = (1.0 - anchor.x) * initial_size.x;
+    let min_y = -anchor.y * initial_size.y;
+    let max_y = (1.0 - anchor.y) * initial_size.y;
+
+    let (new_min_x, new_max_x) = match axis {
+        GizmoAxis::SizeRight | GizmoAxis::SizeTopRight | GizmoAxis::SizeBottomRight => {
+            (min_x, (max_x + delta_local.x).max(min_x + MIN_SPRITE_SIZE))
+        }
+        GizmoAxis::SizeLeft | GizmoAxis::SizeTopLeft | GizmoAxis::SizeBottomLeft => {
+            ((min_x + delta_local.x).min(max_x - MIN_SPRITE_SIZE), max_x)
+        }
+        _ => (min_x, max_x),
+    };
+
+    let (new_min_y, new_max_y) = match axis {
+        GizmoAxis::SizeTop | GizmoAxis::SizeTopLeft | GizmoAxis::SizeTopRight => {
+            (min_y, (max_y + delta_local.y).max(min_y + MIN_SPRITE_SIZE))
+        }
+        GizmoAxis::SizeBottom | GizmoAxis::SizeBottomLeft | GizmoAxis::SizeBottomRight => {
+            ((min_y + delta_local.y).min(max_y - MIN_SPRITE_SIZE), max_y)
+        }
+        _ => (min_y, max_y),
+    };
+
+    let new_size = Vec2::new(
+        (new_max_x - new_min_x).max(MIN_SPRITE_SIZE),
+        (new_max_y - new_min_y).max(MIN_SPRITE_SIZE),
+    );
+    let origin_shift_local = Vec2::new(
+        new_min_x + anchor.x * new_size.x,
+        new_min_y + anchor.y * new_size.y,
+    );
+    let parent_delta = initial_tf.to_mat4().transform_vector3(Vec3::new(
+        origin_shift_local.x,
+        origin_shift_local.y,
+        0.0,
+    ));
+
+    let mut next_tf = initial_tf;
+    if parent_delta.is_finite() {
+        next_tf.translation.x = initial_tf.translation.x + parent_delta.x;
+        next_tf.translation.y = initial_tf.translation.y + parent_delta.y;
+    }
+    (new_size, next_tf)
 }
 
 /// Computes the updated local [`Transform`] for a 2D gizmo drag from `initial_tf`,
@@ -311,7 +444,7 @@ pub fn apply_gizmo_drag_2d(
                 }
             }
         }
-        GizmoTool::Select => {}
+        GizmoTool::Select | GizmoTool::Size => {}
     }
 
     next
@@ -451,6 +584,37 @@ pub fn draw_editor_2d_gizmos_system(
 
     let frame = GizmoFrame2d::from_global(sel_gtf, gizmo.tool, gizmo.space);
     let origin_px = editor_cam.world_to_screen(frame.origin_world, logical);
+    if gizmo.tool == GizmoTool::Size {
+        if let Some((_, sprite)) = sprite_query.get(selected)
+            && is_primitive_sprite(sprite)
+        {
+            let x_dir_px = world_dir_to_screen(
+                &editor_cam,
+                logical,
+                frame.origin_world,
+                origin_px,
+                frame.axis_x_world,
+                Vec2::X,
+            );
+            for (axis, handle_world) in sprite_size_handles_world(sel_gtf, sprite) {
+                let handle_px = editor_cam.world_to_screen(handle_world, logical);
+                let color = if gizmo.active_axis == axis {
+                    Color::rgba(255, 255, 120, 255)
+                } else {
+                    Color::rgba(255, 196, 61, 255)
+                };
+                draw_oriented_screen_square(
+                    &mut debug_draw,
+                    handle_px,
+                    x_dir_px,
+                    GIZMO_SIZE_HANDLE_HALF_PX,
+                    color,
+                );
+            }
+        }
+        return;
+    }
+
     let x_dir_px = world_dir_to_screen(
         &editor_cam,
         logical,
@@ -507,7 +671,7 @@ fn draw_trs_gizmo(
     };
 
     match tool {
-        GizmoTool::Select => {}
+        GizmoTool::Select | GizmoTool::Size => {}
         GizmoTool::Move => {
             let x_end = origin + x_dir_px * GIZMO_AXIS_LEN_PX;
             let x_perp = Vec2::new(-x_dir_px.y, x_dir_px.x);
@@ -984,5 +1148,204 @@ mod tests {
             GizmoSpace::World,
         );
         assert_eq!(hit_scale_up, GizmoAxis::X);
+    }
+
+    #[test]
+    fn size_gizmo_pins_opposite_edge_with_offset_anchor_and_rotated_parent() {
+        let mut world = World::new();
+        let parent_tf = Transform::from_xyz(3.0, -1.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+        let child_tf = Transform::from_xyz(1.0, 2.0, 0.0);
+        let parent = spawn_spatial(&mut world, parent_tf);
+        let child = spawn_spatial(&mut world, child_tf);
+        set_parent(&mut world, child, parent).unwrap();
+
+        let parent_mat = parent_world_mat4(&world, child);
+        let initial_world = parent_mat * child_tf.to_mat4();
+        let anchor = Vec2::new(0.25, 0.0);
+        let initial_size = Vec2::new(4.0, 2.0);
+
+        let local_min = Vec2::new(-anchor.x * initial_size.x, -anchor.y * initial_size.y);
+        let local_max = Vec2::new(
+            (1.0 - anchor.x) * initial_size.x,
+            (1.0 - anchor.y) * initial_size.y,
+        );
+        let world_left_before = initial_world
+            .transform_point3(Vec3::new(local_min.x, local_min.y, 0.0))
+            .truncate();
+        let world_right_before = initial_world
+            .transform_point3(Vec3::new(local_max.x, local_min.y, 0.0))
+            .truncate();
+
+        // Drag the right edge by +2.0 along the child's local +X (which is world +Y due to +90 deg parent).
+        let (next_size, next_tf) = apply_sprite_size_drag_2d(
+            GizmoAxis::SizeRight,
+            child_tf,
+            parent_mat,
+            initial_size,
+            anchor,
+            world_right_before,
+            world_right_before + Vec2::new(0.0, 2.0),
+        );
+        assert_vec2_near(next_size, Vec2::new(6.0, 2.0), 1e-4);
+
+        let next_world = parent_mat * next_tf.to_mat4();
+        let next_min = Vec2::new(-anchor.x * next_size.x, -anchor.y * next_size.y);
+        let next_max = Vec2::new(
+            (1.0 - anchor.x) * next_size.x,
+            (1.0 - anchor.y) * next_size.y,
+        );
+        let world_left_after = next_world
+            .transform_point3(Vec3::new(next_min.x, next_min.y, 0.0))
+            .truncate();
+        let world_right_after = next_world
+            .transform_point3(Vec3::new(next_max.x, next_min.y, 0.0))
+            .truncate();
+        // Left edge must remain pinned in world space while right edge advances by world +2Y.
+        assert_vec2_near(world_left_after, world_left_before, 1e-4);
+        assert_vec2_near(world_right_after, world_right_before + Vec2::new(0.0, 2.0), 1e-4);
+
+        // Drag past opposite edge to verify MIN_SPRITE_SIZE clamping and pinned left edge.
+        let (clamped_size, clamped_tf) = apply_sprite_size_drag_2d(
+            GizmoAxis::SizeRight,
+            child_tf,
+            parent_mat,
+            initial_size,
+            anchor,
+            world_right_before,
+            world_right_before + Vec2::new(0.0, -20.0),
+        );
+        assert_vec2_near(clamped_size, Vec2::new(MIN_SPRITE_SIZE, 2.0), 1e-4);
+        let clamped_world = parent_mat * clamped_tf.to_mat4();
+        let clamped_min = Vec2::new(-anchor.x * clamped_size.x, -anchor.y * clamped_size.y);
+        let clamped_left_after = clamped_world
+            .transform_point3(Vec3::new(clamped_min.x, clamped_min.y, 0.0))
+            .truncate();
+        assert_vec2_near(clamped_left_after, world_left_before, 1e-4);
+    }
+
+    #[test]
+    fn size_gizmo_hit_test_and_primitive_gating() {
+        let mut world = World::new();
+        let entity = spawn_spatial(&mut world, Transform::IDENTITY);
+        world
+            .add_component(
+                entity,
+                Sprite::solid(Vec2::new(4.0, 2.0), Color::rgba(255, 255, 255, 255)),
+            )
+            .unwrap();
+        let gtf = GlobalTransform::from_transform(world.get::<Transform>(entity).unwrap());
+        *world.get_mut::<GlobalTransform>(entity).unwrap() = gtf;
+
+        let cam = EditorCamera2d::default();
+        let viewport = Vec2::new(800.0, 600.0);
+
+        let tr_px = cam.world_to_screen(Vec2::new(2.0, 1.0), viewport);
+        assert_eq!(
+            hit_test_gizmo_2d(
+                &world,
+                &cam,
+                viewport,
+                tr_px,
+                entity,
+                GizmoTool::Size,
+                GizmoSpace::World,
+            ),
+            GizmoAxis::SizeTopRight
+        );
+
+        let right_px = cam.world_to_screen(Vec2::new(2.0, 0.0), viewport);
+        assert_eq!(
+            hit_test_gizmo_2d(
+                &world,
+                &cam,
+                viewport,
+                right_px,
+                entity,
+                GizmoTool::Size,
+                GizmoSpace::World,
+            ),
+            GizmoAxis::SizeRight
+        );
+
+        // Textured sprite (bindless texture set) is excluded from the Size gizmo.
+        world.get_mut::<Sprite>(entity).unwrap().bindless_texture =
+            Some(replicant::gfx::BindlessTextureIndex::new(0));
+        assert_eq!(
+            hit_test_gizmo_2d(
+                &world,
+                &cam,
+                viewport,
+                tr_px,
+                entity,
+                GizmoTool::Size,
+                GizmoSpace::World,
+            ),
+            GizmoAxis::None
+        );
+    }
+
+    #[test]
+    fn resize_sprite_command_roundtrips_undo_and_redo() {
+        use crate::commands::{ResizeSpriteCommand, UndoStack};
+
+        let mut world = World::new();
+        let before_tf = Transform::from_xyz(0.0, 0.0, 0.0);
+        let after_tf = Transform::from_xyz(0.5, 0.0, 0.0);
+        let entity = spawn_spatial(&mut world, before_tf);
+        world
+            .add_component(
+                entity,
+                Sprite::solid(Vec2::new(2.0, 2.0), Color::rgba(255, 255, 255, 255)),
+            )
+            .unwrap();
+
+        let mut undo = UndoStack::new(16);
+        undo.execute(
+            Box::new(ResizeSpriteCommand::new(
+                entity,
+                before_tf,
+                after_tf,
+                Some(Vec2::new(2.0, 2.0)),
+                Some(Vec2::new(3.0, 2.0)),
+            )),
+            &mut world,
+        )
+        .unwrap();
+
+        assert_vec2_near(
+            world.get::<Transform>(entity).unwrap().translation.truncate(),
+            Vec2::new(0.5, 0.0),
+            1e-5,
+        );
+        assert_vec2_near(
+            world.get::<Sprite>(entity).unwrap().custom_size.unwrap(),
+            Vec2::new(3.0, 2.0),
+            1e-5,
+        );
+
+        undo.undo(&mut world).unwrap();
+        assert_vec2_near(
+            world.get::<Transform>(entity).unwrap().translation.truncate(),
+            Vec2::ZERO,
+            1e-5,
+        );
+        assert_vec2_near(
+            world.get::<Sprite>(entity).unwrap().custom_size.unwrap(),
+            Vec2::new(2.0, 2.0),
+            1e-5,
+        );
+
+        undo.redo(&mut world).unwrap();
+        assert_vec2_near(
+            world.get::<Transform>(entity).unwrap().translation.truncate(),
+            Vec2::new(0.5, 0.0),
+            1e-5,
+        );
+        assert_vec2_near(
+            world.get::<Sprite>(entity).unwrap().custom_size.unwrap(),
+            Vec2::new(3.0, 2.0),
+            1e-5,
+        );
     }
 }
