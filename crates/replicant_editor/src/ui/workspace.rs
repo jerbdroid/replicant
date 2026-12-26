@@ -30,7 +30,7 @@ use crate::ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
     ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
-use crate::viewport::{GizmoTool, ViewportMode};
+use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
 const MIN_VIEWPORT_WIDTH: f32 = 200.0;
 const MIN_VIEWPORT_HEIGHT: f32 = 160.0;
@@ -878,6 +878,11 @@ impl EditorWorkspace {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
                 cx.notify();
             }
+            "x" if !ctrl_or_cmd => {
+                self.host.borrow_mut().toggle_gizmo_space();
+                self.save_active_project_session(cx);
+                cx.notify();
+            }
             "f" if !ctrl_or_cmd => {
                 self.host.borrow_mut().focus_selected();
                 cx.notify();
@@ -901,6 +906,7 @@ impl Render for EditorWorkspace {
             is_dirty,
             status_text,
             gizmo_tool,
+            gizmo_space,
             editor_mode,
             scene_tabs,
         ) = {
@@ -913,6 +919,7 @@ impl Render for EditorWorkspace {
                 h.is_dirty(),
                 h.last_status().map(str::to_string),
                 h.gizmo_tool(),
+                h.gizmo_space(),
                 h.editor_mode(),
                 h.scene_tabs(),
             )
@@ -1012,6 +1019,20 @@ impl Render for EditorWorkspace {
                         is_edit,
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "gizmo-space-toggle",
+                        match gizmo_space {
+                            GizmoSpace::World => "X:World",
+                            GizmoSpace::Local => "X:Local",
+                        },
+                        gizmo_space == GizmoSpace::Local,
+                        is_edit,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().toggle_gizmo_space();
+                            this.save_active_project_session(cx);
                             cx.notify();
                         }),
                     ))

@@ -42,7 +42,8 @@ pub use ui::{
     InspectorPanel, OpenScriptFile, ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 pub use viewport::{
-    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
+    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
+    GizmoTool, ViewportMode,
 };
 
 /// Top-level builder for launching the GPUI-hosted Replicant Editor.

@@ -200,6 +200,46 @@ fn remove_child_entry(world: &mut World, parent: Entity, child: Entity) {
     }
 }
 
+/// Computes `entity`'s world-space 4×4 matrix by walking its [`Parent`] chain and composing
+/// local [`Transform`]s (falling back to [`GlobalTransform`] when an ancestor has no `Transform`).
+///
+/// Cycle-safe via a bounded ancestor walk. Useful when local [`Transform`] edits have not yet
+/// been propagated to [`GlobalTransform`] by [`propagate_transforms_system`].
+#[must_use]
+pub fn compute_world_mat4(world: &World, entity: Entity) -> Mat4 {
+    let max_steps = world.entity_records().len();
+    let mut chain = Vec::new();
+    let mut current = Some(entity);
+    let mut steps = 0usize;
+    while let Some(e) = current {
+        chain.push(e);
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        current = world.get::<Parent>(e).map(|p| p.entity());
+    }
+    let mut mat = Mat4::IDENTITY;
+    for e in chain.into_iter().rev() {
+        if let Some(tf) = world.get::<Transform>(e) {
+            mat *= tf.to_mat4();
+        } else if let Some(gt) = world.get::<GlobalTransform>(e) {
+            mat = gt.to_mat4();
+        }
+    }
+    mat
+}
+
+/// Returns the world-space 4×4 matrix of `entity`'s [`Parent`], or [`Mat4::IDENTITY`] if
+/// `entity` is a root node.
+#[must_use]
+pub fn parent_world_mat4(world: &World, entity: Entity) -> Mat4 {
+    world
+        .get::<Parent>(entity)
+        .map(|p| compute_world_mat4(world, p.entity()))
+        .unwrap_or(Mat4::IDENTITY)
+}
+
 /// Worker-eligible system that propagates local [`Transform`]s through [`Parent`]/[`Children`]
 /// hierarchies into world-space [`GlobalTransform`]s.
 ///

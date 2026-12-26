@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
-use glam::Vec2;
+use glam::{Mat4, Vec2};
 use gpui::RenderImage;
 use replicant::gfx::{
     CompiledFrameDrawLists, DEFAULT_VIEWPORT_DRAW_PHASES, Frame2dDraw, FrameDebugDraw,
@@ -36,7 +36,7 @@ use replicant::{
     ScriptData, ScriptHost, ScriptPlugin, SerializeContext, SortOrder2d, SortingLayer,
     SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient,
     UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
-    load_wasm_script_asset, record_2d_viewport_graph, save_world_to_ron,
+    load_wasm_script_asset, parent_world_mat4, record_2d_viewport_graph, save_world_to_ron,
     scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
@@ -52,9 +52,10 @@ use crate::commands::{
 use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
 use crate::viewport::{
-    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoTool, ViewportMode,
-    apply_gizmo_drag_2d, draw_editor_2d_gizmos_system, draw_editor_2d_grid_system,
-    hit_test_gizmo_2d, pick_entity_2d_in_layers, sync_editor_camera_2d_system,
+    EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
+    GizmoTool, ViewportMode, apply_gizmo_drag_2d, draw_editor_2d_gizmos_system,
+    draw_editor_2d_grid_system, hit_test_gizmo_2d, pick_entity_2d_in_layers,
+    sync_editor_camera_2d_system,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -388,6 +389,8 @@ struct GizmoDragSession {
     tool: GizmoTool,
     axis: GizmoAxis,
     initial_tf: Transform,
+    parent_world_mat: Mat4,
+    frame: GizmoFrame2d,
     drag_start_world: Vec2,
     latest_tf: Transform,
 }
@@ -704,6 +707,7 @@ impl EngineHost {
                 ViewportMode::Mode2D
             };
             self.set_viewport_mode(vp_mode);
+            self.set_gizmo_space(GizmoSpace::from_str_lossy(&s.gizmo_space));
             self.set_camera_2d(
                 Vec2::new(s.camera_2d_center[0], s.camera_2d_center[1]),
                 s.camera_2d_zoom,
@@ -881,6 +885,7 @@ impl EngineHost {
             center_mode: center_mode.to_string(),
             bottom_tab: bottom_tab.to_string(),
             viewport_mode: viewport_mode.to_string(),
+            gizmo_space: self.gizmo_space().as_str().to_string(),
             camera_2d_center: [stats.camera_center.x, stats.camera_center.y],
             camera_2d_zoom: stats.camera_zoom,
             ..ProjectSession::default()
@@ -2003,6 +2008,28 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
+    #[must_use]
+    pub fn gizmo_space(&self) -> GizmoSpace {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorGizmoState>())
+            .map_or(GizmoSpace::World, |g| g.space)
+    }
+
+    pub fn set_gizmo_space(&mut self, space: GizmoSpace) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.space = space;
+        }
+    }
+
+    pub fn toggle_gizmo_space(&mut self) -> GizmoSpace {
+        let next = self.gizmo_space().toggle();
+        self.set_gizmo_space(next);
+        next
+    }
+
     /// Centers the 2D editor camera on the currently selected entity.
     pub fn focus_selected(&mut self) {
         let Some(entity) = self.selected_entity() else {
@@ -2034,6 +2061,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return false;
         }
         let tool = self.gizmo_tool();
+        let space = self.gizmo_space();
         let selected = self.selected_entity();
         let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
@@ -2052,10 +2080,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 cursor_logical,
                 sel,
                 tool,
+                space,
             );
             if axis != GizmoAxis::None
                 && let Some(initial_tf) = app.world().get::<Transform>(sel).copied()
             {
+                let parent_world_mat = parent_world_mat4(app.world(), sel);
+                let entity_global = replicant::GlobalTransform::from_mat4(
+                    parent_world_mat * initial_tf.to_mat4(),
+                );
+                let frame = GizmoFrame2d::from_global(&entity_global, tool, space);
                 let drag_start_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
                 if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
                     gizmo.active_axis = axis;
@@ -2065,6 +2099,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                     tool,
                     axis,
                     initial_tf,
+                    parent_world_mat,
+                    frame,
                     drag_start_world,
                     latest_tf: initial_tf,
                 });
@@ -2105,6 +2141,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             drag.tool,
             drag.axis,
             drag.initial_tf,
+            drag.parent_world_mat,
+            drag.frame,
             drag.drag_start_world,
             cursor_world,
         );

@@ -11,6 +11,7 @@ extern crate self as replicant_script_sdk;
 pub mod app;
 pub mod behavior;
 pub mod schema;
+pub(crate) mod storage;
 pub mod types;
 pub mod value;
 pub mod wasm_abi;

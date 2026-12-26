@@ -1,12 +1,15 @@
-//! Guest-side [`ScriptWorld`] providing typed dense storage for user [`ScriptComponent`]s,
-//! mirrored engine components (`Transform`, `Name`), ECS query iterators, and deferred commands.
+//! Guest-side [`ScriptWorld`] providing typed dense sparse-set storage for user
+//! [`ScriptComponent`]s, mirrored engine components (`Transform`, `Name`), ECS query iterators,
+//! and deferred commands.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 
 use crate::schema::ScriptComponent;
+use crate::storage::{EntitySlot, EntityTable, SparseSet, TransformStorage};
 use crate::types::{
     ScriptCommand, ScriptEntity, ScriptError, ScriptEventEnvelope, ScriptInputSnapshot,
     ScriptLogLevel, ScriptTime, ScriptTransform,
@@ -20,24 +23,24 @@ pub(crate) trait DynComponentColumn: Send + Sync {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn insert_from_value(
         &mut self,
+        slot: EntitySlot,
         entity: ScriptEntity,
         value: &ScriptValue,
     ) -> Result<(), ScriptError>;
-    fn serialize_entity(&self, entity: ScriptEntity) -> Option<Result<ScriptValue, ScriptError>>;
-    fn remove_entity(&mut self, entity: ScriptEntity);
-    fn entities(&self) -> Vec<ScriptEntity>;
+    fn serialize_all(&self) -> Vec<(ScriptEntity, ScriptValue)>;
+    fn remove_slot(&mut self, slot: EntitySlot);
 }
 
 pub(crate) struct ComponentColumn<C: ScriptComponent> {
     type_name: &'static str,
-    values: BTreeMap<ScriptEntity, C>,
+    values: SparseSet<C>,
 }
 
 impl<C: ScriptComponent> ComponentColumn<C> {
     pub(crate) fn new(type_name: &'static str) -> Self {
         Self {
             type_name,
-            values: BTreeMap::new(),
+            values: SparseSet::new(),
         }
     }
 }
@@ -57,26 +60,26 @@ impl<C: ScriptComponent> DynComponentColumn for ComponentColumn<C> {
 
     fn insert_from_value(
         &mut self,
+        slot: EntitySlot,
         entity: ScriptEntity,
         value: &ScriptValue,
     ) -> Result<(), ScriptError> {
         let mut merged = to_script_value(&C::default())?;
         merged.reconcile_schema(value);
         let parsed: C = from_script_value(&merged)?;
-        self.values.insert(entity, parsed);
+        self.values.insert(slot, entity, parsed);
         Ok(())
     }
 
-    fn serialize_entity(&self, entity: ScriptEntity) -> Option<Result<ScriptValue, ScriptError>> {
-        self.values.get(&entity).map(to_script_value)
+    fn serialize_all(&self) -> Vec<(ScriptEntity, ScriptValue)> {
+        self.values
+            .iter()
+            .filter_map(|(entity, comp)| to_script_value(comp).ok().map(|val| (entity, val)))
+            .collect()
     }
 
-    fn remove_entity(&mut self, entity: ScriptEntity) {
-        self.values.remove(&entity);
-    }
-
-    fn entities(&self) -> Vec<ScriptEntity> {
-        self.values.keys().copied().collect()
+    fn remove_slot(&mut self, slot: EntitySlot) {
+        self.values.remove(slot);
     }
 }
 
@@ -84,11 +87,12 @@ impl<C: ScriptComponent> DynComponentColumn for ComponentColumn<C> {
 pub struct ScriptWorld {
     time: ScriptTime,
     input: ScriptInputSnapshot,
-    transforms: BTreeMap<ScriptEntity, ScriptTransform>,
-    dirty_transforms: BTreeSet<ScriptEntity>,
-    names: BTreeMap<ScriptEntity, String>,
-    columns: HashMap<TypeId, Box<dyn DynComponentColumn>>,
-    type_name_to_id: HashMap<&'static str, TypeId>,
+    entities: EntityTable,
+    transforms: TransformStorage,
+    names: SparseSet<String>,
+    columns: Vec<Box<dyn DynComponentColumn>>,
+    type_id_to_col: HashMap<TypeId, usize>,
+    type_name_to_col: HashMap<&'static str, usize>,
     incoming_events: Vec<ScriptEventEnvelope>,
     commands: Vec<ScriptCommand>,
     next_temp_entity: u64,
@@ -106,11 +110,12 @@ impl ScriptWorld {
         Self {
             time: ScriptTime::default(),
             input: ScriptInputSnapshot::default(),
-            transforms: BTreeMap::new(),
-            dirty_transforms: BTreeSet::new(),
-            names: BTreeMap::new(),
-            columns: HashMap::new(),
-            type_name_to_id: HashMap::new(),
+            entities: EntityTable::new(),
+            transforms: TransformStorage::new(),
+            names: SparseSet::new(),
+            columns: Vec::new(),
+            type_id_to_col: HashMap::new(),
+            type_name_to_col: HashMap::new(),
             incoming_events: Vec::new(),
             commands: Vec::new(),
             // High bit distinguishes temporary guest-spawned handles from host entities.
@@ -121,10 +126,16 @@ impl ScriptWorld {
     /// Registers a typed column for user component `C`.
     pub fn register_component<C: ScriptComponent>(&mut self, type_name: &'static str) {
         let tid = TypeId::of::<C>();
-        self.columns
-            .entry(tid)
-            .or_insert_with(|| Box::new(ComponentColumn::<C>::new(type_name)));
-        self.type_name_to_id.insert(type_name, tid);
+        let col_idx = if let Some(&existing) = self.type_id_to_col.get(&tid) {
+            existing
+        } else {
+            let idx = self.columns.len();
+            self.columns
+                .push(Box::new(ComponentColumn::<C>::new(type_name)));
+            self.type_id_to_col.insert(tid, idx);
+            idx
+        };
+        self.type_name_to_col.insert(type_name, col_idx);
     }
 
     // -------------------------------------------------------------------------
@@ -168,20 +179,22 @@ impl ScriptWorld {
     #[inline]
     #[must_use]
     pub fn transform(&self, entity: ScriptEntity) -> Option<ScriptTransform> {
-        self.transforms.get(&entity).copied()
+        let slot = self.entities.slot_of(entity)?;
+        self.transforms.get(slot).copied()
     }
 
     /// Updates the entity's mirrored transform and marks it dirty for host Sync-Out.
     #[inline]
     pub fn set_transform(&mut self, entity: ScriptEntity, transform: ScriptTransform) {
-        self.transforms.insert(entity, transform);
-        self.dirty_transforms.insert(entity);
+        let slot = self.entities.get_or_alloc(entity);
+        self.transforms.insert_dirty(slot, entity, transform);
     }
 
     #[inline]
     #[must_use]
     pub fn name(&self, entity: ScriptEntity) -> Option<&str> {
-        self.names.get(&entity).map(String::as_str)
+        let slot = self.entities.slot_of(entity)?;
+        self.names.get(slot).map(String::as_str)
     }
 
     // -------------------------------------------------------------------------
@@ -190,27 +203,33 @@ impl ScriptWorld {
 
     #[must_use]
     pub fn get<C: ScriptComponent>(&self, entity: ScriptEntity) -> Option<&C> {
-        self.column::<C>()?.values.get(&entity)
+        let slot = self.entities.slot_of(entity)?;
+        self.column::<C>()?.values.get(slot)
     }
 
     #[must_use]
     pub fn get_mut<C: ScriptComponent>(&mut self, entity: ScriptEntity) -> Option<&mut C> {
-        self.column_mut::<C>()?.values.get_mut(&entity)
+        let slot = self.entities.slot_of(entity)?;
+        self.column_mut::<C>()?.values.get_mut(slot)
     }
 
     pub fn insert<C: ScriptComponent>(&mut self, entity: ScriptEntity, component: C) {
-        if let Some(col) = self.column_mut::<C>() {
-            col.values.insert(entity, component);
-        } else {
-            let tid = TypeId::of::<C>();
-            let mut col = ComponentColumn::<C>::new(std::any::type_name::<C>());
-            col.values.insert(entity, component);
-            self.columns.insert(tid, Box::new(col));
+        let slot = self.entities.get_or_alloc(entity);
+        let col_idx = self.get_or_create_column_index::<C>();
+        if let Some(col) = self.columns[col_idx]
+            .as_any_mut()
+            .downcast_mut::<ComponentColumn<C>>()
+        {
+            col.values.insert(slot, entity, component);
         }
     }
 
     pub fn remove<C: ScriptComponent>(&mut self, entity: ScriptEntity) -> Option<C> {
-        self.column_mut::<C>()?.values.remove(&entity)
+        let slot = self.entities.slot_of(entity)?;
+        self.column_mut::<C>()?
+            .values
+            .remove(slot)
+            .map(|(_, val)| val)
     }
 
     // -------------------------------------------------------------------------
@@ -221,14 +240,14 @@ impl ScriptWorld {
     pub fn iter<C: ScriptComponent>(&self) -> impl Iterator<Item = (ScriptEntity, &C)> {
         self.column::<C>()
             .into_iter()
-            .flat_map(|col| col.values.iter().map(|(&e, c)| (e, c)))
+            .flat_map(|col| col.values.iter())
     }
 
     /// Iterates over all `(ScriptEntity, &mut C)` pairs.
     pub fn iter_mut<C: ScriptComponent>(&mut self) -> impl Iterator<Item = (ScriptEntity, &mut C)> {
         self.column_mut::<C>()
             .into_iter()
-            .flat_map(|col| col.values.iter_mut().map(|(&e, c)| (e, c)))
+            .flat_map(|col| col.values.iter_mut())
     }
 
     /// Queries `(ScriptEntity, &A, &B)` across two user [`ScriptComponent`] types.
@@ -238,11 +257,19 @@ impl ScriptWorld {
         let (Some(col_a), Some(col_b)) = (self.column::<A>(), self.column::<B>()) else {
             return Vec::new();
         };
-        col_a
-            .values
-            .iter()
-            .filter_map(|(&e, a)| col_b.values.get(&e).map(|b| (e, a, b)))
-            .collect()
+        if col_a.values.len() <= col_b.values.len() {
+            col_a
+                .values
+                .iter_with_slots()
+                .filter_map(|(slot, e, a)| col_b.values.get(slot).map(|b| (e, a, b)))
+                .collect()
+        } else {
+            col_b
+                .values
+                .iter_with_slots()
+                .filter_map(|(slot, e, b)| col_a.values.get(slot).map(|a| (e, a, b)))
+                .collect()
+        }
     }
 
     /// Runs `f(entity, &mut ScriptTransform, &C)` for every entity that has both a
@@ -252,18 +279,22 @@ impl ScriptWorld {
         &mut self,
         mut f: impl FnMut(ScriptEntity, &mut ScriptTransform, &C),
     ) {
-        let Some(col_box) = self.columns.get(&TypeId::of::<C>()) else {
+        let Some(&col_idx) = self.type_id_to_col.get(&TypeId::of::<C>()) else {
             return;
         };
-        let Some(col) = col_box.as_any().downcast_ref::<ComponentColumn<C>>() else {
+        let Some(col) = self.columns[col_idx]
+            .as_any()
+            .downcast_ref::<ComponentColumn<C>>()
+        else {
             return;
         };
-        for (&entity, comp) in &col.values {
-            if let Some(tf) = self.transforms.get_mut(&entity) {
+        for (slot, entity, comp) in col.values.iter_with_slots() {
+            if let Some((tf, dirty, any_dirty)) = self.transforms.get_mut_with_dirty(slot) {
                 let before = *tf;
                 f(entity, tf, comp);
                 if *tf != before {
-                    self.dirty_transforms.insert(entity);
+                    *dirty = true;
+                    any_dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -276,18 +307,22 @@ impl ScriptWorld {
         &mut self,
         mut f: impl FnMut(ScriptEntity, &mut ScriptTransform, &mut C),
     ) {
-        let Some(col_box) = self.columns.get_mut(&TypeId::of::<C>()) else {
+        let Some(&col_idx) = self.type_id_to_col.get(&TypeId::of::<C>()) else {
             return;
         };
-        let Some(col) = col_box.as_any_mut().downcast_mut::<ComponentColumn<C>>() else {
+        let Some(col) = self.columns[col_idx]
+            .as_any_mut()
+            .downcast_mut::<ComponentColumn<C>>()
+        else {
             return;
         };
-        for (&entity, comp) in &mut col.values {
-            if let Some(tf) = self.transforms.get_mut(&entity) {
+        for (slot, entity, comp) in col.values.iter_with_slots_mut() {
+            if let Some((tf, dirty, any_dirty)) = self.transforms.get_mut_with_dirty(slot) {
                 let before = *tf;
                 f(entity, tf, comp);
                 if *tf != before {
-                    self.dirty_transforms.insert(entity);
+                    *dirty = true;
+                    any_dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -305,9 +340,10 @@ impl ScriptWorld {
     ) -> ScriptEntity {
         let temp_id = ScriptEntity(self.next_temp_entity);
         self.next_temp_entity = self.next_temp_entity.wrapping_add(1);
-        self.transforms.insert(temp_id, transform);
+        let slot = self.entities.get_or_alloc(temp_id);
+        self.transforms.insert_clean(slot, temp_id, transform);
         if let Some(ref n) = name {
-            self.names.insert(temp_id, n.clone());
+            self.names.insert(slot, temp_id, n.clone());
         }
         self.commands.push(ScriptCommand::SpawnEmpty {
             temp_id,
@@ -362,11 +398,15 @@ impl ScriptWorld {
         name: Option<String>,
         transform: Option<ScriptTransform>,
     ) {
+        if name.is_none() && transform.is_none() {
+            return;
+        }
+        let slot = self.entities.get_or_alloc(entity);
         if let Some(n) = name {
-            self.names.insert(entity, n);
+            self.names.insert(slot, entity, n);
         }
         if let Some(tf) = transform {
-            self.transforms.insert(entity, tf);
+            self.transforms.insert_clean(slot, entity, tf);
         }
     }
 
@@ -376,31 +416,27 @@ impl ScriptWorld {
         type_name: &str,
         value: &ScriptValue,
     ) -> Result<bool, ScriptError> {
-        let Some(&tid) = self.type_name_to_id.get(type_name) else {
+        let Some(&col_idx) = self.type_name_to_col.get(type_name) else {
             return Ok(false);
         };
-        if let Some(col) = self.columns.get_mut(&tid) {
-            col.insert_from_value(entity, value)?;
-            return Ok(true);
-        }
-        Ok(false)
+        let slot = self.entities.get_or_alloc(entity);
+        self.columns[col_idx].insert_from_value(slot, entity, value)?;
+        Ok(true)
     }
 
     pub(crate) fn remove_entity(&mut self, entity: ScriptEntity) {
-        self.transforms.remove(&entity);
-        self.dirty_transforms.remove(&entity);
-        self.names.remove(&entity);
-        for col in self.columns.values_mut() {
-            col.remove_entity(entity);
+        let Some(slot) = self.entities.free(entity) else {
+            return;
+        };
+        self.transforms.remove(slot);
+        self.names.remove(slot);
+        for col in &mut self.columns {
+            col.remove_slot(slot);
         }
     }
 
     pub(crate) fn drain_dirty_transforms(&mut self) -> Vec<(ScriptEntity, ScriptTransform)> {
-        let dirty = std::mem::take(&mut self.dirty_transforms);
-        dirty
-            .into_iter()
-            .filter_map(|e| self.transforms.get(&e).map(|&tf| (e, tf)))
-            .collect()
+        self.transforms.drain_dirty()
     }
 
     pub(crate) fn drain_commands(&mut self) -> Vec<ScriptCommand> {
@@ -411,30 +447,146 @@ impl ScriptWorld {
         &self,
     ) -> BTreeMap<ScriptEntity, BTreeMap<String, ScriptValue>> {
         let mut out: BTreeMap<ScriptEntity, BTreeMap<String, ScriptValue>> = BTreeMap::new();
-        for col in self.columns.values() {
+        for col in &self.columns {
             let type_name = col.type_name();
-            for entity in col.entities() {
-                if let Some(Ok(val)) = col.serialize_entity(entity) {
-                    out.entry(entity)
-                        .or_default()
-                        .insert(type_name.to_owned(), val);
-                }
+            for (entity, val) in col.serialize_all() {
+                out.entry(entity)
+                    .or_default()
+                    .insert(type_name.to_owned(), val);
             }
         }
         out
     }
 
+    fn get_or_create_column_index<C: ScriptComponent>(&mut self) -> usize {
+        let tid = TypeId::of::<C>();
+        if let Some(&idx) = self.type_id_to_col.get(&tid) {
+            idx
+        } else {
+            let idx = self.columns.len();
+            self.columns
+                .push(Box::new(ComponentColumn::<C>::new(std::any::type_name::<C>())));
+            self.type_id_to_col.insert(tid, idx);
+            idx
+        }
+    }
+
     fn column<C: ScriptComponent>(&self) -> Option<&ComponentColumn<C>> {
-        self.columns
-            .get(&TypeId::of::<C>())?
+        let &col_idx = self.type_id_to_col.get(&TypeId::of::<C>())?;
+        self.columns[col_idx]
             .as_any()
             .downcast_ref::<ComponentColumn<C>>()
     }
 
     fn column_mut<C: ScriptComponent>(&mut self) -> Option<&mut ComponentColumn<C>> {
-        self.columns
-            .get_mut(&TypeId::of::<C>())?
+        let &col_idx = self.type_id_to_col.get(&TypeId::of::<C>())?;
+        self.columns[col_idx]
             .as_any_mut()
             .downcast_mut::<ComponentColumn<C>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HasPropertySchema, PropertySchema};
+
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Velocity {
+        dx: f32,
+        dy: f32,
+    }
+
+    impl HasPropertySchema for Velocity {
+        fn property_schema() -> PropertySchema {
+            PropertySchema::default()
+        }
+    }
+
+    impl ScriptComponent for Velocity {}
+
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Health(i32);
+
+    impl HasPropertySchema for Health {
+        fn property_schema() -> PropertySchema {
+            PropertySchema::default()
+        }
+    }
+
+    impl ScriptComponent for Health {}
+
+    #[test]
+    fn sparse_world_for_each_transform_tracks_only_modified_entities() {
+        let mut world = ScriptWorld::new();
+        world.register_component::<Velocity>("test::Velocity");
+
+        let e1 = ScriptEntity(1);
+        let e2 = ScriptEntity(2);
+        let e3 = ScriptEntity(3);
+
+        world.sync_entity_header(e1, Some("mover".into()), Some(ScriptTransform::IDENTITY));
+        world.sync_entity_header(e2, Some("still".into()), Some(ScriptTransform::IDENTITY));
+        world.sync_entity_header(e3, Some("no_vel".into()), Some(ScriptTransform::IDENTITY));
+
+        world.insert(e1, Velocity { dx: 5.0, dy: 0.0 });
+        world.insert(e2, Velocity { dx: 0.0, dy: 0.0 });
+
+        world.for_each_transform_mut_and::<Velocity>(|_entity, tf, vel| {
+            tf.translation.x += vel.dx;
+            tf.translation.y += vel.dy;
+        });
+
+        let dirty = world.drain_dirty_transforms();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].0, e1);
+        assert_eq!(dirty[0].1.translation.x, 5.0);
+        assert!(world.drain_dirty_transforms().is_empty());
+    }
+
+    #[test]
+    fn sparse_world_remove_entity_and_slot_reuse_stay_isolated() {
+        let mut world = ScriptWorld::new();
+        world.register_component::<Velocity>("test::Velocity");
+        world.register_component::<Health>("test::Health");
+
+        let e1 = ScriptEntity(1);
+        let e2 = ScriptEntity(2);
+
+        world.sync_entity_header(e1, Some("first".into()), Some(ScriptTransform::from_xyz(1.0, 0.0, 0.0)));
+        world.insert(e1, Velocity { dx: 10.0, dy: 0.0 });
+        world.insert(e1, Health(100));
+
+        world.remove_entity(e1);
+        assert!(world.transform(e1).is_none());
+        assert!(world.name(e1).is_none());
+        assert!(world.get::<Velocity>(e1).is_none());
+        assert!(world.get::<Health>(e1).is_none());
+
+        // e2 reuses e1's freed slot and must not inherit any stale data.
+        world.sync_entity_header(e2, Some("second".into()), Some(ScriptTransform::from_xyz(9.0, 0.0, 0.0)));
+        assert_eq!(world.name(e2), Some("second"));
+        assert_eq!(world.transform(e2), Some(ScriptTransform::from_xyz(9.0, 0.0, 0.0)));
+        assert!(world.get::<Velocity>(e2).is_none());
+        assert!(world.get::<Health>(e2).is_none());
+    }
+
+    #[test]
+    fn sparse_world_query_2_joins_smallest_column_and_handles_temp_entities() {
+        let mut world = ScriptWorld::new();
+        let temp = world.spawn_empty(Some("temp".into()), ScriptTransform::from_xyz(3.0, 4.0, 0.0));
+        world.insert(temp, Velocity { dx: 1.0, dy: 2.0 });
+        world.insert(temp, Health(50));
+
+        for i in 10..20 {
+            world.insert(ScriptEntity(i), Velocity { dx: i as f32, dy: 0.0 });
+        }
+
+        let joined = world.query_2::<Velocity, Health>();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].0, temp);
+        assert_eq!(joined[0].1, &Velocity { dx: 1.0, dy: 2.0 });
+        assert_eq!(joined[0].2, &Health(50));
+        assert_eq!(world.name(temp), Some("temp"));
     }
 }

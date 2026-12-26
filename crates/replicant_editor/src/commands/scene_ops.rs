@@ -6,10 +6,10 @@ use cerberus::ecs::{Entity, World};
 use glam::{Mat4, Vec2};
 use replicant::scene::{Camera, DirectionalLight, PointLight, SpotLight};
 use replicant::{
-    AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, GlobalTransform, Name,
-    Parent, PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager,
-    SceneMember, SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
-    Transform, UnknownTypePolicy, remove_parent, save_world, set_parent, spawn_scene,
+    AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, Name, Parent,
+    PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager, SceneMember,
+    SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Transform,
+    UnknownTypePolicy, compute_world_mat4, remove_parent, save_world, set_parent, spawn_scene,
     spawn_scene_with_assets, spawn_spatial,
 };
 
@@ -391,30 +391,6 @@ impl ReparentEntityCommand {
         });
         cmd
     }
-}
-
-fn compute_world_mat4(world: &World, entity: Entity) -> Mat4 {
-    let max_steps = world.entity_records().len();
-    let mut chain = Vec::new();
-    let mut current = Some(entity);
-    let mut steps = 0usize;
-    while let Some(e) = current {
-        chain.push(e);
-        steps += 1;
-        if steps > max_steps {
-            break;
-        }
-        current = world.get::<Parent>(e).map(|p| p.entity());
-    }
-    let mut mat = Mat4::IDENTITY;
-    for e in chain.into_iter().rev() {
-        if let Some(tf) = world.get::<Transform>(e) {
-            mat *= tf.to_mat4();
-        } else if let Some(gt) = world.get::<GlobalTransform>(e) {
-            mat = gt.to_mat4();
-        }
-    }
-    mat
 }
 
 impl EditorCommand for ReparentEntityCommand {

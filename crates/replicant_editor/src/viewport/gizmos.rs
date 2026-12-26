@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{Res, ResMut};
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use replicant::{
     Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d, ScalingMode2d,
     Sprite, Transform, ViewportScale,
@@ -37,6 +37,84 @@ impl GizmoTool {
     }
 }
 
+/// Coordinate space for viewport transformation gizmos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GizmoSpace {
+    #[default]
+    World,
+    Local,
+}
+
+impl GizmoSpace {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::World => "World",
+            Self::Local => "Local",
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::World => Self::Local,
+            Self::Local => Self::World,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Local => "local",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("local") {
+            Self::Local
+        } else {
+            Self::World
+        }
+    }
+}
+
+/// Resolved 2D gizmo pivot and handle axis unit directions in world space.
+///
+/// Shared by gizmo drawing, hit-testing, and drag projection so visual handles
+/// and motion directions always match 1:1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GizmoFrame2d {
+    pub origin_world: Vec2,
+    pub axis_x_world: Vec2,
+    pub axis_y_world: Vec2,
+}
+
+impl GizmoFrame2d {
+    #[must_use]
+    pub fn from_global(gtf: &GlobalTransform, tool: GizmoTool, space: GizmoSpace) -> Self {
+        let origin_world = gtf.translation().truncate();
+        // Scale always operates along the entity's local axes because TRS cannot represent shear.
+        let effective_space = match tool {
+            GizmoTool::Scale => GizmoSpace::Local,
+            _ => space,
+        };
+        let (axis_x_world, axis_y_world) = match effective_space {
+            GizmoSpace::World => (Vec2::X, Vec2::Y),
+            GizmoSpace::Local => (
+                gtf.right().truncate().normalize_or(Vec2::X),
+                gtf.up().truncate().normalize_or(Vec2::Y),
+            ),
+        };
+        Self {
+            origin_world,
+            axis_x_world,
+            axis_y_world,
+        }
+    }
+}
+
 /// Specific handle on the 2D gizmo being hovered or dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GizmoAxis {
@@ -48,10 +126,11 @@ pub enum GizmoAxis {
     RotateRing,
 }
 
-/// ECS resource tracking active gizmo tool, selection mirror, and drag/hover handle.
+/// ECS resource tracking active gizmo tool, coordinate space, selection mirror, and drag/hover handle.
 #[derive(Debug, Clone, Default)]
 pub struct EditorGizmoState {
     pub tool: GizmoTool,
+    pub space: GizmoSpace,
     pub selected: Option<Entity>,
     pub active_axis: GizmoAxis,
 }
@@ -65,6 +144,19 @@ const GIZMO_CENTER_BOX_PX: f32 = 9.0;
 /// Logical pixel hit tolerance for gizmo handles.
 const GIZMO_HIT_TOLERANCE_PX: f32 = 10.0;
 
+/// Converts a unit 2D world-space direction into a unit logical-screen-space direction.
+fn world_dir_to_screen(
+    editor_cam: &EditorCamera2d,
+    viewport_logical: Vec2,
+    origin_world: Vec2,
+    origin_px: Vec2,
+    dir_world: Vec2,
+    fallback: Vec2,
+) -> Vec2 {
+    let tip_px = editor_cam.world_to_screen(origin_world + dir_world, viewport_logical);
+    (tip_px - origin_px).normalize_or(fallback)
+}
+
 /// Tests whether a logical pixel cursor position hits a handle on the selected entity's 2D gizmo.
 #[must_use]
 pub fn hit_test_gizmo_2d(
@@ -74,6 +166,7 @@ pub fn hit_test_gizmo_2d(
     cursor_logical: Vec2,
     selected: Entity,
     tool: GizmoTool,
+    space: GizmoSpace,
 ) -> GizmoAxis {
     if tool == GizmoTool::Select || !world.is_alive(selected) {
         return GizmoAxis::None;
@@ -81,8 +174,8 @@ pub fn hit_test_gizmo_2d(
     let Some(gtf) = world.get::<GlobalTransform>(selected) else {
         return GizmoAxis::None;
     };
-    let origin_world = gtf.translation().truncate();
-    let origin_px = editor_cam.world_to_screen(origin_world, viewport_logical);
+    let frame = GizmoFrame2d::from_global(gtf, tool, space);
+    let origin_px = editor_cam.world_to_screen(frame.origin_world, viewport_logical);
 
     match tool {
         GizmoTool::Select => GizmoAxis::None,
@@ -93,13 +186,27 @@ pub fn hit_test_gizmo_2d(
             {
                 return GizmoAxis::XY;
             }
-            // +X axis handle (right on screen)
-            let x_end = origin_px + Vec2::new(GIZMO_AXIS_LEN_PX, 0.0);
+            let x_dir_px = world_dir_to_screen(
+                editor_cam,
+                viewport_logical,
+                frame.origin_world,
+                origin_px,
+                frame.axis_x_world,
+                Vec2::X,
+            );
+            let x_end = origin_px + x_dir_px * GIZMO_AXIS_LEN_PX;
             if point_to_segment_dist(cursor_logical, origin_px, x_end) <= GIZMO_HIT_TOLERANCE_PX {
                 return GizmoAxis::X;
             }
-            // +Y axis handle (up on screen = -Y in logical pixels)
-            let y_end = origin_px + Vec2::new(0.0, -GIZMO_AXIS_LEN_PX);
+            let y_dir_px = world_dir_to_screen(
+                editor_cam,
+                viewport_logical,
+                frame.origin_world,
+                origin_px,
+                frame.axis_y_world,
+                Vec2::NEG_Y,
+            );
+            let y_end = origin_px + y_dir_px * GIZMO_AXIS_LEN_PX;
             if point_to_segment_dist(cursor_logical, origin_px, y_end) <= GIZMO_HIT_TOLERANCE_PX {
                 return GizmoAxis::Y;
             }
@@ -116,39 +223,72 @@ pub fn hit_test_gizmo_2d(
     }
 }
 
-/// Computes the updated local [`Transform`] for a 2D gizmo drag from `initial_tf`.
+/// Computes the updated local [`Transform`] for a 2D gizmo drag from `initial_tf`,
+/// converting world-space handle motion through `parent_world_mat` into parent-local space.
 #[must_use]
 pub fn apply_gizmo_drag_2d(
     tool: GizmoTool,
     axis: GizmoAxis,
     initial_tf: Transform,
+    parent_world_mat: Mat4,
+    frame: GizmoFrame2d,
     drag_start_world: Vec2,
     cursor_world: Vec2,
 ) -> Transform {
     let mut next = initial_tf;
-    let delta = cursor_world - drag_start_world;
+    let raw_delta = cursor_world - drag_start_world;
 
     match tool {
-        GizmoTool::Move => match axis {
-            GizmoAxis::X => next.translation.x += delta.x,
-            GizmoAxis::Y => next.translation.y += delta.y,
-            GizmoAxis::XY => {
-                next.translation.x += delta.x;
-                next.translation.y += delta.y;
+        GizmoTool::Move => {
+            let world_delta = match axis {
+                GizmoAxis::X => frame.axis_x_world * raw_delta.dot(frame.axis_x_world),
+                GizmoAxis::Y => frame.axis_y_world * raw_delta.dot(frame.axis_y_world),
+                GizmoAxis::XY => raw_delta,
+                _ => return initial_tf,
+            };
+            if parent_world_mat.determinant().abs() <= 1e-8 {
+                return initial_tf;
             }
-            _ => {}
-        },
+            let parent_world_inv = parent_world_mat.inverse();
+            let local_delta =
+                parent_world_inv.transform_vector3(Vec3::new(world_delta.x, world_delta.y, 0.0));
+            if local_delta.is_finite() {
+                next.translation.x = initial_tf.translation.x + local_delta.x;
+                next.translation.y = initial_tf.translation.y + local_delta.y;
+            }
+        }
         GizmoTool::Scale => {
             let scale_sensitivity = 0.5;
+            let dx = raw_delta.dot(frame.axis_x_world);
+            let dy = raw_delta.dot(frame.axis_y_world);
+            let (px_scale, py_scale) = if parent_world_mat.determinant().abs() > 1e-8 {
+                let inv = parent_world_mat.inverse();
+                let lx = inv
+                    .transform_vector3(Vec3::new(frame.axis_x_world.x, frame.axis_x_world.y, 0.0))
+                    .truncate()
+                    .length();
+                let ly = inv
+                    .transform_vector3(Vec3::new(frame.axis_y_world.x, frame.axis_y_world.y, 0.0))
+                    .truncate()
+                    .length();
+                (
+                    if lx.is_finite() && lx > 1e-6 { lx } else { 1.0 },
+                    if ly.is_finite() && ly > 1e-6 { ly } else { 1.0 },
+                )
+            } else {
+                (1.0, 1.0)
+            };
             match axis {
                 GizmoAxis::X => {
-                    next.scale.x = (initial_tf.scale.x + delta.x * scale_sensitivity).max(0.05);
+                    next.scale.x =
+                        (initial_tf.scale.x + dx * px_scale * scale_sensitivity).max(0.05);
                 }
                 GizmoAxis::Y => {
-                    next.scale.y = (initial_tf.scale.y + delta.y * scale_sensitivity).max(0.05);
+                    next.scale.y =
+                        (initial_tf.scale.y + dy * py_scale * scale_sensitivity).max(0.05);
                 }
                 GizmoAxis::XY => {
-                    let uniform = (delta.x + delta.y) * 0.5 * scale_sensitivity;
+                    let uniform = (dx * px_scale + dy * py_scale) * 0.5 * scale_sensitivity;
                     next.scale.x = (initial_tf.scale.x + uniform).max(0.05);
                     next.scale.y = (initial_tf.scale.y + uniform).max(0.05);
                 }
@@ -157,14 +297,17 @@ pub fn apply_gizmo_drag_2d(
         }
         GizmoTool::Rotate => {
             if axis == GizmoAxis::RotateRing {
-                let origin = initial_tf.translation.truncate();
-                let v0 = drag_start_world - origin;
-                let v1 = cursor_world - origin;
+                let v0 = drag_start_world - frame.origin_world;
+                let v1 = cursor_world - frame.origin_world;
                 if v0.length_squared() > 1e-6 && v1.length_squared() > 1e-6 {
-                    let a0 = v0.y.atan2(v0.x);
-                    let a1 = v1.y.atan2(v1.x);
-                    let (_, _, base_z) = initial_tf.rotation.to_euler(glam::EulerRot::XYZ);
-                    next.rotation = Quat::from_rotation_z(base_z + (a1 - a0));
+                    let mut delta_angle = v0.angle_to(v1);
+                    let parent_det_2d = parent_world_mat.x_axis.x * parent_world_mat.y_axis.y
+                        - parent_world_mat.x_axis.y * parent_world_mat.y_axis.x;
+                    if parent_det_2d < 0.0 {
+                        delta_angle = -delta_angle;
+                    }
+                    next.rotation =
+                        (Quat::from_rotation_z(delta_angle) * initial_tf.rotation).normalize();
                 }
             }
         }
@@ -306,13 +449,39 @@ pub fn draw_editor_2d_gizmos_system(
         draw_screen_rect(&mut debug_draw, center_px, Vec2::splat(12.0), sel_color);
     }
 
-    let origin_px = editor_cam.world_to_screen(sel_gtf.translation().truncate(), logical);
-    draw_trs_gizmo(&mut debug_draw, origin_px, gizmo.tool, gizmo.active_axis);
+    let frame = GizmoFrame2d::from_global(sel_gtf, gizmo.tool, gizmo.space);
+    let origin_px = editor_cam.world_to_screen(frame.origin_world, logical);
+    let x_dir_px = world_dir_to_screen(
+        &editor_cam,
+        logical,
+        frame.origin_world,
+        origin_px,
+        frame.axis_x_world,
+        Vec2::X,
+    );
+    let y_dir_px = world_dir_to_screen(
+        &editor_cam,
+        logical,
+        frame.origin_world,
+        origin_px,
+        frame.axis_y_world,
+        Vec2::NEG_Y,
+    );
+    draw_trs_gizmo(
+        &mut debug_draw,
+        origin_px,
+        x_dir_px,
+        y_dir_px,
+        gizmo.tool,
+        gizmo.active_axis,
+    );
 }
 
 fn draw_trs_gizmo(
     debug_draw: &mut DebugDraw,
     origin: Vec2,
+    x_dir_px: Vec2,
+    y_dir_px: Vec2,
     tool: GizmoTool,
     active: GizmoAxis,
 ) {
@@ -340,26 +509,28 @@ fn draw_trs_gizmo(
     match tool {
         GizmoTool::Select => {}
         GizmoTool::Move => {
-            let x_end = origin + Vec2::new(GIZMO_AXIS_LEN_PX, 0.0);
+            let x_end = origin + x_dir_px * GIZMO_AXIS_LEN_PX;
+            let x_perp = Vec2::new(-x_dir_px.y, x_dir_px.x);
             debug_draw.line_2d(origin, x_end, x_color);
-            debug_draw.line_2d(x_end, x_end + Vec2::new(-8.0, -5.0), x_color);
-            debug_draw.line_2d(x_end, x_end + Vec2::new(-8.0, 5.0), x_color);
+            debug_draw.line_2d(x_end, x_end - x_dir_px * 8.0 + x_perp * 5.0, x_color);
+            debug_draw.line_2d(x_end, x_end - x_dir_px * 8.0 - x_perp * 5.0, x_color);
 
-            let y_end = origin + Vec2::new(0.0, -GIZMO_AXIS_LEN_PX);
+            let y_end = origin + y_dir_px * GIZMO_AXIS_LEN_PX;
+            let y_perp = Vec2::new(-y_dir_px.y, y_dir_px.x);
             debug_draw.line_2d(origin, y_end, y_color);
-            debug_draw.line_2d(y_end, y_end + Vec2::new(-5.0, 8.0), y_color);
-            debug_draw.line_2d(y_end, y_end + Vec2::new(5.0, 8.0), y_color);
+            debug_draw.line_2d(y_end, y_end - y_dir_px * 8.0 + y_perp * 5.0, y_color);
+            debug_draw.line_2d(y_end, y_end - y_dir_px * 8.0 - y_perp * 5.0, y_color);
 
             draw_screen_rect(debug_draw, origin, Vec2::splat(GIZMO_CENTER_BOX_PX), xy_color);
         }
         GizmoTool::Scale => {
-            let x_end = origin + Vec2::new(GIZMO_AXIS_LEN_PX, 0.0);
+            let x_end = origin + x_dir_px * GIZMO_AXIS_LEN_PX;
             debug_draw.line_2d(origin, x_end, x_color);
-            draw_screen_rect(debug_draw, x_end, Vec2::splat(5.0), x_color);
+            draw_oriented_screen_square(debug_draw, x_end, x_dir_px, 5.0, x_color);
 
-            let y_end = origin + Vec2::new(0.0, -GIZMO_AXIS_LEN_PX);
+            let y_end = origin + y_dir_px * GIZMO_AXIS_LEN_PX;
             debug_draw.line_2d(origin, y_end, y_color);
-            draw_screen_rect(debug_draw, y_end, Vec2::splat(5.0), y_color);
+            draw_oriented_screen_square(debug_draw, y_end, y_dir_px, 5.0, y_color);
 
             draw_screen_rect(debug_draw, origin, Vec2::splat(GIZMO_CENTER_BOX_PX), xy_color);
         }
@@ -367,10 +538,31 @@ fn draw_trs_gizmo(
             draw_screen_circle(debug_draw, origin, GIZMO_ROTATE_RADIUS_PX, 36, rot_color);
             debug_draw.line_2d(
                 origin,
-                origin + Vec2::new(GIZMO_ROTATE_RADIUS_PX, 0.0),
+                origin + x_dir_px * GIZMO_ROTATE_RADIUS_PX,
                 Color::rgba(148, 163, 184, 180),
             );
         }
+    }
+}
+
+fn draw_oriented_screen_square(
+    debug_draw: &mut DebugDraw,
+    center: Vec2,
+    dir: Vec2,
+    half: f32,
+    color: Color,
+) {
+    let perp = Vec2::new(-dir.y, dir.x);
+    let a = dir * half;
+    let b = perp * half;
+    let pts = [
+        center - a - b,
+        center + a - b,
+        center + a + b,
+        center - a + b,
+    ];
+    for i in 0..4 {
+        debug_draw.line_2d(pts[i], pts[(i + 1) % 4], color);
     }
 }
 
@@ -526,4 +718,271 @@ fn point_to_segment_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    use replicant::{compute_world_mat4, parent_world_mat4, set_parent, spawn_spatial};
+
+    use super::*;
+
+    fn assert_vec2_near(actual: Vec2, expected: Vec2, eps: f32) {
+        let diff = (actual - expected).length();
+        assert!(
+            diff <= eps,
+            "expected {expected:?}, got {actual:?} (diff {diff} > {eps})"
+        );
+    }
+
+    #[test]
+    fn move_child_of_rotated_parent_in_world_and_local_space() {
+        let mut world = World::new();
+        // Parent rotated +90 deg around Z and offset to (5, 3).
+        let parent_tf = Transform::from_xyz(5.0, 3.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+        let child_tf = Transform::from_xyz(1.0, 2.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_4));
+
+        let parent = spawn_spatial(&mut world, parent_tf);
+        let child = spawn_spatial(&mut world, child_tf);
+        set_parent(&mut world, child, parent).unwrap();
+
+        let parent_mat = parent_world_mat4(&world, child);
+        let child_global = GlobalTransform::from_mat4(compute_world_mat4(&world, child));
+        let start_world = child_global.translation().truncate();
+
+        // 1. World mode: drag +X handle by (+2.0, +0.75) -> world position must move strictly (+2.0, 0.0).
+        let frame_world = GizmoFrame2d::from_global(&child_global, GizmoTool::Move, GizmoSpace::World);
+        let next_world = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::X,
+            child_tf,
+            parent_mat,
+            frame_world,
+            start_world,
+            start_world + Vec2::new(2.0, 0.75),
+        );
+        let new_world_pos = (parent_mat * next_world.to_mat4()).w_axis.truncate().truncate();
+        assert_vec2_near(new_world_pos, start_world + Vec2::new(2.0, 0.0), 1e-4);
+
+        // 2. World mode: drag +Y handle by (-1.5, +3.0) -> world position must move strictly (0.0, +3.0).
+        let next_world_y = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::Y,
+            child_tf,
+            parent_mat,
+            frame_world,
+            start_world,
+            start_world + Vec2::new(-1.5, 3.0),
+        );
+        let new_world_pos_y = (parent_mat * next_world_y.to_mat4()).w_axis.truncate().truncate();
+        assert_vec2_near(new_world_pos_y, start_world + Vec2::new(0.0, 3.0), 1e-4);
+
+        // 3. Local mode: child's local +X is rotated by 90 + 45 = 135 deg in world space.
+        let frame_local = GizmoFrame2d::from_global(&child_global, GizmoTool::Move, GizmoSpace::Local);
+        let expected_local_x = Vec2::new((FRAC_PI_2 + FRAC_PI_4).cos(), (FRAC_PI_2 + FRAC_PI_4).sin());
+        assert_vec2_near(frame_local.axis_x_world, expected_local_x, 1e-4);
+
+        let drag_delta = expected_local_x * 2.5 + Vec2::new(-expected_local_x.y, expected_local_x.x) * 1.2;
+        let next_local = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::X,
+            child_tf,
+            parent_mat,
+            frame_local,
+            start_world,
+            start_world + drag_delta,
+        );
+        let new_local_world_pos = (parent_mat * next_local.to_mat4()).w_axis.truncate().truncate();
+        assert_vec2_near(new_local_world_pos, start_world + expected_local_x * 2.5, 1e-4);
+    }
+
+    #[test]
+    fn move_under_non_uniform_scaled_rotated_and_mirrored_parent() {
+        // Parent rotated 45 deg with non-uniform scale (2.0, 0.5).
+        let parent_mat = Transform::from_xyz(-2.0, 4.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_4))
+            .with_scale(Vec3::new(2.0, 0.5, 1.0))
+            .to_mat4();
+        let child_tf = Transform::from_xyz(0.5, -1.0, 2.5);
+        let child_global = GlobalTransform::from_mat4(parent_mat * child_tf.to_mat4());
+        let start_world = child_global.translation().truncate();
+
+        let frame = GizmoFrame2d::from_global(&child_global, GizmoTool::Move, GizmoSpace::World);
+        let delta = Vec2::new(3.0, -1.5);
+        let next = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::XY,
+            child_tf,
+            parent_mat,
+            frame,
+            start_world,
+            start_world + delta,
+        );
+        let new_world_pos = (parent_mat * next.to_mat4()).w_axis.truncate().truncate();
+        assert_vec2_near(new_world_pos, start_world + delta, 1e-4);
+        assert!((next.translation.z - child_tf.translation.z).abs() < 1e-6);
+
+        // Mirrored parent: scale = (-1, 1), rotated 180 deg.
+        let mirrored_parent = Transform::IDENTITY
+            .with_rotation(Quat::from_rotation_z(PI))
+            .with_scale(Vec3::new(-1.0, 1.0, 1.0))
+            .to_mat4();
+        let m_global = GlobalTransform::from_mat4(mirrored_parent * child_tf.to_mat4());
+        let m_start = m_global.translation().truncate();
+        let m_frame = GizmoFrame2d::from_global(&m_global, GizmoTool::Move, GizmoSpace::World);
+        let m_next = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::X,
+            child_tf,
+            mirrored_parent,
+            m_frame,
+            m_start,
+            m_start + Vec2::new(1.5, 0.0),
+        );
+        let m_world_pos = (mirrored_parent * m_next.to_mat4()).w_axis.truncate().truncate();
+        assert_vec2_near(m_world_pos, m_start + Vec2::new(1.5, 0.0), 1e-4);
+    }
+
+    #[test]
+    fn move_under_degenerate_zero_scale_parent_is_safe_noop() {
+        let zero_parent = Transform::from_scale(Vec3::new(0.0, 0.0, 1.0)).to_mat4();
+        let child_tf = Transform::from_xyz(1.0, 2.0, 0.0);
+        let frame = GizmoFrame2d {
+            origin_world: Vec2::ZERO,
+            axis_x_world: Vec2::X,
+            axis_y_world: Vec2::Y,
+        };
+        let next = apply_gizmo_drag_2d(
+            GizmoTool::Move,
+            GizmoAxis::XY,
+            child_tf,
+            zero_parent,
+            frame,
+            Vec2::ZERO,
+            Vec2::new(5.0, 5.0),
+        );
+        assert_eq!(next, child_tf);
+    }
+
+    #[test]
+    fn rotate_uses_world_pivot_and_handles_mirrored_parent() {
+        // Parent translated far away so local origin != world origin.
+        let parent_mat = Transform::from_xyz(10.0, -5.0, 0.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_2))
+            .to_mat4();
+        let child_tf = Transform::from_xyz(2.0, 0.0, 0.0);
+        let child_global = GlobalTransform::from_mat4(parent_mat * child_tf.to_mat4());
+        let pivot = child_global.translation().truncate();
+        let frame = GizmoFrame2d::from_global(&child_global, GizmoTool::Rotate, GizmoSpace::World);
+
+        // Drag +90 deg CCW around world pivot.
+        let next = apply_gizmo_drag_2d(
+            GizmoTool::Rotate,
+            GizmoAxis::RotateRing,
+            child_tf,
+            parent_mat,
+            frame,
+            pivot + Vec2::new(1.0, 0.0),
+            pivot + Vec2::new(0.0, 1.0),
+        );
+        let new_global = GlobalTransform::from_mat4(parent_mat * next.to_mat4());
+        // Initial world right was +Y (from parent +90 deg); after +90 deg CCW it must be -X.
+        assert_vec2_near(new_global.right().truncate(), Vec2::NEG_X, 1e-4);
+
+        // Mirrored parent: CCW drag in world space must still rotate child's world +X CCW.
+        let mirrored_parent = Transform::from_scale(Vec3::new(-1.0, 1.0, 1.0)).to_mat4();
+        let m_global = GlobalTransform::from_mat4(mirrored_parent * child_tf.to_mat4());
+        let m_pivot = m_global.translation().truncate();
+        let m_frame = GizmoFrame2d::from_global(&m_global, GizmoTool::Rotate, GizmoSpace::World);
+        let m_next = apply_gizmo_drag_2d(
+            GizmoTool::Rotate,
+            GizmoAxis::RotateRing,
+            child_tf,
+            mirrored_parent,
+            m_frame,
+            m_pivot + Vec2::new(1.0, 0.0),
+            m_pivot + Vec2::new(0.0, 1.0),
+        );
+        let m_new_global = GlobalTransform::from_mat4(mirrored_parent * m_next.to_mat4());
+        // Initial world right under scale(-1, 1) was -X; rotating +90 deg CCW maps -X to -Y.
+        assert_vec2_near(m_new_global.right().truncate(), Vec2::NEG_Y, 1e-4);
+    }
+
+    #[test]
+    fn scale_always_uses_local_axes_and_hit_test_matches_orientation() {
+        let mut world = World::new();
+        let entity = spawn_spatial(
+            &mut world,
+            Transform::IDENTITY.with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+        );
+        // Propagate GlobalTransform manually for unit test.
+        let gtf = GlobalTransform::from_transform(world.get::<Transform>(entity).unwrap());
+        *world.get_mut::<GlobalTransform>(entity).unwrap() = gtf;
+
+        let cam = EditorCamera2d::default();
+        let viewport = Vec2::new(800.0, 600.0);
+        let origin_px = cam.world_to_screen(Vec2::ZERO, viewport);
+
+        // In Local mode with +90 deg rotation, local +X points UP on screen (0, -len)
+        // and local +Y points LEFT on screen (-len, 0).
+        let hit_up = hit_test_gizmo_2d(
+            &world,
+            &cam,
+            viewport,
+            origin_px + Vec2::new(0.0, -40.0),
+            entity,
+            GizmoTool::Move,
+            GizmoSpace::Local,
+        );
+        assert_eq!(hit_up, GizmoAxis::X);
+
+        let hit_left = hit_test_gizmo_2d(
+            &world,
+            &cam,
+            viewport,
+            origin_px + Vec2::new(-40.0, 0.0),
+            entity,
+            GizmoTool::Move,
+            GizmoSpace::Local,
+        );
+        assert_eq!(hit_left, GizmoAxis::Y);
+
+        // Right on screen (+40, 0) should NOT hit in Local mode, but DOES hit X in World mode.
+        let miss_right_local = hit_test_gizmo_2d(
+            &world,
+            &cam,
+            viewport,
+            origin_px + Vec2::new(40.0, 0.0),
+            entity,
+            GizmoTool::Move,
+            GizmoSpace::Local,
+        );
+        assert_eq!(miss_right_local, GizmoAxis::None);
+
+        let hit_right_world = hit_test_gizmo_2d(
+            &world,
+            &cam,
+            viewport,
+            origin_px + Vec2::new(40.0, 0.0),
+            entity,
+            GizmoTool::Move,
+            GizmoSpace::World,
+        );
+        assert_eq!(hit_right_world, GizmoAxis::X);
+
+        // Scale tool uses Local axes even when GizmoSpace::World is active.
+        let hit_scale_up = hit_test_gizmo_2d(
+            &world,
+            &cam,
+            viewport,
+            origin_px + Vec2::new(0.0, -40.0),
+            entity,
+            GizmoTool::Scale,
+            GizmoSpace::World,
+        );
+        assert_eq!(hit_scale_up, GizmoAxis::X);
+    }
 }

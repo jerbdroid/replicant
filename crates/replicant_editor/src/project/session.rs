@@ -330,6 +330,8 @@ pub struct ProjectSession {
     pub bottom_tab: String,
     #[serde(default = "default_viewport_mode")]
     pub viewport_mode: String,
+    #[serde(default = "default_gizmo_space")]
+    pub gizmo_space: String,
     #[serde(default)]
     pub camera_2d_center: [f32; 2],
     #[serde(default = "default_camera_zoom")]
@@ -344,6 +346,9 @@ fn default_bottom_tab() -> String {
 }
 fn default_viewport_mode() -> String {
     "2d".to_string()
+}
+fn default_gizmo_space() -> String {
+    "world".to_string()
 }
 fn default_camera_zoom() -> f32 {
     1.0
@@ -360,6 +365,7 @@ impl Default for ProjectSession {
             center_mode: default_center_mode(),
             bottom_tab: default_bottom_tab(),
             viewport_mode: default_viewport_mode(),
+            gizmo_space: default_gizmo_space(),
             camera_2d_center: [0.0, 0.0],
             camera_2d_zoom: 1.0,
         }
