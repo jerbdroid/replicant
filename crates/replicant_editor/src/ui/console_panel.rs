@@ -15,6 +15,7 @@ use replicant::console::ConsoleLevel;
 
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
+use crate::ui::cursor::{CursorBlink, render_block_cursor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ConsoleTab {
@@ -38,6 +39,7 @@ pub struct ConsolePanel {
     tab: ConsoleTab,
     filter: LogFilter,
     input_buffer: String,
+    cursor_blink: CursorBlink,
     logs_scroll_handle: ScrollHandle,
     cvars_scroll_handle: ScrollHandle,
     selection: Option<(usize, usize)>,
@@ -56,6 +58,7 @@ impl ConsolePanel {
             tab: ConsoleTab::Logs,
             filter: LogFilter::All,
             input_buffer: String::new(),
+            cursor_blink: CursorBlink::new(),
             logs_scroll_handle: ScrollHandle::new(),
             cvars_scroll_handle: ScrollHandle::new(),
             selection: None,
@@ -115,6 +118,7 @@ impl ConsolePanel {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         let Some(ix) = self.index_for_mouse_position(event.position) else {
             return;
         };
@@ -214,24 +218,29 @@ impl ConsolePanel {
             }
             "enter" => {
                 let cmd = std::mem::take(&mut self.input_buffer);
+                self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 if !cmd.trim().is_empty() {
                     self.run_command(&cmd, cx);
                 }
             }
             "backspace" => {
                 self.input_buffer.pop();
+                self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 cx.notify();
             }
             "space" => {
                 self.input_buffer.push(' ');
+                self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 cx.notify();
             }
             _ => {
                 if let Some(ch) = &ks.key_char {
                     self.input_buffer.push_str(ch);
+                    self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                     cx.notify();
                 } else if ks.key.len() == 1 {
                     self.input_buffer.push_str(&ks.key);
+                    self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                     cx.notify();
                 }
             }
@@ -240,8 +249,11 @@ impl ConsolePanel {
 }
 
 impl Render for ConsolePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_logs = self.tab == ConsoleTab::Logs;
+        let is_focused = self.focus_handle.is_focused(window);
+        self.cursor_blink
+            .sync_active(is_logs && is_focused, cx, |this| &mut this.cursor_blink);
         let has_selection = self.selection_range().is_some();
 
         let header = div()
@@ -412,10 +424,41 @@ impl Render for ConsolePanel {
                         .child(styled),
                 );
 
-            let prompt_text = if self.input_buffer.is_empty() {
-                "> (click here and type a command, Enter to run)".to_string()
+            let prompt_content = if self.input_buffer.is_empty() {
+                if is_focused {
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().text_color(rgb(0xe2e8f0)).child("> "))
+                        .child(render_block_cursor(
+                            self.cursor_blink.is_visible(),
+                            rgb(0xe2e8f0).into(),
+                        ))
+                        .child(
+                            div()
+                                .text_color(rgb(0x64748b))
+                                .child("(type a command, Enter to run)"),
+                        )
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(rgb(0x64748b))
+                        .child("> (click here and type a command, Enter to run)")
+                }
             } else {
-                format!("> {}_", self.input_buffer)
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(0xe2e8f0))
+                    .child(format!("> {}", self.input_buffer));
+                if is_focused {
+                    row = row.child(render_block_cursor(
+                        self.cursor_blink.is_visible(),
+                        rgb(0xe2e8f0).into(),
+                    ));
+                }
+                row
             };
 
             div()
@@ -428,19 +471,29 @@ impl Render for ConsolePanel {
                 .child(list)
                 .child(
                     div()
+                        .id("console-prompt-input")
                         .px(px(6.0))
                         .py(px(3.0))
                         .rounded(px(3.0))
                         .bg(rgb(0x14161b))
                         .border_1()
-                        .border_color(rgb(0x2e3340))
-                        .text_xs()
-                        .text_color(if self.input_buffer.is_empty() {
-                            rgb(0x64748b)
+                        .border_color(if is_focused {
+                            rgb(0x3b82f6)
                         } else {
-                            rgb(0xe2e8f0)
+                            rgb(0x2e3340)
                         })
-                        .child(prompt_text),
+                        .cursor(CursorStyle::IBeam)
+                        .text_xs()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                this.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(prompt_content),
                 )
                 .into_any_element()
         } else {

@@ -24,6 +24,7 @@ use crate::project::{
     MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession, ProjectTemplate,
     default_projects_parent_dir, sanitize_project_dir_name,
 };
+use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
@@ -157,6 +158,7 @@ pub struct EditorWorkspace {
     active_resize: Option<ResizeDrag>,
     active_menu: ActiveMenu,
     new_project_modal: Option<NewProjectModalState>,
+    modal_cursor_blink: CursorBlink,
     delete_project_modal: Option<DeleteProjectModalState>,
     publish_modal: Option<PublishModalState>,
     project_error: Option<String>,
@@ -289,6 +291,7 @@ impl EditorWorkspace {
             active_resize: None,
             active_menu: ActiveMenu::None,
             new_project_modal: None,
+            modal_cursor_blink: CursorBlink::new(),
             delete_project_modal: None,
             publish_modal: None,
             project_error: startup_error,
@@ -401,6 +404,7 @@ impl EditorWorkspace {
 
         self.project_error = None;
         self.new_project_modal = None;
+        self.modal_cursor_blink.stop();
         self.session.record_project_opened(&loaded);
         self.session.save();
 
@@ -430,6 +434,7 @@ impl EditorWorkspace {
         match create_res {
             Ok(project) => {
                 self.new_project_modal = None;
+                self.modal_cursor_blink.stop();
                 self.project_error = None;
                 self.center_mode = CenterViewMode::Scene;
                 self.bottom_tab = BottomTab::Assets;
@@ -468,6 +473,7 @@ impl EditorWorkspace {
     fn request_delete_project(&mut self, name: String, path: PathBuf, cx: &mut Context<Self>) {
         self.close_menus(cx);
         self.new_project_modal = None;
+        self.modal_cursor_blink.stop();
         self.delete_project_modal = Some(DeleteProjectModalState {
             name,
             path,
@@ -531,6 +537,8 @@ impl EditorWorkspace {
         if let Some(win) = window {
             win.focus(&self.modal_focus_handle);
         }
+        self.modal_cursor_blink
+            .reset(cx, |this| &mut this.modal_cursor_blink);
         cx.notify();
     }
 
@@ -608,6 +616,7 @@ impl EditorWorkspace {
         match ks.key.as_str() {
             "escape" => {
                 self.new_project_modal = None;
+                self.modal_cursor_blink.stop();
                 cx.notify();
             }
             "enter" => {
@@ -618,6 +627,8 @@ impl EditorWorkspace {
                     m.name.pop();
                     m.error = None;
                 }
+                self.modal_cursor_blink
+                    .reset(cx, |this| &mut this.modal_cursor_blink);
                 cx.notify();
             }
             _ => {
@@ -631,6 +642,8 @@ impl EditorWorkspace {
                 {
                     m.name.push_str(ch_str);
                     m.error = None;
+                    self.modal_cursor_blink
+                        .reset(cx, |this| &mut this.modal_cursor_blink);
                     cx.notify();
                 }
             }
@@ -2158,6 +2171,7 @@ impl EditorWorkspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.new_project_modal = None;
+                    this.modal_cursor_blink.stop();
                     cx.notify();
                 }),
             )
@@ -2207,13 +2221,34 @@ impl EditorWorkspace {
                                     .border_color(rgb(0x3b82f6))
                                     .text_sm()
                                     .text_color(rgb(0xe5e9f0))
-                                    .on_click(cx.listener(|this, _, window, _| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         window.focus(&this.modal_focus_handle);
+                                        this.modal_cursor_blink
+                                            .reset(cx, |this| &mut this.modal_cursor_blink);
+                                        cx.notify();
                                     }))
                                     .child(if modal.name.is_empty() {
-                                        "Enter project name...".to_string()
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(render_block_cursor(
+                                                self.modal_cursor_blink.is_visible(),
+                                                rgb(0xe5e9f0).into(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child("Enter project name..."),
+                                            )
                                     } else {
-                                        format!("{}|", modal.name)
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .child(modal.name)
+                                            .child(render_block_cursor(
+                                                self.modal_cursor_blink.is_visible(),
+                                                rgb(0xe5e9f0).into(),
+                                            ))
                                     }),
                             ),
                     )
@@ -2364,6 +2399,7 @@ impl EditorWorkspace {
                                     .text_color(rgb(0xe5e9f0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.new_project_modal = None;
+                                        this.modal_cursor_blink.stop();
                                         cx.notify();
                                     }))
                                     .child("Cancel"),

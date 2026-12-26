@@ -27,6 +27,7 @@ use crate::commands::{
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
+use crate::ui::cursor::{CursorBlink, render_text_with_block_cursor};
 use crate::ui::color_util::{
     hsv_to_srgb, linear_rgb_to_srgb, parse_hex_to_srgb, srgb_f32_to_u8, srgb_f32_to_u32,
     srgb_to_hex, srgb_to_hsv, srgb_to_linear_rgb, srgb_u8_to_f32,
@@ -248,6 +249,7 @@ pub struct InspectorPanel {
     collapsed_components: HashSet<String>,
     scroll_handle: ScrollHandle,
     active_edit: Option<ActiveEdit>,
+    cursor_blink: CursorBlink,
     expanded_color_pickers: HashSet<ColorTarget>,
     color_slider_modes: HashMap<ColorTarget, ColorSliderMode>,
     hsv_cache: HashMap<(Entity, ColorTarget), [f32; 3]>,
@@ -267,6 +269,7 @@ impl InspectorPanel {
             collapsed_components: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             active_edit: None,
+            cursor_blink: CursorBlink::new(),
             expanded_color_pickers: HashSet::new(),
             color_slider_modes: HashMap::new(),
             hsv_cache: HashMap::new(),
@@ -284,6 +287,7 @@ impl InspectorPanel {
 
     fn run_cmd(&mut self, cmd: Box<dyn EditorCommand>, cx: &mut Context<Self>) {
         self.active_edit = None;
+        self.cursor_blink.stop();
         if let Err(err) = self.host.borrow_mut().execute_command(cmd) {
             log::error!("Inspector command failed: {err}");
         }
@@ -320,11 +324,13 @@ impl InspectorPanel {
             commit,
         });
         self.focus_handle.focus(window);
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         cx.notify();
     }
 
     fn commit_active_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(edit) = self.active_edit.take() {
+            self.cursor_blink.stop();
             let trimmed = edit.buffer.trim();
             if !trimmed.is_empty() {
                 (edit.commit)(self, trimmed, cx);
@@ -335,6 +341,7 @@ impl InspectorPanel {
 
     fn cancel_active_edit(&mut self, cx: &mut Context<Self>) {
         if self.active_edit.take().is_some() {
+            self.cursor_blink.stop();
             cx.notify();
         }
     }
@@ -346,6 +353,7 @@ impl InspectorPanel {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
         let mode = edit.mode;
+        let mut cursor_changed = false;
 
         match ks.key.as_str() {
             "enter" => {
@@ -356,26 +364,32 @@ impl InspectorPanel {
             }
             "backspace" => {
                 edit.backspace();
+                cursor_changed = true;
                 cx.notify();
             }
             "delete" => {
                 edit.delete();
+                cursor_changed = true;
                 cx.notify();
             }
             "left" => {
                 edit.move_left();
+                cursor_changed = true;
                 cx.notify();
             }
             "right" => {
                 edit.move_right();
+                cursor_changed = true;
                 cx.notify();
             }
             "home" => {
                 edit.move_home();
+                cursor_changed = true;
                 cx.notify();
             }
             "end" => {
                 edit.move_end();
+                cursor_changed = true;
                 cx.notify();
             }
             "a" if ctrl_or_cmd => {
@@ -398,12 +412,17 @@ impl InspectorPanel {
                             // Cap hex input at `#RRGGBB` (7 chars).
                         } else {
                             edit.insert_str(&filtered);
+                            cursor_changed = true;
                             cx.notify();
                         }
                     }
                 }
             }
             _ => {}
+        }
+
+        if cursor_changed {
+            self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         }
 
         // Prevent workspace shortcuts (delete/backspace/q/w/e/r/f) while typing in a field.
@@ -471,15 +490,14 @@ impl InspectorPanel {
                     .into_any_element()
             } else {
                 let cursor = edit.cursor.min(edit.buffer.len());
-                let before = edit.buffer[..cursor].to_string();
-                let after = edit.buffer[cursor..].to_string();
-                div()
-                    .flex()
-                    .items_center()
-                    .child(before)
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x60a5fa)))
-                    .child(after)
-                    .into_any_element()
+                render_text_with_block_cursor(
+                    &edit.buffer,
+                    cursor,
+                    self.cursor_blink.is_visible(),
+                    rgb(0x60a5fa).into(),
+                    rgb(0x0f172a).into(),
+                )
+                .into_any_element()
             };
 
             div()
@@ -506,6 +524,7 @@ impl InspectorPanel {
                         {
                             e.select_all = false;
                             e.cursor = e.buffer.len();
+                            this.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -4874,14 +4893,19 @@ impl InspectorPanel {
 }
 
 impl Render for InspectorPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inspected = self.host.borrow().inspect_selected();
         if let Some(ref edit) = self.active_edit {
             let selected = inspected.as_ref().map(|i| i.entity);
             if selected != Some(edit.entity) {
                 self.active_edit = None;
+                self.cursor_blink.stop();
             }
         }
+        let cursor_active = self.active_edit.as_ref().is_some_and(|e| !e.select_all)
+            && self.focus_handle.is_focused(window);
+        self.cursor_blink
+            .sync_active(cursor_active, cx, |this| &mut this.cursor_blink);
         if let Some(drag) = self.active_color_drag {
             let selected = inspected.as_ref().map(|i| i.entity);
             if selected != Some(drag.entity) {

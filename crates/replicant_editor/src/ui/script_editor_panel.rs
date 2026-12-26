@@ -26,6 +26,7 @@ use crate::lsp::{
     LspStatus,
 };
 use crate::ui::EditorChanged;
+use crate::ui::cursor::CursorBlink;
 
 #[cfg(target_os = "windows")]
 const MONO_FONT: &str = "Consolas";
@@ -83,6 +84,7 @@ pub struct ScriptEditorPanel {
     scroll_handle: UniformListScrollHandle,
     line_layouts: Rc<RefCell<HashMap<usize, TextLayout>>>,
     is_selecting: bool,
+    cursor_blink: CursorBlink,
     last_error: Option<String>,
     lsp: Option<LspClient>,
     lsp_attempted: bool,
@@ -115,6 +117,7 @@ impl ScriptEditorPanel {
             scroll_handle: UniformListScrollHandle::new(),
             line_layouts: Rc::new(RefCell::new(HashMap::new())),
             is_selecting: false,
+            cursor_blink: CursorBlink::new(),
             last_error: None,
             lsp: None,
             lsp_attempted: false,
@@ -736,6 +739,7 @@ impl ScriptEditorPanel {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         self.dismiss_completion();
         self.hover = None;
         self.hover_mouse_inside_popup = false;
@@ -847,6 +851,7 @@ impl ScriptEditorPanel {
 
         // Always consume key events while focused so EditorWorkspace gizmo/scene shortcuts don't fire.
         cx.stop_propagation();
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
 
         if ctrl_or_cmd && !ks.modifiers.alt {
             match ks.key.as_str() {
@@ -1138,6 +1143,11 @@ impl ScriptEditorPanel {
 impl Render for ScriptEditorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        self.cursor_blink.sync_active(
+            is_focused && !self.tabs.is_empty(),
+            cx,
+            |this| &mut this.cursor_blink,
+        );
 
         // Top script tab bar
         let mut tab_bar = div()
@@ -1349,7 +1359,10 @@ impl Render for ScriptEditorPanel {
                             let mut display_text = raw_line.clone();
                             display_text.push(' ');
 
-                            let caret_bytes = if is_active_line && is_focused {
+                            let caret_bytes = if is_active_line
+                                && is_focused
+                                && view.cursor_blink.is_visible()
+                            {
                                 let cb = char_col_to_byte(&raw_line, cursor_col);
                                 let next = next_char_boundary_in(&display_text, cb);
                                 Some(cb..next)

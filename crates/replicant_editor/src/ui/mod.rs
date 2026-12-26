@@ -1,6 +1,7 @@
 pub mod asset_browser;
 pub mod color_util;
 pub mod console_panel;
+pub mod cursor;
 pub mod hierarchy_panel;
 pub mod inspector_panel;
 pub mod script_editor_panel;
