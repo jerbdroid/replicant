@@ -342,6 +342,9 @@ pub struct ProjectSession {
     pub open_scripts: Vec<PathBuf>,
     #[serde(default)]
     pub active_script_index: Option<usize>,
+    /// Recently opened workspace files (normalized forward-slash paths relative to project root).
+    #[serde(default)]
+    pub recent_files: Vec<String>,
     #[serde(default = "default_center_mode")]
     pub center_mode: String,
     #[serde(default = "default_bottom_tab")]
@@ -380,6 +383,7 @@ impl Default for ProjectSession {
             active_scene_index: 0,
             open_scripts: Vec::new(),
             active_script_index: None,
+            recent_files: Vec::new(),
             center_mode: default_center_mode(),
             bottom_tab: default_bottom_tab(),
             viewport_mode: default_viewport_mode(),

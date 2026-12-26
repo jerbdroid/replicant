@@ -18,8 +18,8 @@ use gpui::{
 
 use crate::editor::highlight::utf16_col_to_byte;
 use crate::editor::{
-    RustHighlighter, ScriptDocument, apply_completion, apply_lsp_text_edits, filter_completions,
-    format_rust_with_rustfmt,
+    RustHighlighter, ScriptDocument, TextPosition, apply_completion, apply_lsp_text_edits,
+    filter_completions, format_rust_with_rustfmt,
 };
 use crate::host::EngineHost;
 use crate::lsp::{
@@ -745,6 +745,56 @@ impl ScriptEditorPanel {
         } else {
             Some(self.active_tab.min(self.tabs.len() - 1))
         }
+    }
+
+    #[must_use]
+    pub fn active_line_count(&self) -> Option<usize> {
+        self.tabs.get(self.active_tab).map(|t| t.doc.len_lines())
+    }
+
+    /// Moves the active tab's cursor to a 1-based `(line, optional col)` and scrolls it into view.
+    pub fn jump_to_line_col(
+        &mut self,
+        line_1based: usize,
+        col_1based: Option<usize>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let max_line = tab.doc.len_lines().saturating_sub(1);
+        let line_0 = line_1based.saturating_sub(1).min(max_line);
+        let col_0 = col_1based.unwrap_or(1).saturating_sub(1);
+        let target = tab.doc.lsp_position_to_char(TextPosition {
+            line: line_0,
+            col_utf16: col_0,
+        });
+        tab.doc.set_cursor(target, false);
+        self.ensure_cursor_visible();
+        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
+        if let Some(win) = window {
+            win.focus(&self.focus_handle);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Opens `path` in a tab (or focuses it if already open) and optionally jumps to a 1-based line/column.
+    pub fn open_file_at(
+        &mut self,
+        path: PathBuf,
+        line_col: Option<(usize, Option<usize>)>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.open_file(path, None, cx)?;
+        if let Some((line, col)) = line_col {
+            self.jump_to_line_col(line, col, window, cx);
+        } else if let Some(win) = window {
+            win.focus(&self.focus_handle);
+        }
+        Ok(())
     }
 
     /// Closes all open script tabs and shuts down `rust-analyzer` so the next opened

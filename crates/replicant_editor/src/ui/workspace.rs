@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -26,7 +26,10 @@ use crate::project::{
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::quick_input::command_registry::{CommandContext, filter_commands};
-use crate::ui::quick_input::fuzzy::fuzzy_match;
+use crate::ui::quick_input::file_index::{
+    WorkspaceFileEntry, WorkspaceFileKind, filter_workspace_files, normalize_rel_path,
+    parse_file_query, parse_line_col, scan_workspace_files,
+};
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
@@ -155,6 +158,11 @@ pub struct EditorWorkspace {
     quick_input: Entity<QuickInputPanel>,
     quick_input_prev_focus: Option<FocusHandle>,
     pending_restore_focus: Option<FocusHandle>,
+    workspace_files: Vec<WorkspaceFileEntry>,
+    workspace_files_indexed_at: Option<Instant>,
+    workspace_files_scanning: bool,
+    recent_files: Vec<String>,
+    _file_index_task: Option<Task<()>>,
     center_mode: CenterViewMode,
     bottom_tab: BottomTab,
     hierarchy_width: f32,
@@ -321,6 +329,11 @@ impl EditorWorkspace {
             quick_input,
             quick_input_prev_focus: None,
             pending_restore_focus: None,
+            workspace_files: Vec::new(),
+            workspace_files_indexed_at: None,
+            workspace_files_scanning: false,
+            recent_files: Vec::new(),
+            _file_index_task: None,
             center_mode: CenterViewMode::Scene,
             bottom_tab: BottomTab::Assets,
             hierarchy_width: prefs.hierarchy_width,
@@ -342,6 +355,9 @@ impl EditorWorkspace {
 
         if let Some(ps) = initial_project_session {
             ws.apply_project_session(&ps, cx);
+        }
+        if ws.host.borrow().has_active_project() {
+            ws.refresh_workspace_files(cx);
         }
 
         ws
@@ -378,13 +394,14 @@ impl EditorWorkspace {
         });
         let h = self.host.borrow();
         if let Some(project) = h.active_project()
-            && let Some(ps) = h.capture_project_session(
+            && let Some(mut ps) = h.capture_project_session(
                 &open_scripts,
                 active_script_idx,
                 self.center_mode.as_str(),
                 self.bottom_tab.as_str(),
             )
         {
+            ps.recent_files = self.recent_files.clone();
             ps.save(project);
         }
     }
@@ -392,6 +409,7 @@ impl EditorWorkspace {
     fn apply_project_session(&mut self, ps: &ProjectSession, cx: &mut Context<Self>) {
         self.center_mode = CenterViewMode::from_str_lossy(&ps.center_mode);
         self.bottom_tab = BottomTab::from_str_lossy(&ps.bottom_tab);
+        self.recent_files = ps.recent_files.clone();
         let project_root = self
             .host
             .borrow()
@@ -429,6 +447,8 @@ impl EditorWorkspace {
 
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        self.reset_workspace_file_index();
+        self.recent_files.clear();
 
         let open_res = self.host.borrow_mut().open_project(loaded.clone());
         let restored_session = match open_res {
@@ -453,6 +473,8 @@ impl EditorWorkspace {
             self.center_mode = CenterViewMode::Scene;
             self.bottom_tab = BottomTab::Assets;
         }
+        self.reset_workspace_file_index();
+        self.refresh_workspace_files(cx);
         self.save_active_project_session(cx);
         self.notify_all(cx);
     }
@@ -464,6 +486,8 @@ impl EditorWorkspace {
         self.save_active_project_session(cx);
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        self.reset_workspace_file_index();
+        self.recent_files.clear();
 
         let create_res = self.host.borrow_mut().create_project(
             &modal.parent_dir,
@@ -479,6 +503,8 @@ impl EditorWorkspace {
                 self.bottom_tab = BottomTab::Assets;
                 self.session.record_project_opened(&project);
                 self.session.save();
+                self.reset_workspace_file_index();
+                self.refresh_workspace_files(cx);
                 self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
@@ -496,6 +522,8 @@ impl EditorWorkspace {
         self.save_active_project_session(cx);
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        self.reset_workspace_file_index();
+        self.recent_files.clear();
         let close_res = self.host.borrow_mut().close_project();
         if let Err(err) = close_res {
             log::error!("Failed to close project: {err}");
@@ -849,8 +877,69 @@ impl EditorWorkspace {
             || self.publish_modal.is_some()
     }
 
+    fn reset_workspace_file_index(&mut self) {
+        self.workspace_files.clear();
+        self.workspace_files_indexed_at = None;
+        self.workspace_files_scanning = false;
+        self._file_index_task = None;
+    }
+
+    fn record_recent_file(&mut self, rel_path: &str) {
+        self.recent_files.retain(|p| p != rel_path);
+        self.recent_files.insert(0, rel_path.to_string());
+        self.recent_files.truncate(20);
+    }
+
+    fn refresh_workspace_files(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .host
+            .borrow()
+            .active_project()
+            .map(|p| p.root().to_path_buf())
+        else {
+            self.reset_workspace_file_index();
+            return;
+        };
+
+        self.workspace_files_scanning = true;
+        let task = cx.spawn(async move |weak, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_files(&root) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.workspace_files = entries;
+                this.workspace_files_indexed_at = Some(Instant::now());
+                this.workspace_files_scanning = false;
+                if this.quick_input.read(cx).is_open() {
+                    let parsed = this.quick_input.read(cx).parsed();
+                    if parsed.mode == QuickInputMode::Files {
+                        let query = parsed.query.to_string();
+                        this.handle_quick_input_query(QuickInputMode::Files, &query, cx);
+                    }
+                }
+            });
+        });
+        self._file_index_task = Some(task);
+    }
+
+    fn ensure_workspace_files_fresh(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_files_scanning || !self.host.borrow().has_active_project() {
+            return;
+        }
+        let stale = self
+            .workspace_files_indexed_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        if stale {
+            self.refresh_workspace_files(cx);
+        }
+    }
+
     fn open_quick_input(&mut self, initial_prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menus(cx);
+        if initial_prefix.is_empty() {
+            self.ensure_workspace_files_fresh(cx);
+        }
         if !self.quick_input.read(cx).is_open() {
             self.quick_input_prev_focus = window.focused(cx);
         }
@@ -874,55 +963,43 @@ impl EditorWorkspace {
         query: &str,
         cx: &mut Context<Self>,
     ) {
-        // Phase 1 scaffold: mode-switcher items + fuzzy-matching verification until
-        // Phases 2–4 plug in Command Palette, Workspace Files, and Document Symbols.
         let (rows, empty_message) = match mode {
             QuickInputMode::Files => {
-                let hints = [
+                self.ensure_workspace_files_fresh(cx);
+                let project_root = self
+                    .host
+                    .borrow()
+                    .active_project()
+                    .map(|p| p.root().to_path_buf());
+                if let Some(root) = project_root {
+                    let open_rel_paths: Vec<String> = self
+                        .script_editor
+                        .read(cx)
+                        .open_file_paths()
+                        .into_iter()
+                        .filter_map(|p| p.strip_prefix(&root).ok().map(normalize_rel_path))
+                        .collect();
+                    let rows = filter_workspace_files(
+                        query,
+                        &self.workspace_files,
+                        &open_rel_paths,
+                        &self.recent_files,
+                    );
+                    let empty = if self.workspace_files_scanning {
+                        "Indexing workspace files..."
+                    } else {
+                        "No matching files in workspace"
+                    };
+                    (rows, Some(empty.to_string()))
+                } else {
                     (
-                        "mode:commands",
-                        "CMD",
-                        0x7c3aed,
-                        "Open Command Palette",
-                        "Type > to search editor commands",
-                        Some("Ctrl+Shift+P"),
-                    ),
-                    (
-                        "mode:symbols",
-                        "SYM",
-                        0x0f766e,
-                        "Go to Symbol in Editor",
-                        "Type @ (or @: for grouped) to jump to symbols",
-                        Some("Ctrl+Shift+O"),
-                    ),
-                    (
-                        "mode:line",
-                        "LN",
-                        0xb45309,
-                        "Go to Line",
-                        "Type : followed by a line number",
-                        None,
-                    ),
-                ];
-                let mut scored: Vec<(i32, QuickPickRow)> = Vec::new();
-                for (id, badge, bg, label, detail, shortcut) in hints {
-                    if let Some(m) = fuzzy_match(query, label) {
-                        let mut item = QuickPickItem::new(id, label)
-                            .with_badge(QuickPickBadge::new(badge, bg, 0xffffff))
-                            .with_detail(detail)
-                            .with_match_indices(m.indices);
-                        if let Some(sc) = shortcut {
-                            item = item.with_shortcut(sc);
-                        }
-                        scored.push((m.score, QuickPickRow::Item(item)));
-                    }
+                        Vec::new(),
+                        Some(
+                            "Open a project to search workspace files (type > for commands)"
+                                .to_string(),
+                        ),
+                    )
                 }
-                scored.sort_by(|(a, _), (b, _)| b.cmp(a));
-                let rows = scored.into_iter().map(|(_, r)| r).collect();
-                (
-                    rows,
-                    Some("Workspace file search will be populated in Phase 3".to_string()),
-                )
             }
             QuickInputMode::Commands => {
                 let cmd_ctx = self.capture_command_context(cx);
@@ -937,10 +1014,33 @@ impl EditorWorkspace {
                     "Editor symbols (@) will be populated in Phase 4".to_string()
                 }),
             ),
-            QuickInputMode::GoToLine => (
-                Vec::new(),
-                Some("Enter a line number and press Enter".to_string()),
-            ),
+            QuickInputMode::GoToLine => {
+                let total_lines = self.script_editor.read(cx).active_line_count();
+                match total_lines {
+                    None => (
+                        Vec::new(),
+                        Some("No active script tab — open a script first".to_string()),
+                    ),
+                    Some(total) => {
+                        if let Some((line, col)) = parse_line_col(query) {
+                            let clamped_line = line.min(total);
+                            let label = match col {
+                                Some(c) => format!("Go to Line {clamped_line}, Column {c}"),
+                                None => format!("Go to Line {clamped_line}"),
+                            };
+                            let item = QuickPickItem::new("goto:line", label)
+                                .with_badge(QuickPickBadge::new("LN", 0xb45309, 0xffffff))
+                                .with_detail(format!("of {total} lines"));
+                            (vec![QuickPickRow::Item(item)], None)
+                        } else {
+                            (
+                                Vec::new(),
+                                Some(format!("Type a line number between 1 and {total}")),
+                            )
+                        }
+                    }
+                }
+            }
         };
 
         cx.update_entity(&self.quick_input, |qi, cx| {
@@ -1198,39 +1298,127 @@ impl EditorWorkspace {
         }
     }
 
+    fn open_workspace_file_entry(
+        &mut self,
+        entry: WorkspaceFileEntry,
+        line_col: Option<(usize, Option<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_recent_file(&entry.rel_path);
+        let mut custom_focus: Option<FocusHandle> = None;
+
+        match entry.kind {
+            WorkspaceFileKind::Scene => {
+                let assets_root = self.host.borrow().assets_root().map(Path::to_path_buf);
+                if let Some(root) = assets_root
+                    && let Ok(rel_asset) = entry.abs_path.strip_prefix(&root)
+                {
+                    if let Err(err) = self.host.borrow_mut().open_asset_scene(rel_asset) {
+                        log::error!("Failed to open scene '{}': {err}", entry.rel_path);
+                    } else if self.center_mode == CenterViewMode::Code {
+                        self.center_mode = CenterViewMode::Scene;
+                    }
+                }
+            }
+            WorkspaceFileKind::Wasm => {
+                let rel_opt = self
+                    .host
+                    .borrow()
+                    .scripts_root()
+                    .and_then(|r| entry.abs_path.strip_prefix(&r).ok().map(Path::to_path_buf))
+                    .or_else(|| {
+                        self.host.borrow().assets_root().and_then(|r| {
+                            entry.abs_path.strip_prefix(&r).ok().map(Path::to_path_buf)
+                        })
+                    });
+                if let Some(rel) = rel_opt
+                    && let Err(err) = self.host.borrow_mut().load_script_asset(&rel)
+                {
+                    log::warn!("Failed to load WASM script '{}': {err}", entry.rel_path);
+                }
+            }
+            WorkspaceFileKind::Texture => {
+                self.bottom_tab = BottomTab::Assets;
+            }
+            _ => {
+                let open_res = cx.update_entity(&self.script_editor, |editor, cx| {
+                    editor.open_file_at(entry.abs_path.clone(), line_col, None, cx)
+                });
+                if let Err(err) = open_res {
+                    log::error!("Failed to open file '{}': {err}", entry.rel_path);
+                } else {
+                    if self.center_mode == CenterViewMode::Scene {
+                        self.center_mode = CenterViewMode::Code;
+                    }
+                    custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
+                }
+            }
+        }
+
+        self.save_active_project_session(cx);
+        self.notify_all(cx);
+
+        if let Some(handle) = custom_focus {
+            self.quick_input_prev_focus = None;
+            self.pending_restore_focus = Some(handle);
+            cx.notify();
+        } else {
+            self.schedule_restore_focus_after_quick_input(cx);
+        }
+    }
+
     fn handle_quick_input_accept(
         &mut self,
         mode: QuickInputMode,
-        _query: &str,
+        query: &str,
         item_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        if mode == QuickInputMode::Commands {
-            if let Some(id) = item_id {
-                self.execute_palette_command(id, cx);
+        match mode {
+            QuickInputMode::Commands => {
+                if let Some(id) = item_id {
+                    self.execute_palette_command(id, cx);
+                }
             }
-            return;
-        }
-
-        if let Some(id) = item_id {
-            match id {
-                "mode:commands" => {
-                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input(">", cx));
-                    return;
+            QuickInputMode::Files => {
+                let (_, line_col) = parse_file_query(query);
+                let entry = item_id.and_then(|id| {
+                    self.workspace_files
+                        .iter()
+                        .find(|e| e.rel_path == id)
+                        .cloned()
+                });
+                cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+                if let Some(entry) = entry {
+                    self.open_workspace_file_entry(entry, line_col, cx);
+                } else {
+                    self.schedule_restore_focus_after_quick_input(cx);
                 }
-                "mode:symbols" => {
-                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input("@", cx));
-                    return;
+            }
+            QuickInputMode::GoToLine => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+                if let Some((line, col)) = parse_line_col(query) {
+                    let jumped = cx.update_entity(&self.script_editor, |ed, cx| {
+                        ed.jump_to_line_col(line, col, None, cx)
+                    });
+                    if jumped {
+                        if self.center_mode == CenterViewMode::Scene {
+                            self.center_mode = CenterViewMode::Code;
+                        }
+                        self.quick_input_prev_focus = None;
+                        self.pending_restore_focus =
+                            Some(self.script_editor.read(cx).focus_handle().clone());
+                        cx.notify();
+                        return;
+                    }
                 }
-                "mode:line" => {
-                    cx.update_entity(&self.quick_input, |qi, cx| qi.set_input(":", cx));
-                    return;
-                }
-                _ => {}
+                self.schedule_restore_focus_after_quick_input(cx);
+            }
+            QuickInputMode::Symbols { .. } => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+                self.schedule_restore_focus_after_quick_input(cx);
             }
         }
-        cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
-        self.schedule_restore_focus_after_quick_input(cx);
     }
 
     fn on_capture_key_down(

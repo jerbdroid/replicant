@@ -3,6 +3,7 @@
 //! and Go to Line (`:`).
 
 pub mod command_registry;
+pub mod file_index;
 pub mod fuzzy;
 
 use std::ops::Range;
