@@ -230,3 +230,97 @@ pub trait ScriptBehavior: Send + Sync + 'static {
     /// Invoked once when the entity is despawned or its scene is unloaded.
     fn on_destroy(&mut self, _ctx: &mut ScriptContext<'_>) {}
 }
+
+impl<'a> ScriptContext<'a> {
+    #[inline]
+    #[must_use]
+    pub fn raycast_2d(
+        &self,
+        origin: glam::Vec2,
+        dir: glam::Vec2,
+        max_dist: f32,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Option<crate::collision::ScriptRayHit2d> {
+        self.world.raycast_2d(origin, dir, max_dist, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn raycast_3d(
+        &self,
+        origin: glam::Vec3,
+        dir: glam::Vec3,
+        max_dist: f32,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Option<crate::collision::ScriptRayHit3d> {
+        self.world.raycast_3d(origin, dir, max_dist, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn shape_cast_2d(
+        &self,
+        shape: crate::collision::ScriptShape2d,
+        position: glam::Vec2,
+        rotation: f32,
+        delta: glam::Vec2,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Option<crate::collision::ScriptSweepHit2d> {
+        self.world
+            .shape_cast_2d(shape, position, rotation, delta, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn shape_cast_3d(
+        &self,
+        shape: crate::collision::ScriptShape3d,
+        position: glam::Vec3,
+        rotation: glam::Quat,
+        delta: glam::Vec3,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Option<crate::collision::ScriptSweepHit3d> {
+        self.world
+            .shape_cast_3d(shape, position, rotation, delta, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn overlap_aabb_2d(
+        &self,
+        min: glam::Vec2,
+        max: glam::Vec2,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Vec<ScriptEntity> {
+        self.world.overlap_aabb_2d(min, max, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn overlap_aabb_3d(
+        &self,
+        min: glam::Vec3,
+        max: glam::Vec3,
+        filter: crate::collision::ScriptQueryFilter,
+    ) -> Vec<ScriptEntity> {
+        self.world.overlap_aabb_3d(min, max, filter)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn move_and_slide_2d(
+        &self,
+        req: crate::collision::ScriptMoveAndSlide2d,
+    ) -> Option<crate::collision::ScriptSlideResult2d> {
+        self.world.move_and_slide_2d(req)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn move_and_slide_3d(
+        &self,
+        req: crate::collision::ScriptMoveAndSlide3d,
+    ) -> Option<crate::collision::ScriptSlideResult3d> {
+        self.world.move_and_slide_3d(req)
+    }
+}

@@ -5,6 +5,7 @@ use replicant_app::{App, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSe
 use crate::collision::bridge::{CollisionBridge2d, CollisionBridge3d};
 use crate::collision::components::{Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d};
 use crate::collision::debug_draw::{CollisionDebugConfig, draw_collision_debug_system};
+use crate::collision::script_host::forward_collision_events_to_scripts_system;
 use crate::collision::systems::{
     finalize_sync_and_sensors_2d_system, finalize_sync_and_sensors_3d_system,
     snapshot_previous_transforms_system, sync_colliders_2d_system, sync_colliders_3d_system,
@@ -54,7 +55,9 @@ impl Plugin for CollisionPlugin {
             (
                 finalize_sync_and_sensors_2d_system,
                 finalize_sync_and_sensors_3d_system,
+                forward_collision_events_to_scripts_system,
             )
+                .chain()
                 .in_set(FixedUpdateSet::PostSimulation),
         );
     }

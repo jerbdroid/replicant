@@ -1,0 +1,506 @@
+//! Host-side [`ScriptCollisionHost`] implementation bridging `replicant_script_sdk`
+//! requests (both Static Native AOT and WASM) directly to [`CollisionBridge2d`],
+//! [`CollisionBridge3d`], and `replicant_kinematic`, plus sensor event forwarding.
+
+use std::collections::HashMap;
+
+use cerberus::ecs::{Entity, World};
+use cerberus::events::Events;
+use replicant_collision::{
+    Aabb2d, Aabb3d, ColliderHandle, IsolationId, Pose2d, Pose3d, QueryFilter, Ray2d, Ray3d,
+    Shape2d, Shape3d, SweepStatus, TriggerExitReason,
+};
+use replicant_kinematic::{
+    GroundState2d, GroundState3d, KinematicConfig2d, KinematicConfig3d, move_and_slide_2d,
+    move_and_slide_3d,
+};
+use replicant_script_sdk::{
+    COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
+    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
+    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptEntity,
+    ScriptGroundState2d, ScriptGroundState3d, ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d,
+    ScriptShape2d, ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d,
+    ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent, ScriptTriggerExitReason,
+    to_script_value,
+};
+use replicant_scripting::ScriptHost;
+
+use crate::collision::bridge::{CollisionBridge2d, CollisionBridge3d, entity_owner_id};
+use crate::collision::components::{CollisionEvent2d, CollisionEvent3d};
+
+/// Zero-clone host collision backend temporarily borrowing `CollisionBridge2d` and
+/// `CollisionBridge3d` while stepping script runtimes.
+pub struct EngineCollisionScriptHost {
+    bridge_2d: Option<CollisionBridge2d>,
+    bridge_3d: Option<CollisionBridge3d>,
+    entity_to_script: HashMap<Entity, ScriptEntity>,
+    script_to_owner: HashMap<ScriptEntity, u64>,
+}
+
+impl EngineCollisionScriptHost {
+    #[must_use]
+    pub fn new(
+        bridge_2d: Option<CollisionBridge2d>,
+        bridge_3d: Option<CollisionBridge3d>,
+        host: &ScriptHost,
+    ) -> Self {
+        let mut entity_to_script = HashMap::new();
+        let mut script_to_owner = HashMap::new();
+
+        if let Some(b2) = &bridge_2d {
+            for (h, _) in b2.world.iter_colliders() {
+                if let Some(e) = b2.entity_for_handle(h) {
+                    if let Some(se) = host.script_entity_for(e) {
+                        entity_to_script.insert(e, se);
+                        script_to_owner.insert(se, entity_owner_id(e));
+                    }
+                }
+            }
+        }
+        if let Some(b3) = &bridge_3d {
+            for (h, _) in b3.world.iter_colliders() {
+                if let Some(e) = b3.entity_for_handle(h) {
+                    if let Some(se) = host.script_entity_for(e) {
+                        entity_to_script.insert(e, se);
+                        script_to_owner.insert(se, entity_owner_id(e));
+                    }
+                }
+            }
+        }
+
+        Self {
+            bridge_2d,
+            bridge_3d,
+            entity_to_script,
+            script_to_owner,
+        }
+    }
+
+    #[must_use]
+    pub fn into_bridges(self) -> (Option<CollisionBridge2d>, Option<CollisionBridge3d>) {
+        (self.bridge_2d, self.bridge_3d)
+    }
+
+    fn map_filter(&self, f: ScriptQueryFilter) -> QueryFilter {
+        let mut q = QueryFilter {
+            layer_mask: f.layer_mask,
+            group: f.group,
+            isolation: IsolationId::new(f.isolation),
+            include_static: f.include_static,
+            include_kinematic: f.include_kinematic,
+            include_sensors: f.include_sensors,
+            include_solids: f.include_solids,
+            exclude_collider: None,
+            exclude_owner: None,
+        };
+        if let Some(se) = f.exclude_entity {
+            if let Some(&owner) = self.script_to_owner.get(&se) {
+                q.exclude_owner = Some(owner);
+            }
+        }
+        q
+    }
+
+    fn resolve_2d_entity(&self, h: ColliderHandle) -> ScriptEntity {
+        self.bridge_2d
+            .as_ref()
+            .and_then(|b| b.entity_for_handle(h))
+            .and_then(|e| self.entity_to_script.get(&e).copied())
+            .unwrap_or(ScriptEntity::INVALID)
+    }
+
+    fn resolve_3d_entity(&self, h: ColliderHandle) -> ScriptEntity {
+        self.bridge_3d
+            .as_ref()
+            .and_then(|b| b.entity_for_handle(h))
+            .and_then(|e| self.entity_to_script.get(&e).copied())
+            .unwrap_or(ScriptEntity::INVALID)
+    }
+}
+
+fn to_shape_2d(s: ScriptShape2d) -> Shape2d {
+    match s {
+        ScriptShape2d::Circle { radius } => Shape2d::circle(radius),
+        ScriptShape2d::Box { half_extents } => Shape2d::box_half_extents(half_extents),
+        ScriptShape2d::Capsule {
+            half_height,
+            radius,
+        } => Shape2d::capsule(half_height, radius),
+    }
+}
+
+fn to_shape_3d(s: ScriptShape3d) -> Shape3d {
+    match s {
+        ScriptShape3d::Sphere { radius } => Shape3d::sphere(radius),
+        ScriptShape3d::Box { half_extents } => Shape3d::box_half_extents(half_extents),
+        ScriptShape3d::Capsule {
+            half_height,
+            radius,
+        } => Shape3d::capsule(half_height, radius),
+    }
+}
+
+fn map_sweep_status(s: SweepStatus) -> ScriptSweepStatus {
+    match s {
+        SweepStatus::Hit => ScriptSweepStatus::Hit,
+        SweepStatus::InitialOverlap => ScriptSweepStatus::InitialOverlap,
+        SweepStatus::Miss => ScriptSweepStatus::Miss,
+        SweepStatus::IterationLimitReached => ScriptSweepStatus::IterationLimitReached,
+        SweepStatus::Failed => ScriptSweepStatus::Failed,
+    }
+}
+
+impl ScriptCollisionHost for EngineCollisionScriptHost {
+    fn handle_request(&self, request: ScriptCollisionRequest) -> ScriptCollisionResponse {
+        match request {
+            ScriptCollisionRequest::Raycast2d {
+                origin,
+                dir,
+                max_dist,
+                filter,
+            } => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ray) = Ray2d::new(origin, dir) else {
+                    return ScriptCollisionResponse::Raycast2d(None);
+                };
+                let hit = b2
+                    .world
+                    .raycast(ray, max_dist, self.map_filter(filter))
+                    .map(|h| ScriptRayHit2d {
+                        entity: self.resolve_2d_entity(h.collider),
+                        distance: h.distance,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::Raycast2d(hit)
+            }
+            ScriptCollisionRequest::Raycast3d {
+                origin,
+                dir,
+                max_dist,
+                filter,
+            } => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ray) = Ray3d::new(origin, dir) else {
+                    return ScriptCollisionResponse::Raycast3d(None);
+                };
+                let hit = b3
+                    .world
+                    .raycast(ray, max_dist, self.map_filter(filter))
+                    .map(|h| ScriptRayHit3d {
+                        entity: self.resolve_3d_entity(h.collider),
+                        distance: h.distance,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::Raycast3d(hit)
+            }
+            ScriptCollisionRequest::ShapeCast2d {
+                shape,
+                position,
+                rotation,
+                delta,
+                filter,
+            } => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let hit = b2
+                    .world
+                    .shape_cast(
+                        &to_shape_2d(shape),
+                        Pose2d::new(position, rotation),
+                        delta,
+                        self.map_filter(filter),
+                        None,
+                    )
+                    .map(|h| ScriptSweepHit2d {
+                        status: map_sweep_status(h.status),
+                        entity: self.resolve_2d_entity(h.collider),
+                        toi: h.toi,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::ShapeCast2d(hit)
+            }
+            ScriptCollisionRequest::ShapeCast3d {
+                shape,
+                position,
+                rotation,
+                delta,
+                filter,
+            } => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let hit = b3
+                    .world
+                    .shape_cast(
+                        &to_shape_3d(shape),
+                        Pose3d::new(position, rotation),
+                        delta,
+                        self.map_filter(filter),
+                        None,
+                    )
+                    .map(|h| ScriptSweepHit3d {
+                        status: map_sweep_status(h.status),
+                        entity: self.resolve_3d_entity(h.collider),
+                        toi: h.toi,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::ShapeCast3d(hit)
+            }
+            ScriptCollisionRequest::OverlapAabb2d { min, max, filter } => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let mut handles = Vec::new();
+                b2.world
+                    .overlap_aabb(Aabb2d::new(min, max), self.map_filter(filter), &mut handles);
+                let mut entities: Vec<ScriptEntity> = handles
+                    .into_iter()
+                    .map(|h| self.resolve_2d_entity(h))
+                    .filter(|e| e.is_valid())
+                    .collect();
+                entities.sort();
+                entities.dedup();
+                ScriptCollisionResponse::OverlapEntities(entities)
+            }
+            ScriptCollisionRequest::OverlapAabb3d { min, max, filter } => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let mut handles = Vec::new();
+                b3.world
+                    .overlap_aabb(Aabb3d::new(min, max), self.map_filter(filter), &mut handles);
+                let mut entities: Vec<ScriptEntity> = handles
+                    .into_iter()
+                    .map(|h| self.resolve_3d_entity(h))
+                    .filter(|e| e.is_valid())
+                    .collect();
+                entities.sort();
+                entities.dedup();
+                ScriptCollisionResponse::OverlapEntities(entities)
+            }
+            ScriptCollisionRequest::MoveAndSlide2d(req) => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let cfg = KinematicConfig2d {
+                    step_height: req.step_height,
+                    floor_snap_distance: req.floor_snap_distance,
+                    max_slope_angle_rad: req.max_slope_angle_rad,
+                    ..Default::default()
+                };
+                let res = move_and_slide_2d(
+                    &b2.world,
+                    &to_shape_2d(req.shape),
+                    Pose2d::new(req.position, req.rotation),
+                    req.velocity,
+                    req.dt,
+                    self.map_filter(req.filter),
+                    &cfg,
+                    req.was_grounded,
+                    None,
+                    None,
+                );
+                let ground_state = match res.ground_state {
+                    GroundState2d::Airborne => ScriptGroundState2d::Airborne,
+                    GroundState2d::Grounded {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState2d::Grounded {
+                        entity: self.resolve_2d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                    GroundState2d::Sliding {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState2d::Sliding {
+                        entity: self.resolve_2d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                };
+                ScriptCollisionResponse::MoveAndSlide2d(ScriptSlideResult2d {
+                    position: res.position,
+                    velocity: res.velocity,
+                    ground_state,
+                    wall_hit: res.wall_hit,
+                    ceiling_hit: res.ceiling_hit,
+                    stepped_up: res.stepped_up,
+                    snapped_to_floor: res.snapped_to_floor,
+                })
+            }
+            ScriptCollisionRequest::MoveAndSlide3d(req) => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let cfg = KinematicConfig3d {
+                    step_height: req.step_height,
+                    floor_snap_distance: req.floor_snap_distance,
+                    max_slope_angle_rad: req.max_slope_angle_rad,
+                    ..Default::default()
+                };
+                let res = move_and_slide_3d(
+                    &b3.world,
+                    &to_shape_3d(req.shape),
+                    Pose3d::new(req.position, req.rotation),
+                    req.velocity,
+                    req.dt,
+                    self.map_filter(req.filter),
+                    &cfg,
+                    req.was_grounded,
+                    None,
+                    None,
+                );
+                let ground_state = match res.ground_state {
+                    GroundState3d::Airborne => ScriptGroundState3d::Airborne,
+                    GroundState3d::Grounded {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState3d::Grounded {
+                        entity: self.resolve_3d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                    GroundState3d::Sliding {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState3d::Sliding {
+                        entity: self.resolve_3d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                };
+                ScriptCollisionResponse::MoveAndSlide3d(ScriptSlideResult3d {
+                    position: res.position,
+                    velocity: res.velocity,
+                    ground_state,
+                    wall_hit: res.wall_hit,
+                    ceiling_hit: res.ceiling_hit,
+                    stepped_up: res.stepped_up,
+                    snapped_to_floor: res.snapped_to_floor,
+                })
+            }
+        }
+    }
+}
+
+fn map_exit_reason(r: TriggerExitReason) -> ScriptTriggerExitReason {
+    match r {
+        TriggerExitReason::Separated => ScriptTriggerExitReason::Separated,
+        TriggerExitReason::Destroyed => ScriptTriggerExitReason::Destroyed,
+        TriggerExitReason::Disabled => ScriptTriggerExitReason::Disabled,
+        TriggerExitReason::FilterChanged => ScriptTriggerExitReason::FilterChanged,
+        TriggerExitReason::IsolationChanged => ScriptTriggerExitReason::IsolationChanged,
+    }
+}
+
+/// Exclusive system forwarding `CollisionEvent2d` and `CollisionEvent3d` transitions
+/// into `ScriptHost` as `ScriptTriggerEvent` envelopes (no-op if `ScriptHost` is not registered).
+pub fn forward_collision_events_to_scripts_system(world: &mut World) {
+    if !world.contains_resource::<ScriptHost>() {
+        return;
+    }
+
+    let events_2d: Vec<CollisionEvent2d> = world
+        .resource::<Events<CollisionEvent2d>>()
+        .map(|ev| ev.current_update_events().iter().copied().collect())
+        .unwrap_or_default();
+
+    let events_3d: Vec<CollisionEvent3d> = world
+        .resource::<Events<CollisionEvent3d>>()
+        .map(|ev| ev.current_update_events().iter().copied().collect())
+        .unwrap_or_default();
+
+    if events_2d.is_empty() && events_3d.is_empty() {
+        return;
+    }
+
+    let Some(host) = world.resource_mut::<ScriptHost>() else {
+        return;
+    };
+
+    for ev in events_2d {
+        let (channel, sensor_e, other_e, reason) = match ev {
+            CollisionEvent2d::TriggerEnter { sensor, other, .. } => {
+                (COLLISION_EVENT_2D_ENTER, sensor, other, None)
+            }
+            CollisionEvent2d::TriggerStay { sensor, other, .. } => {
+                (COLLISION_EVENT_2D_STAY, sensor, other, None)
+            }
+            CollisionEvent2d::TriggerExit {
+                sensor,
+                other,
+                reason,
+                ..
+            } => (
+                COLLISION_EVENT_2D_EXIT,
+                sensor,
+                other,
+                Some(map_exit_reason(reason)),
+            ),
+        };
+        let payload = ScriptTriggerEvent {
+            sensor: host
+                .script_entity_for(sensor_e)
+                .unwrap_or(ScriptEntity::INVALID),
+            other: host
+                .script_entity_for(other_e)
+                .unwrap_or(ScriptEntity::INVALID),
+            reason,
+        };
+        if let Ok(val) = to_script_value(&payload) {
+            host.send_event(channel, val);
+        }
+    }
+
+    for ev in events_3d {
+        let (channel, sensor_e, other_e, reason) = match ev {
+            CollisionEvent3d::TriggerEnter { sensor, other, .. } => {
+                (COLLISION_EVENT_3D_ENTER, sensor, other, None)
+            }
+            CollisionEvent3d::TriggerStay { sensor, other, .. } => {
+                (COLLISION_EVENT_3D_STAY, sensor, other, None)
+            }
+            CollisionEvent3d::TriggerExit {
+                sensor,
+                other,
+                reason,
+                ..
+            } => (
+                COLLISION_EVENT_3D_EXIT,
+                sensor,
+                other,
+                Some(map_exit_reason(reason)),
+            ),
+        };
+        let payload = ScriptTriggerEvent {
+            sensor: host
+                .script_entity_for(sensor_e)
+                .unwrap_or(ScriptEntity::INVALID),
+            other: host
+                .script_entity_for(other_e)
+                .unwrap_or(ScriptEntity::INVALID),
+            reason,
+        };
+        if let Ok(val) = to_script_value(&payload) {
+            host.send_event(channel, val);
+        }
+    }
+}

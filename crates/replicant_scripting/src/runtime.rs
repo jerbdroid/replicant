@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use replicant_script_sdk::{
-    ScriptApp, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
-    ScriptFrameOutput, ScriptModuleInstance, ScriptModuleManifest,
+    ScriptApp, ScriptCollisionHost, ScriptEntity, ScriptEntitySnapshot, ScriptError,
+    ScriptFrameInput, ScriptFrameOutput, ScriptModuleInstance, ScriptModuleManifest,
 };
 
 /// Backend-agnostic interface implemented by [`StaticRuntime`] (Phase 1) and
@@ -39,6 +40,9 @@ pub trait ScriptRuntime: Send + Sync + 'static {
         &mut self,
         snapshot: &BTreeMap<ScriptEntity, ScriptEntitySnapshot>,
     ) -> Result<(), ScriptError>;
+
+    /// Installs (or clears) the host-backed collision/kinematic query backend for this runtime.
+    fn set_collision_host(&mut self, _host: Option<Arc<dyn ScriptCollisionHost>>) {}
 }
 
 /// Zero-FFI in-process runtime for Static Native script modules (shipping builds and tests).
@@ -125,5 +129,9 @@ impl ScriptRuntime for StaticRuntime {
         snapshot: &BTreeMap<ScriptEntity, ScriptEntitySnapshot>,
     ) -> Result<(), ScriptError> {
         self.instance.restore_state(snapshot)
+    }
+
+    fn set_collision_host(&mut self, host: Option<Arc<dyn ScriptCollisionHost>>) {
+        self.instance.set_collision_host(host);
     }
 }

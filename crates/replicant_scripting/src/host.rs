@@ -435,3 +435,22 @@ mod tests {
         assert_eq!(se, ScriptEntity(1));
     }
 }
+
+impl ScriptHost {
+    /// Looks up the `ScriptEntity` assigned to a host ECS `Entity`, if tracked.
+    #[inline]
+    #[must_use]
+    pub fn script_entity_for(&self, entity: Entity) -> Option<ScriptEntity> {
+        self.entity_to_script.get(&entity).copied()
+    }
+
+    /// Installs (or clears) the host-backed collision/kinematic backend on all loaded runtimes.
+    pub fn set_collision_host(
+        &mut self,
+        host: Option<std::sync::Arc<dyn replicant_script_sdk::ScriptCollisionHost>>,
+    ) {
+        for rt in &mut self.runtimes {
+            rt.set_collision_host(host.clone());
+        }
+    }
+}

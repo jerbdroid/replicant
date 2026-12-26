@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod components;
 pub mod debug_draw;
 pub mod plugin;
+pub mod script_host;
 pub mod systems;
 
 pub use bridge::{
@@ -24,6 +25,7 @@ pub use debug_draw::{CollisionDebugConfig, draw_collision_debug_system};
 pub use plugin::{
     CollisionDebugPlugin, CollisionPlugin, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
+pub use script_host::{EngineCollisionScriptHost, forward_collision_events_to_scripts_system};
 pub use systems::{
     finalize_sync_and_sensors_2d_system, finalize_sync_and_sensors_3d_system,
     snapshot_previous_transforms_system, sync_colliders_2d_system, sync_colliders_3d_system,

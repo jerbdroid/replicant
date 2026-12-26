@@ -979,6 +979,20 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
     let mut outputs: Vec<(String, ScriptFrameOutput)> = Vec::with_capacity(host.runtimes().len());
     let mut errors: Vec<(String, String)> = Vec::new();
 
+    // Temporarily move CollisionBridge2d/3d into a zero-clone ScriptCollisionHost so guest
+    // scripts (both Static Native AOT and WASM) can issue spatial queries & move_and_slide.
+    let b2 = world.remove_resource::<crate::collision::CollisionBridge2d>();
+    let b3 = world.remove_resource::<crate::collision::CollisionBridge3d>();
+    let collision_host_arc = if b2.is_some() || b3.is_some() {
+        let arc = std::sync::Arc::new(crate::collision::EngineCollisionScriptHost::new(
+            b2, b3, &host,
+        ));
+        host.set_collision_host(Some(arc.clone()));
+        Some(arc)
+    } else {
+        None
+    };
+
     for runtime in host.runtimes_mut() {
         let mod_name = runtime.name().to_owned();
         if let Err(err) = runtime.sync_in(&frame) {
@@ -995,6 +1009,20 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
             continue;
         }
         outputs.push((mod_name, runtime.sync_out()));
+    }
+
+    // Release and restore CollisionBridge2d/3d back to World before applying frame outputs.
+    host.set_collision_host(None);
+    if let Some(arc) = collision_host_arc {
+        if let Ok(engine_host) = std::sync::Arc::try_unwrap(arc) {
+            let (b2_back, b3_back) = engine_host.into_bridges();
+            if let Some(b2) = b2_back {
+                world.insert_resource(b2);
+            }
+            if let Some(b3) = b3_back {
+                world.insert_resource(b3);
+            }
+        }
     }
 
     for (mod_name, msg) in errors {

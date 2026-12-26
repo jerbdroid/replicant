@@ -4,8 +4,16 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use glam::{Quat, Vec2, Vec3};
 use serde::Serialize;
+
+use crate::collision::{
+    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptMoveAndSlide2d,
+    ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d,
+    ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d,
+};
 
 use crate::query::{QueryIter, QueryWorldPtr, ReadOnlyWorldQuery, WorldQuery, validate_access};
 use crate::schema::ScriptComponent;
@@ -107,6 +115,7 @@ pub struct ScriptWorld {
     incoming_events: Vec<ScriptEventEnvelope>,
     commands: Vec<ScriptCommand>,
     next_temp_entity: u64,
+    collision_host: Option<Arc<dyn ScriptCollisionHost>>,
 }
 
 impl Default for ScriptWorld {
@@ -132,6 +141,7 @@ impl ScriptWorld {
             commands: Vec::new(),
             // High bit distinguishes temporary guest-spawned handles from host entities.
             next_temp_entity: (1u64 << 63) | 1,
+            collision_host: None,
         }
     }
 
@@ -703,5 +713,157 @@ mod tests {
         assert_eq!(joined[0].1, &Velocity { dx: 1.0, dy: 2.0 });
         assert_eq!(joined[0].2, &Health(50));
         assert_eq!(world.name(temp), Some("temp"));
+    }
+}
+
+impl ScriptWorld {
+    /// Installs (or clears) the native host collision backend for this `ScriptWorld`.
+    pub fn set_collision_host(&mut self, host: Option<Arc<dyn ScriptCollisionHost>>) {
+        self.collision_host = host;
+    }
+
+    fn dispatch_collision(&self, request: ScriptCollisionRequest) -> ScriptCollisionResponse {
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::collision::wasm_dispatch_collision(request)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(host) = &self.collision_host {
+                host.handle_request(request)
+            } else {
+                ScriptCollisionResponse::Unavailable
+            }
+        }
+    }
+
+    /// Host-backed 2D raycast query.
+    #[must_use]
+    pub fn raycast_2d(
+        &self,
+        origin: Vec2,
+        dir: Vec2,
+        max_dist: f32,
+        filter: ScriptQueryFilter,
+    ) -> Option<ScriptRayHit2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::Raycast2d {
+            origin,
+            dir,
+            max_dist,
+            filter,
+        }) {
+            ScriptCollisionResponse::Raycast2d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 3D raycast query.
+    #[must_use]
+    pub fn raycast_3d(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        filter: ScriptQueryFilter,
+    ) -> Option<ScriptRayHit3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::Raycast3d {
+            origin,
+            dir,
+            max_dist,
+            filter,
+        }) {
+            ScriptCollisionResponse::Raycast3d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 2D swept shape cast query.
+    #[must_use]
+    pub fn shape_cast_2d(
+        &self,
+        shape: ScriptShape2d,
+        position: Vec2,
+        rotation: f32,
+        delta: Vec2,
+        filter: ScriptQueryFilter,
+    ) -> Option<ScriptSweepHit2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCast2d {
+            shape,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast2d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 3D swept shape cast query.
+    #[must_use]
+    pub fn shape_cast_3d(
+        &self,
+        shape: ScriptShape3d,
+        position: Vec3,
+        rotation: Quat,
+        delta: Vec3,
+        filter: ScriptQueryFilter,
+    ) -> Option<ScriptSweepHit3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCast3d {
+            shape,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast3d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 2D AABB overlap query (deterministically sorted by entity).
+    #[must_use]
+    pub fn overlap_aabb_2d(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        filter: ScriptQueryFilter,
+    ) -> Vec<ScriptEntity> {
+        match self.dispatch_collision(ScriptCollisionRequest::OverlapAabb2d { min, max, filter }) {
+            ScriptCollisionResponse::OverlapEntities(list) => list,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Host-backed 3D AABB overlap query (deterministically sorted by entity).
+    #[must_use]
+    pub fn overlap_aabb_3d(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        filter: ScriptQueryFilter,
+    ) -> Vec<ScriptEntity> {
+        match self.dispatch_collision(ScriptCollisionRequest::OverlapAabb3d { min, max, filter }) {
+            ScriptCollisionResponse::OverlapEntities(list) => list,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Host-backed 2D kinematic `move_and_slide`.
+    #[must_use]
+    pub fn move_and_slide_2d(&self, req: ScriptMoveAndSlide2d) -> Option<ScriptSlideResult2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlide2d(req)) {
+            ScriptCollisionResponse::MoveAndSlide2d(res) => Some(res),
+            _ => None,
+        }
+    }
+
+    /// Host-backed 3D kinematic `move_and_slide`.
+    #[must_use]
+    pub fn move_and_slide_3d(&self, req: ScriptMoveAndSlide3d) -> Option<ScriptSlideResult3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlide3d(req)) {
+            ScriptCollisionResponse::MoveAndSlide3d(res) => Some(res),
+            _ => None,
+        }
     }
 }

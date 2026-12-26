@@ -596,3 +596,13 @@ mod tests {
         );
     }
 }
+
+impl ScriptModuleInstance {
+    /// Installs (or clears) the host collision backend on the underlying `ScriptWorld`.
+    pub fn set_collision_host(
+        &mut self,
+        host: Option<std::sync::Arc<dyn crate::collision::ScriptCollisionHost>>,
+    ) {
+        self.world.set_collision_host(host);
+    }
+}

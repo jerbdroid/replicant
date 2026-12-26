@@ -10,6 +10,7 @@ extern crate self as replicant_script_sdk;
 
 pub mod app;
 pub mod behavior;
+pub mod collision;
 pub mod query;
 pub mod schema;
 pub(crate) mod storage;
@@ -20,6 +21,15 @@ pub mod world;
 
 pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
 pub use behavior::{ScriptBehavior, ScriptContext};
+pub use collision::{
+    COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
+    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
+    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptGroundState2d,
+    ScriptGroundState3d, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d, ScriptQueryFilter,
+    ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d, ScriptShape3d, ScriptSlideResult2d,
+    ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent,
+    ScriptTriggerExitReason,
+};
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use query::{Mut, QueryIter, ReadOnlyWorldQuery, With, Without, WorldQuery};
 pub use replicant_script_macros::{
@@ -44,6 +54,14 @@ pub use world::ScriptWorld;
 pub mod prelude {
     pub use crate::app::{ScriptApp, ScriptStage};
     pub use crate::behavior::{ScriptBehavior, ScriptContext};
+    pub use crate::collision::{
+        COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
+        COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
+        ScriptGroundState2d, ScriptGroundState3d, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d,
+        ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d, ScriptShape3d,
+        ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d,
+        ScriptSweepStatus, ScriptTriggerEvent, ScriptTriggerExitReason,
+    };
     pub use crate::query::{Mut, With, Without};
     pub use crate::schema::{HasPropertySchema, ScriptComponent, ScriptComponentDomain};
     pub use crate::types::{

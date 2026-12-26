@@ -2,15 +2,22 @@
 //! `replicant_script_sdk::wasm_abi` linear-memory protocol.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use replicant_script_sdk::wasm_abi::unpack_ptr_len;
+use replicant_script_sdk::wasm_abi::{pack_ptr_len, unpack_ptr_len};
 use replicant_script_sdk::{
-    SCRIPT_PROTOCOL_VERSION, ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput,
-    ScriptFrameOutput, ScriptModuleManifest,
+    SCRIPT_PROTOCOL_VERSION, ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse,
+    ScriptEntity, ScriptEntitySnapshot, ScriptError, ScriptFrameInput, ScriptFrameOutput,
+    ScriptModuleManifest,
 };
-use wasmtime::{Engine, Instance, Memory, Module, Store, Trap, TypedFunc};
+use wasmtime::{Caller, Engine, Linker, Memory, Module, Store, Trap, TypedFunc};
 
 use crate::runtime::ScriptRuntime;
+
+#[derive(Default)]
+struct WasmHostState {
+    collision_host: Option<Arc<dyn ScriptCollisionHost>>,
+}
 
 /// Sandboxed WebAssembly script runtime powered by `wasmtime` (Cranelift JIT).
 ///
@@ -20,7 +27,7 @@ use crate::runtime::ScriptRuntime;
 pub struct WasmRuntime {
     name: String,
     manifest: ScriptModuleManifest,
-    store: Store<()>,
+    store: Store<WasmHostState>,
     memory: Memory,
     fn_alloc: TypedFunc<u32, u32>,
     fn_dealloc: TypedFunc<(u32, u32), ()>,
@@ -100,8 +107,58 @@ impl WasmRuntime {
         engine: &Engine,
         module: &Module,
     ) -> Result<Self, ScriptError> {
-        let mut store = Store::new(engine, ());
-        let instance = Instance::new(&mut store, module, &[])
+        let mut store = Store::new(engine, WasmHostState::default());
+        let mut linker: Linker<WasmHostState> = Linker::new(engine);
+        linker
+            .func_wrap(
+                "env",
+                "replicant_collision_call",
+                |mut caller: Caller<'_, WasmHostState>, req_ptr: u32, req_len: u32| -> u64 {
+                    let Some(host) = caller.data().collision_host.clone() else {
+                        return 0;
+                    };
+                    let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+                        return 0;
+                    };
+                    let Some(wasmtime::Extern::Func(alloc_fn)) =
+                        caller.get_export("replicant_alloc")
+                    else {
+                        return 0;
+                    };
+                    let Ok(alloc) = alloc_fn.typed::<u32, u32>(&caller) else {
+                        return 0;
+                    };
+
+                    let mut req_bytes = vec![0u8; req_len as usize];
+                    if mem.read(&caller, req_ptr as usize, &mut req_bytes).is_err() {
+                        return 0;
+                    }
+                    let Ok(req) = postcard::from_bytes::<ScriptCollisionRequest>(&req_bytes) else {
+                        return 0;
+                    };
+                    let resp: ScriptCollisionResponse = host.handle_request(req);
+                    let Ok(resp_bytes) = postcard::to_stdvec(&resp) else {
+                        return 0;
+                    };
+                    if resp_bytes.is_empty() {
+                        return 0;
+                    }
+                    let Ok(out_ptr) = alloc.call(&mut caller, resp_bytes.len() as u32) else {
+                        return 0;
+                    };
+                    if out_ptr == 0 {
+                        return 0;
+                    }
+                    if mem.write(&mut caller, out_ptr as usize, &resp_bytes).is_err() {
+                        return 0;
+                    }
+                    pack_ptr_len(out_ptr, resp_bytes.len() as u32)
+                },
+            )
+            .map_err(|e| ScriptError::Runtime(format!("failed to register collision host import: {e}")))?;
+
+        let instance = linker
+            .instantiate(&mut store, module)
             .map_err(|e| ScriptError::Runtime(format!("failed to instantiate wasm module: {e}")))?;
 
         // Negotiate wire protocol version before invoking any postcard-serialized exports.
@@ -328,5 +385,9 @@ impl ScriptRuntime for WasmRuntime {
             return Err(ScriptError::Runtime(self.fetch_last_error()));
         }
         Ok(())
+    }
+
+    fn set_collision_host(&mut self, host: Option<Arc<dyn ScriptCollisionHost>>) {
+        self.store.data_mut().collision_host = host;
     }
 }
