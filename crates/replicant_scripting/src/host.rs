@@ -39,7 +39,6 @@ impl From<ScriptEventEnvelope> for ScriptEvent {
 }
 
 /// ECS resource owning all loaded [`ScriptRuntime`] modules and host-guest entity mappings.
-#[derive(Default)]
 pub struct ScriptHost {
     runtimes: Vec<Box<dyn ScriptRuntime>>,
     entity_to_script: HashMap<Entity, ScriptEntity>,
@@ -56,6 +55,12 @@ pub struct ScriptHost {
     loaded_wasm_assets: HashMap<String, Handle<ScriptModuleAsset>>,
     /// Monotonic counter incremented whenever loaded script runtimes or manifests change.
     revision: u64,
+}
+
+impl Default for ScriptHost {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScriptHost {
@@ -397,5 +402,19 @@ impl ScriptHost {
             }
         }
         despawned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_script_host_assigns_valid_nonzero_script_entities() {
+        let mut host = ScriptHost::default();
+        let e = Entity::new(0, 0);
+        let se = host.get_or_assign_entity(e);
+        assert!(se.is_valid(), "first ScriptEntity must not be INVALID (0)");
+        assert_eq!(se, ScriptEntity(1));
     }
 }
