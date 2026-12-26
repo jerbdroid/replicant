@@ -19,6 +19,10 @@ pub struct CommandContext {
     pub show_grid: bool,
     pub format_on_save: bool,
     pub is_3d_viewport: bool,
+    pub hierarchy_open: bool,
+    pub inspector_open: bool,
+    pub assets_open: bool,
+    pub console_open: bool,
 }
 
 /// Contextual availability predicate for a [`PaletteCommand`].
@@ -342,6 +346,34 @@ const COMMANDS: &[PaletteCommand] = &[
         when: CommandWhen::HasProject,
     },
     PaletteCommand {
+        id: "view.toggle_hierarchy",
+        category: "View",
+        label: "Toggle Hierarchy Panel",
+        shortcut: Some("Ctrl+Shift+H"),
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "view.toggle_inspector",
+        category: "View",
+        label: "Toggle Inspector Panel",
+        shortcut: Some("Ctrl+Shift+I"),
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "view.toggle_assets",
+        category: "View",
+        label: "Toggle Assets Panel",
+        shortcut: Some("Ctrl+J"),
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "view.toggle_console",
+        category: "View",
+        label: "Toggle Console Panel",
+        shortcut: Some("Ctrl+`"),
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
         id: "view.bottom_assets",
         category: "View",
         label: "Show Assets Panel",
@@ -441,6 +473,26 @@ fn command_detail(cmd: &PaletteCommand, ctx: &CommandContext) -> Option<String> 
         }),
         "viewport.mode_2d" if !ctx.is_3d_viewport => Some("Active".to_string()),
         "viewport.mode_3d" if ctx.is_3d_viewport => Some("Active".to_string()),
+        "view.toggle_hierarchy" => Some(if ctx.hierarchy_open {
+            "Currently: Open".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "view.toggle_inspector" => Some(if ctx.inspector_open {
+            "Currently: Open".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "view.toggle_assets" => Some(if ctx.assets_open {
+            "Currently: Open".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "view.toggle_console" => Some(if ctx.console_open {
+            "Currently: Open".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
         _ => None,
     }
 }

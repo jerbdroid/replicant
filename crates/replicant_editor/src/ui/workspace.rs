@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
+    App, AppContext, Context, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, px, rgb, rgba,
+    Task, Window, div, px, rgb, rgba, svg,
 };
 
 use replicant_project::AssetBundleMode;
@@ -25,6 +25,7 @@ use crate::project::{
     MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession, ProjectTemplate,
     default_projects_parent_dir, sanitize_project_dir_name,
 };
+use crate::ui::assets::{ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR};
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::quick_input::command_registry::{CommandContext, filter_commands};
 use crate::ui::quick_input::file_index::{
@@ -88,28 +89,66 @@ impl CenterViewMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum BottomTab {
-    #[default]
-    Assets,
-    Console,
-    Hidden,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftDockPanel {
+    Hierarchy,
 }
 
-impl BottomTab {
+impl LeftDockPanel {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Assets => "assets",
-            Self::Console => "console",
-            Self::Hidden => "hidden",
+            Self::Hierarchy => "hierarchy",
         }
     }
 
-    fn from_str_lossy(s: &str) -> Self {
+    fn from_option_str(s: Option<&str>) -> Option<Self> {
         match s {
-            "console" => Self::Console,
-            "hidden" => Self::Hidden,
-            _ => Self::Assets,
+            Some("hierarchy") => Some(Self::Hierarchy),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BottomDockPanel {
+    Assets,
+    Console,
+}
+
+impl BottomDockPanel {
+    const fn option_as_str(panel: Option<Self>) -> &'static str {
+        match panel {
+            Some(Self::Assets) => "assets",
+            Some(Self::Console) => "console",
+            None => "hidden",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Option<Self> {
+        match s {
+            "console" => Some(Self::Console),
+            "hidden" => None,
+            _ => Some(Self::Assets),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightDockPanel {
+    Inspector,
+}
+
+impl RightDockPanel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspector => "inspector",
+        }
+    }
+
+    fn from_option_str(s: Option<&str>) -> Option<Self> {
+        match s {
+            Some("inspector") => Some(Self::Inspector),
+            _ => None,
         }
     }
 }
@@ -173,7 +212,9 @@ pub struct EditorWorkspace {
     active_symbols_path: Option<PathBuf>,
     symbol_preview_origin: Option<(PathBuf, usize)>,
     center_mode: CenterViewMode,
-    bottom_tab: BottomTab,
+    left_panel: Option<LeftDockPanel>,
+    bottom_panel: Option<BottomDockPanel>,
+    right_panel: Option<RightDockPanel>,
     hierarchy_width: f32,
     inspector_width: f32,
     bottom_height: f32,
@@ -403,7 +444,9 @@ impl EditorWorkspace {
             active_symbols_path: None,
             symbol_preview_origin: None,
             center_mode: CenterViewMode::Scene,
-            bottom_tab: BottomTab::Assets,
+            left_panel: Some(LeftDockPanel::Hierarchy),
+            bottom_panel: Some(BottomDockPanel::Assets),
+            right_panel: Some(RightDockPanel::Inspector),
             hierarchy_width: prefs.hierarchy_width,
             inspector_width: prefs.inspector_width,
             bottom_height: prefs.bottom_height,
@@ -469,6 +512,36 @@ impl EditorWorkspace {
         }
     }
 
+    fn toggle_left_panel(&mut self, panel: LeftDockPanel, cx: &mut Context<Self>) {
+        self.left_panel = if self.left_panel == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+        self.save_active_project_session(cx);
+        cx.notify();
+    }
+
+    fn toggle_bottom_panel(&mut self, panel: BottomDockPanel, cx: &mut Context<Self>) {
+        self.bottom_panel = if self.bottom_panel == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+        self.save_active_project_session(cx);
+        cx.notify();
+    }
+
+    fn toggle_right_panel(&mut self, panel: RightDockPanel, cx: &mut Context<Self>) {
+        self.right_panel = if self.right_panel == Some(panel) {
+            None
+        } else {
+            Some(panel)
+        };
+        self.save_active_project_session(cx);
+        cx.notify();
+    }
+
     fn save_active_project_session(&self, cx: &mut Context<Self>) {
         let (open_scripts, active_script_idx) = cx.update_entity(&self.script_editor, |ed, _| {
             (ed.open_file_paths(), ed.active_tab_index())
@@ -479,9 +552,11 @@ impl EditorWorkspace {
                 &open_scripts,
                 active_script_idx,
                 self.center_mode.as_str(),
-                self.bottom_tab.as_str(),
+                BottomDockPanel::option_as_str(self.bottom_panel),
             )
         {
+            ps.left_panel = self.left_panel.map(|p| p.as_str().to_string());
+            ps.right_panel = self.right_panel.map(|p| p.as_str().to_string());
             ps.recent_files = self.recent_files.clone();
             ps.save(project);
         }
@@ -489,7 +564,9 @@ impl EditorWorkspace {
 
     fn apply_project_session(&mut self, ps: &ProjectSession, cx: &mut Context<Self>) {
         self.center_mode = CenterViewMode::from_str_lossy(&ps.center_mode);
-        self.bottom_tab = BottomTab::from_str_lossy(&ps.bottom_tab);
+        self.left_panel = LeftDockPanel::from_option_str(ps.left_panel.as_deref());
+        self.bottom_panel = BottomDockPanel::from_str_lossy(&ps.bottom_tab);
+        self.right_panel = RightDockPanel::from_option_str(ps.right_panel.as_deref());
         self.recent_files = ps.recent_files.clone();
         let project_root = self
             .host
@@ -556,7 +633,9 @@ impl EditorWorkspace {
             self.apply_project_session(&ps, cx);
         } else {
             self.center_mode = CenterViewMode::Scene;
-            self.bottom_tab = BottomTab::Assets;
+            self.left_panel = Some(LeftDockPanel::Hierarchy);
+            self.bottom_panel = Some(BottomDockPanel::Assets);
+            self.right_panel = Some(RightDockPanel::Inspector);
         }
         self.reset_workspace_file_index();
         self.refresh_workspace_files(cx);
@@ -586,7 +665,9 @@ impl EditorWorkspace {
                 self.modal_cursor_blink.stop();
                 self.project_error = None;
                 self.center_mode = CenterViewMode::Scene;
-                self.bottom_tab = BottomTab::Assets;
+                self.left_panel = Some(LeftDockPanel::Hierarchy);
+                self.bottom_panel = Some(BottomDockPanel::Assets);
+                self.right_panel = Some(RightDockPanel::Inspector);
                 self.session.record_project_opened(&project);
                 self.session.save();
                 cx.update_entity(&self.action_map_editor, |ed, cx| {
@@ -864,32 +945,45 @@ impl EditorWorkspace {
         let win_w: f32 = win_size.width.into();
         let win_h: f32 = win_size.height.into();
 
+        let left_open = self.left_panel.is_some();
+        let right_open = self.right_panel.is_some();
+        let eff_left_w = if left_open { self.hierarchy_width } else { 0.0 };
+        let eff_right_w = if right_open { self.inspector_width } else { 0.0 };
+        let side_splitters =
+            (if left_open { 1.0 } else { 0.0 }) + (if right_open { 1.0 } else { 0.0 });
+
         match drag.handle {
             ResizeHandle::Hierarchy => {
                 let delta = f32::from(event.position.x) - drag.start_pos;
-                let max_w = (win_w - self.inspector_width - MIN_VIEWPORT_WIDTH - SPLITTER_THICKNESS * 2.0)
+                let max_w = (win_w
+                    - eff_right_w
+                    - MIN_VIEWPORT_WIDTH
+                    - SPLITTER_THICKNESS * side_splitters)
                     .clamp(MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH);
                 self.hierarchy_width = (drag.start_size + delta).clamp(MIN_HIERARCHY_WIDTH, max_w);
             }
             ResizeHandle::Inspector => {
                 let delta = f32::from(event.position.x) - drag.start_pos;
-                let max_w = (win_w - self.hierarchy_width - MIN_VIEWPORT_WIDTH - SPLITTER_THICKNESS * 2.0)
+                let max_w = (win_w
+                    - eff_left_w
+                    - MIN_VIEWPORT_WIDTH
+                    - SPLITTER_THICKNESS * side_splitters)
                     .clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
                 self.inspector_width = (drag.start_size - delta).clamp(MIN_INSPECTOR_WIDTH, max_w);
             }
             ResizeHandle::Bottom => {
                 let delta = f32::from(event.position.y) - drag.start_pos;
-                // Reserve space for title bar, toolbar, scene tabs, dock header, status bar, and minimum viewport.
-                let chrome_h = 34.0 + 28.0 + 26.0 + 24.0 + 32.0 + SPLITTER_THICKNESS;
+                // Reserve space for title bar, toolbar, scene tabs, status bar, and minimum viewport.
+                let chrome_h = 34.0 + 28.0 + 26.0 + 32.0 + SPLITTER_THICKNESS;
                 let max_h = (win_h - chrome_h - MIN_VIEWPORT_HEIGHT)
                     .clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
                 self.bottom_height = (drag.start_size - delta).clamp(MIN_BOTTOM_HEIGHT, max_h);
             }
             ResizeHandle::CenterSplit => {
                 let center_w = (win_w
-                    - self.hierarchy_width
-                    - self.inspector_width
-                    - SPLITTER_THICKNESS * 3.0)
+                    - eff_left_w
+                    - eff_right_w
+                    - SPLITTER_THICKNESS * (side_splitters + 1.0))
                     .max(100.0);
                 let delta = f32::from(event.position.x) - drag.start_pos;
                 self.split_ratio = (drag.start_size + delta / center_w)
@@ -1216,6 +1310,10 @@ impl EditorWorkspace {
             show_grid: h.show_grid(),
             format_on_save,
             is_3d_viewport: h.viewport_mode() == ViewportMode::Mode3D,
+            hierarchy_open: self.left_panel == Some(LeftDockPanel::Hierarchy),
+            inspector_open: self.right_panel == Some(RightDockPanel::Inspector),
+            assets_open: self.bottom_panel == Some(BottomDockPanel::Assets),
+            console_open: self.bottom_panel == Some(BottomDockPanel::Console),
         }
     }
 
@@ -1444,18 +1542,34 @@ impl EditorWorkspace {
                 self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
+            "view.toggle_hierarchy" => {
+                self.toggle_left_panel(LeftDockPanel::Hierarchy, cx);
+                self.notify_all(cx);
+            }
+            "view.toggle_inspector" => {
+                self.toggle_right_panel(RightDockPanel::Inspector, cx);
+                self.notify_all(cx);
+            }
+            "view.toggle_assets" => {
+                self.toggle_bottom_panel(BottomDockPanel::Assets, cx);
+                self.notify_all(cx);
+            }
+            "view.toggle_console" => {
+                self.toggle_bottom_panel(BottomDockPanel::Console, cx);
+                self.notify_all(cx);
+            }
             "view.bottom_assets" => {
-                self.bottom_tab = BottomTab::Assets;
+                self.bottom_panel = Some(BottomDockPanel::Assets);
                 self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
             "view.bottom_console" => {
-                self.bottom_tab = BottomTab::Console;
+                self.bottom_panel = Some(BottomDockPanel::Console);
                 self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
             "view.bottom_hide" => {
-                self.bottom_tab = BottomTab::Hidden;
+                self.bottom_panel = None;
                 self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
@@ -1532,7 +1646,7 @@ impl EditorWorkspace {
                 }
             }
             WorkspaceFileKind::Texture => {
-                self.bottom_tab = BottomTab::Assets;
+                self.bottom_panel = Some(BottomDockPanel::Assets);
             }
             _ => {
                 let open_res = cx.update_entity(&self.script_editor, |editor, cx| {
@@ -1669,6 +1783,34 @@ impl EditorWorkspace {
             "o" if ks.modifiers.shift => {
                 cx.stop_propagation();
                 self.open_quick_input("@", window, cx);
+            }
+            "h" if ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.toggle_left_panel(LeftDockPanel::Hierarchy, cx);
+            }
+            "i" if ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.toggle_right_panel(RightDockPanel::Inspector, cx);
+            }
+            "j" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.toggle_bottom_panel(BottomDockPanel::Assets, cx);
+            }
+            "`" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.toggle_bottom_panel(BottomDockPanel::Console, cx);
             }
             _ => {}
         }
@@ -2057,128 +2199,15 @@ impl Render for EditorWorkspace {
                     )),
             );
 
-        let bottom_dock_header = div()
-            .h(px(26.0))
-            .w_full()
-            .px(px(8.0))
-            .bg(rgb(0x1e212a))
-            .border_t_1()
-            .border_color(rgb(0x2e3340))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(toolbar_btn(
-                        "dock-assets",
-                        "Assets",
-                        self.bottom_tab == BottomTab::Assets,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.bottom_tab = BottomTab::Assets;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "dock-console",
-                        "Console",
-                        self.bottom_tab == BottomTab::Console,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.bottom_tab = BottomTab::Console;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "dock-hide",
-                        if self.bottom_tab == BottomTab::Hidden {
-                            "Show"
-                        } else {
-                            "Hide"
-                        },
-                        false,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.bottom_tab = if this.bottom_tab == BottomTab::Hidden {
-                                BottomTab::Assets
-                            } else {
-                                BottomTab::Hidden
-                            };
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x64748b))
-                    .child(format!("Sink: {}", stats.sink_name)),
-            );
-
-        let mut bottom_section = div()
-            .w_full()
-            .flex_shrink_0()
-            .bg(rgb(0x191c23))
-            .flex()
-            .flex_col();
-
-        if self.bottom_tab != BottomTab::Hidden {
-            let active_bottom = self
-                .active_resize
-                .is_some_and(|d| d.handle == ResizeHandle::Bottom);
-            bottom_section = bottom_section.child(
-                div()
-                    .id("splitter-bottom")
-                    .w_full()
-                    .h(px(SPLITTER_THICKNESS))
-                    .flex_shrink_0()
-                    .cursor(CursorStyle::ResizeUpDown)
-                    .bg(if active_bottom {
-                        rgb(0x3b82f6)
-                    } else {
-                        rgb(0x15171c)
-                    })
-                    .hover(|s| s.bg(rgb(0x3b82f6)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event, _, cx| {
-                            this.begin_resize(ResizeHandle::Bottom, event, cx);
-                        }),
-                    ),
-            );
-        }
-
-        bottom_section = bottom_section.child(bottom_dock_header);
-
-        match self.bottom_tab {
-            BottomTab::Assets => {
-                bottom_section = bottom_section.child(
-                    div()
-                        .h(px(self.bottom_height))
-                        .w_full()
-                        .overflow_hidden()
-                        .child(self.asset_browser.clone()),
-                );
-            }
-            BottomTab::Console => {
-                bottom_section = bottom_section.child(
-                    div()
-                        .h(px(self.bottom_height))
-                        .w_full()
-                        .overflow_hidden()
-                        .child(self.console.clone()),
-                );
-            }
-            BottomTab::Hidden => {}
-        }
+        let hierarchy_open = self.left_panel == Some(LeftDockPanel::Hierarchy);
+        let assets_open = self.bottom_panel == Some(BottomDockPanel::Assets);
+        let console_open = self.bottom_panel == Some(BottomDockPanel::Console);
+        let inspector_open = self.right_panel == Some(RightDockPanel::Inspector);
 
         let status_bar = div()
-            .h(px(24.0))
+            .h(px(26.0))
             .w_full()
-            .px(px(10.0))
+            .px(px(6.0))
             .flex()
             .items_center()
             .justify_between()
@@ -2187,13 +2216,83 @@ impl Render for EditorWorkspace {
             .border_color(rgb(0x2e3340))
             .text_xs()
             .text_color(rgb(0x94a3b8))
-            .child(
-                "LMB: Pick/Gizmo | RMB/MMB: Pan | Scroll: Zoom | Q/W/E/R: Tools | F: Focus | Ctrl+Z/Y/S",
-            )
+            // Left cluster: left-pane dock selector + status text
             .child(
                 div()
-                    .text_color(rgb(0xcbd5e1))
-                    .child(status_text.unwrap_or_default()),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w_0()
+                    .child(dock_icon_btn(
+                        "dock-left-hierarchy",
+                        ICON_HIERARCHY,
+                        "Hierarchy",
+                        "Ctrl+Shift+H",
+                        hierarchy_open,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_left_panel(LeftDockPanel::Hierarchy, cx);
+                        }),
+                    ))
+                    .child(status_bar_divider())
+                    .child(
+                        div()
+                            .text_color(if status_text.is_some() {
+                                rgb(0xcbd5e1)
+                            } else {
+                                rgb(0x64748b)
+                            })
+                            .overflow_hidden()
+                            .child(status_text.unwrap_or_else(|| {
+                                "LMB: Pick/Gizmo | RMB/MMB: Pan | Scroll: Zoom | Q/W/E/R: Tools | F: Focus"
+                                    .to_string()
+                            })),
+                    ),
+            )
+            // Right cluster: sink info + center-bottom dock icons + right dock icons
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .text_color(rgb(0x64748b))
+                            .child(format!("Sink: {}", stats.sink_name)),
+                    )
+                    .child(status_bar_divider())
+                    .child(dock_icon_btn(
+                        "dock-bottom-assets",
+                        ICON_ASSETS,
+                        "Assets",
+                        "Ctrl+J",
+                        assets_open,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_bottom_panel(BottomDockPanel::Assets, cx);
+                        }),
+                    ))
+                    .child(dock_icon_btn(
+                        "dock-bottom-console",
+                        ICON_CONSOLE,
+                        "Console",
+                        "Ctrl+`",
+                        console_open,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_bottom_panel(BottomDockPanel::Console, cx);
+                        }),
+                    ))
+                    .child(status_bar_divider())
+                    .child(dock_icon_btn(
+                        "dock-right-inspector",
+                        ICON_INSPECTOR,
+                        "Inspector",
+                        "Ctrl+Shift+I",
+                        inspector_open,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_right_panel(RightDockPanel::Inspector, cx);
+                        }),
+                    )),
             );
 
         let active_hierarchy = self
@@ -2357,55 +2456,64 @@ impl Render for EditorWorkspace {
                         .flex()
                         .flex_row()
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(self.hierarchy_width))
-                                .h_full()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(self.hierarchy.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("splitter-hierarchy")
-                                .w(px(SPLITTER_THICKNESS))
-                                .h_full()
-                                .flex_shrink_0()
-                                .cursor(CursorStyle::ResizeLeftRight)
-                                .bg(if active_hierarchy {
-                                    rgb(0x3b82f6)
-                                } else {
-                                    rgb(0x15171c)
-                                })
-                                .hover(|s| s.bg(rgb(0x3b82f6)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event, _, cx| {
-                                        this.begin_resize(ResizeHandle::Hierarchy, event, cx);
+                        // Left Dock (full height between top bar and status bar)
+                        .when_some(self.left_panel, |el, panel| {
+                            el.child(
+                                div()
+                                    .w(px(self.hierarchy_width))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .child(match panel {
+                                        LeftDockPanel::Hierarchy => self.hierarchy.clone(),
                                     }),
-                                ),
-                        )
+                            )
+                            .child(
+                                div()
+                                    .id("splitter-hierarchy")
+                                    .w(px(SPLITTER_THICKNESS))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .bg(if active_hierarchy {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x15171c)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event, _, cx| {
+                                            this.begin_resize(ResizeHandle::Hierarchy, event, cx);
+                                        }),
+                                    ),
+                            )
+                        })
+                        // Center column: primary view + nested center-bottom dock
                         .child({
                             let active_split = self
                                 .active_resize
                                 .is_some_and(|d| d.handle == ResizeHandle::CenterSplit);
-                            match self.center_mode {
+                            let active_bottom = self
+                                .active_resize
+                                .is_some_and(|d| d.handle == ResizeHandle::Bottom);
+                            let center_view = match self.center_mode {
                                 CenterViewMode::Scene => div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h_full()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_hidden()
                                     .child(self.viewport.clone()),
                                 CenterViewMode::Code => div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h_full()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_hidden()
                                     .child(self.script_editor.clone()),
                                 CenterViewMode::InputMap => div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h_full()
+                                    .min_h_0()
+                                    .w_full()
                                     .overflow_hidden()
                                     .child(self.action_map_editor.clone()),
                                 CenterViewMode::Split => {
@@ -2413,8 +2521,8 @@ impl Render for EditorWorkspace {
                                     let right_pct = 1.0 - self.split_ratio;
                                     div()
                                         .flex_1()
-                                        .min_w_0()
-                                        .h_full()
+                                        .min_h_0()
+                                        .w_full()
                                         .flex()
                                         .flex_row()
                                         .overflow_hidden()
@@ -2463,38 +2571,98 @@ impl Render for EditorWorkspace {
                                                 .child(self.script_editor.clone()),
                                         )
                                 }
-                            }
-                        })
-                        .child(
+                            };
+
                             div()
-                                .id("splitter-inspector")
-                                .w(px(SPLITTER_THICKNESS))
+                                .flex_1()
+                                .min_w_0()
                                 .h_full()
-                                .flex_shrink_0()
-                                .cursor(CursorStyle::ResizeLeftRight)
-                                .bg(if active_inspector {
-                                    rgb(0x3b82f6)
-                                } else {
-                                    rgb(0x15171c)
-                                })
-                                .hover(|s| s.bg(rgb(0x3b82f6)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event, _, cx| {
-                                        this.begin_resize(ResizeHandle::Inspector, event, cx);
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(self.inspector_width))
-                                .h_full()
-                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
                                 .overflow_hidden()
-                                .child(self.inspector.clone()),
-                        ),
+                                .child(center_view)
+                                .when_some(self.bottom_panel, |el, panel| {
+                                    let panel_body = match panel {
+                                        BottomDockPanel::Assets => div()
+                                            .h(px(self.bottom_height))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(0x191c23))
+                                            .border_t_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .overflow_hidden()
+                                            .child(self.asset_browser.clone()),
+                                        BottomDockPanel::Console => div()
+                                            .h(px(self.bottom_height))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(0x191c23))
+                                            .border_t_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .overflow_hidden()
+                                            .child(self.console.clone()),
+                                    };
+                                    el.child(
+                                        div()
+                                            .id("splitter-bottom")
+                                            .w_full()
+                                            .h(px(SPLITTER_THICKNESS))
+                                            .flex_shrink_0()
+                                            .cursor(CursorStyle::ResizeUpDown)
+                                            .bg(if active_bottom {
+                                                rgb(0x3b82f6)
+                                            } else {
+                                                rgb(0x15171c)
+                                            })
+                                            .hover(|s| s.bg(rgb(0x3b82f6)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event, _, cx| {
+                                                    this.begin_resize(
+                                                        ResizeHandle::Bottom,
+                                                        event,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                                    .child(panel_body)
+                                })
+                        })
+                        // Right Dock (full height between top bar and status bar)
+                        .when_some(self.right_panel, |el, panel| {
+                            el.child(
+                                div()
+                                    .id("splitter-inspector")
+                                    .w(px(SPLITTER_THICKNESS))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .bg(if active_inspector {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x15171c)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event, _, cx| {
+                                            this.begin_resize(ResizeHandle::Inspector, event, cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(self.inspector_width))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .child(match panel {
+                                        RightDockPanel::Inspector => self.inspector.clone(),
+                                    }),
+                            )
+                        }),
                 )
-                .child(bottom_section)
                 .child(status_bar)
         } else {
             self.render_welcome_hub(cx)
@@ -3417,7 +3585,8 @@ impl EditorWorkspace {
                 if let Some(m) = self.publish_modal.as_mut() {
                     m.error = None;
                 }
-                self.bottom_tab = BottomTab::Console;
+                self.bottom_panel = Some(BottomDockPanel::Console);
+                self.save_active_project_session(cx);
                 self.notify_all(cx);
             }
             Err(err) => {
@@ -4025,6 +4194,76 @@ fn toolbar_btn(
         el = el.cursor_pointer().on_click(on_click);
     }
     el.child(label)
+}
+
+struct DockTooltip {
+    label: &'static str,
+    shortcut: &'static str,
+}
+
+impl Render for DockTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_xs()
+            .child(div().text_color(rgb(0xe5e9f0)).child(self.label))
+            .child(div().text_color(rgb(0x7a8494)).child(self.shortcut))
+    }
+}
+
+fn status_bar_divider() -> impl IntoElement {
+    div()
+        .w(px(1.0))
+        .h(px(14.0))
+        .mx(px(2.0))
+        .bg(rgb(0x2e3340))
+}
+
+fn dock_icon_btn(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let icon_color = if active {
+        rgb(0x60a5fa)
+    } else {
+        rgb(0x8892a4)
+    };
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(20.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active {
+            rgb(0x2b3240)
+        } else {
+            rgb(0x181a20)
+        })
+        .hover(move |s| {
+            s.bg(if active {
+                rgb(0x343d4f)
+            } else {
+                rgb(0x252a35)
+            })
+        })
+        .on_click(on_click)
+        .tooltip(move |_window, cx| cx.new(|_| DockTooltip { label, shortcut }).into())
+        .child(svg().path(icon_path).size(px(14.0)).text_color(icon_color))
 }
 
 fn open_folder_in_os(dir: &Path) {

@@ -347,8 +347,12 @@ pub struct ProjectSession {
     pub recent_files: Vec<String>,
     #[serde(default = "default_center_mode")]
     pub center_mode: String,
+    #[serde(default = "default_left_panel")]
+    pub left_panel: Option<String>,
     #[serde(default = "default_bottom_tab")]
     pub bottom_tab: String,
+    #[serde(default = "default_right_panel")]
+    pub right_panel: Option<String>,
     #[serde(default = "default_viewport_mode")]
     pub viewport_mode: String,
     #[serde(default = "default_gizmo_space")]
@@ -362,8 +366,14 @@ pub struct ProjectSession {
 fn default_center_mode() -> String {
     "scene".to_string()
 }
+fn default_left_panel() -> Option<String> {
+    Some("hierarchy".to_string())
+}
 fn default_bottom_tab() -> String {
     "assets".to_string()
+}
+fn default_right_panel() -> Option<String> {
+    Some("inspector".to_string())
 }
 fn default_viewport_mode() -> String {
     "2d".to_string()
@@ -385,7 +395,9 @@ impl Default for ProjectSession {
             active_script_index: None,
             recent_files: Vec::new(),
             center_mode: default_center_mode(),
+            left_panel: default_left_panel(),
             bottom_tab: default_bottom_tab(),
+            right_panel: default_right_panel(),
             viewport_mode: default_viewport_mode(),
             gizmo_space: default_gizmo_space(),
             camera_2d_center: [0.0, 0.0],
@@ -520,7 +532,9 @@ mod tests {
             open_scripts: vec![PathBuf::from("scripts/src/lib.rs")],
             active_script_index: Some(0),
             center_mode: "split".to_string(),
+            left_panel: None,
             bottom_tab: "console".to_string(),
+            right_panel: Some("inspector".to_string()),
             viewport_mode: "2d".to_string(),
             camera_2d_center: [1.5, -2.0],
             camera_2d_zoom: 1.75,
@@ -530,6 +544,13 @@ mod tests {
 
         let restored = ProjectSession::load(&proj).expect("should load saved session");
         assert_eq!(restored, ps);
+
+        // Legacy session JSON without `left_panel` / `right_panel` defaults to open docks.
+        let legacy: ProjectSession =
+            serde_json::from_str(r#"{"center_mode":"scene","bottom_tab":"hidden"}"#).unwrap();
+        assert_eq!(legacy.left_panel.as_deref(), Some("hierarchy"));
+        assert_eq!(legacy.right_panel.as_deref(), Some("inspector"));
+        assert_eq!(legacy.bottom_tab, "hidden");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

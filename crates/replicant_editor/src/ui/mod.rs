@@ -1,5 +1,6 @@
 pub mod action_map_editor_panel;
 pub mod asset_browser;
+pub mod assets;
 pub mod color_util;
 pub mod console_panel;
 pub mod cursor;

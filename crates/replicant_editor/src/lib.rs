@@ -42,6 +42,7 @@ pub use ui::{
     InspectorPanel, OpenScriptFile, QuickInputEvent, QuickInputMode, QuickInputPanel,
     ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
+use ui::assets::EditorAssets;
 pub use viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
     GizmoTool, ViewportMode,
@@ -131,7 +132,7 @@ impl EditorApp {
             .as_ref()
             .and_then(ProjectSession::load);
 
-        Application::new().run(move |cx| {
+        Application::new().with_assets(EditorAssets).run(move |cx| {
             let host = match EngineHost::new(config.clone()) {
                 Ok(host) => Rc::new(RefCell::new(host)),
                 Err(err) => {

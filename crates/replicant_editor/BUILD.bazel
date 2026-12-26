@@ -23,6 +23,7 @@ rust_library(
         "src/project/session.rs",
         "src/registry.rs",
         "src/ui/asset_browser.rs",
+        "src/ui/assets.rs",
         "src/ui/color_util.rs",
         "src/ui/console_panel.rs",
         "src/ui/cursor.rs",
@@ -45,6 +46,12 @@ rust_library(
         "src/viewport/picking.rs",
     ],
     crate_name = "replicant_editor",
+    compile_data = [
+        "assets/icons/assets.svg",
+        "assets/icons/console.svg",
+        "assets/icons/hierarchy.svg",
+        "assets/icons/inspector.svg",
+    ],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
