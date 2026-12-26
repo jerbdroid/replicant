@@ -4748,6 +4748,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "replicant_collision"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "serde",
+]
+
+[[package]]
 name = "replicant_editor"
 version = "0.1.0"
 dependencies = [

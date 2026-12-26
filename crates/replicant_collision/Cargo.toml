@@ -1,0 +1,9 @@
+[package]
+name = "replicant_collision"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic 2D & 3D collision detection and spatial query engine for Replicant."
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true

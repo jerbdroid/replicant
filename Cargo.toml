@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/replicant_app",
     "crates/replicant_assets",
+    "crates/replicant_collision",
     "crates/replicant_editor",
     "crates/replicant_gfx",
     "crates/replicant_gltf",
@@ -47,6 +48,7 @@ windows-link = "0.2"
 replicant = { path = "." }
 replicant_app = { path = "crates/replicant_app" }
 replicant_assets = { path = "crates/replicant_assets" }
+replicant_collision = { path = "crates/replicant_collision" }
 replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
 replicant_io = { path = "crates/replicant_io" }

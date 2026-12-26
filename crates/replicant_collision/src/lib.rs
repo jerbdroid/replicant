@@ -1,0 +1,38 @@
+//! Deterministic 2D & 3D collision detection and spatial query engine for Replicant.
+//!
+//! Designed as a pure, ECS-independent collision core (no rigid-body dynamics, forces,
+//! torques, restitution, or friction solvers) supporting both 2D (`dim2`) and 3D (`dim3`)
+//! in parallel.
+
+pub mod contact;
+pub mod dim2;
+pub mod dim3;
+pub mod filter;
+pub mod handle;
+pub mod policy;
+pub mod sensor;
+
+pub use contact::{
+    ClosestPoint2d, ClosestPoint3d, ClosestPointHit2d, ClosestPointHit3d, Contact2d, Contact3d,
+    ContactManifold2d, ContactManifold3d, DistanceResult2d, DistanceResult3d, EpaFailureReason,
+    MAX_MANIFOLD_CONTACTS, PenetrationStatus, RayHit2d, RayHit3d, SweepHit2d, SweepHit3d,
+    SweepStatus,
+};
+pub use dim2::{
+    Aabb2d, Capsule2d, Circle2d, ConvexPolygon2d, LocalRayHit2d, Pose2d, Ray2d, Segment2d,
+    Shape2d, ShapeInstance2d, ShapeSource2d, ShapeStore2d, analytic_contact_2d,
+    closest_point_shape_2d, contains_point_shape_2d, raycast_shape_2d,
+};
+pub use dim3::{
+    Aabb3d, Capsule3d, ConvexHull3d, LocalRayHit3d, Pose3d, Ray3d, Segment3d, Shape3d,
+    ShapeInstance3d, ShapeSource3d, ShapeStore3d, Sphere3d, Triangle3d, analytic_contact_3d,
+    closest_point_on_triangle_3d, closest_point_shape_3d, contains_point_shape_3d,
+    raycast_shape_3d,
+};
+pub use filter::{ColliderMobility, ColliderRole, CollisionFilter, QueryFilter};
+pub use handle::{ColliderHandle, FeatureId, IsolationId, ShapeId};
+pub use policy::{
+    OneWayContext2d, OneWayContext3d, OneWayPolicy2d, OneWayPolicy3d, accept_one_way_2d,
+    accept_one_way_3d,
+};
+pub use sensor::{RawSensorEvent, SensorPair, SensorState, TriggerExitReason};
