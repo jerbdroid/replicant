@@ -21,6 +21,7 @@ rust_library(
         "src/project/session.rs",
         "src/registry.rs",
         "src/ui/asset_browser.rs",
+        "src/ui/color_util.rs",
         "src/ui/console_panel.rs",
         "src/ui/hierarchy_panel.rs",
         "src/ui/inspector_panel.rs",

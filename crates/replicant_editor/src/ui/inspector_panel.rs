@@ -3,16 +3,17 @@
 //! for any other component registered in `SceneTypeRegistry`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use glam::{Quat, Vec2};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
-    Styled, Window, div, px, rgb,
+    AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
+    rgb, size,
 };
 use replicant::script_sdk::{ScriptTypeKind, ScriptValue};
 use replicant::{
@@ -26,6 +27,10 @@ use crate::commands::{
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
+use crate::ui::color_util::{
+    hsv_to_srgb, linear_rgb_to_srgb, parse_hex_to_srgb, srgb_f32_to_u8, srgb_f32_to_u32,
+    srgb_to_hex, srgb_to_hsv, srgb_to_linear_rgb, srgb_u8_to_f32,
+};
 use crate::viewport::ViewportMode;
 
 type CommitFn = Rc<dyn Fn(&mut InspectorPanel, &str, &mut Context<InspectorPanel>)>;
@@ -77,13 +82,58 @@ impl ScriptFieldTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Float,
+    Integer,
+    HexColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ColorTarget {
+    PointLight2d,
+    Sprite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorSliderMode {
+    Hsv,
+    Rgb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ColorChannel {
+    Hue,
+    Sat,
+    Val,
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ColorSliderKey {
+    target: ColorTarget,
+    channel: ColorChannel,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveColorDrag {
+    entity: Entity,
+    target: ColorTarget,
+    channel: ColorChannel,
+    track_left: f32,
+    track_width: f32,
+}
+
 struct ActiveEdit {
     entity: Entity,
     field: FieldKey,
     buffer: String,
     cursor: usize,
     select_all: bool,
-    is_integer: bool,
+    mode: EditMode,
     commit: CommitFn,
 }
 
@@ -198,6 +248,11 @@ pub struct InspectorPanel {
     collapsed_components: HashSet<String>,
     scroll_handle: ScrollHandle,
     active_edit: Option<ActiveEdit>,
+    expanded_color_pickers: HashSet<ColorTarget>,
+    color_slider_modes: HashMap<ColorTarget, ColorSliderMode>,
+    hsv_cache: HashMap<(Entity, ColorTarget), [f32; 3]>,
+    color_slider_bounds: Rc<RefCell<HashMap<ColorSliderKey, Bounds<Pixels>>>>,
+    active_color_drag: Option<ActiveColorDrag>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -212,6 +267,11 @@ impl InspectorPanel {
             collapsed_components: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             active_edit: None,
+            expanded_color_pickers: HashSet::new(),
+            color_slider_modes: HashMap::new(),
+            hsv_cache: HashMap::new(),
+            color_slider_bounds: Rc::new(RefCell::new(HashMap::new())),
+            active_color_drag: None,
         }
     }
 
@@ -237,7 +297,7 @@ impl InspectorPanel {
         entity: Entity,
         field: FieldKey,
         initial_text: String,
-        is_integer: bool,
+        mode: EditMode,
         commit: CommitFn,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -256,7 +316,7 @@ impl InspectorPanel {
             buffer: initial_text,
             cursor: len,
             select_all: true,
-            is_integer,
+            mode,
             commit,
         });
         self.focus_handle.focus(window);
@@ -285,7 +345,7 @@ impl InspectorPanel {
         };
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
-        let is_integer = edit.is_integer;
+        let mode = edit.mode;
 
         match ks.key.as_str() {
             "enter" => {
@@ -330,11 +390,16 @@ impl InspectorPanel {
                 if let Some(text) = raw {
                     let filtered: String = text
                         .chars()
-                        .filter(|c| is_allowed_numeric_char(*c, is_integer))
+                        .filter(|c| is_allowed_edit_char(*c, mode))
                         .collect();
                     if !filtered.is_empty() {
-                        edit.insert_str(&filtered);
-                        cx.notify();
+                        if mode == EditMode::HexColor && !edit.select_all && edit.buffer.len() >= 7
+                        {
+                            // Cap hex input at `#RRGGBB` (7 chars).
+                        } else {
+                            edit.insert_str(&filtered);
+                            cx.notify();
+                        }
                     }
                 }
             }
@@ -355,6 +420,37 @@ impl InspectorPanel {
         display_text: String,
         edit_text: String,
         is_integer: bool,
+        commit: CommitFn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mode = if is_integer {
+            EditMode::Integer
+        } else {
+            EditMode::Float
+        };
+        self.render_value_box_with_mode(
+            id,
+            width,
+            entity,
+            field,
+            display_text,
+            edit_text,
+            mode,
+            commit,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_value_box_with_mode(
+        &self,
+        id: impl Into<ElementId>,
+        width: f32,
+        entity: Entity,
+        field: FieldKey,
+        display_text: String,
+        edit_text: String,
+        mode: EditMode,
         commit: CommitFn,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -442,7 +538,7 @@ impl InspectorPanel {
                             entity,
                             field.clone(),
                             edit_text.clone(),
-                            is_integer,
+                            mode,
                             Rc::clone(&commit),
                             window,
                             cx,
@@ -590,6 +686,594 @@ impl InspectorPanel {
                     ),
             )
             .into_any_element()
+    }
+
+    fn resolve_hsv(&self, entity: Entity, target: ColorTarget, srgb: [f32; 3]) -> [f32; 3] {
+        if let Some(&cached) = self.hsv_cache.get(&(entity, target)) {
+            let back = hsv_to_srgb(cached);
+            let max_diff = (back[0] - srgb[0])
+                .abs()
+                .max((back[1] - srgb[1]).abs())
+                .max((back[2] - srgb[2]).abs());
+            if max_diff <= 0.008 {
+                return cached;
+            }
+        }
+        srgb_to_hsv(srgb)
+    }
+
+    fn current_color_for_target(
+        &self,
+        entity: Entity,
+        target: ColorTarget,
+    ) -> Option<([f32; 3], f32)> {
+        let info = self.host.borrow().inspect_selected()?;
+        if info.entity != entity {
+            return None;
+        }
+        match target {
+            ColorTarget::PointLight2d => {
+                let light = info.point_light_2d?;
+                Some((linear_rgb_to_srgb(light.color), 1.0))
+            }
+            ColorTarget::Sprite => {
+                let sprite = info.sprite?;
+                let [r, g, b, a] = sprite.color.0;
+                Some((srgb_u8_to_f32([r, g, b]), f32::from(a) / 255.0))
+            }
+        }
+    }
+
+    fn apply_color_change(
+        &mut self,
+        entity: Entity,
+        target: ColorTarget,
+        srgb: [f32; 3],
+        alpha: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let inspected = self.host.borrow().inspect_selected();
+        let Some(info) = inspected else {
+            return;
+        };
+        if info.entity != entity {
+            return;
+        }
+        match target {
+            ColorTarget::PointLight2d => {
+                let Some(light) = info.point_light_2d else {
+                    return;
+                };
+                let mut next = light;
+                next.color = srgb_to_linear_rgb(srgb);
+                if next != light {
+                    self.run_cmd(
+                        Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                        cx,
+                    );
+                }
+            }
+            ColorTarget::Sprite => {
+                let Some(sprite) = info.sprite else {
+                    return;
+                };
+                let [r, g, b] = srgb_f32_to_u8(srgb);
+                let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let mut next = sprite.clone();
+                next.color = Color::rgba(r, g, b, a);
+                if next.color != sprite.color {
+                    self.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(sprite), Some(next))),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_color_channel_t(
+        &mut self,
+        entity: Entity,
+        target: ColorTarget,
+        channel: ColorChannel,
+        t: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((mut srgb, mut alpha)) = self.current_color_for_target(entity, target) else {
+            return;
+        };
+        let t = t.clamp(0.0, 1.0);
+        match channel {
+            ColorChannel::Hue | ColorChannel::Sat | ColorChannel::Val => {
+                let mut hsv = self.resolve_hsv(entity, target, srgb);
+                match channel {
+                    ColorChannel::Hue => hsv[0] = (t * 360.0).min(359.999),
+                    ColorChannel::Sat => hsv[1] = t,
+                    ColorChannel::Val => hsv[2] = t,
+                    _ => {}
+                }
+                self.hsv_cache.insert((entity, target), hsv);
+                srgb = hsv_to_srgb(hsv);
+            }
+            ColorChannel::Red => {
+                srgb[0] = t;
+                self.hsv_cache.insert((entity, target), srgb_to_hsv(srgb));
+            }
+            ColorChannel::Green => {
+                srgb[1] = t;
+                self.hsv_cache.insert((entity, target), srgb_to_hsv(srgb));
+            }
+            ColorChannel::Blue => {
+                srgb[2] = t;
+                self.hsv_cache.insert((entity, target), srgb_to_hsv(srgb));
+            }
+            ColorChannel::Alpha => {
+                alpha = t;
+            }
+        }
+        self.apply_color_change(entity, target, srgb, alpha, cx);
+    }
+
+    fn on_color_drag_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_color_drag else {
+            return;
+        };
+        if drag.track_width <= 1.0 {
+            return;
+        }
+        let mouse_x: f32 = event.position.x.into();
+        let t = ((mouse_x - drag.track_left) / drag.track_width).clamp(0.0, 1.0);
+        self.apply_color_channel_t(drag.entity, drag.target, drag.channel, t, cx);
+    }
+
+    fn on_color_drag_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_color_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_color_slider(
+        &self,
+        id_prefix: &'static str,
+        entity: Entity,
+        target: ColorTarget,
+        channel: ColorChannel,
+        label: &'static str,
+        t: f32,
+        readout: String,
+        srgb: [f32; 3],
+        hsv: [f32; 3],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = ColorSliderKey { target, channel };
+        let bounds_map = Rc::clone(&self.color_slider_bounds);
+        let bounds_for_down = Rc::clone(&self.color_slider_bounds);
+        let t_clamped = t.clamp(0.0, 1.0);
+
+        let track_canvas = canvas(
+            move |bounds, _window, _cx| {
+                bounds_map.borrow_mut().insert(key, bounds);
+            },
+            move |bounds, _state, window, _cx| {
+                const STEPS: usize = 24;
+                let left: f32 = bounds.origin.x.into();
+                let top: f32 = bounds.origin.y.into();
+                let width: f32 = bounds.size.width.into();
+                let height: f32 = bounds.size.height.into();
+                if width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                let step_w = width / STEPS as f32;
+                for i in 0..STEPS {
+                    let frac = (i as f32 + 0.5) / STEPS as f32;
+                    let sample_srgb = match channel {
+                        ColorChannel::Hue => hsv_to_srgb([frac * 360.0, 1.0, 1.0]),
+                        ColorChannel::Sat => hsv_to_srgb([hsv[0], frac, hsv[2].max(0.15)]),
+                        ColorChannel::Val => hsv_to_srgb([hsv[0], hsv[1], frac]),
+                        ColorChannel::Red => [frac, srgb[1], srgb[2]],
+                        ColorChannel::Green => [srgb[0], frac, srgb[2]],
+                        ColorChannel::Blue => [srgb[0], srgb[1], frac],
+                        ColorChannel::Alpha => {
+                            let bg = 0.14;
+                            [
+                                bg + (srgb[0] - bg) * frac,
+                                bg + (srgb[1] - bg) * frac,
+                                bg + (srgb[2] - bg) * frac,
+                            ]
+                        }
+                    };
+                    let x0 = left + i as f32 * step_w;
+                    let seg_w = if i + 1 == STEPS {
+                        (left + width - x0).max(0.0)
+                    } else {
+                        step_w + 0.5
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x0), px(top)), size(px(seg_w), px(height))),
+                        rgb(srgb_f32_to_u32(sample_srgb)),
+                    ));
+                }
+
+                // Thumb indicator (dark outer + white inner bar).
+                let thumb_x = left + t_clamped * width;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px((thumb_x - 2.5).clamp(left, (left + width - 5.0).max(left))), px(top)),
+                        size(px(5.0), px(height)),
+                    ),
+                    rgb(0x0f172a),
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px((thumb_x - 1.5).clamp(left, (left + width - 3.0).max(left))), px(top + 1.0)),
+                        size(px(3.0), px((height - 2.0).max(1.0))),
+                    ),
+                    rgb(0xffffff),
+                ));
+            },
+        )
+        .size_full();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(14.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id((id_prefix, channel as usize))
+                    .flex_1()
+                    .h(px(14.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(rgb(0x2e3340))
+                    .overflow_hidden()
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.commit_active_edit(cx);
+                            if let Some(bounds) = bounds_for_down.borrow().get(&key).copied() {
+                                let track_left: f32 = bounds.origin.x.into();
+                                let track_width: f32 = bounds.size.width.into();
+                                if track_width > 1.0 {
+                                    this.active_color_drag = Some(ActiveColorDrag {
+                                        entity,
+                                        target,
+                                        channel,
+                                        track_left,
+                                        track_width,
+                                    });
+                                    let mouse_x: f32 = event.position.x.into();
+                                    let click_t = ((mouse_x - track_left) / track_width).clamp(0.0, 1.0);
+                                    this.apply_color_channel_t(entity, target, channel, click_t, cx);
+                                }
+                            }
+                        }),
+                    )
+                    .child(track_canvas),
+            )
+            .child(
+                div()
+                    .w(px(34.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(0xcbd5e1))
+                    .child(readout),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_color_editor(
+        &self,
+        id_prefix: &'static str,
+        entity: Entity,
+        target: ColorTarget,
+        srgb: [f32; 3],
+        alpha: Option<f32>,
+        presets: &[(&'static str, [f32; 3])],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.expanded_color_pickers.contains(&target);
+        let slider_mode = self
+            .color_slider_modes
+            .get(&target)
+            .copied()
+            .unwrap_or(ColorSliderMode::Hsv);
+        let hex_str = srgb_to_hex(srgb);
+        let preview_u32 = srgb_f32_to_u32(srgb);
+        let alpha_val = alpha.unwrap_or(1.0);
+
+        let hex_commit: CommitFn = Rc::new(move |this, text, cx| {
+            if let Some(parsed) = parse_hex_to_srgb(text) {
+                this.hsv_cache.insert((entity, target), srgb_to_hsv(parsed));
+                this.apply_color_change(entity, target, parsed, alpha_val, cx);
+            }
+        });
+        let hex_box = self.render_value_box_with_mode(
+            (id_prefix, 100usize),
+            66.0,
+            entity,
+            FieldKey::Static(id_prefix),
+            hex_str.clone(),
+            hex_str,
+            EditMode::HexColor,
+            hex_commit,
+            cx,
+        );
+
+        let header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(5.0))
+            .pt(px(2.0))
+            .child(
+                div()
+                    .w(px(58.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Color"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id((id_prefix, 101usize))
+                            .w(px(22.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(preview_u32))
+                            .border_1()
+                            .border_color(if expanded {
+                                rgb(0x60a5fa)
+                            } else {
+                                rgb(0x475569)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_color_pickers.remove(&target) {
+                                    this.expanded_color_pickers.insert(target);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(hex_box)
+                    .child(
+                        div()
+                            .id((id_prefix, 102usize))
+                            .px(px(5.0))
+                            .h(px(18.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if expanded { rgb(0x2563eb) } else { rgb(0x2b303b) })
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(if expanded { rgb(0xffffff) } else { rgb(0xcbd5e1) })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_color_pickers.remove(&target) {
+                                    this.expanded_color_pickers.insert(target);
+                                }
+                                cx.notify();
+                            }))
+                            .child(if expanded { "▴" } else { "▾" }),
+                    ),
+            );
+
+        let mut preset_row = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(div().w(px(58.0)));
+        for &(preset_id, preset_srgb) in presets {
+            let is_match = (srgb[0] - preset_srgb[0]).abs() < 0.015
+                && (srgb[1] - preset_srgb[1]).abs() < 0.015
+                && (srgb[2] - preset_srgb[2]).abs() < 0.015;
+            preset_row = preset_row.child(
+                div()
+                    .id(preset_id)
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(rgb(srgb_f32_to_u32(preset_srgb)))
+                    .border_1()
+                    .border_color(if is_match {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0x2e3340)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hsv_cache
+                            .insert((entity, target), srgb_to_hsv(preset_srgb));
+                        this.apply_color_change(entity, target, preset_srgb, alpha_val, cx);
+                    })),
+            );
+        }
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(header_row)
+            .child(preset_row);
+
+        if expanded {
+            let hsv = self.resolve_hsv(entity, target, srgb);
+            let mode_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("Sliders"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(small_chip(
+                            (id_prefix, 103usize),
+                            "HSV",
+                            slider_mode == ColorSliderMode::Hsv,
+                            cx.listener(move |this, _, _, cx| {
+                                this.color_slider_modes.insert(target, ColorSliderMode::Hsv);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(small_chip(
+                            (id_prefix, 104usize),
+                            "RGB",
+                            slider_mode == ColorSliderMode::Rgb,
+                            cx.listener(move |this, _, _, cx| {
+                                this.color_slider_modes.insert(target, ColorSliderMode::Rgb);
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+            let mut drawer = div()
+                .p(px(6.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x1b1f29))
+                .border_1()
+                .border_color(rgb(0x2e3340))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(mode_row);
+
+            match slider_mode {
+                ColorSliderMode::Hsv => {
+                    drawer = drawer
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Hue,
+                            "H",
+                            hsv[0] / 360.0,
+                            format!("{}°", hsv[0].round() as u32),
+                            srgb,
+                            hsv,
+                            cx,
+                        ))
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Sat,
+                            "S",
+                            hsv[1],
+                            format!("{}%", (hsv[1] * 100.0).round() as u32),
+                            srgb,
+                            hsv,
+                            cx,
+                        ))
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Val,
+                            "V",
+                            hsv[2],
+                            format!("{}%", (hsv[2] * 100.0).round() as u32),
+                            srgb,
+                            hsv,
+                            cx,
+                        ));
+                }
+                ColorSliderMode::Rgb => {
+                    let [r8, g8, b8] = srgb_f32_to_u8(srgb);
+                    drawer = drawer
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Red,
+                            "R",
+                            srgb[0],
+                            format!("{r8}"),
+                            srgb,
+                            hsv,
+                            cx,
+                        ))
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Green,
+                            "G",
+                            srgb[1],
+                            format!("{g8}"),
+                            srgb,
+                            hsv,
+                            cx,
+                        ))
+                        .child(self.render_color_slider(
+                            id_prefix,
+                            entity,
+                            target,
+                            ColorChannel::Blue,
+                            "B",
+                            srgb[2],
+                            format!("{b8}"),
+                            srgb,
+                            hsv,
+                            cx,
+                        ));
+                }
+            }
+
+            if let Some(a) = alpha {
+                let a_readout = match slider_mode {
+                    ColorSliderMode::Hsv => format!("{}%", (a * 100.0).round() as u32),
+                    ColorSliderMode::Rgb => format!("{}", (a * 255.0).round() as u32),
+                };
+                drawer = drawer.child(self.render_color_slider(
+                    id_prefix,
+                    entity,
+                    target,
+                    ColorChannel::Alpha,
+                    "A",
+                    a,
+                    a_readout,
+                    srgb,
+                    hsv,
+                    cx,
+                ));
+            }
+
+            container = container.child(drawer);
+        }
+
+        container.into_any_element()
     }
 
     fn render_transform_card(
@@ -1535,48 +2219,22 @@ impl InspectorPanel {
             _ => {}
         }
 
-        let palette: [(&'static str, Color, u32); 6] = [
-            ("sw-sky", Color::rgba(82, 184, 245, 255), 0x52b8f5),
-            ("sw-mint", Color::rgba(92, 199, 122, 255), 0x5cc77a),
-            ("sw-amber", Color::rgba(242, 166, 71, 255), 0xf2a647),
-            ("sw-coral", Color::rgba(235, 89, 115, 255), 0xeb5973),
-            ("sw-violet", Color::rgba(167, 139, 250, 255), 0xa78bfa),
-            ("sw-white", Color::rgba(240, 244, 248, 255), 0xf0f4f8),
-        ];
-
-        let mut swatch_row = div().flex().items_center().gap(px(5.0)).pt(px(2.0)).child(
-            div()
-                .w(px(58.0))
-                .text_xs()
-                .text_color(rgb(0x94a3b8))
-                .child("Color"),
+        let swatch_row = self.render_color_editor(
+            "spr-color",
+            entity,
+            ColorTarget::Sprite,
+            srgb_u8_to_f32([sprite.color.0[0], sprite.color.0[1], sprite.color.0[2]]),
+            Some(f32::from(sprite.color.0[3]) / 255.0),
+            &[
+                ("sw-sky", srgb_u8_to_f32([82, 184, 245])),
+                ("sw-mint", srgb_u8_to_f32([92, 199, 122])),
+                ("sw-amber", srgb_u8_to_f32([242, 166, 71])),
+                ("sw-coral", srgb_u8_to_f32([235, 89, 115])),
+                ("sw-violet", srgb_u8_to_f32([167, 139, 250])),
+                ("sw-white", srgb_u8_to_f32([240, 244, 248])),
+            ],
+            cx,
         );
-        for (id, color, hex) in palette {
-            let s_cur = sprite.clone();
-            swatch_row = swatch_row.child(
-                div()
-                    .id(id)
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(3.0))
-                    .cursor_pointer()
-                    .bg(rgb(hex))
-                    .border_1()
-                    .border_color(if sprite.color == color {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0x2e3340)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut next = s_cur.clone();
-                        next.color = color;
-                        this.run_cmd(
-                            Box::new(SetSpriteCommand::new(entity, Some(s_cur.clone()), Some(next))),
-                            cx,
-                        );
-                    })),
-            );
-        }
 
         card.child(
             div()
@@ -1853,6 +2511,15 @@ impl InspectorPanel {
             return card.into_any_element();
         }
         let is_spot = light.is_spot();
+        let light_presets: [(&'static str, [f32; 3]); 7] = [
+            ("lgt-sw-warm", linear_rgb_to_srgb([1.0, 0.92, 0.78])),
+            ("lgt-sw-white", [1.0, 1.0, 1.0]),
+            ("lgt-sw-sky", srgb_u8_to_f32([96, 165, 250])),
+            ("lgt-sw-amber", srgb_u8_to_f32([251, 146, 60])),
+            ("lgt-sw-mint", srgb_u8_to_f32([52, 211, 153])),
+            ("lgt-sw-rose", srgb_u8_to_f32([251, 113, 133])),
+            ("lgt-sw-violet", srgb_u8_to_f32([167, 139, 250])),
+        ];
         let mut card = card
             .child(
                 div()
@@ -1917,6 +2584,15 @@ impl InspectorPanel {
                         }),
                     )),
             )
+            .child(self.render_color_editor(
+                "lgt-color",
+                entity,
+                ColorTarget::PointLight2d,
+                linear_rgb_to_srgb(light.color),
+                None,
+                &light_presets,
+                cx,
+            ))
             .child(self.float_stepper_row(
                 "lgt-intensity",
                 "Intensity",
@@ -4206,6 +4882,12 @@ impl Render for InspectorPanel {
                 self.active_edit = None;
             }
         }
+        if let Some(drag) = self.active_color_drag {
+            let selected = inspected.as_ref().map(|i| i.entity);
+            if selected != Some(drag.entity) {
+                self.active_color_drag = None;
+            }
+        }
 
         let mut panel = div()
             .track_focus(&self.focus_handle)
@@ -4216,6 +4898,9 @@ impl Render for InspectorPanel {
                     this.commit_active_edit(cx);
                 }),
             )
+            .on_mouse_move(cx.listener(Self::on_color_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_color_drag_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_color_drag_up))
             .size_full()
             .p(px(8.0))
             .bg(rgb(0x1c1f26))
@@ -4464,13 +5149,13 @@ fn section_card(
 }
 
 fn small_chip(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &'static str,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .id(id)
+        .id(id.into())
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(3.0))
@@ -4482,8 +5167,12 @@ fn small_chip(
         .child(label)
 }
 
-fn is_allowed_numeric_char(c: char, is_integer: bool) -> bool {
-    c.is_ascii_digit() || c == '-' || c == '+' || (!is_integer && c == '.')
+fn is_allowed_edit_char(c: char, mode: EditMode) -> bool {
+    match mode {
+        EditMode::Integer => c.is_ascii_digit() || c == '-' || c == '+',
+        EditMode::Float => c.is_ascii_digit() || c == '-' || c == '+' || c == '.',
+        EditMode::HexColor => c.is_ascii_hexdigit() || c == '#',
+    }
 }
 
 fn format_float_edit(v: f64) -> String {
@@ -4575,7 +5264,7 @@ fn format_scene_value_summary(val: &SceneValue) -> String {
 mod tests {
     use super::*;
 
-    fn make_edit(text: &str, is_integer: bool) -> ActiveEdit {
+    fn make_edit(text: &str, mode: EditMode) -> ActiveEdit {
         let len = text.len();
         ActiveEdit {
             entity: Entity::new(0, 0),
@@ -4583,14 +5272,14 @@ mod tests {
             buffer: text.to_string(),
             cursor: len,
             select_all: true,
-            is_integer,
+            mode,
             commit: Rc::new(|_, _, _| {}),
         }
     }
 
     #[test]
     fn active_edit_replaces_when_selected_all() {
-        let mut edit = make_edit("12.5", false);
+        let mut edit = make_edit("12.5", EditMode::Float);
         edit.insert_str("3");
         assert_eq!(edit.buffer, "3");
         assert_eq!(edit.cursor, 1);
@@ -4603,7 +5292,7 @@ mod tests {
 
     #[test]
     fn active_edit_cursor_and_deletions() {
-        let mut edit = make_edit("1234", true);
+        let mut edit = make_edit("1234", EditMode::Integer);
         edit.move_right();
         assert!(!edit.select_all);
         assert_eq!(edit.cursor, 4);
@@ -4640,12 +5329,16 @@ mod tests {
     }
 
     #[test]
-    fn allowed_numeric_chars() {
-        assert!(is_allowed_numeric_char('0', true));
-        assert!(is_allowed_numeric_char('-', true));
-        assert!(is_allowed_numeric_char('+', false));
-        assert!(!is_allowed_numeric_char('.', true));
-        assert!(is_allowed_numeric_char('.', false));
-        assert!(!is_allowed_numeric_char('a', false));
+    fn allowed_edit_chars() {
+        assert!(is_allowed_edit_char('0', EditMode::Integer));
+        assert!(is_allowed_edit_char('-', EditMode::Integer));
+        assert!(is_allowed_edit_char('+', EditMode::Float));
+        assert!(!is_allowed_edit_char('.', EditMode::Integer));
+        assert!(is_allowed_edit_char('.', EditMode::Float));
+        assert!(!is_allowed_edit_char('a', EditMode::Float));
+        assert!(is_allowed_edit_char('#', EditMode::HexColor));
+        assert!(is_allowed_edit_char('f', EditMode::HexColor));
+        assert!(is_allowed_edit_char('A', EditMode::HexColor));
+        assert!(!is_allowed_edit_char('g', EditMode::HexColor));
     }
 }

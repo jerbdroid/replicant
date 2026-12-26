@@ -13,6 +13,7 @@ use replicant::{
 
 use super::{EditorCamera2d, ViewportMode};
 use crate::host::mode::EditorMode;
+use crate::ui::color_util::light_gizmo_color;
 
 /// Active 2D viewport manipulation tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -215,17 +216,19 @@ pub fn draw_editor_2d_gizmos_system(
     // 2. PointLight2d radius rings and spotlight cone wedges.
     for (entity, gtf, light) in light_query.iter() {
         let is_sel = gizmo.selected == Some(entity);
-        let color = if is_sel {
-            Color::rgba(255, 220, 100, 230)
+        let alpha = if is_sel { 230 } else { 110 };
+        let color = if !light.enabled {
+            Color::rgba(148, 163, 184, if is_sel { 180 } else { 80 })
         } else {
-            Color::rgba(255, 210, 90, 110)
+            light_gizmo_color(light.color, alpha)
         };
         let origin_world = gtf.translation().truncate();
         if light.is_spot() {
-            let inner_color = if is_sel {
-                Color::rgba(255, 240, 160, 150)
+            let inner_alpha = if is_sel { 150 } else { 70 };
+            let inner_color = if !light.enabled {
+                Color::rgba(148, 163, 184, inner_alpha)
             } else {
-                Color::rgba(255, 230, 130, 70)
+                light_gizmo_color(light.color, inner_alpha)
             };
             let dir = gtf.right().truncate().normalize_or(Vec2::X);
             draw_world_spot_cone(
