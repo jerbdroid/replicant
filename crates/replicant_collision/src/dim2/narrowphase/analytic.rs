@@ -227,6 +227,7 @@ pub fn closest_point_shape_2d(shape: &Shape2d, pose: Pose2d, point: Vec2) -> Opt
                 feature: best_feature,
             })
         }
+        Shape2d::Tilemap(tm) => tm.closest_point(pose, point),
         Shape2d::Compound(_) => None,
     }
 }
@@ -265,6 +266,7 @@ pub fn raycast_shape_2d(
         Shape2d::Capsule(cap) => raycast_capsule_local(*cap, local_ray, max_dist)?,
         Shape2d::Segment(seg) => raycast_segment_local(*seg, local_ray, max_dist)?,
         Shape2d::ConvexPolygon(poly) => raycast_convex_poly_local(poly, local_ray, max_dist)?,
+        Shape2d::Tilemap(tm) => return tm.raycast(pose, ray, max_dist),
         Shape2d::Compound(_) => return None,
     };
 

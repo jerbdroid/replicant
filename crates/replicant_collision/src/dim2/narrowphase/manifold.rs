@@ -21,6 +21,23 @@ pub fn penetration_2d(
     shape_b: &Shape2d,
     pose_b: Pose2d,
 ) -> PenetrationStatus<ContactManifold2d> {
+    // Tilemap static world geometry dispatch.
+    if let Shape2d::Tilemap(tm) = shape_b {
+        return tm.penetration(shape_a, pose_a, pose_b);
+    }
+    if let Shape2d::Tilemap(tm) = shape_a {
+        return match tm.penetration(shape_b, pose_b, pose_a) {
+            PenetrationStatus::Penetrating(mut m) => {
+                for c in m.as_mut_slice() {
+                    c.normal = -c.normal;
+                    std::mem::swap(&mut c.feature_a, &mut c.feature_b);
+                }
+                PenetrationStatus::Penetrating(m)
+            }
+            other => other,
+        };
+    }
+
     // Polygon/Box multi-contact manifold clipping path.
     match (shape_a, shape_b) {
         (Shape2d::Box { half_extents: ha }, Shape2d::Box { half_extents: hb }) => {

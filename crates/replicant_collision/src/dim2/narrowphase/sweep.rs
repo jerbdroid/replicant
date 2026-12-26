@@ -74,7 +74,12 @@ pub fn sweep_2d(
         return LocalSweepHit2d::failed();
     }
 
-    if matches!(shape_a, Shape2d::Compound(_)) || matches!(shape_b, Shape2d::Compound(_)) {
+    if let Shape2d::Tilemap(tm) = shape_b {
+        return tm.sweep(shape_a, pose_a, delta, pose_b);
+    }
+    if matches!(shape_a, Shape2d::Compound(_) | Shape2d::Tilemap(_))
+        || matches!(shape_b, Shape2d::Compound(_))
+    {
         return LocalSweepHit2d::failed();
     }
 

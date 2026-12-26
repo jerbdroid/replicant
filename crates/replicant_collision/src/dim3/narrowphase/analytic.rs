@@ -244,6 +244,7 @@ pub fn closest_point_shape_3d(shape: &Shape3d, pose: Pose3d, point: Vec3) -> Opt
                 feature,
             })
         }
+        Shape3d::TriMesh(mesh) => mesh.closest_point(pose, point),
         Shape3d::ConvexHull(_) | Shape3d::Compound(_) => None,
     }
 }
@@ -281,6 +282,7 @@ pub fn raycast_shape_3d(
         }
         Shape3d::Capsule(cap) => raycast_capsule_local(*cap, local_ray, max_dist)?,
         Shape3d::Triangle(tri) => raycast_triangle_local(*tri, local_ray, max_dist)?,
+        Shape3d::TriMesh(mesh) => return mesh.raycast(pose, ray, max_dist),
         Shape3d::Segment(_) | Shape3d::ConvexHull(_) | Shape3d::Compound(_) => return None,
     };
 

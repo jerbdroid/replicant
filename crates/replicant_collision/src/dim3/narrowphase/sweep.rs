@@ -74,7 +74,12 @@ pub fn sweep_3d(
         return LocalSweepHit3d::failed();
     }
 
-    if matches!(shape_a, Shape3d::Compound(_)) || matches!(shape_b, Shape3d::Compound(_)) {
+    if let Shape3d::TriMesh(mesh) = shape_b {
+        return mesh.sweep(shape_a, pose_a, delta, pose_b);
+    }
+    if matches!(shape_a, Shape3d::Compound(_) | Shape3d::TriMesh(_))
+        || matches!(shape_b, Shape3d::Compound(_))
+    {
         return LocalSweepHit3d::failed();
     }
 

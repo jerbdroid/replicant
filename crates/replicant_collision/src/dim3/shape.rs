@@ -1,9 +1,12 @@
 //! Immutable 3D collision shapes and generational `ShapeStore3d`.
 
+use std::sync::Arc;
+
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::dim3::pose::{Aabb3d, Pose3d};
+use crate::dim3::trimesh::TriMeshCollider3d;
 use crate::handle::ShapeId;
 
 /// 3D sphere centered at local origin.
@@ -139,6 +142,28 @@ pub enum Shape3d {
     ConvexHull(ConvexHull3d),
     /// Composite shape referencing immutable child shapes in the same `ShapeStore3d`.
     Compound(Vec<ShapeInstance3d>),
+    /// Static 3D triangle mesh with local BVH and edge-adjacency internal-edge mitigation.
+    TriMesh(#[serde(with = "arc_trimesh_serde")] Arc<TriMeshCollider3d>),
+}
+
+mod arc_trimesh_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        val: &Arc<TriMeshCollider3d>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Arc<TriMeshCollider3d>, D::Error> {
+        let mut mesh = TriMeshCollider3d::deserialize(d)?;
+        mesh.ensure_bvh();
+        Ok(Arc::new(mesh))
+    }
 }
 
 impl Shape3d {
@@ -225,6 +250,7 @@ impl Shape3d {
             Self::Compound(_) => {
                 Aabb3d::from_center_half_extents(pose.translation, Vec3::ZERO)
             }
+            Self::TriMesh(mesh) => mesh.world_aabb(pose),
         }
     }
 
@@ -270,7 +296,7 @@ impl Shape3d {
                 }
             }
             Self::ConvexHull(hull) => hull.support_local(local_dir).1,
-            Self::Compound(_) => return None,
+            Self::Compound(_) | Self::TriMesh(_) => return None,
         };
         Some(pose.transform_point(local_pt))
     }

@@ -3,6 +3,7 @@
 pub mod narrowphase;
 pub mod pose;
 pub mod shape;
+pub mod trimesh;
 pub mod world;
 
 pub use narrowphase::analytic::{
@@ -19,4 +20,5 @@ pub use shape::{
     Capsule3d, ConvexHull3d, Segment3d, Shape3d, ShapeInstance3d, ShapeSource3d, ShapeStore3d,
     Sphere3d, Triangle3d,
 };
+pub use trimesh::{MeshEdgeKind, TriEdgeAdjacency, TriMeshCollider3d};
 pub use world::{ColliderDesc3d, ColliderRecord3d, CollisionWorld3d};

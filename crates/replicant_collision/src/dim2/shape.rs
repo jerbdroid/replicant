@@ -1,9 +1,12 @@
 //! Immutable 2D collision shapes and generational `ShapeStore2d`.
 
+use std::sync::Arc;
+
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::dim2::pose::{Aabb2d, Pose2d};
+use crate::dim2::tilemap::TilemapGridCollider2d;
 use crate::handle::ShapeId;
 
 /// 2D circle centered at local origin.
@@ -156,6 +159,28 @@ pub enum Shape2d {
     ConvexPolygon(ConvexPolygon2d),
     /// Composite shape referencing immutable child shapes in the same `ShapeStore2d`.
     Compound(Vec<ShapeInstance2d>),
+    /// Static 2D tilemap with merged exterior boundary edges and internal-edge elimination.
+    Tilemap(#[serde(with = "arc_tilemap_serde")] Arc<TilemapGridCollider2d>),
+}
+
+mod arc_tilemap_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        val: &Arc<TilemapGridCollider2d>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Arc<TilemapGridCollider2d>, D::Error> {
+        let mut tm = TilemapGridCollider2d::deserialize(d)?;
+        tm.ensure_bvh();
+        Ok(Arc::new(tm))
+    }
 }
 
 impl Shape2d {
@@ -233,6 +258,7 @@ impl Shape2d {
             Self::Compound(_) => {
                 Aabb2d::from_center_half_extents(pose.translation, Vec2::ZERO)
             }
+            Self::Tilemap(tm) => tm.world_aabb(pose),
         }
     }
 
@@ -265,7 +291,7 @@ impl Shape2d {
                 }
             }
             Self::ConvexPolygon(poly) => poly.support_local(local_dir).1,
-            Self::Compound(_) => return None,
+            Self::Compound(_) | Self::Tilemap(_) => return None,
         };
         Some(pose.transform_point(local_pt))
     }

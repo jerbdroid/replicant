@@ -19,6 +19,23 @@ pub fn penetration_3d(
     shape_b: &Shape3d,
     pose_b: Pose3d,
 ) -> PenetrationStatus<ContactManifold3d> {
+    // Static TriMesh dispatch (with internal-edge mitigation).
+    if let Shape3d::TriMesh(mesh) = shape_b {
+        return mesh.penetration(shape_a, pose_a, pose_b);
+    }
+    if let Shape3d::TriMesh(mesh) = shape_a {
+        return match mesh.penetration(shape_b, pose_b, pose_a) {
+            PenetrationStatus::Penetrating(mut m) => {
+                for c in m.as_mut_slice() {
+                    c.normal = -c.normal;
+                    std::mem::swap(&mut c.feature_a, &mut c.feature_b);
+                }
+                PenetrationStatus::Penetrating(m)
+            }
+            other => other,
+        };
+    }
+
     // Multi-contact face clipping for Box–Box.
     if let (Shape3d::Box { half_extents: ha }, Shape3d::Box { half_extents: hb }) =
         (shape_a, shape_b)

@@ -3,6 +3,7 @@
 pub mod narrowphase;
 pub mod pose;
 pub mod shape;
+pub mod tilemap;
 pub mod world;
 
 pub use narrowphase::analytic::{
@@ -19,4 +20,5 @@ pub use shape::{
     Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d, ShapeInstance2d, ShapeSource2d,
     ShapeStore2d,
 };
+pub use tilemap::{BoundaryEdge2d, TilemapGridCollider2d};
 pub use world::{ColliderDesc2d, ColliderRecord2d, CollisionWorld2d};
