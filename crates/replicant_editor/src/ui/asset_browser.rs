@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use crate::host::{AssetKind, EngineHost};
-use crate::ui::{EditorChanged, OpenScriptFile};
+use crate::ui::{EditorChanged, OpenInputMapFile, OpenScriptFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BrowseRoot {
@@ -31,6 +31,7 @@ pub struct AssetBrowserPanel {
 
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
 impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
+impl EventEmitter<OpenInputMapFile> for AssetBrowserPanel {}
 
 impl AssetBrowserPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
@@ -185,7 +186,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | TEX to spawn | .rs to edit | .wasm to load | x to remove SCR"),
+                    .child("Click DIR to enter | SCN to open | INP to edit | TEX to spawn | .rs to edit | .wasm to load"),
             );
 
         let mut grid = div()
@@ -220,6 +221,7 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Directory => rgb(0x475569),
                     AssetKind::Scene => rgb(0x2563eb),
                     AssetKind::Prefab => rgb(0x7c3aed),
+                    AssetKind::InputMap => rgb(0x0ea5e9),
                     AssetKind::Texture => rgb(0x059669),
                     AssetKind::Gltf => rgb(0xd97706),
                     AssetKind::Shader => rgb(0xdb2777),
@@ -266,6 +268,14 @@ impl Render for AssetBrowserPanel {
                                         log::error!("Failed to open scene asset: {err}");
                                     }
                                     cx.emit(EditorChanged);
+                                    cx.notify();
+                                }
+                                AssetKind::InputMap => {
+                                    if let Some(full_path) =
+                                        this.host.borrow().resolve_asset_path(&rel_path)
+                                    {
+                                        cx.emit(OpenInputMapFile(full_path));
+                                    }
                                     cx.notify();
                                 }
                                 AssetKind::Texture => {

@@ -72,6 +72,18 @@ impl<'a> ScriptContext<'a> {
 
     #[inline]
     #[must_use]
+    pub fn is_action_just_released(&self, action: &str) -> bool {
+        self.world.input().is_action_just_released(action)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn input_axis_1d(&self, axis: &str) -> f32 {
+        self.world.input().axis_1d(axis)
+    }
+
+    #[inline]
+    #[must_use]
     pub fn input_axis_2d(&self, axis: &str) -> glam::Vec2 {
         self.world.input().axis_2d(axis)
     }

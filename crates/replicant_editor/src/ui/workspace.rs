@@ -33,9 +33,10 @@ use crate::ui::quick_input::file_index::{
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
-    AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel, InspectorPanel, OpenScriptFile,
-    QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
+    ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel,
+    InspectorPanel, OpenInputMapFile, OpenScriptFile, QuickInputEvent, QuickInputMode,
+    QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow, ScriptEditorPanel, TitleBar,
+    TitleBarAction, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -64,6 +65,7 @@ enum CenterViewMode {
     Scene,
     Code,
     Split,
+    InputMap,
 }
 
 impl CenterViewMode {
@@ -72,6 +74,7 @@ impl CenterViewMode {
             Self::Scene => "scene",
             Self::Code => "code",
             Self::Split => "split",
+            Self::InputMap => "input_map",
         }
     }
 
@@ -79,6 +82,7 @@ impl CenterViewMode {
         match s {
             "code" => Self::Code,
             "split" => Self::Split,
+            "input_map" => Self::InputMap,
             _ => Self::Scene,
         }
     }
@@ -153,6 +157,7 @@ pub struct EditorWorkspace {
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
     script_editor: Entity<ScriptEditorPanel>,
+    action_map_editor: Entity<ActionMapEditorPanel>,
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
@@ -201,12 +206,13 @@ impl EditorWorkspace {
         let modal_focus_handle = cx.focus_handle();
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
-        let viewport = cx.new(|_cx| ViewportPanel::new(Rc::clone(&host)));
+        let viewport = cx.new(|cx| ViewportPanel::new(Rc::clone(&host), cx));
         let script_editor = cx.new(|cx| {
             let mut panel = ScriptEditorPanel::new(Rc::clone(&host), cx);
             panel.set_format_on_save(session.format_on_save);
             panel
         });
+        let action_map_editor = cx.new(|cx| ActionMapEditorPanel::new(Rc::clone(&host), cx));
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|_cx| AssetBrowserPanel::new(Rc::clone(&host)));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
@@ -281,6 +287,21 @@ impl EditorWorkspace {
         let sub_open = cx.subscribe(&asset_browser, |this, _, event: &OpenScriptFile, cx| {
             this.open_script_in_editor(event.0.clone(), cx);
         });
+        let sub_open_inp = cx.subscribe(&asset_browser, |this, _, event: &OpenInputMapFile, cx| {
+            let path = event.0.clone();
+            let res = cx.update_entity(&this.action_map_editor, |ed, cx| ed.open_file(&path, cx));
+            if let Err(err) = res {
+                log::error!("Failed to open input map '{}': {err}", path.display());
+            } else {
+                this.center_mode = CenterViewMode::InputMap;
+                this.save_active_project_session(cx);
+                this.notify_all(cx);
+            }
+        });
+        let sub_inp = cx.subscribe(&action_map_editor, |this, _, _: &EditorChanged, cx| {
+            this.refresh_workspace_files(cx);
+            this.notify_all(cx);
+        });
         let sub_c = cx.subscribe(&console, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
@@ -351,6 +372,7 @@ impl EditorWorkspace {
             hierarchy,
             viewport,
             script_editor,
+            action_map_editor,
             inspector,
             asset_browser,
             console,
@@ -379,7 +401,18 @@ impl EditorWorkspace {
             publish_modal: None,
             project_error: startup_error,
             _subscriptions: vec![
-                sub_t, sub_ta, sub_h, sub_i, sub_v, sub_s, sub_a, sub_open, sub_c, sub_qi,
+                sub_t,
+                sub_ta,
+                sub_h,
+                sub_i,
+                sub_v,
+                sub_s,
+                sub_a,
+                sub_open,
+                sub_open_inp,
+                sub_inp,
+                sub_c,
+                sub_qi,
             ],
             _build_poll_task: build_poll_task,
         };
@@ -478,6 +511,7 @@ impl EditorWorkspace {
 
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
 
@@ -497,6 +531,9 @@ impl EditorWorkspace {
         self.modal_cursor_blink.stop();
         self.session.record_project_opened(&loaded);
         self.session.save();
+        cx.update_entity(&self.action_map_editor, |ed, cx| {
+            ed.open_project_default(cx);
+        });
 
         if let Some(ps) = restored_session {
             self.apply_project_session(&ps, cx);
@@ -517,6 +554,7 @@ impl EditorWorkspace {
         self.save_active_project_session(cx);
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
 
@@ -534,6 +572,9 @@ impl EditorWorkspace {
                 self.bottom_tab = BottomTab::Assets;
                 self.session.record_project_opened(&project);
                 self.session.save();
+                cx.update_entity(&self.action_map_editor, |ed, cx| {
+                    ed.open_project_default(cx);
+                });
                 self.reset_workspace_file_index();
                 self.refresh_workspace_files(cx);
                 self.save_active_project_session(cx);
@@ -553,6 +594,7 @@ impl EditorWorkspace {
         self.save_active_project_session(cx);
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
+        cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
         let close_res = self.host.borrow_mut().close_project();
@@ -860,6 +902,7 @@ impl EditorWorkspace {
         cx.update_entity(&self.hierarchy, |_, cx| cx.notify());
         cx.update_entity(&self.inspector, |_, cx| cx.notify());
         cx.update_entity(&self.asset_browser, |_, cx| cx.notify());
+        cx.update_entity(&self.action_map_editor, |_, cx| cx.notify());
         cx.update_entity(&self.console, |_, cx| cx.notify());
         cx.notify();
     }
@@ -1339,6 +1382,35 @@ impl EditorWorkspace {
                 self.notify_all(cx);
             }
             // View / Layout
+            "view.center_input_map" => {
+                self.center_mode = CenterViewMode::InputMap;
+                if self.action_map_editor.read(cx).file_path().is_none() {
+                    cx.update_entity(&self.action_map_editor, |ed, cx| {
+                        ed.open_project_default(cx);
+                    });
+                }
+                custom_focus = Some(self.action_map_editor.read(cx).focus_handle());
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "input.new_map" => {
+                let res = self.host.borrow_mut().create_input_map_file("input_map");
+                match res {
+                    Ok(path) => {
+                        let _ = cx.update_entity(&self.action_map_editor, |ed, cx| {
+                            ed.open_file(&path, cx)
+                        });
+                        self.center_mode = CenterViewMode::InputMap;
+                        custom_focus = Some(self.action_map_editor.read(cx).focus_handle());
+                        self.refresh_workspace_files(cx);
+                        self.save_active_project_session(cx);
+                        self.notify_all(cx);
+                    }
+                    Err(err) => {
+                        log::error!("Failed to create input map: {err}");
+                    }
+                }
+            }
             "view.center_scene" => {
                 self.center_mode = CenterViewMode::Scene;
                 self.save_active_project_session(cx);
@@ -1406,9 +1478,23 @@ impl EditorWorkspace {
                 {
                     if let Err(err) = self.host.borrow_mut().open_asset_scene(rel_asset) {
                         log::error!("Failed to open scene '{}': {err}", entry.rel_path);
-                    } else if self.center_mode == CenterViewMode::Code {
+                    } else if matches!(
+                        self.center_mode,
+                        CenterViewMode::Code | CenterViewMode::InputMap
+                    ) {
                         self.center_mode = CenterViewMode::Scene;
                     }
+                }
+            }
+            WorkspaceFileKind::InputMap => {
+                let res = cx.update_entity(&self.action_map_editor, |ed, cx| {
+                    ed.open_file(&entry.abs_path, cx)
+                });
+                if let Err(err) = res {
+                    log::error!("Failed to open input map '{}': {err}", entry.rel_path);
+                } else {
+                    self.center_mode = CenterViewMode::InputMap;
+                    custom_focus = Some(self.action_map_editor.read(cx).focus_handle());
                 }
             }
             WorkspaceFileKind::Wasm => {
@@ -1438,7 +1524,10 @@ impl EditorWorkspace {
                 if let Err(err) = open_res {
                     log::error!("Failed to open file '{}': {err}", entry.rel_path);
                 } else {
-                    if self.center_mode == CenterViewMode::Scene {
+                    if matches!(
+                        self.center_mode,
+                        CenterViewMode::Scene | CenterViewMode::InputMap
+                    ) {
                         self.center_mode = CenterViewMode::Code;
                     }
                     custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
@@ -1884,6 +1973,23 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
+                    .child(toolbar_btn(
+                        "view-input-map-btn",
+                        "Input",
+                        self.center_mode == CenterViewMode::InputMap,
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            this.center_mode = CenterViewMode::InputMap;
+                            if this.action_map_editor.read(cx).file_path().is_none() {
+                                cx.update_entity(&this.action_map_editor, |ed, cx| {
+                                    ed.open_project_default(cx);
+                                });
+                            }
+                            let fh = this.action_map_editor.read(cx).focus_handle();
+                            window.focus(&fh);
+                            cx.notify();
+                        }),
+                    ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_btn(
                         "new-ecs-script-btn",
@@ -2279,6 +2385,12 @@ impl Render for EditorWorkspace {
                                     .h_full()
                                     .overflow_hidden()
                                     .child(self.script_editor.clone()),
+                                CenterViewMode::InputMap => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(self.action_map_editor.clone()),
                                 CenterViewMode::Split => {
                                     let left_pct = self.split_ratio;
                                     let right_pct = 1.0 - self.split_ratio;

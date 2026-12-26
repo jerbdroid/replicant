@@ -20,6 +20,9 @@ use replicant_gfx::{
 };
 use replicant_io::{FileChangeEvent, FileChangeEvents, FileSystem, IoCompletion, IoEvents};
 
+use crate::input_map::{
+    ActionMapAssetLoader, ActiveActionMap, sync_action_map_asset_system,
+};
 use crate::plugins::graphics::GraphicsPlugin;
 use crate::plugins::window::WindowPlugin;
 use crate::runtime::{poll_file_changes_system, poll_io_completions_system};
@@ -205,9 +208,18 @@ impl Plugin for AssetPlugin {
             app.insert_resource(server);
         }
 
+        if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
+            server.register_loader(ActionMapAssetLoader::new());
+        }
+        app.init_resource::<ActiveActionMap>();
+
         app.add_systems(
             ScheduleLabel::PreUpdate,
             asset_hot_reload_system.in_set(PreUpdateSet::AssetHotReload),
+        )
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            sync_action_map_asset_system.after(PostUpdateSet::AssetCommit),
         );
     }
 

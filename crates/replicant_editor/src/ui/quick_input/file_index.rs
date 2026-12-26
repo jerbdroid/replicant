@@ -14,6 +14,7 @@ const MAX_RESULTS: usize = 200;
 pub enum WorkspaceFileKind {
     Script,
     Scene,
+    InputMap,
     Config,
     Shader,
     Markdown,
@@ -33,6 +34,9 @@ impl WorkspaceFileKind {
 
         if name.ends_with(".rscene.ron") {
             return Self::Scene;
+        }
+        if name.ends_with(".rinput.ron") {
+            return Self::InputMap;
         }
 
         let ext = path
@@ -66,6 +70,7 @@ impl WorkspaceFileKind {
         let (label, bg) = match self {
             Self::Script => ("SCR", 0x0891b2),
             Self::Scene => ("SCN", 0x2563eb),
+            Self::InputMap => ("INP", 0x0ea5e9),
             Self::Config => ("CFG", 0x7c3aed),
             Self::Shader => ("SHD", 0xdb2777),
             Self::Markdown => ("DOC", 0x475569),

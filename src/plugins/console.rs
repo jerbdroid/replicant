@@ -23,6 +23,7 @@ use crate::console::{
     drain_captured_logs, execute_command_line, install_console_logger, register_builtin_commands,
     register_builtin_cvars,
 };
+use crate::input_map::ActiveActionMap;
 use crate::plugins::text::{DebugText, TextPlugin, TextScale};
 
 /// System set containing [`console_execute_system`] so rendering and game systems
@@ -127,6 +128,12 @@ impl Plugin for ConsolePlugin {
         if let Some(actions) = app.world_mut().resource_mut::<ActionMap>() {
             for &key in &self.toggle_keys {
                 actions.bind_action("console_toggle", InputBinding::Key(key));
+            }
+        }
+        app.init_resource::<ActiveActionMap>();
+        if let Some(active) = app.world_mut().resource_mut::<ActiveActionMap>() {
+            for &key in &self.toggle_keys {
+                active.bind_engine_default_action("console_toggle", InputBinding::Key(key));
             }
         }
 

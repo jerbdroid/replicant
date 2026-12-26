@@ -9,6 +9,7 @@
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
 pub mod console;
+pub mod input_map;
 pub mod plugins;
 pub mod runtime;
 pub mod scene;
@@ -93,10 +94,15 @@ pub use io::{
     IoResult, MemoryBackend, MountBackend, MountId, NativeFsBackend, PakBackend, PakCompression,
     PakEntry, PakToc, PakWriter, StorageDomain, VfsPath, VfsUri,
 };
+pub use input_map::{
+    ActionMapAsset, ActionMapAssetLoader, ActiveActionMap, load_action_map_asset,
+    sync_action_map_asset_system,
+};
 pub use platform::{
-    ActionMap, Axis2DSource, InputBinding, InputEvent, InputState, KeyCode, LogicalSize,
-    MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents, PumpStatus,
-    WindowDesc, WindowEvent, WindowId,
+    ACTION_MAP_SCHEMA_VERSION, ActionMap, ActionMapDocument, Axis1DSource, Axis2DSource,
+    GamepadAxis, GamepadButton, GamepadState, InputBinding, InputEvent, InputState, KeyCode,
+    LogicalSize, MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents,
+    PumpStatus, WindowDesc, WindowEvent, WindowId,
 };
 pub use console::{
     CVarChangeHook, CVarEntry, CVarRegistry, CVarValue, CapturedLog, CommandArgs, CommandFn,

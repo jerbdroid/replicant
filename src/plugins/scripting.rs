@@ -376,6 +376,15 @@ fn snapshot_input(world: &World) -> ScriptInputSnapshot {
             if actions.is_action_just_pressed(name, input) {
                 snap.actions_just_pressed.insert(name.to_owned());
             }
+            if actions.is_action_just_released(name, input) {
+                snap.actions_just_released.insert(name.to_owned());
+            }
+        }
+        for axis in actions.axis_1d_names() {
+            let v = actions.axis_1d(axis, input);
+            if v != 0.0 {
+                snap.axes_1d.insert(axis.to_owned(), v);
+            }
         }
         for axis in actions.axis_2d_names() {
             let v = actions.axis_2d(axis, input);

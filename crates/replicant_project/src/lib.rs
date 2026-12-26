@@ -137,6 +137,8 @@ pub struct ProjectManifest {
     pub name: String,
     #[serde(default)]
     pub default_scene: Option<PathBuf>,
+    #[serde(default)]
+    pub default_input_map: Option<PathBuf>,
     #[serde(default = "default_assets_dir")]
     pub assets_dir: PathBuf,
     #[serde(default = "default_scripts_dir")]
@@ -166,6 +168,7 @@ impl ProjectManifest {
             schema_version: PROJECT_MANIFEST_VERSION,
             name: name.into(),
             default_scene: Some(PathBuf::from("scenes/main.rscene.ron")),
+            default_input_map: Some(PathBuf::from("input/default.rinput.ron")),
             assets_dir: default_assets_dir(),
             scripts_dir: default_scripts_dir(),
             sdk_path: None,
@@ -284,6 +287,7 @@ impl LoadedProject {
         for dir in [
             loaded.assets_dir(),
             loaded.scenes_dir(),
+            loaded.input_dir(),
             loaded.assets_dir().join("textures"),
             loaded.scripts_wasm_output_dir(),
             loaded.scripts_dir().join("src"),
@@ -296,6 +300,21 @@ impl LoadedProject {
         let manifest_ron = loaded.manifest.to_ron_pretty()?;
         std::fs::write(loaded.manifest_path(), format!("{manifest_ron}\n"))
             .map_err(|e| format!("Failed to write '{}': {e}", loaded.manifest_path().display()))?;
+
+        if let Some(input_map_path) = loaded.default_input_map_abs_path()
+            && !input_map_path.exists()
+        {
+            let starter_input_ron = match template {
+                ProjectTemplate::Starter2d => STARTER_2D_INPUT_MAP_RON,
+                ProjectTemplate::Empty => EMPTY_INPUT_MAP_RON,
+            };
+            std::fs::write(&input_map_path, starter_input_ron).map_err(|e| {
+                format!(
+                    "Failed to write default input map '{}': {e}",
+                    input_map_path.display()
+                )
+            })?;
+        }
 
         let gitignore_path = loaded.root.join(".gitignore");
         if !gitignore_path.exists() {
@@ -469,6 +488,11 @@ replicant_script_sdk::export_script_module!(register);
     }
 
     #[must_use]
+    pub fn input_dir(&self) -> PathBuf {
+        self.assets_dir().join("input")
+    }
+
+    #[must_use]
     pub fn scripts_dir(&self) -> PathBuf {
         self.root.join(&self.manifest.scripts_dir)
     }
@@ -521,6 +545,22 @@ replicant_script_sdk::export_script_module!(register);
             .map(|rel| self.assets_dir().join(rel))
     }
 
+    #[must_use]
+    pub fn default_input_map_abs_path(&self) -> Option<PathBuf> {
+        self.manifest
+            .default_input_map
+            .as_ref()
+            .map(|rel| self.assets_dir().join(rel))
+    }
+
+    /// Updates `default_input_map` in the manifest and persists `replicant.project.ron` to disk.
+    pub fn set_default_input_map(&mut self, rel_under_assets: Option<PathBuf>) -> Result<(), String> {
+        self.manifest.default_input_map = rel_under_assets;
+        let ron = self.manifest.to_ron_pretty()?;
+        std::fs::write(self.manifest_path(), format!("{ron}\n"))
+            .map_err(|e| format!("Failed to write '{}': {e}", self.manifest_path().display()))
+    }
+
     /// Returns the resolved filesystem-safe app identifier for OS save/config/cache folders.
     #[must_use]
     pub fn resolved_app_id(&self) -> String {
@@ -550,6 +590,58 @@ replicant_script_sdk::export_script_module!(register);
             .to_owned()
     }
 }
+
+/// Default `.rinput.ron` content scaffolded for `ProjectTemplate::Starter2d`.
+const STARTER_2D_INPUT_MAP_RON: &str = "\
+(
+    schema_version: 1,
+    actions: {
+        \"fire\": [
+            MouseButton(Left),
+            GamepadButton(
+                gamepad_id: None,
+                button: RightBumper,
+            ),
+        ],
+        \"jump\": [
+            Key(Space),
+            GamepadButton(
+                gamepad_id: None,
+                button: South,
+            ),
+        ],
+    },
+    axes_1d: {
+        \"zoom\": [
+            MouseWheelY(
+                sensitivity: 1.0,
+            ),
+        ],
+    },
+    axes_2d: {
+        \"move\": [
+            WasdKeys(
+                up: KeyW,
+                down: KeyS,
+                left: KeyA,
+                right: KeyD,
+            ),
+            GamepadLeftStick(
+                gamepad_id: None,
+            ),
+        ],
+    },
+)
+";
+
+const EMPTY_INPUT_MAP_RON: &str = "\
+(
+    schema_version: 1,
+    actions: {},
+    axes_1d: {},
+    axes_2d: {},
+)
+";
 
 /// Converts a human-readable project name into a filesystem-safe directory slug.
 #[must_use]

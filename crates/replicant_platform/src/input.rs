@@ -1,9 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
 
 use crate::event::InputEvent;
 
+/// Current `.rinput.ron` action map document schema version.
+pub const ACTION_MAP_SCHEMA_VERSION: u32 = 1;
+
+fn default_action_map_schema_version() -> u32 {
+    ACTION_MAP_SCHEMA_VERSION
+}
+
+fn default_scale_one() -> f32 {
+    1.0
+}
+
 /// Physical keyboard scan-code independent of user keyboard layout (WASD works on AZERTY/Dvorak).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum KeyCode {
     Escape,
     Space,
@@ -91,7 +104,98 @@ pub enum KeyCode {
     Unknown(u16),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl KeyCode {
+    /// All standard (non-`Unknown`) keys in a stable display order for editor pickers.
+    pub const ALL_NAMED: &'static [KeyCode] = &[
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF,
+        KeyCode::KeyG, KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL,
+        KeyCode::KeyM, KeyCode::KeyN, KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR,
+        KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU, KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX,
+        KeyCode::KeyY, KeyCode::KeyZ,
+        KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4,
+        KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+        KeyCode::Space, KeyCode::Enter, KeyCode::Escape, KeyCode::Tab, KeyCode::Backspace,
+        KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::ArrowLeft, KeyCode::ArrowRight,
+        KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::ControlLeft, KeyCode::ControlRight,
+        KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight,
+        KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4, KeyCode::F5, KeyCode::F6,
+        KeyCode::F7, KeyCode::F8, KeyCode::F9, KeyCode::F10, KeyCode::F11, KeyCode::F12,
+        KeyCode::Backquote, KeyCode::Minus, KeyCode::Equal, KeyCode::BracketLeft,
+        KeyCode::BracketRight, KeyCode::Backslash, KeyCode::Semicolon, KeyCode::Quote,
+        KeyCode::Comma, KeyCode::Period, KeyCode::Slash, KeyCode::CapsLock, KeyCode::Delete,
+        KeyCode::Insert, KeyCode::Home, KeyCode::End, KeyCode::PageUp, KeyCode::PageDown,
+    ];
+
+    /// Short human-readable label for UI display.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            KeyCode::KeyA => "A".into(),
+            KeyCode::KeyB => "B".into(),
+            KeyCode::KeyC => "C".into(),
+            KeyCode::KeyD => "D".into(),
+            KeyCode::KeyE => "E".into(),
+            KeyCode::KeyF => "F".into(),
+            KeyCode::KeyG => "G".into(),
+            KeyCode::KeyH => "H".into(),
+            KeyCode::KeyI => "I".into(),
+            KeyCode::KeyJ => "J".into(),
+            KeyCode::KeyK => "K".into(),
+            KeyCode::KeyL => "L".into(),
+            KeyCode::KeyM => "M".into(),
+            KeyCode::KeyN => "N".into(),
+            KeyCode::KeyO => "O".into(),
+            KeyCode::KeyP => "P".into(),
+            KeyCode::KeyQ => "Q".into(),
+            KeyCode::KeyR => "R".into(),
+            KeyCode::KeyS => "S".into(),
+            KeyCode::KeyT => "T".into(),
+            KeyCode::KeyU => "U".into(),
+            KeyCode::KeyV => "V".into(),
+            KeyCode::KeyW => "W".into(),
+            KeyCode::KeyX => "X".into(),
+            KeyCode::KeyY => "Y".into(),
+            KeyCode::KeyZ => "Z".into(),
+            KeyCode::Digit0 => "0".into(),
+            KeyCode::Digit1 => "1".into(),
+            KeyCode::Digit2 => "2".into(),
+            KeyCode::Digit3 => "3".into(),
+            KeyCode::Digit4 => "4".into(),
+            KeyCode::Digit5 => "5".into(),
+            KeyCode::Digit6 => "6".into(),
+            KeyCode::Digit7 => "7".into(),
+            KeyCode::Digit8 => "8".into(),
+            KeyCode::Digit9 => "9".into(),
+            KeyCode::ArrowUp => "Up".into(),
+            KeyCode::ArrowDown => "Down".into(),
+            KeyCode::ArrowLeft => "Left".into(),
+            KeyCode::ArrowRight => "Right".into(),
+            KeyCode::ShiftLeft => "LShift".into(),
+            KeyCode::ShiftRight => "RShift".into(),
+            KeyCode::ControlLeft => "LCtrl".into(),
+            KeyCode::ControlRight => "RCtrl".into(),
+            KeyCode::AltLeft => "LAlt".into(),
+            KeyCode::AltRight => "RAlt".into(),
+            KeyCode::SuperLeft => "LSuper".into(),
+            KeyCode::SuperRight => "RSuper".into(),
+            KeyCode::Backquote => "`".into(),
+            KeyCode::Minus => "-".into(),
+            KeyCode::Equal => "=".into(),
+            KeyCode::BracketLeft => "[".into(),
+            KeyCode::BracketRight => "]".into(),
+            KeyCode::Backslash => "\\".into(),
+            KeyCode::Semicolon => ";".into(),
+            KeyCode::Quote => "'".into(),
+            KeyCode::Comma => ",".into(),
+            KeyCode::Period => ".".into(),
+            KeyCode::Slash => "/".into(),
+            KeyCode::Unknown(code) => format!("Key({code})"),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,
     Right,
@@ -99,6 +203,28 @@ pub enum MouseButton {
     Back,
     Forward,
     Other(u8),
+}
+
+impl MouseButton {
+    pub const ALL_NAMED: &'static [MouseButton] = &[
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ];
+
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            MouseButton::Left => "Mouse Left".into(),
+            MouseButton::Right => "Mouse Right".into(),
+            MouseButton::Middle => "Mouse Middle".into(),
+            MouseButton::Back => "Mouse Back".into(),
+            MouseButton::Forward => "Mouse Forward".into(),
+            MouseButton::Other(n) => format!("Mouse {n}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -132,7 +258,7 @@ impl ButtonState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum GamepadButton {
     South,
     East,
@@ -150,7 +276,46 @@ pub enum GamepadButton {
     DPadRight,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl GamepadButton {
+    pub const ALL: &'static [GamepadButton] = &[
+        GamepadButton::South,
+        GamepadButton::East,
+        GamepadButton::West,
+        GamepadButton::North,
+        GamepadButton::LeftBumper,
+        GamepadButton::RightBumper,
+        GamepadButton::Select,
+        GamepadButton::Start,
+        GamepadButton::LeftThumb,
+        GamepadButton::RightThumb,
+        GamepadButton::DPadUp,
+        GamepadButton::DPadDown,
+        GamepadButton::DPadLeft,
+        GamepadButton::DPadRight,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            GamepadButton::South => "South (A/Cross)",
+            GamepadButton::East => "East (B/Circle)",
+            GamepadButton::West => "West (X/Square)",
+            GamepadButton::North => "North (Y/Triangle)",
+            GamepadButton::LeftBumper => "Left Bumper (LB)",
+            GamepadButton::RightBumper => "Right Bumper (RB)",
+            GamepadButton::Select => "Select / Back",
+            GamepadButton::Start => "Start / Menu",
+            GamepadButton::LeftThumb => "Left Stick Press",
+            GamepadButton::RightThumb => "Right Stick Press",
+            GamepadButton::DPadUp => "D-Pad Up",
+            GamepadButton::DPadDown => "D-Pad Down",
+            GamepadButton::DPadLeft => "D-Pad Left",
+            GamepadButton::DPadRight => "D-Pad Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum GamepadAxis {
     LeftStickX = 0,
     LeftStickY = 1,
@@ -158,6 +323,29 @@ pub enum GamepadAxis {
     RightStickY = 3,
     LeftTrigger = 4,
     RightTrigger = 5,
+}
+
+impl GamepadAxis {
+    pub const ALL: &'static [GamepadAxis] = &[
+        GamepadAxis::LeftStickX,
+        GamepadAxis::LeftStickY,
+        GamepadAxis::RightStickX,
+        GamepadAxis::RightStickY,
+        GamepadAxis::LeftTrigger,
+        GamepadAxis::RightTrigger,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            GamepadAxis::LeftStickX => "Left Stick X",
+            GamepadAxis::LeftStickY => "Left Stick Y",
+            GamepadAxis::RightStickX => "Right Stick X",
+            GamepadAxis::RightStickY => "Right Stick Y",
+            GamepadAxis::LeftTrigger => "Left Trigger (LT)",
+            GamepadAxis::RightTrigger => "Right Trigger (RT)",
+        }
+    }
 }
 
 /// Clean `Send + Sync + 'static` gamepad snapshot updated from XInput, Raw Input HID, or headless events.
@@ -509,17 +697,55 @@ impl InputState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InputBinding {
     Key(KeyCode),
     MouseButton(MouseButton),
     GamepadButton {
-        gamepad_id: u32,
+        /// Specific gamepad index, or `None` to match any connected gamepad.
+        #[serde(default)]
+        gamepad_id: Option<u32>,
         button: GamepadButton,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 1D scalar axis input source (e.g. throttle, zoom, lean, camera roll).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Axis1DSource {
+    /// Positive / negative key pair (`+1.0` when `positive` held, `-1.0` when `negative` held).
+    KeyPair {
+        positive: KeyCode,
+        negative: KeyCode,
+    },
+    /// Vertical mouse scroll wheel delta multiplied by `sensitivity`.
+    MouseWheelY {
+        #[serde(default = "default_scale_one")]
+        sensitivity: f32,
+    },
+    /// Horizontal mouse scroll wheel delta multiplied by `sensitivity`.
+    MouseWheelX {
+        #[serde(default = "default_scale_one")]
+        sensitivity: f32,
+    },
+    /// Gamepad analog trigger (`right = false` -> LeftTrigger, `right = true` -> RightTrigger).
+    GamepadTrigger {
+        #[serde(default)]
+        gamepad_id: Option<u32>,
+        right: bool,
+        #[serde(default = "default_scale_one")]
+        scale: f32,
+    },
+    /// Arbitrary single gamepad analog axis multiplied by `scale`.
+    GamepadAxis {
+        #[serde(default)]
+        gamepad_id: Option<u32>,
+        axis: GamepadAxis,
+        #[serde(default = "default_scale_one")]
+        scale: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Axis2DSource {
     WasdKeys {
         up: KeyCode,
@@ -531,18 +757,121 @@ pub enum Axis2DSource {
         sensitivity: f32,
     },
     GamepadLeftStick {
-        gamepad_id: u32,
+        #[serde(default)]
+        gamepad_id: Option<u32>,
     },
     GamepadRightStick {
-        gamepad_id: u32,
+        #[serde(default)]
+        gamepad_id: Option<u32>,
     },
 }
 
-/// Semantic action and 2D axis mapper (`Send + Sync + 'static` for `cerberus` ECS resources).
-#[derive(Debug, Clone, Default)]
+/// Versioned serializable `.rinput.ron` action map document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionMapDocument {
+    #[serde(default = "default_action_map_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub actions: BTreeMap<String, Vec<InputBinding>>,
+    #[serde(default)]
+    pub axes_1d: BTreeMap<String, Vec<Axis1DSource>>,
+    #[serde(default)]
+    pub axes_2d: BTreeMap<String, Vec<Axis2DSource>>,
+}
+
+impl Default for ActionMapDocument {
+    fn default() -> Self {
+        Self {
+            schema_version: ACTION_MAP_SCHEMA_VERSION,
+            actions: BTreeMap::new(),
+            axes_1d: BTreeMap::new(),
+            axes_2d: BTreeMap::new(),
+        }
+    }
+}
+
+impl ActionMapDocument {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starter input map scaffolded for new Replicant 2D starter projects.
+    #[must_use]
+    pub fn starter_2d_default() -> Self {
+        let mut map = ActionMap::new();
+        map.bind_action("jump", InputBinding::Key(KeyCode::Space))
+            .bind_action(
+                "jump",
+                InputBinding::GamepadButton {
+                    gamepad_id: None,
+                    button: GamepadButton::South,
+                },
+            )
+            .bind_action("fire", InputBinding::MouseButton(MouseButton::Left))
+            .bind_action(
+                "fire",
+                InputBinding::GamepadButton {
+                    gamepad_id: None,
+                    button: GamepadButton::RightBumper,
+                },
+            )
+            .bind_axis_1d("zoom", Axis1DSource::MouseWheelY { sensitivity: 1.0 })
+            .bind_axis_2d(
+                "move",
+                Axis2DSource::WasdKeys {
+                    up: KeyCode::KeyW,
+                    down: KeyCode::KeyS,
+                    left: KeyCode::KeyA,
+                    right: KeyCode::KeyD,
+                },
+            )
+            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: None });
+        Self::from_action_map(&map)
+    }
+
+    #[must_use]
+    pub fn from_action_map(map: &ActionMap) -> Self {
+        Self {
+            schema_version: ACTION_MAP_SCHEMA_VERSION,
+            actions: map.actions.clone(),
+            axes_1d: map.axes_1d.clone(),
+            axes_2d: map.axes_2d.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_action_map(&self) -> ActionMap {
+        ActionMap {
+            actions: self.actions.clone(),
+            axes_1d: self.axes_1d.clone(),
+            axes_2d: self.axes_2d.clone(),
+        }
+    }
+
+    pub fn to_ron_pretty(&self) -> Result<String, String> {
+        let cfg = ron::ser::PrettyConfig::new()
+            .struct_names(false)
+            .enumerate_arrays(false);
+        ron::ser::to_string_pretty(self, cfg)
+            .map_err(|e| format!("Failed to serialize ActionMapDocument: {e}"))
+    }
+
+    pub fn from_ron(input: &str) -> Result<Self, String> {
+        ron::from_str::<Self>(input)
+            .map_err(|e| format!("Failed to parse ActionMapDocument: {e}"))
+    }
+}
+
+/// Semantic action, 1D axis, and 2D axis mapper (`Send + Sync + 'static` for `cerberus` ECS resources).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActionMap {
-    actions: HashMap<String, Vec<InputBinding>>,
-    axes_2d: HashMap<String, Vec<Axis2DSource>>,
+    #[serde(default)]
+    actions: BTreeMap<String, Vec<InputBinding>>,
+    #[serde(default)]
+    axes_1d: BTreeMap<String, Vec<Axis1DSource>>,
+    #[serde(default)]
+    axes_2d: BTreeMap<String, Vec<Axis2DSource>>,
 }
 
 impl ActionMap {
@@ -550,9 +879,94 @@ impl ActionMap {
         Self::default()
     }
 
+    pub fn clear(&mut self) {
+        self.actions.clear();
+        self.axes_1d.clear();
+        self.axes_2d.clear();
+    }
+
+    /// Merges `overrides` on top of `self`. Any action or axis key present in `overrides`
+    /// replaces the corresponding entry in `self`; keys only in `self` are preserved.
+    pub fn apply_overrides(&mut self, overrides: &ActionMap) {
+        for (name, bindings) in &overrides.actions {
+            self.actions.insert(name.clone(), bindings.clone());
+        }
+        for (name, sources) in &overrides.axes_1d {
+            self.axes_1d.insert(name.clone(), sources.clone());
+        }
+        for (name, sources) in &overrides.axes_2d {
+            self.axes_2d.insert(name.clone(), sources.clone());
+        }
+    }
+
+    /// Returns a new [`ActionMap`] formed by starting from `self` and applying `overrides`.
+    #[must_use]
+    pub fn with_overrides(&self, overrides: &ActionMap) -> Self {
+        let mut combined = self.clone();
+        combined.apply_overrides(overrides);
+        combined
+    }
+
     pub fn bind_action(&mut self, action: impl Into<String>, binding: InputBinding) -> &mut Self {
         self.actions.entry(action.into()).or_default().push(binding);
         self
+    }
+
+    pub fn set_action_bindings(
+        &mut self,
+        action: impl Into<String>,
+        bindings: Vec<InputBinding>,
+    ) -> &mut Self {
+        self.actions.insert(action.into(), bindings);
+        self
+    }
+
+    pub fn remove_action(&mut self, action: &str) -> Option<Vec<InputBinding>> {
+        self.actions.remove(action)
+    }
+
+    pub fn rename_action(&mut self, old_name: &str, new_name: impl Into<String>) -> bool {
+        let new_name = new_name.into();
+        if old_name == new_name || new_name.is_empty() || self.actions.contains_key(&new_name) {
+            return false;
+        }
+        if let Some(bindings) = self.actions.remove(old_name) {
+            self.actions.insert(new_name, bindings);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn bind_axis_1d(&mut self, axis: impl Into<String>, source: Axis1DSource) -> &mut Self {
+        self.axes_1d.entry(axis.into()).or_default().push(source);
+        self
+    }
+
+    pub fn set_axis_1d_sources(
+        &mut self,
+        axis: impl Into<String>,
+        sources: Vec<Axis1DSource>,
+    ) -> &mut Self {
+        self.axes_1d.insert(axis.into(), sources);
+        self
+    }
+
+    pub fn remove_axis_1d(&mut self, axis: &str) -> Option<Vec<Axis1DSource>> {
+        self.axes_1d.remove(axis)
+    }
+
+    pub fn rename_axis_1d(&mut self, old_name: &str, new_name: impl Into<String>) -> bool {
+        let new_name = new_name.into();
+        if old_name == new_name || new_name.is_empty() || self.axes_1d.contains_key(&new_name) {
+            return false;
+        }
+        if let Some(sources) = self.axes_1d.remove(old_name) {
+            self.axes_1d.insert(new_name, sources);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn bind_axis_2d(&mut self, axis: impl Into<String>, source: Axis2DSource) -> &mut Self {
@@ -560,8 +974,53 @@ impl ActionMap {
         self
     }
 
+    pub fn set_axis_2d_sources(
+        &mut self,
+        axis: impl Into<String>,
+        sources: Vec<Axis2DSource>,
+    ) -> &mut Self {
+        self.axes_2d.insert(axis.into(), sources);
+        self
+    }
+
+    pub fn remove_axis_2d(&mut self, axis: &str) -> Option<Vec<Axis2DSource>> {
+        self.axes_2d.remove(axis)
+    }
+
+    pub fn rename_axis_2d(&mut self, old_name: &str, new_name: impl Into<String>) -> bool {
+        let new_name = new_name.into();
+        if old_name == new_name || new_name.is_empty() || self.axes_2d.contains_key(&new_name) {
+            return false;
+        }
+        if let Some(sources) = self.axes_2d.remove(old_name) {
+            self.axes_2d.insert(new_name, sources);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn actions(&self) -> &BTreeMap<String, Vec<InputBinding>> {
+        &self.actions
+    }
+
+    #[must_use]
+    pub fn axes_1d(&self) -> &BTreeMap<String, Vec<Axis1DSource>> {
+        &self.axes_1d
+    }
+
+    #[must_use]
+    pub fn axes_2d(&self) -> &BTreeMap<String, Vec<Axis2DSource>> {
+        &self.axes_2d
+    }
+
     pub fn action_names(&self) -> impl Iterator<Item = &str> {
         self.actions.keys().map(String::as_str)
+    }
+
+    pub fn axis_1d_names(&self) -> impl Iterator<Item = &str> {
+        self.axes_1d.keys().map(String::as_str)
     }
 
     pub fn axis_2d_names(&self) -> impl Iterator<Item = &str> {
@@ -580,6 +1039,60 @@ impl ActionMap {
                 .iter()
                 .any(|b| Self::binding_state(*b, input).just_pressed())
         })
+    }
+
+    pub fn is_action_just_released(&self, action: &str, input: &InputState) -> bool {
+        self.actions.get(action).is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|b| Self::binding_state(*b, input).just_released())
+        })
+    }
+
+    pub fn axis_1d(&self, axis: &str, input: &InputState) -> f32 {
+        let Some(sources) = self.axes_1d.get(axis) else {
+            return 0.0;
+        };
+
+        let mut value = 0.0_f32;
+        for src in sources {
+            match *src {
+                Axis1DSource::KeyPair { positive, negative } => {
+                    if input.is_key_down(positive) {
+                        value += 1.0;
+                    }
+                    if input.is_key_down(negative) {
+                        value -= 1.0;
+                    }
+                }
+                Axis1DSource::MouseWheelY { sensitivity } => {
+                    value += input.scroll_delta()[1] * sensitivity;
+                }
+                Axis1DSource::MouseWheelX { sensitivity } => {
+                    value += input.scroll_delta()[0] * sensitivity;
+                }
+                Axis1DSource::GamepadTrigger {
+                    gamepad_id,
+                    right,
+                    scale,
+                } => {
+                    let axis = if right {
+                        GamepadAxis::RightTrigger
+                    } else {
+                        GamepadAxis::LeftTrigger
+                    };
+                    value += Self::sample_gamepad_axis(input, gamepad_id, axis) * scale;
+                }
+                Axis1DSource::GamepadAxis {
+                    gamepad_id,
+                    axis,
+                    scale,
+                } => {
+                    value += Self::sample_gamepad_axis(input, gamepad_id, axis) * scale;
+                }
+            }
+        }
+        value
     }
 
     pub fn axis_2d(&self, axis: &str, input: &InputState) -> [f32; 2] {
@@ -616,32 +1129,88 @@ impl ActionMap {
                     y += delta[1] * sensitivity;
                 }
                 Axis2DSource::GamepadLeftStick { gamepad_id } => {
-                    if let Some(pad) = input.gamepad(gamepad_id) {
-                        let [sx, sy] = pad.left_stick();
-                        x += sx;
-                        y += sy;
-                    }
+                    let [sx, sy] = Self::sample_gamepad_stick(input, gamepad_id, false);
+                    x += sx;
+                    y += sy;
                 }
                 Axis2DSource::GamepadRightStick { gamepad_id } => {
-                    if let Some(pad) = input.gamepad(gamepad_id) {
-                        let [sx, sy] = pad.right_stick();
-                        x += sx;
-                        y += sy;
-                    }
+                    let [sx, sy] = Self::sample_gamepad_stick(input, gamepad_id, true);
+                    x += sx;
+                    y += sy;
                 }
             }
         }
         [x, y]
     }
 
+    fn sample_gamepad_axis(
+        input: &InputState,
+        gamepad_id: Option<u32>,
+        axis: GamepadAxis,
+    ) -> f32 {
+        match gamepad_id {
+            Some(id) => input.gamepad(id).map_or(0.0, |pad| pad.axis(axis)),
+            None => input
+                .connected_gamepads()
+                .map(|pad| pad.axis(axis))
+                .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                .unwrap_or(0.0),
+        }
+    }
+
+    fn sample_gamepad_stick(
+        input: &InputState,
+        gamepad_id: Option<u32>,
+        right: bool,
+    ) -> [f32; 2] {
+        let read = |pad: &GamepadState| {
+            if right {
+                pad.right_stick()
+            } else {
+                pad.left_stick()
+            }
+        };
+        match gamepad_id {
+            Some(id) => input.gamepad(id).map_or([0.0, 0.0], read),
+            None => input
+                .connected_gamepads()
+                .map(read)
+                .max_by(|a, b| {
+                    let la = a[0] * a[0] + a[1] * a[1];
+                    let lb = b[0] * b[0] + b[1] * b[1];
+                    la.total_cmp(&lb)
+                })
+                .unwrap_or([0.0, 0.0]),
+        }
+    }
+
     fn binding_state(binding: InputBinding, input: &InputState) -> ButtonState {
         match binding {
             InputBinding::Key(key) => input.key_state(key),
             InputBinding::MouseButton(btn) => input.mouse_button_state(btn),
-            InputBinding::GamepadButton { gamepad_id, button } => input
-                .gamepad(gamepad_id)
-                .map(|pad| pad.button_state(button))
-                .unwrap_or_default(),
+            InputBinding::GamepadButton { gamepad_id, button } => match gamepad_id {
+                Some(id) => input
+                    .gamepad(id)
+                    .map(|pad| pad.button_state(button))
+                    .unwrap_or_default(),
+                None => {
+                    let mut best = ButtonState::Released;
+                    for pad in input.connected_gamepads() {
+                        let st = pad.button_state(button);
+                        match (best, st) {
+                            (_, ButtonState::JustPressed) => return ButtonState::JustPressed,
+                            (ButtonState::Released | ButtonState::JustReleased, ButtonState::Held) => {
+                                best = ButtonState::Held;
+                            }
+                            (ButtonState::Released, ButtonState::JustReleased) => {
+                                best = ButtonState::JustReleased;
+                            }
+                            _ => {}
+                        }
+                    }
+                    best
+                }
+            },
         }
     }
 }
@@ -738,11 +1307,16 @@ mod tests {
             .bind_action(
                 "accept",
                 InputBinding::GamepadButton {
-                    gamepad_id: 0,
+                    gamepad_id: Some(0),
                     button: GamepadButton::South,
                 },
             )
-            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 });
+            .bind_axis_2d(
+                "move",
+                Axis2DSource::GamepadLeftStick {
+                    gamepad_id: Some(0),
+                },
+            );
 
         input.begin_frame();
         input.apply_event(&InputEvent::GamepadConnected { gamepad_id: 0 });
@@ -814,5 +1388,84 @@ mod tests {
         let len = (diag[0] * diag[0] + diag[1] * diag[1]).sqrt();
         assert!((len - 1.0).abs() < 1e-5);
         assert!((diag[0] - diag[1]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn axis_1d_and_action_map_ron_roundtrip() {
+        let win = WindowId::new(0, 1);
+        let mut input = InputState::new();
+        let mut actions = ActionMap::new();
+        actions
+            .bind_action("jump", InputBinding::Key(KeyCode::Space))
+            .bind_axis_1d(
+                "lean",
+                Axis1DSource::KeyPair {
+                    positive: KeyCode::KeyE,
+                    negative: KeyCode::KeyQ,
+                },
+            )
+            .bind_axis_1d("zoom", Axis1DSource::MouseWheelY { sensitivity: 0.5 })
+            .bind_axis_1d(
+                "throttle",
+                Axis1DSource::GamepadTrigger {
+                    gamepad_id: None,
+                    right: true,
+                    scale: 1.0,
+                },
+            );
+
+        input.begin_frame();
+        input.apply_event(&InputEvent::Key {
+            window: win,
+            physical_key: KeyCode::KeyE,
+            pressed: true,
+            repeat: false,
+        });
+        input.apply_event(&InputEvent::MouseWheel {
+            window: win,
+            delta: [0.0, 4.0],
+        });
+        input.apply_event(&InputEvent::GamepadConnected { gamepad_id: 2 });
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 2,
+            axis: GamepadAxis::RightTrigger,
+            value: 1.0,
+        });
+
+        assert_eq!(actions.axis_1d("lean", &input), 1.0);
+        assert!((actions.axis_1d("zoom", &input) - 2.0).abs() < 1e-5);
+        assert!((actions.axis_1d("throttle", &input) - 1.0).abs() < 1e-5);
+
+        let doc = ActionMapDocument::from_action_map(&actions);
+        let ron = doc.to_ron_pretty().unwrap();
+        let parsed = ActionMapDocument::from_ron(&ron).unwrap();
+        assert_eq!(parsed, doc);
+        assert_eq!(parsed.to_action_map(), actions);
+    }
+
+    #[test]
+    fn action_map_overrides_preserve_engine_defaults_unless_overridden() {
+        let mut defaults = ActionMap::new();
+        defaults
+            .bind_action("quit", InputBinding::Key(KeyCode::Escape))
+            .bind_action("console_toggle", InputBinding::Key(KeyCode::Backquote));
+
+        let mut game = ActionMap::new();
+        game.bind_action("jump", InputBinding::Key(KeyCode::Space))
+            .bind_action("quit", InputBinding::Key(KeyCode::KeyQ));
+
+        let merged = defaults.with_overrides(&game);
+        assert_eq!(
+            merged.actions().get("quit"),
+            Some(&vec![InputBinding::Key(KeyCode::KeyQ)])
+        );
+        assert_eq!(
+            merged.actions().get("console_toggle"),
+            Some(&vec![InputBinding::Key(KeyCode::Backquote)])
+        );
+        assert_eq!(
+            merged.actions().get("jump"),
+            Some(&vec![InputBinding::Key(KeyCode::Space)])
+        );
     }
 }

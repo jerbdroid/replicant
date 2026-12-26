@@ -349,7 +349,12 @@ fn setup_demo_scene_system(world: &mut World) -> Result<(), String> {
                     right: KeyCode::KeyD,
                 },
             )
-            .bind_axis_2d("move", Axis2DSource::GamepadLeftStick { gamepad_id: 0 })
+            .bind_axis_2d(
+                "move",
+                Axis2DSource::GamepadLeftStick {
+                    gamepad_id: Some(0),
+                },
+            )
             .bind_axis_2d("look", Axis2DSource::RawMouseDelta { sensitivity: 0.002 });
     }
 

@@ -307,6 +307,20 @@ const COMMANDS: &[PaletteCommand] = &[
     },
     // View / Layout
     PaletteCommand {
+        id: "view.center_input_map",
+        category: "View",
+        label: "Open Input Map Editor",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "input.new_map",
+        category: "Input",
+        label: "New Input Map Asset",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
         id: "view.center_scene",
         category: "View",
         label: "Show Scene View",

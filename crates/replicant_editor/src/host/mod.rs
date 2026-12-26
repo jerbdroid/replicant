@@ -27,17 +27,18 @@ use replicant::scene::{
 };
 use replicant::script_sdk::{ScriptLogLevel, ScriptTypeKind};
 use replicant::{
-    App, AppError, AssetPath, AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin,
-    DebugDrawPlugin, DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin,
-    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
-    Parent, Plugin, PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment,
-    SceneDocument, SceneId, SceneManager, SceneMember, SceneTypeRegistry, SceneValue,
-    ScheduleLabel, ScriptAttachment, ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner,
-    ScriptData, ScriptHost, ScriptPlugin, SerializeContext, SortOrder2d, SortingLayer,
-    SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset, Transform, Transient,
-    UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin, is_descendant_or_self,
-    load_wasm_script_asset, parent_world_mat4, record_2d_viewport_graph, save_world_to_ron,
-    scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets, spawn_spatial,
+    ActionMap, ActionMapDocument, ActiveActionMap, App, AppError, AssetPath, AssetServer, BuiltApp,
+    Camera2d, Children, Color, ConsolePlugin, DebugDrawPlugin, DefaultPlugins, EntityMap,
+    FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState, IntoSystemConfigs,
+    IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend, Parent, Plugin,
+    PluginGroup, PointLight2d, RenderSet, SaveOptions, SceneAssignment, SceneDocument, SceneId,
+    SceneManager, SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment,
+    ScriptBuildConfig, ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin,
+    SerializeContext, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin,
+    StorageDomain, TextureAsset, Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin,
+    ViewportScale, WindowPlugin, is_descendant_or_self, load_wasm_script_asset, parent_world_mat4,
+    record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
+    spawn_scene_with_assets, spawn_spatial,
 };
 
 use replicant_publish::{
@@ -69,6 +70,7 @@ pub enum AssetKind {
     Directory,
     Scene,
     Prefab,
+    InputMap,
     Texture,
     Gltf,
     Shader,
@@ -83,6 +85,7 @@ impl AssetKind {
             Self::Directory => "DIR",
             Self::Scene => "SCN",
             Self::Prefab => "PFB",
+            Self::InputMap => "INP",
             Self::Texture => "TEX",
             Self::Gltf => "GLTF",
             Self::Shader => "SLG",
@@ -105,6 +108,8 @@ impl AssetKind {
             Self::Scene
         } else if name.ends_with(".rprefab.ron") {
             Self::Prefab
+        } else if name.ends_with(".rinput.ron") {
+            Self::InputMap
         } else if name.ends_with(".png")
             || name.ends_with(".jpg")
             || name.ends_with(".jpeg")
@@ -689,8 +694,9 @@ impl EngineHost {
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
 
-        // 3. Preload any compiled .wasm modules in <project>/assets/scripts/.
+        // 3. Preload any compiled .wasm modules in <project>/assets/scripts/ and default input map.
         let preloaded = self.preload_script_assets();
+        self.load_project_default_input_map();
 
         // 4. Restore per-project session scenes or default scene.
         let session = ProjectSession::load(&project);
@@ -1204,6 +1210,9 @@ impl EngineHost {
             return Ok(());
         };
         app.update()?;
+        if let Some(input) = app.world_mut().resource_mut::<InputState>() {
+            input.begin_frame();
+        }
         let world = app.world();
         if let Some(script_host) = world.resource::<ScriptHost>() {
             let rev = script_host.revision();
@@ -2323,6 +2332,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Play;
         }
+        if let Some(input) = app.world_mut().resource_mut::<InputState>() {
+            input.release_all_held();
+            input.begin_frame();
+        }
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.unpause();
             time.reset_clock();
@@ -2401,6 +2414,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Edit;
         }
+        if let Some(input) = app.world_mut().resource_mut::<InputState>() {
+            input.release_all_held();
+            input.begin_frame();
+        }
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
         }
@@ -2408,6 +2425,151 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.sync_gizmo_selection();
         self.last_status = Some("Stopped Play mode (Edit scene restored)".to_string());
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // ActionMap (Input Map) & PIE Input Forwarding
+    // -------------------------------------------------------------------------
+
+    /// Injects a single platform [`InputEvent`] into the world's [`InputState`] for PIE.
+    pub fn apply_pie_input_event(&mut self, event: &InputEvent) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(input) = app.world_mut().resource_mut::<InputState>()
+        {
+            input.apply_event(event);
+        }
+    }
+
+    /// Releases all held keys/mouse buttons in the world's [`InputState`] (e.g. on focus loss).
+    pub fn release_all_pie_input(&mut self) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(input) = app.world_mut().resource_mut::<InputState>()
+        {
+            input.release_all_held();
+        }
+    }
+
+    /// Returns the absolute path to the active project's configured `default_input_map`, if any.
+    #[must_use]
+    pub fn default_input_map_abs_path(&self) -> Option<PathBuf> {
+        self.active_project
+            .as_ref()
+            .and_then(LoadedProject::default_input_map_abs_path)
+    }
+
+    /// Returns the relative path (under `assets/`) of the active project's `default_input_map`.
+    #[must_use]
+    pub fn default_input_map_rel_path(&self) -> Option<PathBuf> {
+        self.active_project
+            .as_ref()
+            .and_then(|p| p.manifest().default_input_map.clone())
+    }
+
+    /// Loads the active project's `default_input_map` `.rinput.ron` file from disk and applies
+    /// it to the live ECS [`ActionMap`] (preserving engine-managed defaults unless overridden).
+    pub fn load_project_default_input_map(&mut self) {
+        let Some(path) = self.default_input_map_abs_path() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        match std::fs::read_to_string(&path).and_then(|s| {
+            ActionMapDocument::from_ron(&s).map_err(std::io::Error::other)
+        }) {
+            Ok(doc) => {
+                self.apply_action_map_document(&doc);
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to load project default input map '{}': {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Immediately applies `doc` into the live ECS [`ActionMap`] resource, preserving
+    /// engine-managed defaults from [`ActiveActionMap`] unless explicitly overridden.
+    pub fn apply_action_map_document(&mut self, doc: &ActionMapDocument) {
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let world = app.world_mut();
+        let game_map = doc.to_action_map();
+        let combined = world
+            .resource::<ActiveActionMap>()
+            .map_or_else(|| game_map.clone(), |active| active.compose(&game_map));
+        if let Some(actions) = world.resource_mut::<ActionMap>() {
+            *actions = combined;
+        } else {
+            world.insert_resource(combined);
+        }
+    }
+
+    /// Sets `abs_path` (must reside under `assets/`) as the project's `default_input_map` in
+    /// `replicant.project.ron` and loads it into the live [`ActionMap`].
+    pub fn set_default_input_map_path(&mut self, abs_path: &Path) -> Result<(), String> {
+        let Some(project) = self.active_project.as_mut() else {
+            return Err("No active project open".to_string());
+        };
+        let assets_dir = project.assets_dir();
+        let rel = abs_path
+            .strip_prefix(&assets_dir)
+            .map_err(|_| {
+                format!(
+                    "Input map '{}' must be inside the project's assets directory '{}'",
+                    abs_path.display(),
+                    assets_dir.display()
+                )
+            })?
+            .to_path_buf();
+        project.set_default_input_map(Some(rel))?;
+        self.load_project_default_input_map();
+        self.last_status = Some(format!(
+            "Set default input map to '{}'",
+            abs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("input map")
+        ));
+        Ok(())
+    }
+
+    /// Creates a new `.rinput.ron` file under `<project>/assets/input/` and returns its path.
+    pub fn create_input_map_file(&mut self, base_name: &str) -> Result<PathBuf, String> {
+        let Some(project) = self.active_project.as_ref() else {
+            return Err("No active project open".to_string());
+        };
+        let input_dir = project.input_dir();
+        std::fs::create_dir_all(&input_dir)
+            .map_err(|e| format!("Failed to create '{}': {e}", input_dir.display()))?;
+
+        let stem = base_name
+            .trim()
+            .trim_end_matches(".rinput.ron")
+            .trim_end_matches(".ron");
+        let stem = if stem.is_empty() { "input_map" } else { stem };
+
+        let mut candidate = input_dir.join(format!("{stem}.rinput.ron"));
+        let mut idx = 2u32;
+        while candidate.exists() {
+            candidate = input_dir.join(format!("{stem}_{idx}.rinput.ron"));
+            idx += 1;
+        }
+
+        let doc = ActionMapDocument::starter_2d_default();
+        let ron = doc.to_ron_pretty()?;
+        std::fs::write(&candidate, format!("{ron}\n"))
+            .map_err(|e| format!("Failed to write '{}': {e}", candidate.display()))?;
+        self.last_status = Some(format!(
+            "Created input map '{}'",
+            candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("input.rinput.ron")
+        ));
+        Ok(candidate)
     }
 
     pub fn execute_command(&mut self, cmd: Box<dyn EditorCommand>) -> Result<(), String> {

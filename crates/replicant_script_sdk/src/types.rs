@@ -86,6 +86,10 @@ pub struct ScriptTime {
 pub struct ScriptInputSnapshot {
     pub actions_down: BTreeSet<String>,
     pub actions_just_pressed: BTreeSet<String>,
+    #[serde(default)]
+    pub actions_just_released: BTreeSet<String>,
+    #[serde(default)]
+    pub axes_1d: BTreeMap<String, f32>,
     pub axes_2d: BTreeMap<String, [f32; 2]>,
     pub cursor_logical: [f32; 2],
 }
@@ -101,6 +105,18 @@ impl ScriptInputSnapshot {
     #[must_use]
     pub fn is_action_just_pressed(&self, action: &str) -> bool {
         self.actions_just_pressed.contains(action)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_action_just_released(&self, action: &str) -> bool {
+        self.actions_just_released.contains(action)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn axis_1d(&self, axis: &str) -> f32 {
+        self.axes_1d.get(axis).copied().unwrap_or(0.0)
     }
 
     #[inline]

@@ -10,6 +10,7 @@ use replicant_platform::{
     PlatformEvents, WindowDesc, WindowEvent,
 };
 
+use crate::input_map::ActiveActionMap;
 use crate::runtime::{
     FrameControl, check_quit_action_system, pump_platform_events_system,
 };
@@ -122,10 +123,15 @@ impl Plugin for WindowPlugin {
             }
         }
 
-        if self.bind_escape_quit
-            && let Some(actions) = app.world_mut().resource_mut::<ActionMap>()
-        {
-            actions.bind_action("quit", InputBinding::Key(KeyCode::Escape));
+        app.init_resource::<ActiveActionMap>();
+
+        if self.bind_escape_quit {
+            if let Some(actions) = app.world_mut().resource_mut::<ActionMap>() {
+                actions.bind_action("quit", InputBinding::Key(KeyCode::Escape));
+            }
+            if let Some(active) = app.world_mut().resource_mut::<ActiveActionMap>() {
+                active.bind_engine_default_action("quit", InputBinding::Key(KeyCode::Escape));
+            }
         }
     }
 

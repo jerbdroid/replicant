@@ -1,9 +1,11 @@
+pub mod action_map_editor_panel;
 pub mod asset_browser;
 pub mod color_util;
 pub mod console_panel;
 pub mod cursor;
 pub mod hierarchy_panel;
 pub mod inspector_panel;
+pub mod key_map;
 pub mod quick_input;
 pub mod script_editor_panel;
 pub mod title_bar;
@@ -21,6 +23,11 @@ pub struct EditorChanged;
 #[derive(Debug, Clone)]
 pub struct OpenScriptFile(pub PathBuf);
 
+/// GPUI event emitted when a panel requests opening a `.rinput.ron` file in the Input Map editor.
+#[derive(Debug, Clone)]
+pub struct OpenInputMapFile(pub PathBuf);
+
+pub use action_map_editor_panel::ActionMapEditorPanel;
 pub use asset_browser::AssetBrowserPanel;
 pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::HierarchyPanel;

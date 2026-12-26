@@ -7,19 +7,24 @@ use std::rc::Rc;
 use glam::Vec2;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollWheelEvent, Styled, Window, canvas, div, img, px, rgb,
+    AppContext, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Styled, Window, canvas,
+    div, img, px, rgb,
 };
+use replicant::{InputEvent, WindowId};
 
 use crate::host::{EditorMode, EngineHost};
 use crate::ui::EditorChanged;
+use crate::ui::key_map::{gpui_keystroke_to_key_code, gpui_mouse_button_to_platform};
 
 /// GPUI view that hosts the live Replicant offscreen viewport image.
 pub struct ViewportPanel {
     host: Rc<RefCell<EngineHost>>,
+    focus_handle: FocusHandle,
     last_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pan_last_pos: Option<Point<Pixels>>,
+    pie_last_cursor: Option<Vec2>,
     lmb_dragging: bool,
     last_error: Option<String>,
 }
@@ -27,14 +32,20 @@ pub struct ViewportPanel {
 impl EventEmitter<EditorChanged> for ViewportPanel {}
 
 impl ViewportPanel {
-    pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
+    pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
         Self {
             host,
+            focus_handle: cx.focus_handle(),
             last_bounds: Rc::new(RefCell::new(None)),
             pan_last_pos: None,
+            pie_last_cursor: None,
             lmb_dragging: false,
             last_error: None,
         }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
     }
 
     fn cursor_and_size(&self, position: Point<Pixels>) -> (Vec2, Vec2) {
@@ -49,12 +60,64 @@ impl ViewportPanel {
         }
     }
 
-    fn on_mouse_down(
+    fn on_key_down(
         &mut self,
-        event: &MouseDownEvent,
+        event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.host.borrow().editor_mode() != EditorMode::Play {
+            return;
+        }
+        if let Some(physical_key) = gpui_keystroke_to_key_code(&event.keystroke) {
+            self.host.borrow_mut().apply_pie_input_event(&InputEvent::Key {
+                window: WindowId::new(0, 0),
+                physical_key,
+                pressed: true,
+                repeat: event.is_held,
+            });
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.borrow().editor_mode() != EditorMode::Play {
+            return;
+        }
+        if let Some(physical_key) = gpui_keystroke_to_key_code(&event.keystroke) {
+            self.host.borrow_mut().apply_pie_input_event(&InputEvent::Key {
+                window: WindowId::new(0, 0),
+                physical_key,
+                pressed: false,
+                repeat: false,
+            });
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        if self.host.borrow().editor_mode() == EditorMode::Play {
+            self.host
+                .borrow_mut()
+                .apply_pie_input_event(&InputEvent::MouseButton {
+                    window: WindowId::new(0, 0),
+                    button: gpui_mouse_button_to_platform(event.button),
+                    pressed: true,
+                });
+            cx.notify();
+            return;
+        }
         match event.button {
             MouseButton::Left => {
                 let (cursor, size) = self.cursor_and_size(event.position);
@@ -78,6 +141,17 @@ impl ViewportPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.host.borrow().editor_mode() == EditorMode::Play {
+            self.host
+                .borrow_mut()
+                .apply_pie_input_event(&InputEvent::MouseButton {
+                    window: WindowId::new(0, 0),
+                    button: gpui_mouse_button_to_platform(event.button),
+                    pressed: false,
+                });
+            cx.notify();
+            return;
+        }
         match event.button {
             MouseButton::Left => {
                 if self.lmb_dragging {
@@ -99,9 +173,29 @@ impl ViewportPanel {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.host.borrow().editor_mode() == EditorMode::Play {
+            let (cursor, _size) = self.cursor_and_size(event.position);
+            let scale = window.scale_factor();
+            let mut h = self.host.borrow_mut();
+            h.apply_pie_input_event(&InputEvent::CursorMoved {
+                window: WindowId::new(0, 0),
+                physical_position: [cursor.x * scale, cursor.y * scale],
+                logical_position: [cursor.x, cursor.y],
+            });
+            if let Some(prev) = self.pie_last_cursor {
+                let dx = cursor.x - prev.x;
+                let dy = cursor.y - prev.y;
+                if dx != 0.0 || dy != 0.0 {
+                    h.apply_pie_input_event(&InputEvent::RawMouseMotion { delta: [dx, dy] });
+                }
+            }
+            self.pie_last_cursor = Some(cursor);
+            return;
+        }
+        self.pie_last_cursor = None;
         if self.lmb_dragging {
             let (cursor, size) = self.cursor_and_size(event.position);
             if self
@@ -128,13 +222,25 @@ impl ViewportPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta_y: f32 = match event.delta {
-            ScrollDelta::Lines(pt) => pt.y,
+        let (delta_x, delta_y): (f32, f32) = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.x, pt.y),
             ScrollDelta::Pixels(pt) => {
-                let py: f32 = pt.y.into();
-                py / 32.0
+                let px_x: f32 = pt.x.into();
+                let px_y: f32 = pt.y.into();
+                (px_x / 32.0, px_y / 32.0)
             }
         };
+        if self.host.borrow().editor_mode() == EditorMode::Play {
+            if delta_x.abs() >= f32::EPSILON || delta_y.abs() >= f32::EPSILON {
+                self.host
+                    .borrow_mut()
+                    .apply_pie_input_event(&InputEvent::MouseWheel {
+                        window: WindowId::new(0, 0),
+                        delta: [delta_x, delta_y],
+                    });
+            }
+            return;
+        }
         if delta_y.abs() < f32::EPSILON {
             return;
         }
@@ -204,6 +310,9 @@ impl Render for ViewportPanel {
             .size_full()
             .overflow_hidden()
             .bg(rgb(0x181a20))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))

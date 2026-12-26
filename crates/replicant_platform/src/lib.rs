@@ -18,8 +18,9 @@ use std::fmt;
 pub use error::{PlatformError, PlatformResult};
 pub use event::{InputEvent, PlatformEvents, PumpStatus, WindowEvent};
 pub use input::{
-    ActionMap, Axis2DSource, ButtonState, GamepadAxis, GamepadButton, GamepadState, InputBinding,
-    InputState, KeyCode, MouseButton,
+    ACTION_MAP_SCHEMA_VERSION, ActionMap, ActionMapDocument, Axis1DSource, Axis2DSource,
+    ButtonState, GamepadAxis, GamepadButton, GamepadState, InputBinding, InputState, KeyCode,
+    MouseButton,
 };
 pub use window::{
     CursorMode, LogicalSize, PhysicalExtent, SurfaceTarget, WindowDesc, WindowId, WindowMode,

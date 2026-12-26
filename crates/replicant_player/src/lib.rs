@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use replicant::cerberus::ecs::{Entity, World};
 use replicant::{
-    App, AppError, AssetPlugin, AssetServer, Camera, Camera2d, ConsolePlugin, DefaultPlugins,
-    DesktopStoragePaths, FileSystem, HdrForwardPlugin, IsolationLayer, LogicalSize, MinimalPlugins,
-    Name, NativeFsBackend, PakBackend, PendingSceneInstance, PluginGroup, Render2dPlugin,
-    ScalingMode2d, SceneAsset, SceneInstance, SceneLoadError, SceneSimulating, SceneVisible,
-    ScheduleLabel, ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform,
-    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin, spawn_spatial,
+    ActionMapAsset, ActiveActionMap, App, AppError, AssetPlugin, AssetServer, Camera, Camera2d,
+    ConsolePlugin, DefaultPlugins, DesktopStoragePaths, FileSystem, HdrForwardPlugin,
+    IsolationLayer, LogicalSize, MinimalPlugins, Name, NativeFsBackend, PakBackend,
+    PendingSceneInstance, PluginGroup, Render2dPlugin, ScalingMode2d, SceneAsset, SceneInstance,
+    SceneLoadError, SceneSimulating, SceneVisible, ScheduleLabel, ScriptPlugin, Sprite2dPlugin,
+    StorageDomain, TextureAssetLoader, Transform, ViewportRenderPlugin, WindowDesc, WindowMode,
+    WindowPlugin, spawn_spatial,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
 use replicant_script_sdk::ScriptApp;
@@ -38,6 +39,8 @@ pub struct PlayerConfig {
     pub resizable: bool,
     pub render_pipeline: RenderPipelinePreset,
     pub default_scene: Option<String>,
+    #[serde(default)]
+    pub default_input_map: Option<String>,
     pub bundle_mode: AssetBundleMode,
     #[serde(default = "default_sidecar_pak_name")]
     pub sidecar_pak_name: String,
@@ -59,6 +62,11 @@ impl PlayerConfig {
             .default_scene
             .as_ref()
             .map(|p| p.to_string_lossy().replace('\\', "/"));
+        let default_input_map = project
+            .manifest()
+            .default_input_map
+            .as_ref()
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
 
         Self {
             app_id: project.resolved_app_id(),
@@ -68,6 +76,7 @@ impl PlayerConfig {
             resizable: publish.resizable,
             render_pipeline: publish.render_pipeline,
             default_scene,
+            default_input_map,
             bundle_mode: effective_bundle_mode,
             sidecar_pak_name: default_sidecar_pak_name(),
             include_console: publish.include_console,
@@ -161,6 +170,7 @@ impl From<AppError> for PlayerError {
 /// default camera exists if the scene did not author one.
 struct BootSceneState {
     scene_path: Option<String>,
+    input_map_path: Option<String>,
     render_pipeline: RenderPipelinePreset,
     anchor: Option<Entity>,
     activated: bool,
@@ -250,6 +260,7 @@ pub fn run_with_options(
 
     app.insert_resource(BootSceneState {
         scene_path: config.default_scene.clone(),
+        input_map_path: config.default_input_map.clone(),
         render_pipeline: config.render_pipeline,
         anchor: None,
         activated: false,
@@ -280,6 +291,7 @@ fn run_headless(
 
     app.insert_resource(BootSceneState {
         scene_path: config.default_scene.clone(),
+        input_map_path: config.default_input_map.clone(),
         render_pipeline: config.render_pipeline,
         anchor: None,
         activated: false,
@@ -443,9 +455,36 @@ fn mount_player_filesystem(
 }
 
 fn boot_scene_startup_system(world: &mut World) {
-    let raw_scene_path = world
-        .resource::<BootSceneState>()
-        .and_then(|s| s.scene_path.clone());
+    let (raw_scene_path, raw_input_map_path) = match world.resource::<BootSceneState>() {
+        Some(s) => (s.scene_path.clone(), s.input_map_path.clone()),
+        None => return,
+    };
+
+    if let Some(raw_input) = raw_input_map_path {
+        let input_path = raw_input
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_owned();
+        let maybe_handle = world
+            .resource_mut::<AssetServer>()
+            .and_then(|server| match server.load_str::<ActionMapAsset>(&input_path) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    log::warn!("Failed to queue default input map '{input_path}': {err}");
+                    None
+                }
+            });
+        if let Some(handle) = maybe_handle {
+            if let Some(active) = world.resource_mut::<ActiveActionMap>() {
+                active.set_handle(handle);
+            } else {
+                let mut active = ActiveActionMap::new();
+                active.set_handle(handle);
+                world.insert_resource(active);
+            }
+        }
+    }
+
     let Some(raw_path) = raw_scene_path else {
         return;
     };
@@ -647,6 +686,7 @@ mod tests {
             resizable: true,
             render_pipeline: RenderPipelinePreset::Mode2d,
             default_scene: Some("scenes/main.rscene.ron".to_string()),
+            default_input_map: Some("input/default.rinput.ron".to_string()),
             bundle_mode: AssetBundleMode::SingleBinary,
             sidecar_pak_name: DEFAULT_SIDECAR_PAK_NAME.to_string(),
             include_console: false,
