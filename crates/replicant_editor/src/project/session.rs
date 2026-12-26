@@ -25,6 +25,7 @@ pub const MIN_SPLIT_RATIO: f32 = 0.2;
 pub const MAX_SPLIT_RATIO: f32 = 0.8;
 
 const MAX_RECENT_PROJECTS: usize = 10;
+const MAX_RECENT_COMMANDS: usize = 20;
 const SESSION_SCHEMA_VERSION: u32 = 1;
 
 /// Persisted panel dimensions for [`crate::ui::EditorWorkspace`].
@@ -142,6 +143,8 @@ pub struct EditorSession {
     pub layout: EditorLayoutPrefs,
     #[serde(default = "default_format_on_save")]
     pub format_on_save: bool,
+    #[serde(default)]
+    pub recent_commands: Vec<String>,
 }
 
 fn default_session_version() -> u32 {
@@ -160,6 +163,7 @@ impl Default for EditorSession {
             recent_projects: Vec::new(),
             layout: EditorLayoutPrefs::default(),
             format_on_save: default_format_on_save(),
+            recent_commands: Vec::new(),
         }
     }
 }
@@ -241,6 +245,13 @@ impl EditorSession {
                 Self::default()
             }
         }
+    }
+
+    /// Records a Command Palette action ID at the front of the MRU list (deduplicated).
+    pub fn record_command_executed(&mut self, command_id: &str) {
+        self.recent_commands.retain(|id| id != command_id);
+        self.recent_commands.insert(0, command_id.to_string());
+        self.recent_commands.truncate(MAX_RECENT_COMMANDS);
     }
 
     /// Atomically saves `editor_session.json` to the default config directory.

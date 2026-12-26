@@ -909,6 +909,14 @@ impl ScriptEditorPanel {
         }
     }
 
+    /// Closes the currently active script tab, if any.
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let idx = self.active_tab.min(self.tabs.len() - 1);
+            self.close_tab(idx, cx);
+        }
+    }
+
     fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;

@@ -17,7 +17,7 @@ use gpui::{
 use replicant_project::AssetBundleMode;
 use replicant_publish::PublishOptions;
 
-use crate::host::EngineHost;
+use crate::host::{EditorMode, EngineHost};
 use crate::project::{
     EditorLayoutPrefs, EditorSession, LoadedProject, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH,
     MAX_INSPECTOR_WIDTH, MAX_SPLIT_RATIO, MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH,
@@ -25,6 +25,7 @@ use crate::project::{
     default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
+use crate::ui::quick_input::command_registry::{CommandContext, filter_commands};
 use crate::ui::quick_input::fuzzy::fuzzy_match;
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
@@ -923,10 +924,11 @@ impl EditorWorkspace {
                     Some("Workspace file search will be populated in Phase 3".to_string()),
                 )
             }
-            QuickInputMode::Commands => (
-                Vec::new(),
-                Some("Command Palette registry will be populated in Phase 2".to_string()),
-            ),
+            QuickInputMode::Commands => {
+                let cmd_ctx = self.capture_command_context(cx);
+                let rows = filter_commands(query, &cmd_ctx, &self.session.recent_commands);
+                (rows, Some("No matching commands".to_string()))
+            }
             QuickInputMode::Symbols { group_by_category } => (
                 Vec::new(),
                 Some(if group_by_category {
@@ -946,13 +948,270 @@ impl EditorWorkspace {
         });
     }
 
+    fn capture_command_context(&self, cx: &Context<Self>) -> CommandContext {
+        let h = self.host.borrow();
+        let mode = h.editor_mode();
+        let has_active_script = self.script_editor.read(cx).has_open_tabs();
+        let format_on_save = self.script_editor.read(cx).format_on_save();
+        CommandContext {
+            has_project: h.has_active_project(),
+            is_edit_mode: mode.is_edit(),
+            is_playing: mode.is_playing_or_paused(),
+            is_paused: mode == EditorMode::Paused,
+            has_active_script,
+            has_selected_entity: h.selected_entity().is_some(),
+            can_undo: h.can_undo(),
+            can_redo: h.can_redo(),
+            show_grid: h.show_grid(),
+            format_on_save,
+            is_3d_viewport: h.viewport_mode() == ViewportMode::Mode3D,
+        }
+    }
+
+    fn execute_palette_command(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Navigation commands keep the Quick Input open and switch prefix directly.
+        match id {
+            "nav.quick_open" => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.set_input("", cx));
+                return;
+            }
+            "nav.goto_symbol" => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.set_input("@", cx));
+                return;
+            }
+            "nav.goto_symbol_grouped" => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.set_input("@:", cx));
+                return;
+            }
+            "nav.goto_line" => {
+                cx.update_entity(&self.quick_input, |qi, cx| qi.set_input(":", cx));
+                return;
+            }
+            _ => {}
+        }
+
+        // Close palette before running the action.
+        cx.update_entity(&self.quick_input, |qi, cx| qi.close_silently(cx));
+        self.session.record_command_executed(id);
+        self.session.save();
+
+        let mut custom_focus: Option<FocusHandle> = None;
+
+        match id {
+            // Project
+            "project.new" => {
+                self.open_new_project_modal(None, cx);
+                custom_focus = Some(self.modal_focus_handle.clone());
+            }
+            "project.open" => self.prompt_open_project_dialog(cx),
+            "project.publish" => self.open_publish_modal(cx),
+            "project.reveal" => self.reveal_project_in_explorer(),
+            "project.close" => self.close_active_project(cx),
+            "project.delete" => {
+                let active = self
+                    .host
+                    .borrow()
+                    .active_project()
+                    .map(|p| (p.name().to_owned(), p.root().to_path_buf()));
+                if let Some((name, path)) = active {
+                    self.request_delete_project(name, path, cx);
+                }
+            }
+            // Scene
+            "scene.new" => {
+                if let Err(err) = self.host.borrow_mut().add_new_scene() {
+                    log::error!("Add new scene failed: {err}");
+                } else {
+                    self.save_active_project_session(cx);
+                }
+                self.notify_all(cx);
+            }
+            "scene.save" => self.do_save(cx),
+            "scene.open_all" => self.do_open(cx),
+            "scene.undo" => self.do_undo(cx),
+            "scene.redo" => self.do_redo(cx),
+            "scene.focus_selected" => {
+                self.host.borrow_mut().focus_selected();
+                self.notify_all(cx);
+            }
+            "scene.delete_selected" => {
+                let _ = self.host.borrow_mut().delete_selected();
+                self.notify_all(cx);
+            }
+            // Play-in-Editor
+            "play.start" => {
+                if let Err(err) = self.host.borrow_mut().enter_play_mode() {
+                    log::error!("Enter play mode failed: {err}");
+                }
+                self.notify_all(cx);
+            }
+            "play.toggle_pause" => {
+                self.host.borrow_mut().toggle_pause_play_mode();
+                self.notify_all(cx);
+            }
+            "play.step" => {
+                if let Err(err) = self.host.borrow_mut().step_play_frame() {
+                    log::error!("Step play frame failed: {err}");
+                }
+                self.notify_all(cx);
+            }
+            "play.stop" => {
+                if let Err(err) = self.host.borrow_mut().stop_play_mode() {
+                    log::error!("Stop play mode failed: {err}");
+                }
+                self.notify_all(cx);
+            }
+            // Viewport & Gizmos
+            "viewport.toggle_grid" => {
+                self.host.borrow_mut().toggle_grid();
+                self.notify_all(cx);
+            }
+            "viewport.reset_camera" => {
+                self.host.borrow_mut().reset_camera();
+                self.notify_all(cx);
+            }
+            "viewport.mode_2d" => {
+                self.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
+                self.notify_all(cx);
+            }
+            "viewport.mode_3d" => {
+                self.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
+                self.notify_all(cx);
+            }
+            "gizmo.select" => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                self.notify_all(cx);
+            }
+            "gizmo.move" => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                self.notify_all(cx);
+            }
+            "gizmo.rotate" => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                self.notify_all(cx);
+            }
+            "gizmo.scale" => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                self.notify_all(cx);
+            }
+            "gizmo.size" => {
+                self.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
+                self.notify_all(cx);
+            }
+            "gizmo.toggle_space" => {
+                self.host.borrow_mut().toggle_gizmo_space();
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            // Scripts
+            "scripts.build" => {
+                let _ = self.host.borrow_mut().build_scripts();
+                self.notify_all(cx);
+            }
+            "scripts.new_behavior" => {
+                let res = self.host.borrow_mut().create_entity_behavior_script();
+                match res {
+                    Ok(_) => self.open_pending_created_script(cx),
+                    Err(err) => log::error!("Create behavior script failed: {err}"),
+                }
+                self.notify_all(cx);
+            }
+            "scripts.new_system" => {
+                let res = self.host.borrow_mut().create_ecs_system_script();
+                match res {
+                    Ok(_) => self.open_pending_created_script(cx),
+                    Err(err) => log::error!("Create ECS system script failed: {err}"),
+                }
+                self.notify_all(cx);
+            }
+            // Editor
+            "editor.format" => {
+                cx.update_entity(&self.script_editor, |ed, cx| ed.format_active(cx));
+                custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
+            }
+            "editor.save_and_build" => {
+                cx.update_entity(&self.script_editor, |ed, cx| ed.save_active_and_build(cx));
+                custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
+            }
+            "editor.close_tab" => {
+                cx.update_entity(&self.script_editor, |ed, cx| ed.close_active_tab(cx));
+                self.save_active_project_session(cx);
+            }
+            "editor.toggle_format_on_save" => {
+                let next = !self.session.format_on_save;
+                self.session.format_on_save = next;
+                self.session.save();
+                cx.update_entity(&self.script_editor, |ed, cx| {
+                    ed.set_format_on_save(next);
+                    cx.notify();
+                });
+                self.notify_all(cx);
+            }
+            // View / Layout
+            "view.center_scene" => {
+                self.center_mode = CenterViewMode::Scene;
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "view.center_code" => {
+                self.center_mode = CenterViewMode::Code;
+                self.save_active_project_session(cx);
+                custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
+                self.notify_all(cx);
+            }
+            "view.center_split" => {
+                self.center_mode = CenterViewMode::Split;
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "view.bottom_assets" => {
+                self.bottom_tab = BottomTab::Assets;
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "view.bottom_console" => {
+                self.bottom_tab = BottomTab::Console;
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "view.bottom_hide" => {
+                self.bottom_tab = BottomTab::Hidden;
+                self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            // App
+            "app.quit" => {
+                self.save_active_project_session(cx);
+                cx.quit();
+            }
+            other => {
+                log::warn!("Unknown Command Palette action: {other}");
+            }
+        }
+
+        if let Some(handle) = custom_focus {
+            self.quick_input_prev_focus = None;
+            self.pending_restore_focus = Some(handle);
+            cx.notify();
+        } else {
+            self.schedule_restore_focus_after_quick_input(cx);
+        }
+    }
+
     fn handle_quick_input_accept(
         &mut self,
-        _mode: QuickInputMode,
+        mode: QuickInputMode,
         _query: &str,
         item_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if mode == QuickInputMode::Commands {
+            if let Some(id) = item_id {
+                self.execute_palette_command(id, cx);
+            }
+            return;
+        }
+
         if let Some(id) = item_id {
             match id {
                 "mode:commands" => {

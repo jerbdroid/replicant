@@ -2,6 +2,7 @@
 //! Command Palette (`Ctrl+Shift+P`, `>`), Go to Symbol (`Ctrl+Shift+O`, `@` / `@:`),
 //! and Go to Line (`:`).
 
+pub mod command_registry;
 pub mod fuzzy;
 
 use std::ops::Range;
