@@ -739,4 +739,120 @@ mod tests {
         let parsed = PlayerConfig::from_ron(&ron).unwrap();
         assert_eq!(parsed, cfg);
     }
+
+    #[test]
+    fn p2_headless_player_boots_via_scene_manager_and_transitions_from_script() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use replicant::{
+            PakWriter, SaveOptions, SceneTypeRegistry, ScriptData, VfsPath,
+            register_builtin_scene_types, save_world_to_ron, spawn_spatial,
+        };
+        use replicant_script_sdk::prelude::*;
+
+        static REACHED_LEVEL_2: AtomicBool = AtomicBool::new(false);
+        REACHED_LEVEL_2.store(false, Ordering::SeqCst);
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct LevelGate {
+            next_scene: String,
+            #[serde(skip)]
+            triggered: bool,
+        }
+
+        impl ScriptBehavior for LevelGate {
+            fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>) {
+                if ctx.name() == Some("Level2Goal") {
+                    REACHED_LEVEL_2.store(true, Ordering::SeqCst);
+                }
+            }
+
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if !self.triggered && !self.next_scene.is_empty() {
+                    self.triggered = true;
+                    ctx.change_scene(&self.next_scene);
+                }
+            }
+        }
+
+        fn register_game(app: &mut ScriptApp) {
+            app.register_behavior::<LevelGate>("game::LevelGate");
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let lvl1_ron = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new("Level1Hero")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior(
+                    "game::LevelGate",
+                    &LevelGate {
+                        next_scene: "scenes/level_2.rscene.ron".to_string(),
+                        triggered: false,
+                    },
+                )
+                .unwrap();
+            w.add_component(e, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default()).unwrap()
+        };
+
+        let lvl2_ron = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::from_xyz(9.0, 0.0, 0.0));
+            w.add_component(e, Name::new("Level2Goal")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior("game::LevelGate", &LevelGate::default())
+                .unwrap();
+            w.add_component(e, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default()).unwrap()
+        };
+
+        let pak_path = std::env::temp_dir().join(format!(
+            "replicant_player_p2_transition_{}.rpak",
+            std::process::id()
+        ));
+        let mut writer = PakWriter::new();
+        writer.add_entry(
+            VfsPath::new("scenes/level_1.rscene.ron").unwrap(),
+            lvl1_ron.into_bytes(),
+        );
+        writer.add_entry(
+            VfsPath::new("scenes/level_2.rscene.ron").unwrap(),
+            lvl2_ron.into_bytes(),
+        );
+        writer.write_to_file(&pak_path).unwrap();
+
+        let cfg = PlayerConfig {
+            app_id: "p2_transition_test".to_string(),
+            window_title: "P2 Transition".to_string(),
+            window_size: (640, 480),
+            fullscreen: false,
+            resizable: false,
+            render_pipeline: RenderPipelinePreset::Mode2d,
+            default_scene: Some("scenes/level_1.rscene.ron".to_string()),
+            default_input_map: None,
+            bundle_mode: AssetBundleMode::SidecarPak,
+            sidecar_pak_name: DEFAULT_SIDECAR_PAK_NAME.to_string(),
+            include_console: false,
+        };
+
+        let res = run_with_options(
+            cfg,
+            register_game,
+            PlayerRunOptions {
+                headless_frames: Some(12),
+                pak_override: Some(pak_path.clone()),
+                dump_entities: false,
+            },
+        );
+        let _ = std::fs::remove_file(&pak_path);
+
+        res.expect("headless player should complete transition without error");
+        assert!(
+            REACHED_LEVEL_2.load(Ordering::SeqCst),
+            "script should have transitioned player from level_1 to level_2"
+        );
+    }
 }

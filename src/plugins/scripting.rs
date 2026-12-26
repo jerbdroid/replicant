@@ -464,11 +464,11 @@ fn snapshot_scene_state(world: &World) -> ScriptSceneState {
     }
 }
 
-fn build_frame_input(world: &World, host: &mut ScriptHost) -> ScriptFrameInput {
+fn build_frame_input(world: &World, host: &mut ScriptHost, is_fixed: bool) -> ScriptFrameInput {
     let time = snapshot_time(world);
     let input = snapshot_input(world);
     let scene = snapshot_scene_state(world);
-    let incoming_events = host.take_incoming_events();
+    let incoming_events = host.take_incoming_events_for(is_fixed);
 
     // Collect only simulating entities in archetypes that contain `ScriptData`.
     let mut active_entities = HashSet::new();
@@ -969,7 +969,7 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
         return;
     }
 
-    let frame = build_frame_input(world, &mut host);
+    let frame = build_frame_input(world, &mut host, is_fixed);
     let dt = if is_fixed {
         frame.time.fixed_delta_seconds
     } else {
@@ -1640,14 +1640,14 @@ mod tests {
         world.add_component(hero, ScriptData::new()).unwrap();
 
         // 1. First tick hydrates the entity once.
-        let frame1 = build_frame_input(&world, &mut host);
+        let frame1 = build_frame_input(&world, &mut host, false);
         assert_eq!(frame1.hydrated_entities.len(), 1);
         assert!(frame1.transform_updates.is_empty());
         assert!(frame1.name_updates.is_empty());
         let se = frame1.hydrated_entities[0].entity;
 
         // 2. Second tick with no host changes sends empty delta channels.
-        let frame2 = build_frame_input(&world, &mut host);
+        let frame2 = build_frame_input(&world, &mut host, false);
         assert!(frame2.hydrated_entities.is_empty());
         assert!(frame2.transform_updates.is_empty());
         assert!(frame2.name_updates.is_empty());
@@ -1665,7 +1665,7 @@ mod tests {
         );
         assert_eq!(world.get::<Transform>(hero).unwrap().translation.x, 10.0);
 
-        let frame3 = build_frame_input(&world, &mut host);
+        let frame3 = build_frame_input(&world, &mut host, false);
         assert!(frame3.hydrated_entities.is_empty());
         assert!(
             frame3.transform_updates.is_empty(),
@@ -1677,7 +1677,7 @@ mod tests {
         world.get_mut::<Transform>(hero).unwrap().translation.y = 42.0;
         *world.get_mut::<Name>(hero).unwrap() = Name::new("RenamedHero");
 
-        let frame4 = build_frame_input(&world, &mut host);
+        let frame4 = build_frame_input(&world, &mut host, false);
         assert!(frame4.hydrated_entities.is_empty());
         assert_eq!(frame4.transform_updates.len(), 1);
         assert_eq!(frame4.transform_updates[0].1.translation.y, 42.0);
@@ -1687,7 +1687,7 @@ mod tests {
         );
 
         // 5. Following tick is clean again.
-        let frame5 = build_frame_input(&world, &mut host);
+        let frame5 = build_frame_input(&world, &mut host, false);
         assert!(frame5.transform_updates.is_empty());
         assert!(frame5.name_updates.is_empty());
     }
@@ -1928,6 +1928,464 @@ mod tests {
         assert!(events[1].starts_with("on_destroy:"), "got {events:?}");
         assert!(events[2].starts_with("on_spawn:"), "got {events:?}");
         assert!(events[3].starts_with("on_spawn:"), "got {events:?}");
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p2_script_change_scene_first_wins_conflict_state_snapshot_and_structured_events() {
+        use std::sync::{Arc, Mutex};
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::{AssetPlugin, TaskPoolPlugin};
+        use crate::scene::{SceneLoadOptions, register_builtin_scene_types};
+
+        static OBSERVED_SCENES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if let Ok(mut g) = OBSERVED_SCENES.lock() {
+            g.clear();
+        }
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct TriggerChange {
+            target: String,
+            on_spawn_fire: bool,
+            #[serde(skip)]
+            fired: bool,
+        }
+
+        impl ScriptBehavior for TriggerChange {
+            fn on_spawn(&mut self, ctx: &mut ScriptContext<'_>) {
+                if let Some(path) = ctx.scene().active_path.clone()
+                    && let Ok(mut g) = OBSERVED_SCENES.lock()
+                {
+                    g.push(path);
+                }
+                if self.on_spawn_fire && !self.fired && !self.target.is_empty() {
+                    self.fired = true;
+                    ctx.change_scene(&self.target);
+                }
+            }
+
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if !self.on_spawn_fire && !self.fired && !self.target.is_empty() {
+                    self.fired = true;
+                    ctx.change_scene(&self.target);
+                }
+            }
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let make_ron_with_triggers = |targets: &[(&str, bool)]| {
+            let mut w = World::new();
+            for (i, &(target, on_spawn_fire)) in targets.iter().enumerate() {
+                let e = spawn_spatial(&mut w, Transform::IDENTITY);
+                w.add_component(e, Name::new(format!("Trigger_{i}"))).unwrap();
+                let data = ScriptData::new()
+                    .with_behavior(
+                        "test::TriggerChange",
+                        &TriggerChange {
+                            target: target.to_string(),
+                            on_spawn_fire,
+                            fired: false,
+                        },
+                    )
+                    .unwrap();
+                w.add_component(e, data).unwrap();
+            }
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        // Scene A has TWO scripts: Trigger_0 requests B during on_spawn (strictly first),
+        // and Trigger_1 requests C during on_update (strictly second). FirstWins must pick B.
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file(
+                    "levels/a.rscene.ron",
+                    make_ron_with_triggers(&[
+                        ("levels/b.rscene.ron", true),
+                        ("levels/c.rscene.ron", false),
+                    ]),
+                )
+                .unwrap()
+                .with_file("levels/b.rscene.ron", make_ron_with_triggers(&[("", false)]))
+                .unwrap()
+                .with_file("levels/c.rscene.ron", make_ron_with_triggers(&[("", false)]))
+                .unwrap(),
+        );
+
+        #[derive(Default)]
+        struct RecordedScriptEvents(Vec<ScriptEvent>);
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .add_plugins(ScriptPlugin::new().with_static_module("conflict_test", |sapp| {
+            sapp.register_behavior::<TriggerChange>("test::TriggerChange");
+        }))
+        .init_resource::<RecordedScriptEvents>()
+        .add_systems(
+            ScheduleLabel::PostUpdate,
+            (|mut reader: EventReader<ScriptEvent>, mut log: ResMut<RecordedScriptEvents>| {
+                for ev in reader.read() {
+                    log.0.push(ev.clone());
+                }
+            })
+            .after(PostUpdateSet::SceneSpawn),
+        );
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        let _scene_a = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/a.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+
+        for _ in 0..10 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        // Verify Scene B won and is the sole active scene.
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            let active = mgr.active_scene().expect("scene B should be active");
+            let active_path = mgr
+                .context(active)
+                .and_then(|c| c.source_path.as_ref())
+                .map(ToString::to_string);
+            assert_eq!(active_path.as_deref(), Some("assets://levels/b.rscene.ron"));
+            assert_eq!(mgr.scene_count(), 1);
+        }
+
+        // Verify scripts observed both A and B active_path snapshots.
+        let observed = OBSERVED_SCENES.lock().unwrap().clone();
+        assert!(observed.iter().any(|p| p == "assets://levels/a.rscene.ron"));
+        assert!(observed.iter().any(|p| p == "assets://levels/b.rscene.ron"));
+        assert!(!observed.iter().any(|p| p == "assets://levels/c.rscene.ron"));
+
+        // Verify structured TransitionStarted and TransitionCompleted ScriptEvents were bridged.
+        let recorded = &built.world().resource::<RecordedScriptEvents>().unwrap().0;
+        let completed: Vec<ScriptSceneTransitionEvent> = recorded
+            .iter()
+            .filter(|e| e.channel == SCENE_EVENT_TRANSITION_COMPLETED)
+            .filter_map(|e| from_script_value(&e.payload).ok())
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].request_id > 0);
+        assert_eq!(completed[0].to, "assets://levels/b.rscene.ron");
+        assert!(completed[0].error.is_none());
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p2_script_change_scene_missing_asset_emits_failure_and_keeps_current_scene() {
+        use std::sync::{Arc, Mutex};
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::{AssetPlugin, TaskPoolPlugin};
+        use crate::scene::{SceneLoadOptions, register_builtin_scene_types};
+
+        static FAILED_EVENTS: Mutex<Vec<ScriptSceneTransitionEvent>> = Mutex::new(Vec::new());
+        if let Ok(mut g) = FAILED_EVENTS.lock() {
+            g.clear();
+        }
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct MissingTargetBehavior {
+            #[serde(skip)]
+            requested: bool,
+        }
+
+        impl ScriptBehavior for MissingTargetBehavior {
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                for raw in ctx.events(SCENE_EVENT_TRANSITION_FAILED) {
+                    if let Ok(ev) = from_script_value::<ScriptSceneTransitionEvent>(raw)
+                        && let Ok(mut g) = FAILED_EVENTS.lock()
+                    {
+                        g.push(ev);
+                    }
+                }
+                if !self.requested {
+                    self.requested = true;
+                    ctx.change_scene("levels/does_not_exist.rscene.ron");
+                }
+            }
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        let ron_a = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new("Survivor")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior(
+                    "test::MissingTargetBehavior",
+                    &MissingTargetBehavior::default(),
+                )
+                .unwrap();
+            w.add_component(e, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/a.rscene.ron", ron_a)
+                .unwrap(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .add_plugins(ScriptPlugin::new().with_static_module("missing_test", |sapp| {
+            sapp.register_behavior::<MissingTargetBehavior>("test::MissingTargetBehavior");
+        }));
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        let scene_a = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/a.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+
+        for _ in 0..8 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        // Scene A remains active and transition state returned to Idle.
+        {
+            let mgr = built.world().resource::<SceneManager>().unwrap();
+            assert_eq!(mgr.active_scene(), Some(scene_a));
+            assert!(mgr.transition_state().is_idle());
+        }
+
+        // Surviving script received the structured TransitionFailed event.
+        let failures = FAILED_EVENTS.lock().unwrap().clone();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].request_id > 0);
+        assert_eq!(failures[0].to, "assets://levels/does_not_exist.rscene.ron");
+        assert!(failures[0].error.is_some());
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p2_transition_requested_during_on_destroy_is_rejected_and_does_not_hijack() {
+        use std::sync::Arc;
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::{AssetPlugin, TaskPoolPlugin};
+        use crate::scene::{SceneLoadOptions, register_builtin_scene_types};
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct HijackOnDestroy {
+            #[serde(skip)]
+            started: bool,
+        }
+
+        impl ScriptBehavior for HijackOnDestroy {
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if !self.started {
+                    self.started = true;
+                    ctx.change_scene("levels/b.rscene.ron");
+                }
+            }
+
+            fn on_destroy(&mut self, ctx: &mut ScriptContext<'_>) {
+                // Attempt to hijack the active A -> B transition during TearingDown.
+                ctx.change_scene("levels/hijack.rscene.ron");
+            }
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let make_plain_ron = |name: &str| {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new(name)).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let ron_a = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new("Hijacker")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior("test::HijackOnDestroy", &HijackOnDestroy::default())
+                .unwrap();
+            w.add_component(e, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/a.rscene.ron", ron_a)
+                .unwrap()
+                .with_file("levels/b.rscene.ron", make_plain_ron("SceneBNode"))
+                .unwrap()
+                .with_file("levels/hijack.rscene.ron", make_plain_ron("HijackNode"))
+                .unwrap(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .add_plugins(ScriptPlugin::new().with_static_module("hijack_test", |sapp| {
+            sapp.register_behavior::<HijackOnDestroy>("test::HijackOnDestroy");
+        }));
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        let _scene_a = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/a.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+
+        for _ in 0..10 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        // Scene B must be active — hijack.rscene.ron must NOT have been loaded.
+        let mgr = built.world().resource::<SceneManager>().unwrap();
+        let active = mgr.active_scene().expect("scene B should be active");
+        let path = mgr
+            .context(active)
+            .and_then(|c| c.source_path.as_ref())
+            .map(ToString::to_string);
+        assert_eq!(path.as_deref(), Some("assets://levels/b.rscene.ron"));
+        assert!(mgr.transition_state().is_idle());
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn p2_script_reload_scene_reloads_from_source_path() {
+        use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+        use replicant_app::PluginGroup;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::{AssetPlugin, TaskPoolPlugin};
+        use crate::scene::{SceneLoadOptions, register_builtin_scene_types};
+
+        static SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
+        static DESTROY_COUNT: AtomicU32 = AtomicU32::new(0);
+        SPAWN_COUNT.store(0, Ordering::SeqCst);
+        DESTROY_COUNT.store(0, Ordering::SeqCst);
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct ReloadOnce;
+
+        impl ScriptBehavior for ReloadOnce {
+            fn on_spawn(&mut self, _ctx: &mut ScriptContext<'_>) {
+                SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if SPAWN_COUNT.load(Ordering::SeqCst) == 1 && !ctx.is_scene_transitioning() {
+                    ctx.reload_scene();
+                }
+            }
+
+            fn on_destroy(&mut self, _ctx: &mut ScriptContext<'_>) {
+                DESTROY_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        let ron = {
+            let mut w = World::new();
+            let e = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(e, Name::new("Reloader")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior("test::ReloadOnce", &ReloadOnce)
+                .unwrap();
+            w.add_component(e, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default())
+                .unwrap()
+                .into_bytes()
+        };
+
+        let mem = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("levels/stage.rscene.ron", ron)
+                .unwrap(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins(
+            MinimalPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline()),
+        )
+        .add_plugins(ScriptPlugin::new().with_static_module("reload_test", |sapp| {
+            sapp.register_behavior::<ReloadOnce>("test::ReloadOnce");
+        }));
+
+        let mut built = app.build().unwrap();
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, mem);
+        built.run_startup().unwrap();
+
+        let _initial = built
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .load_async_str("levels/stage.rscene.ron", SceneLoadOptions::default())
+            .unwrap();
+
+        for _ in 0..10 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+        }
+
+        assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 2);
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 1);
 
         built.shutdown().unwrap();
     }

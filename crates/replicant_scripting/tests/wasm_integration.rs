@@ -168,6 +168,57 @@ fn wasm_trap_is_isolated_as_script_error_panic() {
 }
 
 #[test]
+fn p2_wasm_protocol_version_mismatch_is_rejected_before_decoding() {
+    // Legacy v1 WAT module that omits `replicant_protocol_version`.
+    let legacy_v1_wat = r#"
+        (module
+            (memory (export "memory") 1)
+            (data (i32.const 16) "\00")
+            (func (export "replicant_alloc") (param i32) (result i32) (i32.const 64))
+            (func (export "replicant_dealloc") (param i32 i32))
+            (func (export "replicant_init") (result i32) (i32.const 0))
+            (func (export "replicant_manifest") (result i64) (i64.const 68719476737))
+            (func (export "replicant_sync_in") (param i32 i32) (result i32) (i32.const 0))
+            (func (export "replicant_step_fixed") (param f32) (result i32) (i32.const 0))
+            (func (export "replicant_step_update") (param f32) (result i32) (i32.const 0))
+            (func (export "replicant_sync_out") (result i64) (i64.const 0))
+            (func (export "replicant_snapshot_state") (result i64) (i64.const 0))
+            (func (export "replicant_restore_state") (param i32 i32) (result i32) (i32.const 0))
+            (func (export "replicant_last_error") (result i64) (i64.const 0))
+        )
+    "#;
+
+    let err_v1 = WasmRuntime::from_bytes("legacy_v1", legacy_v1_wat.as_bytes())
+        .err()
+        .expect("v1 module must be rejected by v2 host");
+    assert_eq!(
+        err_v1,
+        ScriptError::ProtocolMismatch {
+            host: replicant_script_sdk::SCRIPT_PROTOCOL_VERSION,
+            guest: 1,
+        }
+    );
+
+    // Future v99 WAT module exporting an unsupported protocol version.
+    let future_v99_wat = r#"
+        (module
+            (memory (export "memory") 1)
+            (func (export "replicant_protocol_version") (result i32) (i32.const 99))
+        )
+    "#;
+    let err_v99 = WasmRuntime::from_bytes("future_v99", future_v99_wat.as_bytes())
+        .err()
+        .expect("v99 module must be rejected by v2 host");
+    assert_eq!(
+        err_v99,
+        ScriptError::ProtocolMismatch {
+            host: replicant_script_sdk::SCRIPT_PROTOCOL_VERSION,
+            guest: 99,
+        }
+    );
+}
+
+#[test]
 fn cargo_script_build_runner_compiles_and_atomically_copies_wasm() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture_manifest = manifest_dir.join("tests/fixtures/guest_script/Cargo.toml");

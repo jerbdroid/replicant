@@ -47,8 +47,10 @@ pub struct ScriptHost {
     last_synced_transforms: HashMap<Entity, ScriptTransform>,
     last_synced_names: HashMap<Entity, String>,
     next_script_entity: u64,
-    /// Events queued for delivery to scripts on the next tick.
-    incoming_events: Vec<ScriptEventEnvelope>,
+    /// Events queued for delivery to scripts on the next FixedUpdate tick.
+    incoming_events_fixed: Vec<ScriptEventEnvelope>,
+    /// Events queued for delivery to scripts on the next Update tick.
+    incoming_events_update: Vec<ScriptEventEnvelope>,
     /// Managed `.wasm` module assets queued for instantiation once loaded by `AssetServer`.
     pending_wasm_assets: Vec<Handle<ScriptModuleAsset>>,
     /// Instantiated `.wasm` asset handles keyed by module name (for Phase 3 hot-reload tracking).
@@ -74,7 +76,8 @@ impl ScriptHost {
             last_synced_transforms: HashMap::new(),
             last_synced_names: HashMap::new(),
             next_script_entity: 1,
-            incoming_events: Vec::new(),
+            incoming_events_fixed: Vec::new(),
+            incoming_events_update: Vec::new(),
             pending_wasm_assets: Vec::new(),
             loaded_wasm_assets: HashMap::new(),
             revision: 0,
@@ -184,7 +187,8 @@ impl ScriptHost {
         self.hydrated_entities.clear();
         self.last_synced_transforms.clear();
         self.last_synced_names.clear();
-        self.incoming_events.clear();
+        self.incoming_events_fixed.clear();
+        self.incoming_events_update.clear();
         self.pending_wasm_assets.clear();
         self.loaded_wasm_assets.clear();
         if had_any {
@@ -300,17 +304,30 @@ impl ScriptHost {
             .collect()
     }
 
-    /// Queues an event from host code to be delivered to scripts on the next tick.
+    /// Queues an event from host code to be delivered to scripts on the next FixedUpdate and
+    /// Update ticks.
     pub fn send_event(&mut self, channel: impl Into<String>, payload: ScriptValue) {
-        self.incoming_events.push(ScriptEventEnvelope {
+        let env = ScriptEventEnvelope {
             channel: channel.into(),
             payload,
-        });
+        };
+        self.incoming_events_fixed.push(env.clone());
+        self.incoming_events_update.push(env);
     }
 
-    /// Drains queued incoming events for delivery during Sync-In.
+    /// Drains queued incoming events for delivery during Sync-In (`is_fixed == true` drains
+    /// the FixedUpdate queue; `is_fixed == false` drains the Update queue).
+    pub fn take_incoming_events_for(&mut self, is_fixed: bool) -> Vec<ScriptEventEnvelope> {
+        if is_fixed {
+            std::mem::take(&mut self.incoming_events_fixed)
+        } else {
+            std::mem::take(&mut self.incoming_events_update)
+        }
+    }
+
+    /// Drains queued incoming events for Update delivery (backwards-compatible helper).
     pub fn take_incoming_events(&mut self) -> Vec<ScriptEventEnvelope> {
-        std::mem::take(&mut self.incoming_events)
+        self.take_incoming_events_for(false)
     }
 
     /// Gets or allocates a stable [`ScriptEntity`] handle for a live Cerberus [`Entity`].

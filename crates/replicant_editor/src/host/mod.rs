@@ -5385,4 +5385,153 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
+
+    #[test]
+    fn p2_pie_tracks_script_scene_transition_and_cancels_when_stopped_mid_load() {
+        use replicant::SceneLoadOptions;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "replicant_editor_p2_pie_transition_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let scenes_dir = temp_root.join("scenes");
+        std::fs::create_dir_all(&scenes_dir).unwrap();
+
+        let level2_ron = r#"(
+            version: 1,
+            resources: {},
+            entities: [
+                (
+                    id: 1,
+                    components: {
+                        "replicant::Name": "PieLevel2Entity",
+                        "replicant::Transform": {
+                            "translation": [3.0, 4.0, 0.0],
+                            "rotation": [0.0, 0.0, 0.0, 1.0],
+                            "scale": [1.0, 1.0, 1.0],
+                        },
+                    },
+                ),
+            ],
+        )"#;
+        std::fs::write(scenes_dir.join("level_2.rscene.ron"), level2_ron).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            assets_root: Some(temp_root.clone()),
+            spawn_demo_scene: true,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let edit_scene = host.edit_scene_id();
+
+        // 1. Enter PIE and request a PIE-tagged transition to scenes/level_2.rscene.ron.
+        host.enter_play_mode().expect("enter_play_mode");
+        let pie_initial = host.pie_scene_id().expect("pie_scene_id");
+        let session_tag = host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .resource::<ActivePlaySession>()
+            .and_then(ActivePlaySession::session_tag)
+            .expect("ActivePlaySession should be set during PIE");
+
+        let (_req, expected_target) = host
+            .app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(
+                Some(pie_initial),
+                "scenes/level_2.rscene.ron",
+                SceneLoadOptions::default().with_unknown_policy(UnknownTypePolicy::Warn),
+                Some(session_tag),
+            )
+            .expect("request PIE transition");
+
+        for _ in 0..10 {
+            host.step_frame().expect("step_frame during PIE transition");
+        }
+
+        // PIE state must have updated to the newly transitioned scene and camera layer.
+        assert_eq!(host.pie_scene_id(), Some(expected_target));
+        let hierarchy = host.hierarchy_snapshot(&HashSet::new());
+        assert!(
+            hierarchy.iter().any(|e| e.name == "PieLevel2Entity"),
+            "expected PieLevel2Entity in PIE hierarchy, got {hierarchy:?}"
+        );
+
+        // Stopping PIE must unload the transitioned scene and restore the untouched Edit scene.
+        host.stop_play_mode().expect("stop_play_mode");
+        assert_eq!(host.pie_scene_id(), None);
+        assert_eq!(host.edit_scene_id(), edit_scene);
+        {
+            let mgr = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<SceneManager>()
+                .unwrap();
+            assert!(!mgr.is_alive(expected_target));
+            assert_eq!(mgr.active_scene(), Some(edit_scene));
+        }
+
+        // 2. Enter PIE again, start a transition, and stop PIE IMMEDIATELY before it finishes.
+        host.enter_play_mode().expect("enter_play_mode 2");
+        let pie_2 = host.pie_scene_id().expect("pie_scene_id 2");
+        let session_tag_2 = host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .resource::<ActivePlaySession>()
+            .and_then(ActivePlaySession::session_tag)
+            .expect("ActivePlaySession 2");
+
+        let (_req2, cancelled_target) = host
+            .app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .resource_mut::<SceneManager>()
+            .unwrap()
+            .request_transition_str(
+                Some(pie_2),
+                "scenes/level_2.rscene.ron",
+                SceneLoadOptions::default().with_unknown_policy(UnknownTypePolicy::Warn),
+                Some(session_tag_2),
+            )
+            .expect("request PIE transition 2");
+
+        // Stop PIE while the transition is still Loading.
+        host.stop_play_mode().expect("stop_play_mode mid-load");
+        for _ in 0..6 {
+            host.step_frame().expect("step_frame after PIE stop");
+        }
+
+        // Cancelled target must never become active; Edit scene remains active.
+        assert_eq!(host.editor_mode(), EditorMode::Edit);
+        assert_eq!(host.pie_scene_id(), None);
+        {
+            let mgr = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<SceneManager>()
+                .unwrap();
+            assert!(mgr.transition_state().is_idle());
+            assert!(!mgr.is_alive(cancelled_target));
+            assert_eq!(mgr.active_scene(), Some(edit_scene));
+        }
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
 }

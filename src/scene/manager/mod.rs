@@ -2297,4 +2297,80 @@ mod tests {
         scene_manager_lifecycle_system(&mut world);
         assert!(!world.is_alive(spawned));
     }
+
+    #[test]
+    fn p2_multi_camera_render_layers_preserve_custom_bits_across_save_and_isolated_load() {
+        use crate::scene::{Camera2d, save_world};
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let mut world = World::new();
+        let mut mgr = SceneManager::new();
+        let scene_a = mgr
+            .create_empty("SceneA", IsolationPolicy::Dedicated)
+            .unwrap();
+        let layer_a = mgr.layer_of(scene_a).unwrap();
+        assert_ne!(layer_a, IsolationLayer::DEFAULT);
+
+        let custom_ui = IsolationLayer::new(10).unwrap();
+        let custom_fx = IsolationLayer::new(11).unwrap();
+
+        // 1. Default scene camera (renders only scene_a's isolation layer).
+        let cam_default = mgr
+            .spawn_spatial_in_scene(&mut world, scene_a, Transform::IDENTITY)
+            .unwrap();
+        world.add_component(cam_default, Name::new("CamDefault")).unwrap();
+        let mut c1 = Camera2d::default();
+        c1.render_layers = layer_a.mask();
+        world.add_component(cam_default, c1).unwrap();
+
+        // 2. Multi-layer camera (renders scene_a's isolation layer + shared UI layer).
+        let cam_multi = mgr
+            .spawn_spatial_in_scene(&mut world, scene_a, Transform::IDENTITY)
+            .unwrap();
+        world.add_component(cam_multi, Name::new("CamMulti")).unwrap();
+        let mut c2 = Camera2d::default();
+        c2.render_layers = layer_a.mask() | custom_ui.mask();
+        world.add_component(cam_multi, c2).unwrap();
+
+        // 3. Custom-only FX camera (does NOT include scene_a's layer).
+        let cam_fx = mgr
+            .spawn_spatial_in_scene(&mut world, scene_a, Transform::IDENTITY)
+            .unwrap();
+        world.add_component(cam_fx, Name::new("CamFx")).unwrap();
+        let mut c3 = Camera2d::default();
+        c3.render_layers = custom_fx.mask();
+        world.add_component(cam_fx, c3).unwrap();
+
+        world.insert_resource(mgr);
+
+        // Save Scene A: only `layer_a` bit should be normalized back to `DEFAULT`.
+        let doc = save_world(&world, &reg, &SaveOptions::scene(scene_a)).unwrap();
+
+        // Spawn the saved document into a brand-new Scene B with a different IsolationLayer.
+        let mut mgr = world.remove_resource::<SceneManager>().unwrap();
+        let scene_b = mgr
+            .spawn_document(&mut world, &reg, &doc, SceneLoadOptions::default())
+            .unwrap();
+        let layer_b = mgr.layer_of(scene_b).unwrap();
+        assert_ne!(layer_b, layer_a);
+
+        let mut found = HashMap::new();
+        for (_, entity) in mgr.context(scene_b).unwrap().entity_map.iter() {
+            if let (Some(name), Some(cam)) = (
+                world.get::<Name>(entity),
+                world.get::<Camera2d>(entity),
+            ) {
+                found.insert(name.as_str().to_owned(), cam.render_layers);
+            }
+        }
+
+        assert_eq!(found.get("CamDefault"), Some(&layer_b.mask()));
+        assert_eq!(
+            found.get("CamMulti"),
+            Some(&(layer_b.mask() | custom_ui.mask()))
+        );
+        assert_eq!(found.get("CamFx"), Some(&custom_fx.mask()));
+    }
 }
