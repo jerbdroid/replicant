@@ -8,17 +8,19 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyUpEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement,
-    Styled, Window, div, px, rgb,
+    KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton as GpuiMouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement, Styled,
+    Task, Window, div, px, rgb,
 };
 use replicant::{
     ActionMap, ActionMapDocument, Axis1DSource, Axis2DSource, GamepadAxis, GamepadButton,
-    InputBinding, InputEvent, InputState, KeyCode, MouseButton, WindowId,
+    GamepadPoller, InputBinding, InputEvent, InputState, KeyCode, MouseButton, WindowId,
 };
 
 use crate::host::EngineHost;
@@ -44,11 +46,14 @@ enum Axis2DDir {
 enum CaptureTarget {
     ActionBinding { action: String, index: usize },
     Axis1DKey { axis: String, index: usize, positive: bool },
+    Axis1DSource { axis: String, index: usize },
     Axis2DKey { axis: String, index: usize, dir: Axis2DDir },
+    Axis2DSource { axis: String, index: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FloatTarget {
+    ActionBindingThreshold { action: String, index: usize },
     Axis1DSensitivity { axis: String, index: usize },
     Axis1DScale { axis: String, index: usize },
     Axis2DMouseSensitivity { axis: String, index: usize },
@@ -68,6 +73,13 @@ pub struct ActionMapEditorPanel {
     editing_float: Option<(FloatTarget, String)>,
     capture: Option<CaptureTarget>,
     live_input: InputState,
+    gamepad_poller: GamepadPoller,
+    gamepad_event_scratch: Vec<InputEvent>,
+    last_mouse_pos: Option<Point<Pixels>>,
+    last_transient_input: Option<Instant>,
+    prev_modifiers: Modifiers,
+    capture_mouse_accum: f32,
+    _input_poll_task: Task<()>,
     status_message: Option<(bool, String)>,
     list_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
@@ -77,6 +89,21 @@ impl EventEmitter<EditorChanged> for ActionMapEditorPanel {}
 
 impl ActionMapEditorPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
+        let input_poll_task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        this.poll_live_devices(cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        });
         let mut panel = Self {
             host,
             focus_handle: cx.focus_handle(),
@@ -90,6 +117,13 @@ impl ActionMapEditorPanel {
             editing_float: None,
             capture: None,
             live_input: InputState::new(),
+            gamepad_poller: GamepadPoller::new(),
+            gamepad_event_scratch: Vec::new(),
+            last_mouse_pos: None,
+            last_transient_input: None,
+            prev_modifiers: Modifiers::default(),
+            capture_mouse_accum: 0.0,
+            _input_poll_task: input_poll_task,
             status_message: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -149,9 +183,73 @@ impl ActionMapEditorPanel {
         self.editing_float = None;
         self.capture = None;
         self.live_input = InputState::new();
+        self.gamepad_poller.request_rescan();
+        self.last_mouse_pos = None;
+        self.last_transient_input = None;
+        self.prev_modifiers = Modifiers::default();
+        self.capture_mouse_accum = 0.0;
         self.status_message = None;
         self.open_project_default_internal();
         cx.notify();
+    }
+
+    fn poll_live_devices(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        self.gamepad_event_scratch.clear();
+        self.gamepad_poller.poll(&mut self.gamepad_event_scratch);
+        if !self.gamepad_event_scratch.is_empty() {
+            let mut captured_button: Option<GamepadButton> = None;
+            let mut captured_axis: Option<(GamepadAxis, f32)> = None;
+            let capturing_action =
+                matches!(self.capture, Some(CaptureTarget::ActionBinding { .. }));
+            let capturing_axis_source = matches!(
+                self.capture,
+                Some(CaptureTarget::Axis1DSource { .. } | CaptureTarget::Axis2DSource { .. })
+            );
+            for event in self.gamepad_event_scratch.drain(..) {
+                if capturing_action
+                    && captured_button.is_none()
+                    && let InputEvent::GamepadButton {
+                        button,
+                        pressed: true,
+                        ..
+                    } = event
+                {
+                    captured_button = Some(button);
+                }
+                if (capturing_action || capturing_axis_source)
+                    && captured_axis.is_none()
+                    && let InputEvent::GamepadAxis { axis, value, .. } = event
+                    && value.abs() > 0.5
+                {
+                    captured_axis = Some((axis, value));
+                }
+                self.live_input.apply_event(&event);
+            }
+            if let Some(button) = captured_button {
+                self.apply_captured_gamepad_button(button, cx);
+            } else if let Some((axis, value)) = captured_axis {
+                self.apply_captured_gamepad_axis(axis, value, cx);
+            }
+            changed = true;
+        }
+
+        if let Some(last) = self.last_transient_input
+            && last.elapsed() >= Duration::from_millis(120)
+        {
+            self.last_transient_input = None;
+            if self.live_input.raw_mouse_delta() != [0.0, 0.0]
+                || self.live_input.scroll_delta() != [0.0, 0.0]
+            {
+                self.live_input.begin_frame();
+                changed = true;
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
     }
 
     fn open_project_default_internal(&mut self) {
@@ -388,6 +486,14 @@ impl ActionMapEditorPanel {
             return;
         }
         match target {
+            FloatTarget::ActionBindingThreshold { action, index } => {
+                if let Some(list) = self.document.actions.get_mut(&action)
+                    && let Some(InputBinding::GamepadAxisThreshold { threshold, .. }) =
+                        list.get_mut(index)
+                {
+                    *threshold = val.clamp(-1.0, 1.0);
+                }
+            }
             FloatTarget::Axis1DSensitivity { axis, index } => {
                 if let Some(list) = self.document.axes_1d.get_mut(&axis)
                     && let Some(src) = list.get_mut(index)
@@ -456,6 +562,25 @@ impl ActionMapEditorPanel {
                     }
                 }
             }
+            CaptureTarget::Axis1DSource { axis, index } => {
+                if let Some(list) = self.document.axes_1d.get_mut(&axis)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    let neg = match *slot {
+                        Axis1DSource::KeyPair { negative, .. } => negative,
+                        _ => KeyCode::KeyQ,
+                    };
+                    *slot = Axis1DSource::KeyPair {
+                        positive: key,
+                        negative: neg,
+                    };
+                    self.capture = Some(CaptureTarget::Axis1DKey {
+                        axis,
+                        index,
+                        positive: false,
+                    });
+                }
+            }
             CaptureTarget::Axis2DKey { axis, index, dir } => {
                 if let Some(list) = self.document.axes_2d.get_mut(&axis)
                     && let Some(Axis2DSource::WasdKeys {
@@ -470,6 +595,48 @@ impl ActionMapEditorPanel {
                         Axis2DDir::Down => *down = key,
                         Axis2DDir::Left => *left = key,
                         Axis2DDir::Right => *right = key,
+                    }
+                }
+            }
+            CaptureTarget::Axis2DSource { axis, index } => {
+                if let Some(list) = self.document.axes_2d.get_mut(&axis)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    if matches!(
+                        key,
+                        KeyCode::ArrowUp
+                            | KeyCode::ArrowDown
+                            | KeyCode::ArrowLeft
+                            | KeyCode::ArrowRight
+                    ) {
+                        *slot = Axis2DSource::WasdKeys {
+                            up: KeyCode::ArrowUp,
+                            down: KeyCode::ArrowDown,
+                            left: KeyCode::ArrowLeft,
+                            right: KeyCode::ArrowRight,
+                        };
+                    } else if matches!(
+                        key,
+                        KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                    ) {
+                        *slot = Axis2DSource::WasdKeys {
+                            up: KeyCode::KeyW,
+                            down: KeyCode::KeyS,
+                            left: KeyCode::KeyA,
+                            right: KeyCode::KeyD,
+                        };
+                    } else {
+                        *slot = Axis2DSource::WasdKeys {
+                            up: key,
+                            down: KeyCode::KeyS,
+                            left: KeyCode::KeyA,
+                            right: KeyCode::KeyD,
+                        };
+                        self.capture = Some(CaptureTarget::Axis2DKey {
+                            axis,
+                            index,
+                            dir: Axis2DDir::Down,
+                        });
                     }
                 }
             }
@@ -492,6 +659,144 @@ impl ActionMapEditorPanel {
             self.sync_live_action_map();
             cx.notify();
         }
+    }
+
+    fn apply_captured_gamepad_button(&mut self, button: GamepadButton, cx: &mut Context<Self>) {
+        let Some(target) = self.capture.clone() else {
+            return;
+        };
+        if let CaptureTarget::ActionBinding { action, index } = target {
+            self.capture = None;
+            if let Some(list) = self.document.actions.get_mut(&action)
+                && let Some(slot) = list.get_mut(index)
+            {
+                let gamepad_id = match *slot {
+                    InputBinding::GamepadButton { gamepad_id, .. } => gamepad_id,
+                    _ => None,
+                };
+                *slot = InputBinding::GamepadButton { gamepad_id, button };
+            }
+            self.sync_live_action_map();
+            cx.notify();
+        }
+    }
+
+    fn apply_captured_gamepad_axis(
+        &mut self,
+        axis: GamepadAxis,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.capture.clone() else {
+            return;
+        };
+        match target {
+            CaptureTarget::ActionBinding { action, index } => {
+                if let Some(list) = self.document.actions.get_mut(&action)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    let gamepad_id = match *slot {
+                        InputBinding::GamepadButton { gamepad_id, .. }
+                        | InputBinding::GamepadAxisThreshold { gamepad_id, .. } => gamepad_id,
+                        _ => None,
+                    };
+                    let threshold = if value < 0.0 { -0.5 } else { 0.5 };
+                    *slot = InputBinding::GamepadAxisThreshold {
+                        gamepad_id,
+                        axis,
+                        threshold,
+                    };
+                    self.capture = None;
+                    self.sync_live_action_map();
+                    cx.notify();
+                }
+            }
+            CaptureTarget::Axis1DSource {
+                axis: axis_name,
+                index,
+            } => {
+                if let Some(list) = self.document.axes_1d.get_mut(&axis_name)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    let gamepad_id = match *slot {
+                        Axis1DSource::GamepadTrigger { gamepad_id, .. }
+                        | Axis1DSource::GamepadAxis { gamepad_id, .. } => gamepad_id,
+                        _ => None,
+                    };
+                    *slot = match axis {
+                        GamepadAxis::LeftTrigger => Axis1DSource::GamepadTrigger {
+                            gamepad_id,
+                            right: false,
+                            scale: 1.0,
+                        },
+                        GamepadAxis::RightTrigger => Axis1DSource::GamepadTrigger {
+                            gamepad_id,
+                            right: true,
+                            scale: 1.0,
+                        },
+                        other => Axis1DSource::GamepadAxis {
+                            gamepad_id,
+                            axis: other,
+                            scale: 1.0,
+                        },
+                    };
+                    self.capture = None;
+                    self.sync_live_action_map();
+                    cx.notify();
+                }
+            }
+            CaptureTarget::Axis2DSource {
+                axis: axis_name,
+                index,
+            } => {
+                let new_src_is_left = match axis {
+                    GamepadAxis::LeftStickX | GamepadAxis::LeftStickY => Some(true),
+                    GamepadAxis::RightStickX | GamepadAxis::RightStickY => Some(false),
+                    GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => None,
+                };
+                let Some(is_left) = new_src_is_left else {
+                    return;
+                };
+                if let Some(list) = self.document.axes_2d.get_mut(&axis_name)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    let gamepad_id = match *slot {
+                        Axis2DSource::GamepadLeftStick { gamepad_id }
+                        | Axis2DSource::GamepadRightStick { gamepad_id } => gamepad_id,
+                        _ => None,
+                    };
+                    *slot = if is_left {
+                        Axis2DSource::GamepadLeftStick { gamepad_id }
+                    } else {
+                        Axis2DSource::GamepadRightStick { gamepad_id }
+                    };
+                    self.capture = None;
+                    self.sync_live_action_map();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_captured_mouse_wheel(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
+        let Some(CaptureTarget::Axis1DSource { axis, index }) = self.capture.clone() else {
+            return false;
+        };
+        if let Some(list) = self.document.axes_1d.get_mut(&axis)
+            && let Some(slot) = list.get_mut(index)
+        {
+            *slot = if dy.abs() >= dx.abs() {
+                Axis1DSource::MouseWheelY { sensitivity: 1.0 }
+            } else {
+                Axis1DSource::MouseWheelX { sensitivity: 1.0 }
+            };
+            self.capture = None;
+            self.sync_live_action_map();
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn find_binding_conflicts(&self, action_name: &str, binding: InputBinding) -> Vec<String> {
@@ -652,6 +957,51 @@ impl ActionMapEditorPanel {
         }
     }
 
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.prev_modifiers;
+        let next = event.modifiers;
+        self.prev_modifiers = next;
+
+        let pairs = [
+            (prev.shift, next.shift, KeyCode::ShiftLeft),
+            (prev.control, next.control, KeyCode::ControlLeft),
+            (prev.alt, next.alt, KeyCode::AltLeft),
+            (prev.platform, next.platform, KeyCode::SuperLeft),
+        ];
+
+        if self.capture.is_some() {
+            for (was_down, is_down, key) in pairs {
+                if !was_down && is_down {
+                    self.apply_captured_key(key, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            return;
+        }
+
+        let mut changed = false;
+        for (was_down, is_down, key) in pairs {
+            if was_down != is_down {
+                self.live_input.apply_event(&InputEvent::Key {
+                    window: WindowId::new(0, 0),
+                    physical_key: key,
+                    pressed: is_down,
+                    repeat: false,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn on_key_up(
         &mut self,
         event: &KeyUpEvent,
@@ -703,6 +1053,46 @@ impl ActionMapEditorPanel {
         cx.notify();
     }
 
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.last_mouse_pos.replace(event.position);
+        let Some(prev) = prev else {
+            return;
+        };
+        let dx: f32 = (event.position.x - prev.x).into();
+        let dy: f32 = (event.position.y - prev.y).into();
+        if dx.abs() <= 1e-4 && dy.abs() <= 1e-4 {
+            return;
+        }
+        if let Some(CaptureTarget::Axis2DSource { axis, index }) = self.capture.clone() {
+            self.capture_mouse_accum += dx.hypot(dy);
+            if self.capture_mouse_accum >= 40.0 {
+                self.capture_mouse_accum = 0.0;
+                self.capture = None;
+                if let Some(list) = self.document.axes_2d.get_mut(&axis)
+                    && let Some(slot) = list.get_mut(index)
+                {
+                    let sensitivity = match *slot {
+                        Axis2DSource::RawMouseDelta { sensitivity } => sensitivity,
+                        _ => 0.005,
+                    };
+                    *slot = Axis2DSource::RawMouseDelta { sensitivity };
+                }
+                self.sync_live_action_map();
+                cx.notify();
+            }
+            return;
+        }
+        self.live_input
+            .apply_event(&InputEvent::RawMouseMotion { delta: [dx, dy] });
+        self.last_transient_input = Some(Instant::now());
+        cx.notify();
+    }
+
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -717,11 +1107,15 @@ impl ActionMapEditorPanel {
                 (px_x / 32.0, px_y / 32.0)
             }
         };
-        self.live_input.begin_frame();
+        if self.apply_captured_mouse_wheel(dx, dy, cx) {
+            cx.stop_propagation();
+            return;
+        }
         self.live_input.apply_event(&InputEvent::MouseWheel {
             window: WindowId::new(0, 0),
             delta: [dx, dy],
         });
+        self.last_transient_input = Some(Instant::now());
         cx.notify();
     }
 
@@ -974,8 +1368,15 @@ impl ActionMapEditorPanel {
                 live_summary_parts.push(format!("{name}: ({x:+.2}, {y:+.2})"));
             }
         }
+        let connected_gamepads = self.live_input.connected_gamepads().count();
         let live_text = if live_summary_parts.is_empty() {
-            "Live Test: press any bound key/mouse/wheel".to_string()
+            if connected_gamepads > 0 {
+                format!(
+                    "Live Test: key / mouse / wheel / gamepad ({connected_gamepads} connected)"
+                )
+            } else {
+                "Live Test: key / mouse / wheel / gamepad".to_string()
+            }
         } else {
             format!("Live: {}", live_summary_parts.join("  "))
         };
@@ -1410,7 +1811,6 @@ impl ActionMapEditorPanel {
         action_name: &str,
         idx: usize,
         binding: InputBinding,
-        is_capturing: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut value_area = div().flex().items_center().gap(px(6.0));
@@ -1418,7 +1818,6 @@ impl ActionMapEditorPanel {
             InputBinding::Key(k) => {
                 let prev_act = action_name.to_string();
                 let next_act = action_name.to_string();
-                let cap_act = action_name.to_string();
                 value_area = value_area
                     .child(
                         div()
@@ -1472,34 +1871,6 @@ impl ActionMapEditorPanel {
                                 }
                             }))
                             .child(">"),
-                    )
-                    .child(
-                        div()
-                            .id(("inp-key-listen", idx))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .bg(if is_capturing {
-                                rgb(0xd97706)
-                            } else {
-                                rgb(0x334155)
-                            })
-                            .text_xs()
-                            .text_color(rgb(0xffffff))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
-                                this.capture = Some(CaptureTarget::ActionBinding {
-                                    action: cap_act.clone(),
-                                    index: idx,
-                                });
-                                cx.notify();
-                            }))
-                            .child(if is_capturing {
-                                "Press key/mouse..."
-                            } else {
-                                "Listen"
-                            }),
                     );
             }
             InputBinding::MouseButton(btn) => {
@@ -1620,6 +1991,142 @@ impl ActionMapEditorPanel {
                             .child(">"),
                     );
             }
+            InputBinding::GamepadAxisThreshold {
+                gamepad_id,
+                axis,
+                threshold,
+            } => {
+                let slot_act = action_name.to_string();
+                let prev_act = action_name.to_string();
+                let next_act = action_name.to_string();
+                let target = FloatTarget::ActionBindingThreshold {
+                    action: action_name.to_string(),
+                    index: idx,
+                };
+                let editing_this = self.editing_float.as_ref().is_some_and(|(t, _)| t == &target);
+                let threshold_lbl = if editing_this {
+                    format!(
+                        "{}|",
+                        self.editing_float
+                            .as_ref()
+                            .map(|(_, s)| s.as_str())
+                            .unwrap_or("")
+                    )
+                } else {
+                    format!("{threshold:+.2}")
+                };
+                let edit_target = target;
+                value_area = value_area
+                    .child(
+                        div()
+                            .id(("inp-at-slot", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x334155))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(list) = this.document.actions.get_mut(&slot_act)
+                                    && let Some(InputBinding::GamepadAxisThreshold {
+                                        gamepad_id: gid,
+                                        ..
+                                    }) = list.get_mut(idx)
+                                {
+                                    *gid = Self::cycle_gamepad_id(*gid);
+                                    this.sync_live_action_map();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Self::gamepad_slot_label(gamepad_id)),
+                    )
+                    .child(
+                        div()
+                            .id(("inp-at-prev", idx))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x2b303b))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(list) = this.document.actions.get_mut(&prev_act)
+                                    && let Some(InputBinding::GamepadAxisThreshold {
+                                        axis: a,
+                                        ..
+                                    }) = list.get_mut(idx)
+                                {
+                                    *a = Self::cycle_gamepad_axis(*a, -1);
+                                    this.sync_live_action_map();
+                                    cx.notify();
+                                }
+                            }))
+                            .child("<"),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x141820))
+                            .text_xs()
+                            .text_color(rgb(0xf8fafc))
+                            .child(axis.label()),
+                    )
+                    .child(
+                        div()
+                            .id(("inp-at-next", idx))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x2b303b))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(list) = this.document.actions.get_mut(&next_act)
+                                    && let Some(InputBinding::GamepadAxisThreshold {
+                                        axis: a,
+                                        ..
+                                    }) = list.get_mut(idx)
+                                {
+                                    *a = Self::cycle_gamepad_axis(*a, 1);
+                                    this.sync_live_action_map();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(">"),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Thresh:"))
+                    .child(
+                        div()
+                            .id(("inp-at-thresh", idx))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x141820))
+                            .border_1()
+                            .border_color(if editing_this {
+                                rgb(0x3b82f6)
+                            } else {
+                                rgb(0x2e3545)
+                            })
+                            .text_xs()
+                            .text_color(rgb(0xf8fafc))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                this.editing_float =
+                                    Some((edit_target.clone(), format!("{threshold:.2}")));
+                                this.renaming = None;
+                                this.editing_filter = false;
+                                cx.notify();
+                            }))
+                            .child(threshold_lbl),
+                    );
+            }
         }
         value_area.into_any_element()
     }
@@ -1642,11 +2149,13 @@ impl ActionMapEditorPanel {
         let kind_key_action = action_name.to_string();
         let kind_mouse_action = action_name.to_string();
         let kind_pad_action = action_name.to_string();
+        let kind_axis_action = action_name.to_string();
         let rm_action = action_name.to_string();
 
         let is_key = matches!(binding, InputBinding::Key(_));
         let is_mouse = matches!(binding, InputBinding::MouseButton(_));
         let is_pad = matches!(binding, InputBinding::GamepadButton { .. });
+        let is_axis_thresh = matches!(binding, InputBinding::GamepadAxisThreshold { .. });
 
         let kind_pills = div()
             .flex()
@@ -1717,10 +2226,65 @@ impl ActionMapEditorPanel {
                         }
                     }))
                     .child("Gamepad"),
+            )
+            .child(
+                div()
+                    .id(("inp-bkind-axis", idx))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if is_axis_thresh {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x2b303b)
+                    })
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(list) = this.document.actions.get_mut(&kind_axis_action)
+                            && let Some(slot) = list.get_mut(idx)
+                        {
+                            *slot = InputBinding::GamepadAxisThreshold {
+                                gamepad_id: None,
+                                axis: GamepadAxis::RightTrigger,
+                                threshold: 0.5,
+                            };
+                            this.sync_live_action_map();
+                            cx.notify();
+                        }
+                    }))
+                    .child("Axis"),
             );
 
-        let value_el =
-            self.render_action_binding_value(action_name, idx, binding, is_capturing, cx);
+        let value_el = self.render_action_binding_value(action_name, idx, binding, cx);
+        let cap_act = action_name.to_string();
+        let listen_btn = div()
+            .id(("inp-bind-listen", idx))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .bg(if is_capturing {
+                rgb(0xd97706)
+            } else {
+                rgb(0x334155)
+            })
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle);
+                this.capture = Some(CaptureTarget::ActionBinding {
+                    action: cap_act.clone(),
+                    index: idx,
+                });
+                cx.notify();
+            }))
+            .child(if is_capturing {
+                "Press any input..."
+            } else {
+                "Listen"
+            });
 
         let mut row = div()
             .p(px(8.0))
@@ -1747,7 +2311,8 @@ impl ActionMapEditorPanel {
                             .items_center()
                             .gap(px(10.0))
                             .child(kind_pills)
-                            .child(value_el),
+                            .child(value_el)
+                            .child(listen_btn),
                     )
                     .child(
                         div()
@@ -2275,17 +2840,62 @@ impl ActionMapEditorPanel {
             }
         }
 
+        let is_capturing_src = self.capture
+            == Some(CaptureTarget::Axis1DSource {
+                axis: axis_name.to_string(),
+                index: idx,
+            });
+        let cap_src_axis = axis_name.to_string();
+        let listen_btn = div()
+            .id(("inp-a1-listen", idx))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .bg(if is_capturing_src {
+                rgb(0xd97706)
+            } else {
+                rgb(0x334155)
+            })
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle);
+                this.capture_mouse_accum = 0.0;
+                this.capture = Some(CaptureTarget::Axis1DSource {
+                    axis: cap_src_axis.clone(),
+                    index: idx,
+                });
+                cx.notify();
+            }))
+            .child(if is_capturing_src {
+                "Move/press input..."
+            } else {
+                "Listen"
+            });
+
         div()
             .p(px(8.0))
             .rounded(px(5.0))
             .bg(rgb(0x1d212b))
             .border_1()
-            .border_color(rgb(0x2a303c))
+            .border_color(if is_capturing_src {
+                rgb(0xf59e0b)
+            } else {
+                rgb(0x2a303c)
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(inner)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(inner)
+                    .child(listen_btn),
+            )
             .child(
                 div()
                     .id(("inp-a1-rm", idx))
@@ -2715,17 +3325,62 @@ impl ActionMapEditorPanel {
             }
         }
 
+        let is_capturing_src = self.capture
+            == Some(CaptureTarget::Axis2DSource {
+                axis: axis_name.to_string(),
+                index: idx,
+            });
+        let cap_src_axis = axis_name.to_string();
+        let listen_btn = div()
+            .id(("inp-a2-listen", idx))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(3.0))
+            .cursor_pointer()
+            .bg(if is_capturing_src {
+                rgb(0xd97706)
+            } else {
+                rgb(0x334155)
+            })
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus_handle);
+                this.capture_mouse_accum = 0.0;
+                this.capture = Some(CaptureTarget::Axis2DSource {
+                    axis: cap_src_axis.clone(),
+                    index: idx,
+                });
+                cx.notify();
+            }))
+            .child(if is_capturing_src {
+                "Move stick/mouse/key..."
+            } else {
+                "Listen"
+            });
+
         div()
             .p(px(8.0))
             .rounded(px(5.0))
             .bg(rgb(0x1d212b))
             .border_1()
-            .border_color(rgb(0x2a303c))
+            .border_color(if is_capturing_src {
+                rgb(0xf59e0b)
+            } else {
+                rgb(0x2a303c)
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(inner)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(inner)
+                    .child(listen_btn),
+            )
             .child(
                 div()
                     .id(("inp-a2-rm", idx))
@@ -2982,12 +3637,30 @@ impl Render for ActionMapEditorPanel {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(GpuiMouseButton::Right, cx.listener(Self::on_mouse_down))
             .on_mouse_down(GpuiMouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(
+                GpuiMouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(Self::on_mouse_down),
+            )
+            .on_mouse_down(
+                GpuiMouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(Self::on_mouse_down),
+            )
             .on_mouse_up(GpuiMouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(GpuiMouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(GpuiMouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(
+                GpuiMouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(Self::on_mouse_up),
+            )
+            .on_mouse_up(
+                GpuiMouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(Self::on_mouse_up),
+            )
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .child(top_bar)
             .child(sub_bar)

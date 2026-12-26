@@ -357,6 +357,7 @@ pub struct GamepadState {
     pub deadzone: f32,
     pub trigger_deadzone: f32,
     axes: [f32; 6],
+    prev_axes: [f32; 6],
     buttons: HashMap<GamepadButton, ButtonState>,
 }
 
@@ -369,6 +370,7 @@ impl GamepadState {
             deadzone: 0.12,
             trigger_deadzone: 0.05,
             axes: [0.0; 6],
+            prev_axes: [0.0; 6],
             buttons: HashMap::new(),
         }
     }
@@ -382,16 +384,53 @@ impl GamepadState {
         self.axes[axis as usize]
     }
 
+    /// Returns the previous frame's raw normalized axis value before deadzone filtering.
+    pub fn prev_raw_axis(&self, axis: GamepadAxis) -> f32 {
+        self.prev_axes[axis as usize]
+    }
+
     /// Returns the deadzone-filtered, rescaled axis value.
     ///
     /// Sticks are rescaled into `[-1.0, 1.0]` using `self.deadzone`;
     /// triggers are rescaled into `[0.0, 1.0]` using `self.trigger_deadzone`.
     pub fn axis(&self, axis: GamepadAxis) -> f32 {
+        self.filter_axis(axis, self.axes[axis as usize])
+    }
+
+    /// Returns the previous frame's deadzone-filtered, rescaled axis value.
+    pub fn prev_axis(&self, axis: GamepadAxis) -> f32 {
+        self.filter_axis(axis, self.prev_axes[axis as usize])
+    }
+
+    fn filter_axis(&self, axis: GamepadAxis, raw: f32) -> f32 {
         match axis {
             GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => {
-                apply_trigger_deadzone(self.axes[axis as usize], self.trigger_deadzone)
+                apply_trigger_deadzone(raw, self.trigger_deadzone)
             }
-            _ => apply_axis_deadzone(self.axes[axis as usize], self.deadzone),
+            _ => apply_axis_deadzone(raw, self.deadzone),
+        }
+    }
+
+    /// Evaluates an analog axis as a digital button crossing `threshold`.
+    ///
+    /// Positive (or zero) thresholds trigger when `axis >= threshold`; negative thresholds
+    /// trigger when `axis <= threshold`.
+    pub fn axis_threshold_state(&self, axis: GamepadAxis, threshold: f32) -> ButtonState {
+        let now = if threshold < 0.0 {
+            self.axis(axis) <= threshold
+        } else {
+            self.axis(axis) >= threshold
+        };
+        let was = if threshold < 0.0 {
+            self.prev_axis(axis) <= threshold
+        } else {
+            self.prev_axis(axis) >= threshold
+        };
+        match (was, now) {
+            (false, true) => ButtonState::JustPressed,
+            (true, true) => ButtonState::Held,
+            (true, false) => ButtonState::JustReleased,
+            (false, false) => ButtonState::Released,
         }
     }
 
@@ -438,6 +477,7 @@ impl GamepadState {
     }
 
     fn advance_frame(&mut self) {
+        self.prev_axes = self.axes;
         for state in self.buttons.values_mut() {
             *state = state.advance_frame();
         }
@@ -697,7 +737,11 @@ impl InputState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+fn default_threshold_half() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InputBinding {
     Key(KeyCode),
     MouseButton(MouseButton),
@@ -706,6 +750,18 @@ pub enum InputBinding {
         #[serde(default)]
         gamepad_id: Option<u32>,
         button: GamepadButton,
+    },
+    /// Treats an analog gamepad axis (e.g. RT/LT trigger or stick deflection) as a digital button.
+    ///
+    /// Positive (or zero) thresholds trigger when `axis >= threshold`;
+    /// negative thresholds trigger when `axis <= threshold`.
+    GamepadAxisThreshold {
+        /// Specific gamepad index, or `None` to match any connected gamepad.
+        #[serde(default)]
+        gamepad_id: Option<u32>,
+        axis: GamepadAxis,
+        #[serde(default = "default_threshold_half")]
+        threshold: f32,
     },
 }
 
@@ -1211,6 +1267,33 @@ impl ActionMap {
                     best
                 }
             },
+            InputBinding::GamepadAxisThreshold {
+                gamepad_id,
+                axis,
+                threshold,
+            } => match gamepad_id {
+                Some(id) => input
+                    .gamepad(id)
+                    .map(|pad| pad.axis_threshold_state(axis, threshold))
+                    .unwrap_or_default(),
+                None => {
+                    let mut best = ButtonState::Released;
+                    for pad in input.connected_gamepads() {
+                        let st = pad.axis_threshold_state(axis, threshold);
+                        match (best, st) {
+                            (_, ButtonState::JustPressed) => return ButtonState::JustPressed,
+                            (ButtonState::Released | ButtonState::JustReleased, ButtonState::Held) => {
+                                best = ButtonState::Held;
+                            }
+                            (ButtonState::Released, ButtonState::JustReleased) => {
+                                best = ButtonState::JustReleased;
+                            }
+                            _ => {}
+                        }
+                    }
+                    best
+                }
+            },
         }
     }
 }
@@ -1441,6 +1524,78 @@ mod tests {
         let parsed = ActionMapDocument::from_ron(&ron).unwrap();
         assert_eq!(parsed, doc);
         assert_eq!(parsed.to_action_map(), actions);
+    }
+
+    #[test]
+    fn gamepad_axis_threshold_handles_triggers_negative_sticks_and_ron_roundtrip() {
+        let mut map = ActionMap::new();
+        map.bind_action("shoot", InputBinding::MouseButton(MouseButton::Left))
+            .bind_action(
+                "shoot",
+                InputBinding::GamepadAxisThreshold {
+                    gamepad_id: None,
+                    axis: GamepadAxis::RightTrigger,
+                    threshold: 0.5,
+                },
+            )
+            .bind_action(
+                "dash_left",
+                InputBinding::GamepadAxisThreshold {
+                    gamepad_id: Some(0),
+                    axis: GamepadAxis::LeftStickX,
+                    threshold: -0.5,
+                },
+            );
+
+        let mut input = InputState::new();
+        input.apply_event(&InputEvent::GamepadConnected { gamepad_id: 0 });
+        assert!(!map.is_action_down("shoot", &input));
+
+        // Partial pull below threshold -> still Released.
+        input.begin_frame();
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::RightTrigger,
+            value: 0.3,
+        });
+        assert!(!map.is_action_down("shoot", &input));
+
+        // Pull past threshold -> JustPressed.
+        input.begin_frame();
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::RightTrigger,
+            value: 0.85,
+        });
+        assert!(map.is_action_just_pressed("shoot", &input));
+        assert!(map.is_action_down("shoot", &input));
+
+        // Next frame still past threshold -> Held, not JustPressed.
+        input.begin_frame();
+        assert!(!map.is_action_just_pressed("shoot", &input));
+        assert!(map.is_action_down("shoot", &input));
+
+        // Negative stick threshold crossing.
+        input.apply_event(&InputEvent::GamepadAxis {
+            gamepad_id: 0,
+            axis: GamepadAxis::LeftStickX,
+            value: -0.8,
+        });
+        assert!(map.is_action_just_pressed("dash_left", &input));
+        assert!(map.is_action_down("dash_left", &input));
+
+        // Focus loss on a subsequent frame releases held threshold bindings.
+        input.begin_frame();
+        input.release_all_held();
+        assert!(map.is_action_just_released("shoot", &input));
+        assert!(map.is_action_just_released("dash_left", &input));
+        assert!(!map.is_action_down("shoot", &input));
+
+        // RON roundtrip preserves GamepadAxisThreshold.
+        let doc = ActionMapDocument::from_action_map(&map);
+        let ron = doc.to_ron_pretty().expect("serialize");
+        let parsed = ActionMapDocument::from_ron(&ron).expect("deserialize");
+        assert_eq!(parsed, doc);
     }
 
     #[test]

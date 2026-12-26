@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, px, rgb, rgba, svg,
+    App, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px, rgb, rgba, svg,
 };
 
+use replicant::SceneId;
 use replicant_project::AssetBundleMode;
 use replicant_publish::PublishOptions;
 
@@ -27,6 +28,7 @@ use crate::project::{
 };
 use crate::ui::assets::{ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR};
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
+use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 use crate::ui::quick_input::command_registry::{CommandContext, filter_commands};
 use crate::ui::quick_input::file_index::{
     WorkspaceFileEntry, WorkspaceFileKind, filter_workspace_files, normalize_rel_path,
@@ -187,11 +189,19 @@ struct DeleteProjectModalState {
 }
 
 /// Root GPUI view for the Replicant Editor window.
+struct SceneRenameState {
+    scene_id: SceneId,
+    input: InlineTextInput,
+    error: Option<String>,
+}
+
 pub struct EditorWorkspace {
     host: Rc<RefCell<EngineHost>>,
     session: EditorSession,
     focus_handle: FocusHandle,
     modal_focus_handle: FocusHandle,
+    scene_rename_focus_handle: FocusHandle,
+    scene_rename_state: Option<SceneRenameState>,
     title_bar: Entity<TitleBar>,
     hierarchy: Entity<HierarchyPanel>,
     viewport: Entity<ViewportPanel>,
@@ -245,6 +255,7 @@ impl EditorWorkspace {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let modal_focus_handle = cx.focus_handle();
+        let scene_rename_focus_handle = cx.focus_handle();
         let title_bar = cx.new(|_cx| TitleBar::new(Rc::clone(&host)));
         let hierarchy = cx.new(|_cx| HierarchyPanel::new(Rc::clone(&host)));
         let viewport = cx.new(|cx| ViewportPanel::new(Rc::clone(&host), cx));
@@ -424,6 +435,8 @@ impl EditorWorkspace {
             session,
             focus_handle,
             modal_focus_handle,
+            scene_rename_focus_handle,
+            scene_rename_state: None,
             title_bar,
             hierarchy,
             viewport,
@@ -1368,12 +1381,23 @@ impl EditorWorkspace {
             }
             // Scene
             "scene.new" => {
-                if let Err(err) = self.host.borrow_mut().add_new_scene() {
+                let add_res = self.host.borrow_mut().add_new_scene();
+                if let Err(err) = add_res {
                     log::error!("Add new scene failed: {err}");
                 } else {
                     self.save_active_project_session(cx);
+                    self.begin_active_scene_rename(None, cx);
+                    if self.scene_rename_state.is_some() {
+                        custom_focus = Some(self.scene_rename_focus_handle.clone());
+                    }
                 }
                 self.notify_all(cx);
+            }
+            "scene.rename" => {
+                self.begin_active_scene_rename(None, cx);
+                if self.scene_rename_state.is_some() {
+                    custom_focus = Some(self.scene_rename_focus_handle.clone());
+                }
             }
             "scene.save" => self.do_save(cx),
             "scene.open_all" => self.do_open(cx),
@@ -1816,6 +1840,117 @@ impl EditorWorkspace {
         }
     }
 
+    fn begin_active_scene_rename(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.host.borrow().editor_mode().is_edit() {
+            return;
+        }
+        let active = self
+            .host
+            .borrow()
+            .scene_tabs()
+            .into_iter()
+            .find(|t| t.is_active);
+        if let Some(tab) = active {
+            self.begin_scene_rename(tab.scene_id, tab.title, window, cx);
+        }
+    }
+
+    fn begin_scene_rename(
+        &mut self,
+        scene_id: SceneId,
+        current_title: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.host.borrow().editor_mode().is_edit() {
+            return;
+        }
+        let mut input = InlineTextInput::new(current_title);
+        input.set_cursor(0, false);
+        input.set_cursor(input.len_chars(), true);
+        self.scene_rename_state = Some(SceneRenameState {
+            scene_id,
+            input,
+            error: None,
+        });
+        if let Some(window) = window {
+            window.focus(&self.scene_rename_focus_handle);
+        }
+        cx.notify();
+    }
+
+    fn cancel_scene_rename(&mut self, cx: &mut Context<Self>) {
+        if self.scene_rename_state.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_scene_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.scene_rename_state.as_ref() else {
+            return;
+        };
+        let scene_id = state.scene_id;
+        let new_name = state.input.text().to_owned();
+        let result = self.host.borrow_mut().rename_scene(scene_id, &new_name);
+        match result {
+            Ok(_) => {
+                self.scene_rename_state = None;
+                self.save_active_project_session(cx);
+                window.focus(&self.focus_handle);
+                self.notify_all(cx);
+            }
+            Err(err) => {
+                log::error!("Failed to rename scene: {err}");
+                if let Some(s) = self.scene_rename_state.as_mut() {
+                    s.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_scene_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scene_rename_state.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && event.keystroke.key.as_str() == "v"
+        {
+            cx.read_from_clipboard().and_then(|i| i.text())
+        } else {
+            None
+        };
+        let (action, clip_out) = {
+            let Some(s) = self.scene_rename_state.as_mut() else {
+                return;
+            };
+            s.input.handle_key_down(event, clip_in)
+        };
+        if let Some(txt) = clip_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Commit => self.commit_scene_rename(window, cx),
+            InlineInputAction::Cancel => {
+                self.cancel_scene_rename(cx);
+                window.focus(&self.focus_handle);
+            }
+            InlineInputAction::Changed => {
+                if let Some(s) = self.scene_rename_state.as_mut() {
+                    s.error = None;
+                }
+                cx.notify();
+            }
+            InlineInputAction::None => cx.notify(),
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
@@ -1865,6 +2000,7 @@ impl EditorWorkspace {
                         log::error!("Add new scene failed: {err}");
                     } else {
                         self.save_active_project_session(cx);
+                        self.begin_active_scene_rename(Some(window), cx);
                     }
                     self.notify_all(cx);
                 }
@@ -2324,6 +2460,11 @@ impl Render for EditorWorkspace {
         }
 
         let tab_count = scene_tabs.len();
+        let renaming_scene_id = self.scene_rename_state.as_ref().map(|s| s.scene_id);
+        let scene_rename_error = self
+            .scene_rename_state
+            .as_ref()
+            .and_then(|s| s.error.clone());
         let mut scene_tab_bar = div()
             .h(px(28.0))
             .w_full()
@@ -2337,11 +2478,13 @@ impl Render for EditorWorkspace {
 
         for (idx, tab) in scene_tabs.into_iter().enumerate() {
             let scene_id = tab.scene_id;
+            let raw_title = tab.title;
             let tab_label = if tab.is_dirty {
-                format!("{}*", tab.title)
+                format!("{raw_title}*")
             } else {
-                tab.title
+                raw_title.clone()
             };
+            let is_renaming_this = renaming_scene_id == Some(scene_id);
             let bg = if tab.is_active {
                 rgb(0x252b37)
             } else {
@@ -2352,7 +2495,7 @@ impl Render for EditorWorkspace {
             } else {
                 rgb(0x94a3b8)
             };
-            let border = if tab.is_active {
+            let border = if is_renaming_this || tab.is_active {
                 rgb(0x3b82f6)
             } else {
                 rgb(0x2a303d)
@@ -2379,39 +2522,103 @@ impl Render for EditorWorkspace {
                         .bg(rgb(0x1e293b))
                         .text_color(rgb(0x60a5fa))
                         .child(format!("L{}", tab.layer_slot)),
-                )
-                .child(tab_label);
+                );
 
-            if is_edit {
-                tab_el = tab_el
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x2d3545)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(err) = this.host.borrow_mut().switch_to_scene(scene_id) {
-                            log::error!("Switch scene failed: {err}");
-                        }
-                        this.notify_all(cx);
-                    }));
-            }
-
-            if tab_count > 1 && is_edit {
+            if is_renaming_this {
+                let styled = self
+                    .scene_rename_state
+                    .as_ref()
+                    .map(|s| s.input.styled_text());
                 tab_el = tab_el.child(
                     div()
-                        .id(("scene-tab-close", idx))
-                        .px(px(3.0))
-                        .rounded(px(2.0))
+                        .id(("scene-tab-rename-input", idx))
+                        .track_focus(&self.scene_rename_focus_handle)
+                        .cursor(CursorStyle::IBeam)
+                        .on_key_down(cx.listener(Self::on_scene_rename_key_down))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.scene_rename_focus_handle);
+                                if let Some(s) = this.scene_rename_state.as_mut() {
+                                    s.input.set_cursor_from_mouse(
+                                        event.position,
+                                        event.modifiers.shift,
+                                    );
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.cancel_scene_rename(cx);
+                        }))
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .min_w(px(110.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x14171f))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .children(styled),
+                );
+            } else {
+                tab_el = tab_el.child(tab_label);
+                if is_edit {
+                    let rename_title = raw_title.clone();
+                    let rename_title_ctx = raw_title;
+                    tab_el = tab_el
                         .cursor_pointer()
-                        .text_color(rgb(0x94a3b8))
-                        .hover(|s| s.bg(rgb(0x5c242b)).text_color(rgb(0xfecdd3)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Err(err) = this.host.borrow_mut().close_scene(scene_id) {
-                                log::error!("Close scene failed: {err}");
+                        .hover(|s| s.bg(rgb(0x2d3545)))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                this.begin_scene_rename(
+                                    scene_id,
+                                    rename_title.clone(),
+                                    Some(window),
+                                    cx,
+                                );
+                            } else if let Err(err) =
+                                this.host.borrow_mut().switch_to_scene(scene_id)
+                            {
+                                log::error!("Switch scene failed: {err}");
                             }
                             this.notify_all(cx);
                         }))
-                        .child("×"),
-                );
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_scene_rename(
+                                    scene_id,
+                                    rename_title_ctx.clone(),
+                                    Some(window),
+                                    cx,
+                                );
+                            }),
+                        );
+                }
+
+                if tab_count > 1 && is_edit {
+                    tab_el = tab_el.child(
+                        div()
+                            .id(("scene-tab-close", idx))
+                            .px(px(3.0))
+                            .rounded(px(2.0))
+                            .cursor_pointer()
+                            .text_color(rgb(0x94a3b8))
+                            .hover(|s| s.bg(rgb(0x5c242b)).text_color(rgb(0xfecdd3)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Err(err) = this.host.borrow_mut().close_scene(scene_id) {
+                                    log::error!("Close scene failed: {err}");
+                                }
+                                this.notify_all(cx);
+                            }))
+                            .child("×"),
+                    );
+                }
             }
 
             scene_tab_bar = scene_tab_bar.child(tab_el);
@@ -2422,9 +2629,13 @@ impl Render for EditorWorkspace {
             "+ New Scene",
             false,
             is_edit,
-            cx.listener(|this, _, _, cx| {
-                if let Err(err) = this.host.borrow_mut().add_new_scene() {
+            cx.listener(|this, _, window, cx| {
+                let add_res = this.host.borrow_mut().add_new_scene();
+                if let Err(err) = add_res {
                     log::error!("Add new scene failed: {err}");
+                } else {
+                    this.save_active_project_session(cx);
+                    this.begin_active_scene_rename(Some(window), cx);
                 }
                 this.notify_all(cx);
             }),
@@ -2448,6 +2659,19 @@ impl Render for EditorWorkspace {
                 .flex_col()
                 .child(toolbar)
                 .child(scene_tab_bar)
+                .when_some(scene_rename_error, |el, err| {
+                    el.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .bg(rgb(0x450a0a))
+                            .border_b_1()
+                            .border_color(rgb(0x7f1d1d))
+                            .text_xs()
+                            .text_color(rgb(0xfecaca))
+                            .child(err),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -3038,13 +3262,14 @@ impl EditorWorkspace {
                 "New Scene",
                 Some("Ctrl+T"),
                 has_project && is_edit,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.close_menus(cx);
                     let add_res = this.host.borrow_mut().add_new_scene();
                     if let Err(err) = add_res {
                         log::error!("Add new scene failed: {err}");
                     } else {
                         this.save_active_project_session(cx);
+                        this.begin_active_scene_rename(Some(window), cx);
                     }
                     this.notify_all(cx);
                 }),

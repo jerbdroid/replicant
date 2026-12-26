@@ -1035,8 +1035,8 @@ impl EngineHost {
                     .path
                     .as_ref()
                     .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| tab.name.clone());
+                    .map(|n| scene_display_name(&n.to_string_lossy()))
+                    .unwrap_or_else(|| scene_display_name(&tab.name));
                 let layer_slot = mgr
                     .and_then(|m| m.layer_of(tab.scene_id))
                     .map_or(0, |l| l.slot());
@@ -1054,12 +1054,24 @@ impl EngineHost {
 
     /// Adds a brand-new empty scene in its own dedicated [`IsolationLayer`] and switches to it.
     pub fn add_new_scene(&mut self) -> Result<SceneId, String> {
+        self.add_new_scene_named(None)
+    }
+
+    /// Adds a brand-new empty scene with an optional initial label in its own dedicated
+    /// [`IsolationLayer`] and switches to it.
+    pub fn add_new_scene_named(&mut self, custom_name: Option<&str>) -> Result<SceneId, String> {
         if !self.editor_mode().is_edit() {
             return Err("Cannot add a scene while in Play mode".to_string());
         }
         let prev_scene = self.edit_scene_id();
-        let name = format!("Scene {}", self.next_untitled_index);
-        self.next_untitled_index += 1;
+        let name = match custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => n.to_string(),
+            None => {
+                let n = format!("Scene {}", self.next_untitled_index);
+                self.next_untitled_index += 1;
+                n
+            }
+        };
 
         let new_scene = {
             let Some(app) = self.app.as_mut() else {
@@ -1091,6 +1103,181 @@ impl EngineHost {
         self.sync_gizmo_selection();
         self.last_status = Some(format!("Added {name}"));
         Ok(new_scene)
+    }
+
+    /// Renames an open scene tab (`scene_id`) to `new_name`.
+    ///
+    /// - Unsaved scenes update their in-memory tab label and [`SceneManager`] context name.
+    /// - Saved scenes rename their `.rscene.ron` file on disk (preserving dirty state and
+    ///   updating `manifest.default_scene` if it pointed to the old path).
+    pub fn rename_scene(
+        &mut self,
+        scene_id: SceneId,
+        new_name: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot rename scenes while in Play mode".to_string());
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.scene_id == scene_id) else {
+            return Err(format!("Scene {scene_id} is not open in editor tabs"));
+        };
+        if let Some(existing_path) = self.tabs[idx].path.clone() {
+            let new_path = self.rename_scene_file_at(&existing_path, new_name)?;
+            return Ok(Some(new_path));
+        }
+
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Scene name cannot be empty".to_string());
+        }
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err("Scene name contains invalid characters".to_string());
+        }
+
+        let old_name = self.tabs[idx].name.clone();
+        if old_name == trimmed {
+            return Ok(None);
+        }
+        self.tabs[idx].name = trimmed.to_string();
+        if let Some(app) = self.app.as_mut()
+            && let Some(mgr) = app.world_mut().resource_mut::<SceneManager>()
+            && let Some(ctx) = mgr.context_mut(scene_id)
+        {
+            ctx.name = trimmed.to_string();
+        }
+        self.last_status = Some(format!("Renamed scene '{old_name}' to '{trimmed}'"));
+        self.ui_dirty = true;
+        Ok(None)
+    }
+
+    /// Renames a `.rscene.ron` scene file relative to the project's `assets/` directory,
+    /// returning the new full path on disk and updating any open tab referencing it.
+    pub fn rename_scene_file(&mut self, rel_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+        if rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return Err("Refusing to rename path outside project root".to_string());
+        }
+        let assets_root = self
+            .assets_root
+            .clone()
+            .ok_or_else(|| "No active project assets root".to_string())?;
+        let full_path = assets_root.join(rel_path);
+        self.rename_scene_file_at(&full_path, new_name)
+    }
+
+    /// Renames a `.rscene.ron` scene file in place given its full path on disk, updating any
+    /// matching open [`EditorSceneTab`], [`SceneManager`] context name, and
+    /// `manifest.default_scene` if applicable.
+    pub fn rename_scene_file_at(
+        &mut self,
+        full_path: &Path,
+        new_name: &str,
+    ) -> Result<PathBuf, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot rename scenes while in Play mode".to_string());
+        }
+        let old_file_name = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !old_file_name.to_ascii_lowercase().ends_with(".rscene.ron") {
+            return Err(format!(
+                "'{}' is not a .rscene.ron scene file",
+                full_path.display()
+            ));
+        }
+        if !full_path.is_file() {
+            return Err(format!(
+                "Scene file '{}' does not exist",
+                full_path.display()
+            ));
+        }
+        let parent = full_path
+            .parent()
+            .ok_or_else(|| "Scene file has no parent directory".to_string())?;
+
+        let in_assets = self
+            .assets_root
+            .as_ref()
+            .is_some_and(|root| full_path.starts_with(root));
+        if !in_assets {
+            return Err("Refusing to rename scene outside active project assets".to_string());
+        }
+
+        let new_file_name = validate_scene_rename_target(new_name)?;
+        if new_file_name == old_file_name {
+            return Ok(full_path.to_path_buf());
+        }
+
+        let new_path = parent.join(&new_file_name);
+        let is_case_only = new_file_name.eq_ignore_ascii_case(&old_file_name);
+        if !is_case_only && new_path.exists() {
+            return Err(format!("A file named '{new_file_name}' already exists"));
+        }
+
+        let old_canon = canonical_or_owned(full_path);
+        let matching_tab_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                tab.path
+                    .as_deref()
+                    .is_some_and(|p| canonical_or_owned(p) == old_canon)
+                    .then_some(idx)
+            })
+            .collect();
+        let is_default_scene = self
+            .active_project
+            .as_ref()
+            .and_then(LoadedProject::default_scene_abs_path)
+            .is_some_and(|p| canonical_or_owned(&p) == old_canon);
+        rename_file_case_safe(full_path, &new_path, is_case_only, &new_file_name)?;
+
+        // Update any open tab(s) pointing at the renamed file while preserving dirty/undo state.
+        let mut updated_scene_ids = Vec::with_capacity(matching_tab_indices.len());
+        for idx in matching_tab_indices {
+            let tab = &mut self.tabs[idx];
+            tab.path = Some(new_path.clone());
+            tab.name = new_file_name.clone();
+            updated_scene_ids.push(tab.scene_id);
+        }
+        if !updated_scene_ids.is_empty()
+            && let Some(app) = self.app.as_mut()
+            && let Some(mgr) = app.world_mut().resource_mut::<SceneManager>()
+        {
+            for id in updated_scene_ids {
+                if let Some(ctx) = mgr.context_mut(id) {
+                    ctx.name = new_file_name.clone();
+                }
+            }
+        }
+
+        // Update `manifest.default_scene` if it pointed to the renamed scene.
+        if is_default_scene
+            && let Some(assets_root) = self.assets_root.clone()
+            && let Ok(new_rel) = new_path.strip_prefix(&assets_root)
+            && let Some(project) = self.active_project.as_mut()
+            && let Err(err) = project.set_default_scene(Some(new_rel.to_path_buf()))
+        {
+            log::warn!("Failed to update default_scene in project manifest: {err}");
+        }
+
+        let msg = format!("Renamed scene '{old_file_name}' to '{new_file_name}'");
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[scene] {msg}"));
+        }
+        self.last_status = Some(msg);
+        self.ui_dirty = true;
+        Ok(new_path)
     }
 
     /// Switches the active Edit tab to `scene_id`, deactivating the previous scene and
@@ -1910,20 +2097,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
 
         // Perform the rename on disk (handle case-only rename safely on case-insensitive FS).
-        if is_case_only {
-            let tmp_path = parent.join(format!(".{new_file_name}.replicant_rename_tmp"));
-            std::fs::rename(full_path, &tmp_path)
-                .map_err(|e| format!("Failed to rename '{}': {e}", full_path.display()))?;
-            if let Err(err) = std::fs::rename(&tmp_path, &new_path) {
-                let _ = std::fs::rename(&tmp_path, full_path);
-                return Err(format!(
-                    "Failed to finalize rename to '{new_file_name}': {err}"
-                ));
-            }
-        } else {
-            std::fs::rename(full_path, &new_path)
-                .map_err(|e| format!("Failed to rename '{}': {e}", full_path.display()))?;
-        }
+        rename_file_case_safe(full_path, &new_path, is_case_only, &new_file_name)?;
 
         let mut rebuilt = false;
         let mut unloaded = 0usize;
@@ -3878,6 +4052,76 @@ fn validate_script_rename_target(expected_ext: &str, raw_name: &str) -> Result<S
     Ok(format!("{stem}.{expected_ext}"))
 }
 
+fn rename_file_case_safe(
+    old_path: &Path,
+    new_path: &Path,
+    is_case_only: bool,
+    new_file_name: &str,
+) -> Result<(), String> {
+    if is_case_only {
+        let parent = old_path
+            .parent()
+            .ok_or_else(|| "File has no parent directory".to_string())?;
+        let tmp_path = parent.join(format!(".{new_file_name}.replicant_rename_tmp"));
+        std::fs::rename(old_path, &tmp_path)
+            .map_err(|e| format!("Failed to rename '{}': {e}", old_path.display()))?;
+        if let Err(err) = std::fs::rename(&tmp_path, new_path) {
+            let _ = std::fs::rename(&tmp_path, old_path);
+            return Err(format!(
+                "Failed to finalize rename to '{new_file_name}': {err}"
+            ));
+        }
+        Ok(())
+    } else {
+        std::fs::rename(old_path, new_path)
+            .map_err(|e| format!("Failed to rename '{}': {e}", old_path.display()))
+    }
+}
+
+fn scene_display_name(raw: &str) -> String {
+    const SUFFIX: &str = ".rscene.ron";
+    if raw.len() >= SUFFIX.len()
+        && raw[raw.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        raw[..raw.len() - SUFFIX.len()].to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn validate_scene_rename_target(raw_name: &str) -> Result<String, String> {
+    const SUFFIX: &str = ".rscene.ron";
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Scene name cannot be empty".to_string());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Scene name must not contain path separators".to_string());
+    }
+
+    let stem = if trimmed.len() >= SUFFIX.len()
+        && trimmed[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    {
+        &trimmed[..trimmed.len() - SUFFIX.len()]
+    } else if Path::new(trimmed).extension().is_some() {
+        return Err("Scene file must keep '.rscene.ron' extension".to_string());
+    } else {
+        trimmed
+    };
+
+    if stem.is_empty() {
+        return Err("Scene name cannot be empty".to_string());
+    }
+    if stem
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("Scene name contains invalid filename characters".to_string());
+    }
+
+    Ok(format!("{stem}{SUFFIX}"))
+}
+
 fn rename_in_scripts_lib(lib_path: &Path, old_mod: &str, new_mod: &str) -> Result<(), String> {
     let contents = std::fs::read_to_string(lib_path)
         .map_err(|e| format!("Failed to read '{}': {e}", lib_path.display()))?;
@@ -4416,8 +4660,8 @@ mod tests {
         assert_eq!(loaded, 2);
         let tabs = fresh.scene_tabs();
         assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs[0].title, "scene_1.rscene.ron");
-        assert_eq!(tabs[1].title, "scene_2.rscene.ron");
+        assert_eq!(tabs[0].title, "scene_1");
+        assert_eq!(tabs[1].title, "scene_2");
         assert_ne!(tabs[0].layer_slot, tabs[1].layer_slot);
 
         fresh.switch_to_scene(tabs[0].scene_id).unwrap();
@@ -4885,5 +5129,127 @@ mod tests {
             map.get("opt_delay"),
             Some(&ScriptValue::Option(Some(Box::new(ScriptValue::F64(0.25)))))
         );
+    }
+
+    #[test]
+    fn validate_scene_rename_target_enforces_compound_extension_and_chars() {
+        assert_eq!(
+            validate_scene_rename_target("level_2").unwrap(),
+            "level_2.rscene.ron"
+        );
+        assert_eq!(
+            validate_scene_rename_target("  boss_arena.rscene.ron  ").unwrap(),
+            "boss_arena.rscene.ron"
+        );
+        assert_eq!(
+            validate_scene_rename_target("Menu.RSCENE.RON").unwrap(),
+            "Menu.rscene.ron"
+        );
+        assert!(validate_scene_rename_target("").is_err());
+        assert!(validate_scene_rename_target("   ").is_err());
+        assert!(validate_scene_rename_target(".rscene.ron").is_err());
+        assert!(validate_scene_rename_target("../evil").is_err());
+        assert!(validate_scene_rename_target("sub/scene").is_err());
+        assert!(validate_scene_rename_target("level.ron").is_err());
+        assert!(validate_scene_rename_target("bad:name").is_err());
+    }
+
+    #[test]
+    fn rename_unsaved_and_saved_scenes_updates_tabs_disk_and_manifest() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "replicant_scene_rename_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let proj = LoadedProject::create(&temp_root, "RenameProj", ProjectTemplate::Empty).unwrap();
+        let mut host = EngineHost::new(EditorConfig {
+            graphics: GraphicsConfig::default(),
+            spawn_demo_scene: false,
+            initial_project: Some(proj.clone()),
+            ..EditorConfig::default()
+        })
+        .unwrap();
+
+        // 1. Rename unsaved tab and confirm default_scene_path reflects it.
+        let untitled_id = host.add_new_scene_named(Some("Temp Name")).unwrap();
+        assert_eq!(
+            host.scene_tabs().iter().find(|t| t.scene_id == untitled_id).unwrap().title,
+            "Temp Name"
+        );
+        assert!(host.rename_scene(untitled_id, "").is_err());
+        assert!(host.rename_scene(untitled_id, "bad/name").is_err());
+        assert_eq!(host.rename_scene(untitled_id, "Level One").unwrap(), None);
+        assert_eq!(
+            host.scene_tabs().iter().find(|t| t.scene_id == untitled_id).unwrap().title,
+            "Level One"
+        );
+        let default_path = host.default_scene_path().unwrap();
+        assert_eq!(
+            default_path.file_name().and_then(|n| n.to_str()),
+            Some("level_one.rscene.ron")
+        );
+
+        // 2. Save scene, make it dirty, then rename and verify disk + dirty state preserved.
+        host.save_scene_to_path(&default_path).unwrap();
+        host.spawn_preset(EntityPreset::Empty, None).unwrap();
+        assert!(host.is_dirty());
+
+        let renamed = host
+            .rename_scene(untitled_id, "stage_alpha")
+            .unwrap()
+            .expect("saved rename should return new path");
+        assert_eq!(
+            renamed.file_name().and_then(|n| n.to_str()),
+            Some("stage_alpha.rscene.ron")
+        );
+        assert!(!default_path.exists());
+        assert!(renamed.is_file());
+        assert!(host.is_dirty());
+        let tab = host
+            .scene_tabs()
+            .into_iter()
+            .find(|t| t.scene_id == untitled_id)
+            .unwrap();
+        assert_eq!(tab.title, "stage_alpha");
+        assert_eq!(tab.path.as_deref(), Some(renamed.as_path()));
+
+        // 3. Case-only rename works safely.
+        let case_renamed = host
+            .rename_scene(untitled_id, "Stage_Alpha")
+            .unwrap()
+            .expect("case-only rename should succeed");
+        assert_eq!(
+            case_renamed.file_name().and_then(|n| n.to_str()),
+            Some("Stage_Alpha.rscene.ron")
+        );
+
+        // 4. Collision rejected.
+        let other = proj.scenes_dir().join("other.rscene.ron");
+        std::fs::write(&other, "(version: 1, entities: [])").unwrap();
+        assert!(host.rename_scene(untitled_id, "other").is_err());
+
+        // 5. Renaming via rename_scene_file updates open tab and project default_scene.
+        let default_abs = proj.default_scene_abs_path().unwrap();
+        if !default_abs.exists() {
+            std::fs::write(&default_abs, "(version: 1, entities: [])").unwrap();
+        }
+        let rel_default = default_abs.strip_prefix(proj.assets_dir()).unwrap();
+        let renamed_default = host.rename_scene_file(rel_default, "intro").unwrap();
+        assert_eq!(
+            renamed_default.file_name().and_then(|n| n.to_str()),
+            Some("intro.rscene.ron")
+        );
+        assert_eq!(
+            host.active_project()
+                .and_then(|p| p.manifest().default_scene.as_deref()),
+            Some(Path::new("scenes/intro.rscene.ron"))
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

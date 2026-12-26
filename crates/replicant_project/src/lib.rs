@@ -577,6 +577,14 @@ replicant_script_sdk::auto_script_module!();
             .map(|rel| self.assets_dir().join(rel))
     }
 
+    /// Updates `default_scene` in the manifest and persists `replicant.project.ron` to disk.
+    pub fn set_default_scene(&mut self, rel_under_assets: Option<PathBuf>) -> Result<(), String> {
+        self.manifest.default_scene = rel_under_assets;
+        let ron = self.manifest.to_ron_pretty()?;
+        std::fs::write(self.manifest_path(), format!("{ron}\n"))
+            .map_err(|e| format!("Failed to write '{}': {e}", self.manifest_path().display()))
+    }
+
     /// Updates `default_input_map` in the manifest and persists `replicant.project.ron` to disk.
     pub fn set_default_input_map(&mut self, rel_under_assets: Option<PathBuf>) -> Result<(), String> {
         self.manifest.default_input_map = rel_under_assets;

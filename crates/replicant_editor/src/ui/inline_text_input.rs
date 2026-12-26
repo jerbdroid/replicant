@@ -42,10 +42,16 @@ impl InlineTextInput {
     }
 
     /// Creates an inline text input for a filename, placing the cursor right before the extension
-    /// (or at the end if there is no extension).
+    /// (including compound `.rscene.ron` extensions, or at the end if there is no extension).
     #[must_use]
     pub fn for_filename(text: String) -> Self {
-        let cursor = match text.rfind('.') {
+        let lower = text.to_ascii_lowercase();
+        let dot_byte = if lower.ends_with(".rscene.ron") {
+            Some(text.len() - ".rscene.ron".len())
+        } else {
+            text.rfind('.')
+        };
+        let cursor = match dot_byte {
             Some(dot_byte) if dot_byte > 0 => text[..dot_byte].chars().count(),
             _ => text.chars().count(),
         };
@@ -382,6 +388,8 @@ mod tests {
     fn for_filename_places_cursor_before_extension() {
         let inp = InlineTextInput::for_filename("enemy.rs".to_string());
         assert_eq!(inp.cursor(), 5);
+        let scene = InlineTextInput::for_filename("level_1.rscene.ron".to_string());
+        assert_eq!(scene.cursor(), 7);
         let no_ext = InlineTextInput::for_filename("makefile".to_string());
         assert_eq!(no_ext.cursor(), 8);
     }

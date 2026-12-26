@@ -61,6 +61,68 @@ impl fmt::Display for PlatformBackendKind {
     }
 }
 
+/// Standalone cross-platform gamepad poller for hosts that own their own window/event loop
+/// (such as the GPUI editor).
+///
+/// On Windows this wraps the XInput backend (`xinput1_4.dll` / `xinput1_3.dll` / `xinput9_1_0.dll`)
+/// and emits [`InputEvent::GamepadConnected`], [`InputEvent::GamepadDisconnected`],
+/// [`InputEvent::GamepadButton`], and [`InputEvent::GamepadAxis`] events without requiring a
+/// [`Platform`]-owned window handle. On other platforms it is a harmless no-op stub.
+pub struct GamepadPoller {
+    #[cfg(target_os = "windows")]
+    inner: backends::win32_xinput::XInputManager,
+}
+
+impl Default for GamepadPoller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GamepadPoller {
+    /// Creates a new gamepad poller and schedules an initial scan of all controller slots.
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            inner: backends::win32_xinput::XInputManager::new(),
+        }
+    }
+
+    /// Requests an immediate rescan of all controller slots on the next [`poll`](Self::poll) call.
+    pub fn request_rescan(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.inner.request_rescan();
+    }
+
+    /// Notifies the poller of host window focus changes (resets cached inputs on focus loss).
+    pub fn on_focus_changed(&mut self, focused: bool) {
+        #[cfg(target_os = "windows")]
+        self.inner.on_focus_changed(focused);
+    }
+
+    /// Polls connected gamepads and appends any new [`InputEvent`]s to `out_events`.
+    pub fn poll(&mut self, out_events: &mut Vec<InputEvent>) {
+        #[cfg(target_os = "windows")]
+        self.inner.poll(out_events);
+        #[cfg(not(target_os = "windows"))]
+        let _ = out_events;
+    }
+
+    /// Sets gamepad vibration motors (`low_frequency` and `high_frequency` clamped to `[0.0, 1.0]`).
+    pub fn set_rumble(&self, gamepad_id: u32, low_frequency: f32, high_frequency: f32) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner
+                .set_rumble(gamepad_id, low_frequency, high_frequency)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (gamepad_id, low_frequency, high_frequency);
+            false
+        }
+    }
+}
+
 /// Main-thread OS windowing and non-blocking event pump controller.
 ///
 /// Unlike callback-hijacking toolkits (`winit`), `Platform` lets the engine own the outer

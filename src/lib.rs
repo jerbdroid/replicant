@@ -100,9 +100,9 @@ pub use input_map::{
 };
 pub use platform::{
     ACTION_MAP_SCHEMA_VERSION, ActionMap, ActionMapDocument, Axis1DSource, Axis2DSource,
-    GamepadAxis, GamepadButton, GamepadState, InputBinding, InputEvent, InputState, KeyCode,
-    LogicalSize, MouseButton, PhysicalExtent, Platform, PlatformBackendKind, PlatformEvents,
-    PumpStatus, WindowDesc, WindowEvent, WindowId,
+    GamepadAxis, GamepadButton, GamepadPoller, GamepadState, InputBinding, InputEvent, InputState,
+    KeyCode, LogicalSize, MouseButton, PhysicalExtent, Platform, PlatformBackendKind,
+    PlatformEvents, PumpStatus, WindowDesc, WindowEvent, WindowId,
 };
 pub use console::{
     CVarChangeHook, CVarEntry, CVarRegistry, CVarValue, CapturedLog, CommandArgs, CommandFn,

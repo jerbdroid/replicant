@@ -117,6 +117,13 @@ const COMMANDS: &[PaletteCommand] = &[
         when: CommandWhen::ProjectEditMode,
     },
     PaletteCommand {
+        id: "scene.rename",
+        category: "Scene",
+        label: "Rename Active Scene",
+        shortcut: None,
+        when: CommandWhen::ProjectEditMode,
+    },
+    PaletteCommand {
         id: "scene.save",
         category: "Scene",
         label: "Save Scene",
