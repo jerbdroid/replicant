@@ -82,6 +82,7 @@ ron.workspace = true
 serde.workspace = true
 replicant_app.workspace = true
 replicant_assets.workspace = true
+replicant_collision.workspace = true
 replicant_gfx.workspace = true
 replicant_gltf.workspace = true
 replicant_io.workspace = true

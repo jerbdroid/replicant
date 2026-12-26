@@ -8,6 +8,7 @@
 //!   and Slang shader assets.
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
+pub mod collision;
 pub mod console;
 pub mod input_map;
 pub mod plugins;
@@ -21,6 +22,7 @@ pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use replicant_app as app;
 pub use replicant_assets as assets;
+pub use replicant_collision as collision_core;
 pub use replicant_gfx as gfx;
 pub use replicant_gltf as gltf;
 pub use replicant_io as io;
@@ -103,6 +105,11 @@ pub use platform::{
     GamepadAxis, GamepadButton, GamepadPoller, GamepadState, InputBinding, InputEvent, InputState,
     KeyCode, LogicalSize, MouseButton, PhysicalExtent, Platform, PlatformBackendKind,
     PlatformEvents, PumpStatus, WindowDesc, WindowEvent, WindowId,
+};
+pub use crate::collision::{
+    Collider2d, Collider3d, CollisionBridge2d, CollisionBridge3d, CollisionDebugConfig,
+    CollisionDebugPlugin, CollisionEvent2d, CollisionEvent3d, CollisionPlugin, PreviousTransform,
+    TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
 pub use console::{
     CVarChangeHook, CVarEntry, CVarRegistry, CVarValue, CapturedLog, CommandArgs, CommandFn,
