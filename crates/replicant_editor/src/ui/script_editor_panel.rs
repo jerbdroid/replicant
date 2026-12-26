@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement,
-    Styled, StyledText, Task, TextLayout, UnderlineStyle, UniformListScrollHandle, Window, div, px,
-    rgb, rgba, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
+    ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Task, TextLayout,
+    UnderlineStyle, UniformListScrollHandle, Window, div, px, rgb, rgba, uniform_list,
 };
 
 use crate::editor::highlight::utf16_col_to_byte;
@@ -113,6 +113,8 @@ pub struct ScriptEditorPanel {
     hover_mouse_inside_popup: bool,
     hover_dismiss_at: Option<Instant>,
     pending_mouse_hover: Option<PendingMouseHover>,
+    ctrl_hover_symbol: Option<(usize, Range<usize>)>,
+    last_mouse_line_col: Option<(usize, usize)>,
     format_on_save: bool,
     next_format_id: u64,
     pending_format: Option<PendingFormatRequest>,
@@ -150,6 +152,8 @@ impl ScriptEditorPanel {
             hover_mouse_inside_popup: false,
             hover_dismiss_at: None,
             pending_mouse_hover: None,
+            ctrl_hover_symbol: None,
+            last_mouse_line_col: None,
             format_on_save: true,
             next_format_id: 1,
             pending_format: None,
@@ -771,6 +775,8 @@ impl ScriptEditorPanel {
         self.hover_mouse_inside_popup = false;
         self.hover_dismiss_at = None;
         self.pending_mouse_hover = None;
+        self.ctrl_hover_symbol = None;
+        self.last_mouse_line_col = None;
         self.cancel_pending_format();
         self._lsp_poll_task = None;
         cx.notify();
@@ -791,6 +797,8 @@ impl ScriptEditorPanel {
         {
             self.active_tab = idx;
             self.last_error = None;
+            self.ctrl_hover_symbol = None;
+            self.last_mouse_line_col = None;
             if let Some(win) = window {
                 win.focus(&self.focus_handle);
             }
@@ -809,6 +817,8 @@ impl ScriptEditorPanel {
         self.tabs.push(OpenScriptTab::new(doc));
         self.active_tab = self.tabs.len() - 1;
         self.last_error = None;
+        self.ctrl_hover_symbol = None;
+        self.last_mouse_line_col = None;
         self.line_layouts.borrow_mut().clear();
         if let Some(win) = window {
             win.focus(&self.focus_handle);
@@ -903,6 +913,7 @@ impl ScriptEditorPanel {
         if index >= self.tabs.len() {
             return;
         }
+        let closing_active = index == self.active_tab;
         let removed = self.tabs.remove(index);
         if self
             .pending_format
@@ -914,10 +925,15 @@ impl ScriptEditorPanel {
         if let Some(client) = self.lsp.as_ref() {
             client.did_close(removed.doc.path());
         }
-        if self.tabs.is_empty() {
-            self.active_tab = 0;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        self.active_tab = next_active_tab_after_close(self.active_tab, index, self.tabs.len());
+        if closing_active || self.tabs.is_empty() {
+            self.dismiss_completion();
+            self.hover = None;
+            self.hover_mouse_inside_popup = false;
+            self.hover_dismiss_at = None;
+            self.pending_mouse_hover = None;
+            self.ctrl_hover_symbol = None;
+            self.last_mouse_line_col = None;
         }
         self.line_layouts.borrow_mut().clear();
         cx.notify();
@@ -1045,6 +1061,18 @@ impl ScriptEditorPanel {
         let Some(char_idx) = self.char_index_for_line_mouse(line_idx, event.position) else {
             return;
         };
+        let ctrl_or_cmd = event.modifiers.control || event.modifiers.platform;
+        if ctrl_or_cmd && !event.modifiers.alt && !event.modifiers.shift && event.click_count == 1 {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.doc.set_cursor(char_idx, false);
+            }
+            self.is_selecting = false;
+            self.ctrl_hover_symbol = None;
+            self.trigger_definition();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -1093,6 +1121,21 @@ impl ScriptEditorPanel {
         };
         let (line, col) = tab.doc.char_to_line_col(char_idx);
         let line_str = tab.doc.line_str(line);
+        self.last_mouse_line_col = Some((line, col));
+
+        let ctrl_or_cmd = (event.modifiers.control || event.modifiers.platform)
+            && !event.modifiers.alt
+            && !event.modifiers.shift;
+        let new_ctrl_hover = if ctrl_or_cmd {
+            identifier_byte_range_at(&line_str, col).map(|range| (line, range))
+        } else {
+            None
+        };
+        if self.ctrl_hover_symbol != new_ctrl_hover {
+            self.ctrl_hover_symbol = new_ctrl_hover;
+            cx.notify();
+        }
+
         let on_token = line_str
             .chars()
             .nth(col)
@@ -1136,6 +1179,29 @@ impl ScriptEditorPanel {
         _cx: &mut Context<Self>,
     ) {
         self.is_selecting = false;
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ctrl_or_cmd = (event.modifiers.control || event.modifiers.platform)
+            && !event.modifiers.alt
+            && !event.modifiers.shift;
+        let new_ctrl_hover = if ctrl_or_cmd
+            && let Some((line, col)) = self.last_mouse_line_col
+            && let Some(tab) = self.tabs.get(self.active_tab)
+        {
+            identifier_byte_range_at(&tab.doc.line_str(line), col).map(|range| (line, range))
+        } else {
+            None
+        };
+        if self.ctrl_hover_symbol != new_ctrl_hover {
+            self.ctrl_hover_symbol = new_ctrl_hover;
+            cx.notify();
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1496,10 +1562,19 @@ impl Render for ScriptEditorPanel {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_tab = idx;
+                        this.ctrl_hover_symbol = None;
+                        this.last_mouse_line_col = None;
                         this.line_layouts.borrow_mut().clear();
                         window.focus(&this.focus_handle);
                         cx.notify();
                     }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(idx, cx);
+                        }),
+                    )
                     .child(label)
                     .child(
                         div()
@@ -1733,11 +1808,19 @@ impl Render for ScriptEditorPanel {
                                 None
                             };
 
+                            let ctrl_hover_bytes = view
+                                .ctrl_hover_symbol
+                                .as_ref()
+                                .filter(|(hover_line, _)| *hover_line == line_idx)
+                                .map(|(_, range)| range.clone());
+                            let ctrl_hover_on_line = ctrl_hover_bytes.is_some();
+
                             let spans = tab.highlighter.spans_for_line(line_idx);
                             let highlights = build_line_highlights(
                                 &display_text,
                                 spans,
                                 &diag_spans,
+                                ctrl_hover_bytes,
                                 line_sel_bytes,
                                 sel_bg,
                                 caret_bytes,
@@ -1808,7 +1891,11 @@ impl Render for ScriptEditorPanel {
                                         .pl(px(6.0))
                                         .flex()
                                         .items_center()
-                                        .cursor(CursorStyle::IBeam)
+                                        .cursor(if ctrl_hover_on_line {
+                                            CursorStyle::PointingHand
+                                        } else {
+                                            CursorStyle::IBeam
+                                        })
                                         .font_family(MONO_FONT)
                                         .text_sm()
                                         .text_color(rgb(0xe2e8f0))
@@ -2032,6 +2119,9 @@ impl Render for ScriptEditorPanel {
                         this.hover_mouse_inside_popup = true;
                         this.hover_dismiss_at = None;
                         this.pending_mouse_hover = None;
+                        if this.ctrl_hover_symbol.take().is_some() {
+                            cx.notify();
+                        }
                         cx.stop_propagation();
                     }))
                     .on_mouse_down(
@@ -2249,7 +2339,8 @@ impl Render for ScriptEditorPanel {
             .id("script-editor-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_move(cx.listener(|this, _, _, _cx| {
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 // Any mouse movement inside the panel that wasn't stopped by the hover card
                 // means the pointer is outside the hover popup -> arm quick dismiss.
                 if this.hover_mouse_inside_popup {
@@ -2257,6 +2348,12 @@ impl Render for ScriptEditorPanel {
                     if this.hover.is_some() {
                         this.hover_dismiss_at.get_or_insert_with(Instant::now);
                     }
+                }
+                let ctrl_or_cmd = (event.modifiers.control || event.modifiers.platform)
+                    && !event.modifiers.alt
+                    && !event.modifiers.shift;
+                if !ctrl_or_cmd && this.ctrl_hover_symbol.take().is_some() {
+                    cx.notify();
                 }
             }))
             .on_mouse_down(
@@ -2363,13 +2460,15 @@ fn next_char_boundary_in(text: &str, byte_idx: usize) -> usize {
     next
 }
 
-/// Combines syntax highlight spans, diagnostic underlines, optional selection range,
-/// and optional caret range into non-overlapping, strictly ordered GPUI `HighlightStyle` runs.
+/// Combines syntax highlight spans, diagnostic underlines, optional Ctrl+Hover symbol link,
+/// optional selection range, and optional caret range into non-overlapping, strictly ordered
+/// GPUI `HighlightStyle` runs.
 #[allow(clippy::too_many_arguments)]
 fn build_line_highlights(
     text: &str,
     syntax_spans: &[crate::editor::HighlightSpan],
     diag_spans: &[(Range<usize>, DiagnosticSeverity)],
+    ctrl_hover: Option<Range<usize>>,
     selection: Option<Range<usize>>,
     selection_bg: Hsla,
     caret: Option<Range<usize>>,
@@ -2382,7 +2481,7 @@ fn build_line_highlights(
     }
 
     // Collect all boundary points to partition the line cleanly without overlaps.
-    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + diag_spans.len() * 2 + 6);
+    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + diag_spans.len() * 2 + 8);
     cuts.push(0);
     cuts.push(len);
     for sp in syntax_spans {
@@ -2392,6 +2491,10 @@ fn build_line_highlights(
     for (dr, _) in diag_spans {
         cuts.push(dr.start.min(len));
         cuts.push(dr.end.min(len));
+    }
+    if let Some(hover) = &ctrl_hover {
+        cuts.push(hover.start.min(len));
+        cuts.push(hover.end.min(len));
     }
     if let Some(sel) = &selection {
         cuts.push(sel.start.min(len));
@@ -2440,6 +2543,19 @@ fn build_line_highlights(
                 thickness: px(1.5),
                 color: Some(color),
                 wavy: true,
+            });
+        }
+
+        let in_ctrl_hover = ctrl_hover
+            .as_ref()
+            .is_some_and(|h| h.start <= start && end <= h.end);
+        if in_ctrl_hover {
+            let link_color: Hsla = rgb(0x60a5fa).into();
+            style.color = Some(link_color);
+            style.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(link_color),
+                wavy: false,
             });
         }
 
@@ -2541,4 +2657,107 @@ fn format_hover_markdown(raw: &str) -> String {
         out.pop();
     }
     out.join("\n")
+}
+
+fn next_active_tab_after_close(
+    active_tab: usize,
+    closed_index: usize,
+    remaining_len: usize,
+) -> usize {
+    if remaining_len == 0 {
+        0
+    } else if closed_index < active_tab {
+        active_tab - 1
+    } else if active_tab >= remaining_len {
+        remaining_len - 1
+    } else {
+        active_tab
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Returns the byte range in `line` of the identifier covering `col_chars`, if any.
+fn identifier_byte_range_at(line: &str, col_chars: usize) -> Option<Range<usize>> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let &(_, ch) = chars.get(col_chars)?;
+    if !is_ident_char(ch) {
+        return None;
+    }
+    let mut start = col_chars;
+    while start > 0 && is_ident_char(chars[start - 1].1) {
+        start -= 1;
+    }
+    let mut end = col_chars + 1;
+    while end < chars.len() && is_ident_char(chars[end].1) {
+        end += 1;
+    }
+    let start_byte = chars[start].0;
+    let end_byte = if end < chars.len() {
+        chars[end].0
+    } else {
+        line.len()
+    };
+    Some(start_byte..end_byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_byte_range_finds_symbol_bounds() {
+        let line = "    let my_var_2 = foo::bar_baz(x);";
+        assert_eq!(identifier_byte_range_at(line, 0), None);
+        assert_eq!(identifier_byte_range_at(line, 10), Some(8..16));
+        assert_eq!(&line[identifier_byte_range_at(line, 10).unwrap()], "my_var_2");
+        assert_eq!(&line[identifier_byte_range_at(line, 20).unwrap()], "foo");
+        assert_eq!(identifier_byte_range_at(line, 22), None); // ':'
+        assert_eq!(&line[identifier_byte_range_at(line, 27).unwrap()], "bar_baz");
+        assert_eq!(identifier_byte_range_at(line, 999), None);
+    }
+
+    #[test]
+    fn identifier_byte_range_handles_multibyte_chars() {
+        let line = "let π_val = 1;";
+        let range = identifier_byte_range_at(line, 5).unwrap();
+        assert_eq!(&line[range], "π_val");
+    }
+
+    #[test]
+    fn ctrl_hover_highlight_applies_solid_underline() {
+        let line = "foo_bar() ";
+        let highlights = build_line_highlights(
+            line,
+            &[],
+            &[],
+            Some(0..7),
+            None,
+            rgba(0x3b82f655).into(),
+            None,
+            rgba(0x60a5faaa).into(),
+            rgb(0x0f172a).into(),
+        );
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(highlights[0].0, 0..7);
+        let underline = highlights[0].1.underline.expect("expected underline");
+        assert!(!underline.wavy);
+        assert!(highlights[0].1.color.is_some());
+    }
+
+    #[test]
+    fn next_active_tab_after_close_preserves_active_tab() {
+        // [A, B, C], active = B (1), close A (0) -> active becomes 0 (still B)
+        assert_eq!(next_active_tab_after_close(1, 0, 2), 0);
+        // [A, B, C], active = C (2), close A (0) -> active becomes 1 (still C)
+        assert_eq!(next_active_tab_after_close(2, 0, 2), 1);
+        // [A, B, C], active = B (1), close C (2) -> active stays 1 (still B)
+        assert_eq!(next_active_tab_after_close(1, 2, 2), 1);
+        // [A, B, C], active = C (2), close C (2) -> active becomes 1 (B)
+        assert_eq!(next_active_tab_after_close(2, 2, 2), 1);
+        // [A], active = A (0), close A (0) -> 0
+        assert_eq!(next_active_tab_after_close(0, 0, 0), 0);
+    }
 }
