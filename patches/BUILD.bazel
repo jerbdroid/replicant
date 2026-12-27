@@ -1,1 +1,0 @@
-exports_files(["rules_rust_windows_ldep.patch"])

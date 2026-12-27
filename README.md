@@ -10,7 +10,7 @@
 
 ## Overview
 
-Replicant is a Rust workspace organized around composable engine crates, a Vulkan-backed renderer (`ash`), a GPUI-based editor, and WebAssembly scripting (`wasmtime`). It supports building with both Cargo and Bazel.
+Replicant is a Rust workspace organized around composable engine crates, a Vulkan-backed renderer (`ash`), a GPUI-based editor, and WebAssembly scripting (`wasmtime`). It builds with Cargo.
 
 ## Highlights
 

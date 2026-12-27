@@ -10,9 +10,6 @@
 //!
 //! Run with Cargo:
 //!   cargo run --example prefabs_and_hot_reload
-//!
-//! Run with Bazel:
-//!   bazel run //:prefabs_and_hot_reload_example
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

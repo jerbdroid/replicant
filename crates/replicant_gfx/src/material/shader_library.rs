@@ -72,7 +72,7 @@ impl ShaderAsset {
 }
 
 /// Built-in engine shaders compiled from `shaders/*.slang` at build time via `slangc`
-/// (Cargo `build.rs` and Bazel `genrule`s).
+/// (Cargo `build.rs`).
 pub mod builtin_shaders {
     use super::*;
 

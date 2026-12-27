@@ -12,9 +12,6 @@
 //!
 //! Run with Cargo:
 //!   cargo run --example draw_list_pipeline
-//!
-//! Run with Bazel:
-//!   bazel run //:draw_list_pipeline_example
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -21,9 +21,6 @@
 //!   cargo run --release --example frustum_culling_stress -- --uncapped --count 50000 --trace
 //!   cargo run --release --example frustum_culling_stress -- --headless --count 50000 --max-frames 20
 //!   cargo run --release --example frustum_culling_stress -- --cull-only --count 1000000 --max-frames 10
-//!
-//! Run with Bazel:
-//!   bazel run //:frustum_culling_stress_example -- --headless --count 10000 --max-frames 10
 
 use std::path::PathBuf;
 use std::sync::Arc;

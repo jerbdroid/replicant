@@ -11,9 +11,6 @@
 //!
 //! Run with Cargo:
 //!   cargo run --example scene_serialization
-//!
-//! Run with Bazel:
-//!   bazel run //:scene_serialization_example
 
 use std::sync::Arc;
 

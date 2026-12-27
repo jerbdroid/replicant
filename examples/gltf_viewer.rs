@@ -12,9 +12,6 @@
 //!   cargo run --example gltf_viewer
 //!   cargo run --example gltf_viewer -- --file path/to/model.glb
 //!   cargo run --example gltf_viewer -- --headless --max-frames 3
-//!
-//! Run with Bazel:
-//!   bazel run //:gltf_viewer_example -- --headless --max-frames 3
 
 use std::path::PathBuf;
 use std::sync::Arc;

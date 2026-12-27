@@ -2,9 +2,6 @@
 //!
 //! Run with Cargo:
 //!   cargo run --example vfs_async_io
-//!
-//! Run with Bazel:
-//!   bazel run //:vfs_async_io_example
 
 use std::collections::HashMap;
 use std::fs;
