@@ -14,10 +14,12 @@ use gpui::{
     Subscription, Task, Window, div, px, rgb, rgba, svg,
 };
 
+use cerberus::ecs::Entity as EcsEntity;
 use replicant::SceneId;
 use replicant_project::AssetBundleMode;
 use replicant_publish::PublishOptions;
 
+use crate::commands::EntityPreset;
 use crate::editor::{DocumentSymbolItem, filter_document_symbols, parse_symbol_item_id};
 use crate::host::{EditorMode, EngineHost};
 use crate::project::{
@@ -36,10 +38,10 @@ use crate::ui::quick_input::file_index::{
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::{
-    ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged, HierarchyPanel,
-    InspectorPanel, OpenInputMapFile, OpenScriptFile, QuickInputEvent, QuickInputMode,
-    QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow, ScriptEditorPanel,
-    ScriptFileRenamed, TitleBar, TitleBarAction, ViewportPanel,
+    ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
+    HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
+    QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
+    ScriptEditorPanel, ScriptFileRenamed, TitleBar, TitleBarAction, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -232,6 +234,7 @@ pub struct EditorWorkspace {
     split_ratio: f32,
     active_resize: Option<ResizeDrag>,
     active_menu: ActiveMenu,
+    hierarchy_context_menu: Option<HierarchyContextMenuRequest>,
     new_project_modal: Option<NewProjectModalState>,
     modal_cursor_blink: CursorBlink,
     delete_project_modal: Option<DeleteProjectModalState>,
@@ -303,6 +306,14 @@ impl EditorWorkspace {
         let sub_h = cx.subscribe(&hierarchy, |this, _, _: &EditorChanged, cx| {
             this.notify_all(cx);
         });
+        let sub_h_ctx = cx.subscribe(
+            &hierarchy,
+            |this, _, req: &HierarchyContextMenuRequest, cx| {
+                this.close_menus(cx);
+                this.hierarchy_context_menu = Some(req.clone());
+                cx.notify();
+            },
+        );
         let sub_i = cx.subscribe(&inspector, |this, _, _: &EditorChanged, cx| {
             this.open_pending_created_script(cx);
             this.notify_all(cx);
@@ -474,6 +485,7 @@ impl EditorWorkspace {
             split_ratio: prefs.split_ratio,
             active_resize: None,
             active_menu: ActiveMenu::None,
+            hierarchy_context_menu: None,
             new_project_modal: None,
             modal_cursor_blink: CursorBlink::new(),
             delete_project_modal: None,
@@ -483,6 +495,7 @@ impl EditorWorkspace {
                 sub_t,
                 sub_ta,
                 sub_h,
+                sub_h_ctx,
                 sub_i,
                 sub_v,
                 sub_s,
@@ -520,6 +533,7 @@ impl EditorWorkspace {
     fn set_active_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
         if menu != ActiveMenu::None {
             self.prune_missing_recents();
+            self.hierarchy_context_menu = None;
         }
         self.active_menu = menu;
         let menu_open = menu == ActiveMenu::Hamburger;
@@ -532,9 +546,34 @@ impl EditorWorkspace {
     }
 
     fn close_menus(&mut self, cx: &mut Context<Self>) {
+        let had_ctx = self.hierarchy_context_menu.take().is_some();
         if self.active_menu != ActiveMenu::None {
             self.set_active_menu(ActiveMenu::None, cx);
+        } else if had_ctx {
+            cx.notify();
         }
+    }
+
+    fn spawn_entity_from_hierarchy_menu(
+        &mut self,
+        preset: EntityPreset,
+        parent: Option<EcsEntity>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hierarchy_context_menu = None;
+        match self.host.borrow_mut().spawn_preset(preset, parent) {
+            Ok(_) => {
+                if let Some(parent_entity) = parent {
+                    cx.update_entity(&self.hierarchy, |panel, cx| {
+                        panel.expand_entity(parent_entity, cx);
+                    });
+                }
+            }
+            Err(err) => {
+                log::error!("Failed to spawn preset {preset:?}: {err}");
+            }
+        }
+        self.notify_all(cx);
     }
 
     fn toggle_play_colliders(&mut self, cx: &mut Context<Self>) {
@@ -2025,7 +2064,7 @@ impl EditorWorkspace {
                 cx.notify();
                 return;
             }
-            if self.active_menu != ActiveMenu::None {
+            if self.active_menu != ActiveMenu::None || self.hierarchy_context_menu.is_some() {
                 self.close_menus(cx);
                 return;
             }
@@ -2983,6 +3022,15 @@ impl Render for EditorWorkspace {
             root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
         } else if self.active_menu == ActiveMenu::PlayConfig {
             root = root.child(self.render_play_config_menu(cx));
+        } else if let Some(req) = self.hierarchy_context_menu.clone() {
+            let viewport_mode = self.host.borrow().viewport_mode();
+            root = root.child(self.render_hierarchy_context_menu(
+                &req,
+                viewport_mode,
+                is_edit,
+                window,
+                cx,
+            ));
         }
 
         if self.quick_input.read(cx).is_open() {
@@ -3316,6 +3364,303 @@ impl EditorWorkspace {
                             ),
                     ),
             )
+    }
+
+    fn render_hierarchy_context_menu(
+        &self,
+        req: &HierarchyContextMenuRequest,
+        viewport_mode: ViewportMode,
+        is_edit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const MENU_WIDTH: f32 = 220.0;
+        const MARGIN: f32 = 8.0;
+
+        let estimated_height = match viewport_mode {
+            ViewportMode::Mode2D => {
+                if req.parent.is_some() {
+                    390.0
+                } else {
+                    315.0
+                }
+            }
+            ViewportMode::Mode3D => {
+                if req.parent.is_some() {
+                    290.0
+                } else {
+                    215.0
+                }
+            }
+        };
+
+        let win_size = window.viewport_size();
+        let win_w = f32::from(win_size.width);
+        let win_h = f32::from(win_size.height);
+        let raw_x = f32::from(req.position.x);
+        let raw_y = f32::from(req.position.y);
+        let left = raw_x.clamp(MARGIN, (win_w - MENU_WIDTH - MARGIN).max(MARGIN));
+        let top = raw_y.clamp(
+            TITLE_BAR_HEIGHT + 2.0,
+            (win_h - estimated_height - MARGIN).max(TITLE_BAR_HEIGHT + 2.0),
+        );
+
+        let parent = req.parent;
+        let header_label = match (&req.parent, &req.parent_name) {
+            (Some(_), Some(name)) if !name.is_empty() => format!("Add Child to \"{name}\""),
+            (Some(_), _) => "Add Child to Entity".to_string(),
+            (None, _) => "Add Entity to Root".to_string(),
+        };
+
+        let mut menu = div()
+            .id("hierarchy-context-menu")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(MENU_WIDTH))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pt(px(4.0))
+                    .pb(px(3.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x93c5fd))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(header_label),
+            )
+            .child(menu_divider())
+            .child(menu_section_label("General"))
+            .child(menu_item(
+                "hier-ctx-empty",
+                "Empty Entity",
+                None,
+                is_edit,
+                cx.listener(move |this, _, _, cx| {
+                    this.spawn_entity_from_hierarchy_menu(EntityPreset::Empty, parent, cx);
+                }),
+            ));
+
+        match viewport_mode {
+            ViewportMode::Mode2D => {
+                menu = menu
+                    .child(menu_divider())
+                    .child(menu_section_label("Shapes"))
+                    .child(menu_item(
+                        "hier-ctx-sprite",
+                        "Sprite",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Sprite2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-circle",
+                        "Circle",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Circle2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-triangle",
+                        "Triangle",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Triangle2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-hexagon",
+                        "Hexagon",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Hexagon2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_divider())
+                    .child(menu_section_label("Lighting"))
+                    .child(menu_item(
+                        "hier-ctx-point-light-2d",
+                        "Point Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::PointLight2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-spot-light-2d",
+                        "Spot Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::SpotLight2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_divider())
+                    .child(menu_section_label("Camera"))
+                    .child(menu_item(
+                        "hier-ctx-camera-2d",
+                        "Camera 2D",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Camera2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ));
+            }
+            ViewportMode::Mode3D => {
+                menu = menu
+                    .child(menu_divider())
+                    .child(menu_section_label("Lighting"))
+                    .child(menu_item(
+                        "hier-ctx-directional-light",
+                        "Directional Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::DirectionalLight,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-point-light-3d",
+                        "Point Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::PointLight3d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-spot-light-3d",
+                        "Spot Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::SpotLight3d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_divider())
+                    .child(menu_section_label("Camera"))
+                    .child(menu_item(
+                        "hier-ctx-camera-3d",
+                        "Camera 3D",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::Camera3d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ));
+            }
+        }
+
+        if let Some(target_entity) = req.parent {
+            menu = menu
+                .child(menu_divider())
+                .child(menu_section_label("Entity"))
+                .child(menu_item(
+                    "hier-ctx-unparent",
+                    "Unparent",
+                    None,
+                    is_edit && req.parent_has_parent,
+                    cx.listener(move |this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        let _ = this.host.borrow_mut().reparent_entity(target_entity, None);
+                        this.notify_all(cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "hier-ctx-delete",
+                    "Delete Entity",
+                    Some("Del"),
+                    is_edit,
+                    cx.listener(move |this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        let mut host = this.host.borrow_mut();
+                        host.select_entity(Some(target_entity));
+                        let _ = host.delete_selected();
+                        drop(host);
+                        this.notify_all(cx);
+                    }),
+                ));
+        }
+
+        div()
+            .id("hierarchy-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .child(menu)
     }
 
     fn render_hamburger_menu(

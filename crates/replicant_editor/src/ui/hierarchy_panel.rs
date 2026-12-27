@@ -1,5 +1,6 @@
 //! Scene Hierarchy GPUI panel: tree view over non-Transient ECS entities with
-//! entity creation presets, selection, collapse/expand, unparent, and delete.
+//! right-click context menu entity creation, selection, collapse/expand, drag-to-reparent,
+//! unparent, and delete.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -7,14 +8,26 @@ use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use gpui::{
-    AppContext, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AppContext, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement,
+    Styled, Window, div, px, rgb,
 };
 
-use crate::commands::EntityPreset;
 use crate::host::{EngineHost, EntityKind};
 use crate::ui::EditorChanged;
-use crate::viewport::ViewportMode;
+
+/// Request emitted by [`HierarchyPanel`] when the user right-clicks inside the panel.
+#[derive(Debug, Clone)]
+pub struct HierarchyContextMenuRequest {
+    /// Window-space mouse position where the context menu should open.
+    pub position: Point<Pixels>,
+    /// Target parent entity when right-clicking an existing row, or `None` for root.
+    pub parent: Option<Entity>,
+    /// Display name of the right-clicked entity, if any.
+    pub parent_name: Option<String>,
+    /// Whether the right-clicked entity currently has a parent (enables Unparent).
+    pub parent_has_parent: bool,
+}
 
 /// Drag payload carried when dragging an entity row inside the Hierarchy panel.
 #[derive(Clone)]
@@ -76,6 +89,7 @@ pub struct HierarchyPanel {
 }
 
 impl EventEmitter<EditorChanged> for HierarchyPanel {}
+impl EventEmitter<HierarchyContextMenuRequest> for HierarchyPanel {}
 
 impl HierarchyPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>) -> Self {
@@ -86,28 +100,20 @@ impl HierarchyPanel {
         }
     }
 
-    fn spawn_preset(&mut self, preset: EntityPreset, as_child: bool, cx: &mut Context<Self>) {
-        let parent = if as_child {
-            self.host.borrow().selected_entity()
-        } else {
-            None
-        };
-        if let Err(err) = self.host.borrow_mut().spawn_preset(preset, parent) {
-            log::error!("Failed to spawn preset {preset:?}: {err}");
+    pub fn expand_entity(&mut self, entity: Entity, cx: &mut Context<Self>) {
+        if self.collapsed.remove(&entity) {
+            cx.notify();
         }
-        cx.emit(EditorChanged);
-        cx.notify();
     }
 }
 
 impl Render for HierarchyPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (selected, is_edit, viewport_mode, rows) = {
+        let (selected, is_edit, rows) = {
             let host = self.host.borrow();
             (
                 host.selected_entity(),
                 host.editor_mode().is_edit(),
-                host.viewport_mode(),
                 host.hierarchy_snapshot(&self.collapsed),
             )
         };
@@ -116,54 +122,6 @@ impl Render for HierarchyPanel {
                 .find(|r| r.entity == sel)
                 .is_some_and(|r| r.parent.is_some())
         });
-
-        const PRESET_BUTTONS: &[(&str, &str, EntityPreset)] = &[
-            ("add-empty", "+Ent", EntityPreset::Empty),
-            ("add-sprite", "+Spr", EntityPreset::Sprite2d),
-            ("add-circle", "+Circ", EntityPreset::Circle2d),
-            ("add-triangle", "+Tri", EntityPreset::Triangle2d),
-            ("add-hexagon", "+Hex", EntityPreset::Hexagon2d),
-            ("add-light", "+Lgt", EntityPreset::PointLight2d),
-            ("add-spot-light", "+Spot", EntityPreset::SpotLight2d),
-            ("add-cam", "+Cam", EntityPreset::Camera2d),
-            ("add-dir-light", "+Dir", EntityPreset::DirectionalLight),
-            ("add-point-light-3d", "+Pt", EntityPreset::PointLight3d),
-            ("add-spot-light-3d", "+Spot", EntityPreset::SpotLight3d),
-            ("add-cam-3d", "+Cam", EntityPreset::Camera3d),
-        ];
-
-        let child_preset = match viewport_mode {
-            ViewportMode::Mode2D => EntityPreset::Sprite2d,
-            ViewportMode::Mode3D => EntityPreset::Empty,
-        };
-
-        let mut add_bar = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(4.0))
-            .pb(px(6.0))
-            .border_b_1()
-            .border_color(rgb(0x2e3340));
-
-        for &(id, label, preset) in PRESET_BUTTONS {
-            if !preset.domain().matches_viewport(viewport_mode) {
-                continue;
-            }
-            add_bar = add_bar.child(preset_btn(
-                id,
-                label,
-                cx.listener(move |this, _, _, cx| {
-                    this.spawn_preset(preset, false, cx);
-                }),
-            ));
-        }
-        add_bar = add_bar.child(preset_btn(
-            "add-child",
-            "+Child",
-            cx.listener(move |this, _, _, cx| {
-                this.spawn_preset(child_preset, true, cx);
-            }),
-        ));
 
         let mut action_bar = div().flex().items_center().gap(px(4.0));
         if selected.is_some() {
@@ -217,16 +175,12 @@ impl Render for HierarchyPanel {
             .track_scroll(&self.scroll_handle);
 
         if rows.is_empty() {
-            let empty_hint = match viewport_mode {
-                ViewportMode::Mode2D => "Empty scene. Click +Spr or +Ent above.",
-                ViewportMode::Mode3D => "Empty scene. Click +Ent or a 3D preset above.",
-            };
             list = list.child(
                 div()
                     .pt(px(8.0))
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child(empty_hint),
+                    .child("Empty scene. Right-click to add an entity."),
             );
         } else {
             for entry in rows {
@@ -237,6 +191,8 @@ impl Render for HierarchyPanel {
                 let indent = (entry.depth as f32) * 14.0;
                 let badge_bg = badge_bg_for_kind(entry.kind);
                 let row_name = entry.name.clone();
+                let row_name_ctx = entry.name.clone();
+                let row_has_parent = entry.parent.is_some();
                 let row_kind = entry.kind;
 
                 let mut row = div()
@@ -266,7 +222,22 @@ impl Render for HierarchyPanel {
                         this.host.borrow_mut().select_entity(Some(entity));
                         cx.emit(EditorChanged);
                         cx.notify();
-                    }));
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.host.borrow_mut().select_entity(Some(entity));
+                            cx.emit(EditorChanged);
+                            cx.emit(HierarchyContextMenuRequest {
+                                position: event.position,
+                                parent: Some(entity),
+                                parent_name: Some(row_name_ctx.clone()),
+                                parent_has_parent: row_has_parent,
+                            });
+                            cx.notify();
+                        }),
+                    );
 
                 if is_edit {
                     let host_for_can_drop = Rc::clone(&self.host);
@@ -417,6 +388,7 @@ impl Render for HierarchyPanel {
         }
 
         div()
+            .id("hierarchy-panel-root")
             .size_full()
             .p(px(8.0))
             .bg(rgb(0x1c1f26))
@@ -425,11 +397,26 @@ impl Render for HierarchyPanel {
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(HierarchyContextMenuRequest {
+                        position: event.position,
+                        parent: None,
+                        parent_name: None,
+                        parent_has_parent: false,
+                    });
+                }),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .pb(px(4.0))
+                    .border_b_1()
+                    .border_color(rgb(0x2e3340))
                     .child(
                         div()
                             .text_sm()
@@ -439,25 +426,6 @@ impl Render for HierarchyPanel {
                     )
                     .child(action_bar),
             )
-            .child(add_bar)
             .child(list)
     }
-}
-
-fn preset_btn(
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .cursor_pointer()
-        .bg(rgb(0x2b303b))
-        .text_color(rgb(0xd8dee9))
-        .text_xs()
-        .on_click(on_click)
-        .child(label)
 }
