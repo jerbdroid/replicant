@@ -11,7 +11,8 @@ use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{
-    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalTextureHandle,
+    InstanceDesc, TextureDesc,
 };
 
 /// Apple Metal 3 backend scaffold (`MTLDevice` / `CAMetalLayer` / `MTLSharedEvent` + MSL).
@@ -104,6 +105,21 @@ impl MetalDevice {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
             detail: "MTLTexture allocation pending",
+        })
+    }
+
+    pub fn supports_external_memory_win32(&self) -> bool {
+        false
+    }
+
+    pub fn import_shared_texture(
+        &mut self,
+        _desc: TextureDesc,
+        _handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "IOSurface shared texture import pending",
         })
     }
 

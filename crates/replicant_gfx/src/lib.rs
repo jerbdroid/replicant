@@ -101,8 +101,8 @@ pub use replicant_rhi::{
     BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BlendFactor, BlendOp, BorderColor, BufferDesc, BufferId,
     BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,
-    ComputePipelineDesc, CullMode, DepthStencilStateDesc, FilterMode, FrontFace,
-    GraphicsPipelineDesc, HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp,
+    ComputePipelineDesc, CullMode, DepthStencilStateDesc, ExternalTextureHandle, FilterMode,
+    FrontFace, GraphicsPipelineDesc, HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp,
     MAX_PUSH_CONSTANT_BYTES, MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode,
     PrimitiveTopology, PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult,
     SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
@@ -134,6 +134,9 @@ pub struct GraphicsConfig {
     pub frames_in_flight: usize,
     pub present_mode: PresentMode,
     pub bindless_heap: BindlessHeapConfig,
+    /// Optional OS adapter LUID (Windows DXGI `LUID`) to prefer when selecting a physical GPU,
+    /// ensuring cross-API shared surfaces (e.g., Vulkan <-> D3D11) reside on the same adapter.
+    pub preferred_adapter_luid: Option<[u8; 8]>,
 }
 
 impl Default for GraphicsConfig {
@@ -145,6 +148,7 @@ impl Default for GraphicsConfig {
             frames_in_flight: 2,
             present_mode: PresentMode::Fifo,
             bindless_heap: BindlessHeapConfig::default(),
+            preferred_adapter_luid: None,
         }
     }
 }
@@ -506,12 +510,16 @@ impl GraphicsEngine {
         let instance = Instance::with_preference(config.backend_preference, &instance_desc)?;
         let adapters = instance.enumerate_adapters()?;
 
-        let best = select_best_adapter(&adapters).ok_or_else(|| RhiError::NoSuitableAdapter {
-            detail: format!(
-                "{} initialized, but 0 physical GPU adapters were enumerated",
-                instance.backend()
-            ),
-        })?;
+        let best = config
+            .preferred_adapter_luid
+            .and_then(|luid| adapters.iter().find(|a| a.luid == Some(luid)))
+            .or_else(|| select_best_adapter(&adapters))
+            .ok_or_else(|| RhiError::NoSuitableAdapter {
+                detail: format!(
+                    "{} initialized, but 0 physical GPU adapters were enumerated",
+                    instance.backend()
+                ),
+            })?;
 
         let mut device = instance.create_device(&DeviceDesc {
             adapter_index: best.adapter_index,
@@ -565,12 +573,16 @@ impl GraphicsEngine {
         let surface_id = instance.create_surface(surface_target)?;
 
         let adapters = instance.enumerate_adapters()?;
-        let best = select_best_adapter(&adapters).ok_or_else(|| RhiError::NoSuitableAdapter {
-            detail: format!(
-                "{} initialized, but 0 physical GPU adapters were enumerated",
-                instance.backend()
-            ),
-        })?;
+        let best = config
+            .preferred_adapter_luid
+            .and_then(|luid| adapters.iter().find(|a| a.luid == Some(luid)))
+            .or_else(|| select_best_adapter(&adapters))
+            .ok_or_else(|| RhiError::NoSuitableAdapter {
+                detail: format!(
+                    "{} initialized, but 0 physical GPU adapters were enumerated",
+                    instance.backend()
+                ),
+            })?;
 
         let mut device = instance.create_device(&DeviceDesc {
             adapter_index: best.adapter_index,
@@ -690,6 +702,18 @@ impl GraphicsEngine {
 
     pub fn adapter_info(&self) -> &AdapterInfo {
         self.device.adapter_info()
+    }
+
+    /// Returns the OS-level LUID of the active GPU adapter (Windows DXGI `LUID`), if available.
+    #[inline]
+    pub fn adapter_luid(&self) -> Option<[u8; 8]> {
+        self.device.adapter_info().luid
+    }
+
+    /// Returns `true` if the active RHI device can import Windows DXGI/D3D11 shared NT handles.
+    #[inline]
+    pub fn supports_external_memory_win32(&self) -> bool {
+        self.device.supports_external_memory_win32()
     }
 
     pub fn bindless_capacities(&self) -> BindlessHeapConfig {
@@ -834,6 +858,16 @@ impl GraphicsEngine {
     /// Allocates a persistent GPU texture on the active device.
     pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
         self.device.create_texture(desc)
+    }
+
+    /// Imports an externally allocated GPU texture (e.g., a Windows D3D11 `SHARED_NTHANDLE`
+    /// texture) into the active device for zero-copy rendering.
+    pub fn import_shared_texture(
+        &mut self,
+        desc: TextureDesc,
+        handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        self.device.import_shared_texture(desc, handle)
     }
 
     /// Allocates a persistent GPU texture, uploads `mip0_data` via a temporary staging buffer,
@@ -1683,6 +1717,7 @@ mod tests {
                 name: "Software Rasterizer".to_string(),
                 vendor_id: 0,
                 device_id: 1,
+                luid: None,
                 adapter_type: AdapterType::Cpu,
                 backend: Backend::Vulkan,
                 api_version: ApiVersion::new(1, 3, 0),
@@ -1698,6 +1733,7 @@ mod tests {
                 name: "Integrated Graphics".to_string(),
                 vendor_id: 0x8086,
                 device_id: 2,
+                luid: None,
                 adapter_type: AdapterType::IntegratedGpu,
                 backend: Backend::Vulkan,
                 api_version: ApiVersion::new(1, 3, 0),
@@ -1713,6 +1749,7 @@ mod tests {
                 name: "Discrete RTX".to_string(),
                 vendor_id: 0x10DE,
                 device_id: 3,
+                luid: None,
                 adapter_type: AdapterType::DiscreteGpu,
                 backend: Backend::Vulkan,
                 api_version: ApiVersion::new(1, 3, 280),

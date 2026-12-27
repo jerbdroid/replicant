@@ -26,8 +26,9 @@ use crate::surface::{
 };
 use crate::types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BindlessHeapConfig, BufferDesc, BufferUsage,
-    DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities, ResourceState, StoreOp,
-    TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat, TextureUsage,
+    DeviceDesc, ExternalTextureHandle, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
+    ResourceState, StoreOp, TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat,
+    TextureUsage,
 };
 
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -274,6 +275,20 @@ impl VulkanInstance {
                 etc2: features.texture_compression_etc2 == vk::TRUE,
             };
 
+            let luid = if api_version >= ApiVersion::new(1, 1, 0) {
+                let mut id_props = vk::PhysicalDeviceIDProperties::default();
+                let mut props2 =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+                // SAFETY: `device` is a valid physical device supporting Vulkan >= 1.1.
+                unsafe {
+                    self.instance
+                        .get_physical_device_properties2(device, &mut props2);
+                }
+                (id_props.device_luid_valid == vk::TRUE).then_some(id_props.device_luid)
+            } else {
+                None
+            };
+
             adapters.push(PhysicalAdapterEntry {
                 handle: device,
                 info: AdapterInfo {
@@ -281,6 +296,7 @@ impl VulkanInstance {
                     name,
                     vendor_id: props.vendor_id,
                     device_id: props.device_id,
+                    luid,
                     adapter_type,
                     backend: Backend::Vulkan,
                     api_version,
@@ -330,6 +346,19 @@ impl VulkanInstance {
         let mut device_extensions: Vec<*const c_char> = Vec::new();
         if vk_surface.is_some() {
             device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+
+        #[cfg(target_os = "windows")]
+        let enable_external_memory_win32 = chosen.info.api_version >= ApiVersion::new(1, 1, 0)
+            && is_device_extension_available(
+                &self.instance,
+                chosen.handle,
+                ash::khr::external_memory_win32::NAME,
+            )
+            && supports_win32_d3d11_texture_import(&self.instance, chosen.handle);
+        #[cfg(target_os = "windows")]
+        if enable_external_memory_win32 {
+            device_extensions.push(ash::khr::external_memory_win32::NAME.as_ptr());
         }
 
         let mut supports_dynamic_rendering = false;
@@ -465,6 +494,10 @@ impl VulkanInstance {
         let swapchain_loader = vk_surface
             .map(|_| ash::khr::swapchain::Device::new(&self.instance, &device));
 
+        #[cfg(target_os = "windows")]
+        let external_memory_win32 = enable_external_memory_win32
+            .then(|| ash::khr::external_memory_win32::Device::new(&self.instance, &device));
+
         // SAFETY: Queue family index and queue 0 were requested in `device_create_info`.
         let queue = unsafe { device.get_device_queue(chosen.primary_queue_family, 0) };
 
@@ -531,6 +564,7 @@ impl VulkanInstance {
 
         let vk_device = VulkanDevice {
             physical_device: chosen.handle,
+            primary_queue_family: chosen.primary_queue_family,
             memory_properties,
             adapter_info: chosen.info,
             bindless_capacities: effective_bindless_capacities,
@@ -541,6 +575,8 @@ impl VulkanInstance {
             device,
             debug_utils_device,
             swapchain_loader,
+            #[cfg(target_os = "windows")]
+            external_memory_win32,
             queue,
             command_pool,
             primary_cmd_buffer: cmd_buffer,
@@ -1353,6 +1389,7 @@ struct ActiveSwapchainFrame {
 
 pub struct VulkanDevice {
     physical_device: vk::PhysicalDevice,
+    primary_queue_family: u32,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     adapter_info: AdapterInfo,
     bindless_capacities: BindlessHeapConfig,
@@ -1363,6 +1400,8 @@ pub struct VulkanDevice {
     device: ash::Device,
     debug_utils_device: Option<ash::ext::debug_utils::Device>,
     swapchain_loader: Option<ash::khr::swapchain::Device>,
+    #[cfg(target_os = "windows")]
+    external_memory_win32: Option<ash::khr::external_memory_win32::Device>,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     primary_cmd_buffer: vk::CommandBuffer,
@@ -1986,6 +2025,262 @@ impl VulkanDevice {
             storage_array_mip_views,
             storage_array_mip_indices,
         }))
+    }
+
+    pub fn supports_external_memory_win32(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.external_memory_win32.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn import_shared_texture(
+        &mut self,
+        desc: TextureDesc,
+        handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (desc, handle);
+            Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "Win32 external texture import is only supported on Windows".to_string(),
+            })
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ext_loader = self
+                .external_memory_win32
+                .as_ref()
+                .ok_or_else(|| RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "VK_KHR_external_memory_win32 is not enabled on this VulkanDevice"
+                        .to_string(),
+                })?;
+
+            let ExternalTextureHandle::Win32D3d11NtHandle(raw_handle) = handle;
+            if raw_handle == 0 {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "Win32D3d11NtHandle must be non-null".to_string(),
+                });
+            }
+            if desc.width == 0 || desc.height == 0 {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!(
+                        "Shared TextureDesc dimensions ({}x{}) must be non-zero",
+                        desc.width, desc.height
+                    ),
+                });
+            }
+            if desc.dimension != TextureDimension::D2
+                || desc.mip_levels != 1
+                || desc.depth_or_array_layers != 1
+            {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "Shared D3D11 texture import requires 2D, 1 mip, 1 array layer"
+                        .to_string(),
+                });
+            }
+
+            let vk_usage = map_texture_usage(desc.usage);
+            if vk_usage.is_empty() {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "TextureDesc::usage must specify at least one TextureUsage flag"
+                        .to_string(),
+                });
+            }
+
+            let vk_format = map_texture_format(desc.format);
+            let aspect = texture_aspect(desc.format);
+            let extent = vk::Extent2D {
+                width: desc.width,
+                height: desc.height,
+            };
+
+            let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE);
+            let image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk_format)
+                .extent(vk::Extent3D {
+                    width: desc.width,
+                    height: desc.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk_usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut ext_img_info);
+
+            // SAFETY: `self.device` is valid and `image_info` / `ext_img_info` live for the call.
+            let image = unsafe {
+                self.device
+                    .create_image(&image_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateImage failed for shared texture: {err}"),
+                    })?
+            };
+
+            let mem_reqs = unsafe { self.device.get_image_memory_requirements(image) };
+            let mut handle_props = vk::MemoryWin32HandlePropertiesKHR::default();
+            if let Err(err) = unsafe {
+                ext_loader.get_memory_win32_handle_properties(
+                    vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE,
+                    raw_handle as vk::HANDLE,
+                    &mut handle_props,
+                )
+            } {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkGetMemoryWin32HandlePropertiesKHR failed: {err}"),
+                });
+            }
+
+            let compatible_type_bits = mem_reqs.memory_type_bits & handle_props.memory_type_bits;
+            let memory_type_index = match self.find_memory_type(
+                compatible_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            ) {
+                Ok(index) => index,
+                Err(err) => {
+                    unsafe { self.device.destroy_image(image, None) };
+                    return Err(err);
+                }
+            };
+
+            let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE)
+                .handle(raw_handle as vk::HANDLE);
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_reqs.size)
+                .memory_type_index(memory_type_index)
+                .push_next(&mut import_info)
+                .push_next(&mut dedicated_info);
+
+            let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+                Ok(mem) => mem,
+                Err(err) => {
+                    unsafe { self.device.destroy_image(image, None) };
+                    return Err(RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkAllocateMemory (Win32 import) failed: {err}"),
+                    });
+                }
+            };
+
+            if let Err(err) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+                unsafe {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkBindImageMemory failed for shared texture: {err}"),
+                });
+            }
+
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk_format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+
+            let view = match unsafe { self.device.create_image_view(&view_info, None) } {
+                Ok(view) => view,
+                Err(err) => {
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateImageView failed for shared texture: {err}"),
+                    });
+                }
+            };
+
+            let mut sampled_index = None;
+            if desc.usage.contains(TextureUsage::SAMPLED)
+                && let Some(heap) = self.bindless.as_mut()
+            {
+                match heap.register_sampled_texture(&self.device, view) {
+                    Ok(idx) => sampled_index = Some(idx),
+                    Err(err) => {
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            self.device.destroy_image(image, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            let mut storage_index = None;
+            if desc.usage.contains(TextureUsage::STORAGE)
+                && let Some(heap) = self.bindless.as_mut()
+            {
+                match heap.register_storage_texture(&self.device, view) {
+                    Ok(idx) => storage_index = Some(idx),
+                    Err(err) => {
+                        if let Some(idx) = sampled_index {
+                            heap.unregister_sampled_texture(idx);
+                        }
+                        unsafe {
+                            self.device.destroy_image_view(view, None);
+                            self.device.destroy_image(image, None);
+                            self.device.free_memory(memory, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            if let Some(label) = desc.label.as_deref() {
+                self.set_object_name(image, label);
+                self.set_object_name(view, &format!("{label}/view"));
+                self.set_object_name(memory, &format!("{label}/memory"));
+            }
+
+            Ok(self.textures.insert(VulkanTexture::Allocated {
+                desc,
+                image,
+                memory,
+                view,
+                aspect,
+                extent,
+                mip_levels: 1,
+                array_layers: 1,
+                sampled_index,
+                storage_index,
+                cubemap_index: None,
+                storage_array_mip_views: Vec::new(),
+                storage_array_mip_indices: Vec::new(),
+            }))
+        }
     }
 
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {
@@ -3300,11 +3595,20 @@ impl VulkanDevice {
                                         None => (0, tex.mip_levels(), 0, tex.array_layers()),
                                     };
 
+                                let (src_queue_family, dst_queue_family) =
+                                    if tex_barrier.after == ResourceState::ExternalRead {
+                                        (self.primary_queue_family, vk::QUEUE_FAMILY_EXTERNAL)
+                                    } else if tex_barrier.before == ResourceState::ExternalRead {
+                                        (vk::QUEUE_FAMILY_EXTERNAL, self.primary_queue_family)
+                                    } else {
+                                        (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+                                    };
+
                                 let img_barrier = vk::ImageMemoryBarrier::default()
                                     .old_layout(old_layout)
                                     .new_layout(new_layout)
-                                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                    .src_queue_family_index(src_queue_family)
+                                    .dst_queue_family_index(dst_queue_family)
                                     .image(tex.image())
                                     .src_access_mask(src_access)
                                     .dst_access_mask(dst_access)
@@ -4559,7 +4863,59 @@ fn map_resource_state(
             vk::AccessFlags::empty(),
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
         ),
+        ResourceState::ExternalRead => (
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        ),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn is_device_extension_available(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    extension_name: &CStr,
+) -> bool {
+    let Ok(props) = (unsafe { instance.enumerate_device_extension_properties(physical_device) })
+    else {
+        return false;
+    };
+    props.iter().any(|prop| {
+        // SAFETY: Vulkan guarantees null-terminated UTF-8/ASCII extension names.
+        unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) == extension_name }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn supports_win32_d3d11_texture_import(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE);
+    let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(vk::Format::B8G8R8A8_UNORM)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+        .push_next(&mut ext_info);
+
+    let mut ext_props = vk::ExternalImageFormatProperties::default();
+    let mut format_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+
+    let res = unsafe {
+        instance.get_physical_device_image_format_properties2(
+            physical_device,
+            &format_info,
+            &mut format_props,
+        )
+    };
+    res.is_ok()
+        && ext_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
 }
 
 fn map_texture_format(format: TextureFormat) -> vk::Format {

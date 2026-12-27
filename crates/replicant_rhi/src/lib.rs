@@ -41,9 +41,10 @@ pub use surface::{
 pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
     BindlessHeapConfig, BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc,
-    DepthAttachmentDesc, DeviceDesc, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
-    RenderPassDesc, ResourceState, StoreOp, TextureBarrier, TextureCompressionCaps, TextureDesc,
-    TextureDimension, TextureFormat, TextureSubresourceRange, TextureUsage,
+    DepthAttachmentDesc, DeviceDesc, ExternalTextureHandle, InstanceDesc, LoadOp, MemoryLocation,
+    QueueCapabilities, RenderPassDesc, ResourceState, StoreOp, TextureBarrier,
+    TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat, TextureSubresourceRange,
+    TextureUsage,
 };
 
 use backends::{BackendDevice, BackendInstance};
@@ -213,6 +214,25 @@ impl Device {
 
     pub fn create_texture(&mut self, desc: TextureDesc) -> RhiResult<TextureId> {
         self.inner.create_texture(desc)
+    }
+
+    /// Returns `true` if this device can import Windows DXGI/D3D11 shared NT texture handles
+    /// (`VK_KHR_external_memory_win32` with `D3D11_TEXTURE` handle type).
+    pub fn supports_external_memory_win32(&self) -> bool {
+        self.inner.supports_external_memory_win32()
+    }
+
+    /// Imports an externally allocated GPU texture (e.g., a D3D11 `SHARED_NTHANDLE` texture on
+    /// Windows) into this device for zero-copy rendering.
+    ///
+    /// Ownership of the OS handle remains with the caller; destroying the returned [`TextureId`]
+    /// releases only this device's imported view/image/memory binding.
+    pub fn import_shared_texture(
+        &mut self,
+        desc: TextureDesc,
+        handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        self.inner.import_shared_texture(desc, handle)
     }
 
     pub fn destroy_texture(&mut self, id: TextureId) -> RhiResult<()> {

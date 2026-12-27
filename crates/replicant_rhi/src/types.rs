@@ -184,6 +184,8 @@ pub struct AdapterInfo {
     pub name: String,
     pub vendor_id: u32,
     pub device_id: u32,
+    /// OS-level adapter Locally Unique Identifier (Windows DXGI `LUID`, 8 bytes), if available.
+    pub luid: Option<[u8; 8]>,
     pub adapter_type: AdapterType,
     pub backend: Backend,
     pub api_version: ApiVersion,
@@ -603,6 +605,15 @@ impl TextureDesc {
     }
 }
 
+/// Platform-native handle to an externally allocated GPU texture imported into the RHI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalTextureHandle {
+    /// Windows DXGI/D3D11 shared NT handle (`IDXGIResource1::CreateSharedHandle` from an
+    /// `ID3D11Texture2D` created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`).
+    #[cfg(target_os = "windows")]
+    Win32D3d11NtHandle(isize),
+}
+
 /// Cross-API resource synchronization state synthesized by the engine Render Graph
 /// and lowered into `VkPipelineBarrier2` (VK), Enhanced Barriers (DX12), or `MTLBarrierScope` (Metal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -618,6 +629,9 @@ pub enum ResourceState {
     CopySrc,
     CopyDst,
     Present,
+    /// Releases ownership and flushes GPU caches for an external cross-API consumer
+    /// (e.g., D3D11/DXGI sampling a Vulkan-rendered shared texture via `VK_QUEUE_FAMILY_EXTERNAL`).
+    ExternalRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

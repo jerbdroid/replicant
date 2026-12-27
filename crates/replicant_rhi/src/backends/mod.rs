@@ -18,7 +18,8 @@ use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{
-    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalTextureHandle,
+    InstanceDesc, TextureDesc,
 };
 
 /// Enum-dispatched backend instance enabling zero-vtable runtime selection
@@ -228,6 +229,32 @@ impl BackendDevice {
             Self::Dx12(dev) => dev.create_texture(desc),
             #[cfg(feature = "metal")]
             Self::Metal(dev) => dev.create_texture(desc),
+        }
+    }
+
+    pub fn supports_external_memory_win32(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.supports_external_memory_win32(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.supports_external_memory_win32(),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.supports_external_memory_win32(),
+        }
+    }
+
+    pub fn import_shared_texture(
+        &mut self,
+        desc: TextureDesc,
+        handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.import_shared_texture(desc, handle),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.import_shared_texture(desc, handle),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.import_shared_texture(desc, handle),
         }
     }
 

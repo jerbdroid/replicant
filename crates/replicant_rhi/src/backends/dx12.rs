@@ -11,7 +11,8 @@ use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{
-    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, InstanceDesc, TextureDesc,
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalTextureHandle,
+    InstanceDesc, TextureDesc,
 };
 
 /// DirectX 12 backend scaffold (`IDXGIFactory6` / `IDXGISwapChain4` / `ID3D12Device` + DXIL).
@@ -104,6 +105,21 @@ impl Dx12Device {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Dx12,
             detail: "ID3D12Resource texture allocation pending",
+        })
+    }
+
+    pub fn supports_external_memory_win32(&self) -> bool {
+        false
+    }
+
+    pub fn import_shared_texture(
+        &mut self,
+        _desc: TextureDesc,
+        _handle: ExternalTextureHandle,
+    ) -> RhiResult<TextureId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Dx12,
+            detail: "ID3D12Device::OpenSharedHandle pending",
         })
     }
 
