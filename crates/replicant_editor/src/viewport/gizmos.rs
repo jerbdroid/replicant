@@ -6,6 +6,7 @@ use std::f32::consts::TAU;
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Quat, Vec2, Vec3};
+use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
     Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d, ScalingMode2d,
     Sprite, Transform, ViewportScale,
@@ -516,6 +517,7 @@ pub fn draw_editor_2d_gizmos_system(
                 light.radius,
                 light.inner_angle_rad,
                 light.outer_angle_rad,
+                light.aperture_width,
                 color,
                 inner_color,
             );
@@ -783,31 +785,55 @@ fn draw_world_spot_cone(
     radius: f32,
     inner_angle_rad: f32,
     outer_angle_rad: f32,
+    aperture_width: f32,
     outer_color: Color,
     inner_color: Color,
 ) {
     if radius <= 1e-4 || outer_angle_rad <= 1e-4 {
         return;
     }
-    let outer = outer_angle_rad.clamp(1e-4, std::f32::consts::PI);
+    let is_frustum = aperture_width > 1e-4;
+    let outer = if is_frustum {
+        outer_angle_rad.clamp(FRUSTUM_MIN_OUTER_ANGLE_RAD, FRUSTUM_MAX_OUTER_ANGLE_RAD)
+    } else {
+        outer_angle_rad.clamp(1e-4, std::f32::consts::PI)
+    };
     let inner = inner_angle_rad.clamp(0.0, outer);
     let base_angle = dir.y.atan2(dir.x);
     let a_min = base_angle - outer;
     let a_max = base_angle + outer;
 
+    let (apex, far_radius, apex_offset) = if is_frustum {
+        let offset = (0.5 * aperture_width) / outer.tan();
+        (origin - dir * offset, radius + offset, offset)
+    } else {
+        (origin, radius, 0.0)
+    };
+
     let origin_px = editor_cam.world_to_screen(origin, logical);
     let p_min_px = editor_cam.world_to_screen(
-        origin + Vec2::new(a_min.cos(), a_min.sin()) * radius,
+        apex + Vec2::new(a_min.cos(), a_min.sin()) * far_radius,
         logical,
     );
     let p_max_px = editor_cam.world_to_screen(
-        origin + Vec2::new(a_max.cos(), a_max.sin()) * radius,
+        apex + Vec2::new(a_max.cos(), a_max.sin()) * far_radius,
         logical,
     );
 
-    // Outer cone boundary rays.
-    debug_draw.line_2d(origin_px, p_min_px, outer_color);
-    debug_draw.line_2d(origin_px, p_max_px, outer_color);
+    let right = Vec2::new(-dir.y, dir.x);
+    if is_frustum {
+        let half_w = 0.5 * aperture_width;
+        let n_min_px = editor_cam.world_to_screen(origin - right * half_w, logical);
+        let n_max_px = editor_cam.world_to_screen(origin + right * half_w, logical);
+        // Flat near emitter aperture edge + outer frustum side rays.
+        debug_draw.line_2d(n_min_px, n_max_px, outer_color);
+        debug_draw.line_2d(n_min_px, p_min_px, outer_color);
+        debug_draw.line_2d(n_max_px, p_max_px, outer_color);
+    } else {
+        // Outer cone boundary rays from apex.
+        debug_draw.line_2d(origin_px, p_min_px, outer_color);
+        debug_draw.line_2d(origin_px, p_max_px, outer_color);
+    }
 
     // Outer circular arc.
     let segments = ((outer / std::f32::consts::PI) * 32.0)
@@ -818,7 +844,7 @@ fn draw_world_spot_cone(
         let t = i as f32 / segments as f32;
         let angle = a_min + t * (a_max - a_min);
         let next = editor_cam.world_to_screen(
-            origin + Vec2::new(angle.cos(), angle.sin()) * radius,
+            apex + Vec2::new(angle.cos(), angle.sin()) * far_radius,
             logical,
         );
         debug_draw.line_2d(prev, next, outer_color);
@@ -830,15 +856,23 @@ fn draw_world_spot_cone(
         let ia_min = base_angle - inner;
         let ia_max = base_angle + inner;
         let ip_min_px = editor_cam.world_to_screen(
-            origin + Vec2::new(ia_min.cos(), ia_min.sin()) * radius,
+            apex + Vec2::new(ia_min.cos(), ia_min.sin()) * far_radius,
             logical,
         );
         let ip_max_px = editor_cam.world_to_screen(
-            origin + Vec2::new(ia_max.cos(), ia_max.sin()) * radius,
+            apex + Vec2::new(ia_max.cos(), ia_max.sin()) * far_radius,
             logical,
         );
-        debug_draw.line_2d(origin_px, ip_min_px, inner_color);
-        debug_draw.line_2d(origin_px, ip_max_px, inner_color);
+        if is_frustum {
+            let inner_half_w = apex_offset * inner.tan();
+            let in_min_px = editor_cam.world_to_screen(origin - right * inner_half_w, logical);
+            let in_max_px = editor_cam.world_to_screen(origin + right * inner_half_w, logical);
+            debug_draw.line_2d(in_min_px, ip_min_px, inner_color);
+            debug_draw.line_2d(in_max_px, ip_max_px, inner_color);
+        } else {
+            debug_draw.line_2d(origin_px, ip_min_px, inner_color);
+            debug_draw.line_2d(origin_px, ip_max_px, inner_color);
+        }
     }
 
     // Center aim direction arrow along local +X.

@@ -2661,6 +2661,7 @@ impl InspectorPanel {
             return card.into_any_element();
         }
         let is_spot = light.is_spot();
+        let is_frustum = light.is_frustum();
         let light_presets: [(&'static str, [f32; 3]); 7] = [
             ("lgt-sw-warm", linear_rgb_to_srgb([1.0, 0.92, 0.78])),
             ("lgt-sw-white", [1.0, 1.0, 1.0]),
@@ -2711,17 +2712,64 @@ impl InspectorPanel {
                         }),
                     ))
                     .child(small_chip(
-                        "lgt-spot-mode",
-                        if is_spot { "Spot" } else { "Point" },
-                        is_spot,
+                        "lgt-mode-point",
+                        "Point",
+                        !is_spot,
                         cx.listener(move |this, _, _, cx| {
                             let mut next = light;
-                            if is_spot {
-                                next.inner_angle_rad = std::f32::consts::PI;
-                                next.outer_angle_rad = std::f32::consts::PI;
-                            } else {
+                            next.inner_angle_rad = std::f32::consts::PI;
+                            next.outer_angle_rad = std::f32::consts::PI;
+                            next.aperture_width = 0.0;
+                            this.run_cmd(
+                                Box::new(SetPointLight2dCommand::new(
+                                    entity,
+                                    Some(light),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "lgt-mode-spot",
+                        "Spot",
+                        is_spot && !is_frustum,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = light;
+                            if !is_spot {
                                 next.inner_angle_rad = 15.0_f32.to_radians();
                                 next.outer_angle_rad = 35.0_f32.to_radians();
+                            }
+                            next.aperture_width = 0.0;
+                            this.run_cmd(
+                                Box::new(SetPointLight2dCommand::new(
+                                    entity,
+                                    Some(light),
+                                    Some(next),
+                                )),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "lgt-mode-frustum",
+                        "Frustum",
+                        is_frustum,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = light;
+                            if !is_spot {
+                                next.inner_angle_rad = 10.0_f32.to_radians();
+                                next.outer_angle_rad = 25.0_f32.to_radians();
+                            } else {
+                                next.outer_angle_rad = next.outer_angle_rad.clamp(
+                                    replicant::scene::scene_2d::FRUSTUM_MIN_OUTER_ANGLE_RAD,
+                                    replicant::scene::scene_2d::FRUSTUM_MAX_OUTER_ANGLE_RAD,
+                                );
+                                next.inner_angle_rad =
+                                    next.inner_angle_rad.min(next.outer_angle_rad);
+                            }
+                            if next.aperture_width <= 1e-4 {
+                                next.aperture_width = 1.2;
                             }
                             this.run_cmd(
                                 Box::new(SetPointLight2dCommand::new(
@@ -2869,9 +2917,54 @@ impl InspectorPanel {
             ));
 
         if is_spot {
+            let max_outer_deg = if is_frustum { 85.0 } else { 179.0 };
+            let min_outer_deg = if is_frustum { 0.5 } else { 2.0 };
             let outer_deg = light.outer_angle_rad.to_degrees();
             let inner_deg = light.inner_angle_rad.to_degrees().min(outer_deg);
             card = card
+                .child(self.float_stepper_row(
+                    "lgt-aperture-width",
+                    "Aperture",
+                    entity,
+                    light.aperture_width,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = light;
+                        next.aperture_width = (next.aperture_width - 0.25).max(0.0);
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = light;
+                        next.aperture_width += 0.25;
+                        next.outer_angle_rad = next.outer_angle_rad.clamp(
+                            replicant::scene::scene_2d::FRUSTUM_MIN_OUTER_ANGLE_RAD,
+                            replicant::scene::scene_2d::FRUSTUM_MAX_OUTER_ANGLE_RAD,
+                        );
+                        next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = light;
+                        next.aperture_width = val.max(0.0);
+                        if next.aperture_width > 1e-4 {
+                            next.outer_angle_rad = next.outer_angle_rad.clamp(
+                                replicant::scene::scene_2d::FRUSTUM_MIN_OUTER_ANGLE_RAD,
+                                replicant::scene::scene_2d::FRUSTUM_MAX_OUTER_ANGLE_RAD,
+                            );
+                            next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
+                        }
+                        this.run_cmd(
+                            Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
                 .child(self.float_stepper_row(
                     "lgt-inner-deg",
                     "Inner (°)",
@@ -2914,7 +3007,7 @@ impl InspectorPanel {
                     outer_deg,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
-                        let deg = (next.outer_angle_rad.to_degrees() - 5.0).max(2.0);
+                        let deg = (next.outer_angle_rad.to_degrees() - 5.0).max(min_outer_deg);
                         next.outer_angle_rad = deg.to_radians();
                         next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
                         this.run_cmd(
@@ -2924,7 +3017,7 @@ impl InspectorPanel {
                     }),
                     cx.listener(move |this, _, _, cx| {
                         let mut next = light;
-                        let deg = (next.outer_angle_rad.to_degrees() + 5.0).min(179.0);
+                        let deg = (next.outer_angle_rad.to_degrees() + 5.0).min(max_outer_deg);
                         next.outer_angle_rad = deg.to_radians();
                         this.run_cmd(
                             Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
@@ -2933,7 +3026,8 @@ impl InspectorPanel {
                     }),
                     move |this, val, cx| {
                         let mut next = light;
-                        next.outer_angle_rad = val.clamp(2.0, 179.0).to_radians();
+                        next.outer_angle_rad =
+                            val.clamp(min_outer_deg, max_outer_deg).to_radians();
                         next.inner_angle_rad = next.inner_angle_rad.min(next.outer_angle_rad);
                         this.run_cmd(
                             Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),

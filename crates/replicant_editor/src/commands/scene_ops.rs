@@ -27,6 +27,7 @@ pub enum EntityPreset {
     Camera2d,
     PointLight2d,
     SpotLight2d,
+    FrustumLight2d,
     Camera3d,
     DirectionalLight,
     PointLight3d,
@@ -45,6 +46,7 @@ impl EntityPreset {
             Self::Camera2d => "Camera2D",
             Self::PointLight2d => "PointLight2D",
             Self::SpotLight2d => "SpotLight2D",
+            Self::FrustumLight2d => "FrustumLight2D",
             Self::Camera3d => "Camera3D",
             Self::DirectionalLight => "DirectionalLight",
             Self::PointLight3d => "PointLight",
@@ -62,7 +64,8 @@ impl EntityPreset {
             | Self::Hexagon2d
             | Self::Camera2d
             | Self::PointLight2d
-            | Self::SpotLight2d => ComponentDomain::Only2D,
+            | Self::SpotLight2d
+            | Self::FrustumLight2d => ComponentDomain::Only2D,
             Self::Camera3d
             | Self::DirectionalLight
             | Self::PointLight3d
@@ -177,6 +180,11 @@ impl EditorCommand for SpawnEntityCommand {
             EntityPreset::SpotLight2d => {
                 world
                     .add_component(entity, PointLight2d::flashlight())
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            EntityPreset::FrustumLight2d => {
+                world
+                    .add_component(entity, PointLight2d::headlight())
                     .map_err(|e| format!("{e:?}"))?;
             }
             EntityPreset::Camera3d => {
@@ -773,5 +781,30 @@ fn destroy_subtree(world: &mut World, root: Entity) {
         if world.is_alive(e) {
             world.destroy(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frustum_light_2d_preset_spawns_headlight_frustum_in_2d_domain() {
+        assert_eq!(EntityPreset::FrustumLight2d.default_name(), "FrustumLight2D");
+        assert_eq!(EntityPreset::FrustumLight2d.domain(), ComponentDomain::Only2D);
+
+        let mut world = World::new();
+        let mut cmd = SpawnEntityCommand::new(EntityPreset::FrustumLight2d, "Headlight", None);
+        cmd.apply(&mut world).unwrap();
+        let entity = cmd.spawned_entity().expect("spawned entity");
+        let light = world
+            .get::<PointLight2d>(entity)
+            .expect("PointLight2d component");
+        assert!(light.is_spot());
+        assert!(light.is_frustum());
+        assert!(light.aperture_width > 0.0);
+
+        cmd.undo(&mut world).unwrap();
+        assert!(!world.is_alive(entity));
     }
 }

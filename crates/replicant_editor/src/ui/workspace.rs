@@ -3550,6 +3550,19 @@ impl EditorWorkspace {
                             );
                         }),
                     ))
+                    .child(menu_item(
+                        "hier-ctx-frustum-light-2d",
+                        "Frustum Light",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.spawn_entity_from_hierarchy_menu(
+                                EntityPreset::FrustumLight2d,
+                                parent,
+                                cx,
+                            );
+                        }),
+                    ))
                     .child(menu_divider())
                     .child(menu_section_label("Camera"))
                     .child(menu_item(
