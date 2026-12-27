@@ -161,6 +161,7 @@ enum ActiveMenu {
     None,
     Hamburger,
     ProjectSwitcher,
+    PlayConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +288,13 @@ impl EditorWorkspace {
                         ActiveMenu::None
                     } else {
                         ActiveMenu::ProjectSwitcher
+                    }
+                }
+                TitleBarAction::TogglePlayConfig => {
+                    if this.active_menu == ActiveMenu::PlayConfig {
+                        ActiveMenu::None
+                    } else {
+                        ActiveMenu::PlayConfig
                     }
                 }
             };
@@ -516,8 +524,9 @@ impl EditorWorkspace {
         self.active_menu = menu;
         let menu_open = menu == ActiveMenu::Hamburger;
         let switcher_open = menu == ActiveMenu::ProjectSwitcher;
+        let play_config_open = menu == ActiveMenu::PlayConfig;
         cx.update_entity(&self.title_bar, |bar, cx| {
-            bar.set_menu_states(menu_open, switcher_open, cx);
+            bar.set_menu_states(menu_open, switcher_open, play_config_open, cx);
         });
         cx.notify();
     }
@@ -2125,7 +2134,6 @@ impl Render for EditorWorkspace {
         let (
             stats,
             show_grid,
-            show_colliders_in_play,
             can_undo,
             can_redo,
             is_dirty,
@@ -2139,7 +2147,6 @@ impl Render for EditorWorkspace {
             (
                 h.stats(),
                 h.show_grid(),
-                h.show_colliders_in_play(),
                 h.can_undo(),
                 h.can_redo(),
                 h.is_dirty(),
@@ -2301,19 +2308,6 @@ impl Render for EditorWorkspace {
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().toggle_grid();
                             cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "play-colliders-toggle-btn",
-                        if show_colliders_in_play {
-                            "PlayCol"
-                        } else {
-                            "NoPlayCol"
-                        },
-                        show_colliders_in_play,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_play_colliders(cx);
                         }),
                     ))
                     .child(toolbar_btn(
@@ -2987,6 +2981,8 @@ impl Render for EditorWorkspace {
             root = root.child(self.render_hamburger_menu(has_project, is_edit, cx));
         } else if self.active_menu == ActiveMenu::ProjectSwitcher {
             root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
+        } else if self.active_menu == ActiveMenu::PlayConfig {
+            root = root.child(self.render_play_config_menu(cx));
         }
 
         if self.quick_input.read(cx).is_open() {
@@ -3240,6 +3236,84 @@ impl EditorWorkspace {
                                     .child("RECENT PROJECTS"),
                             )
                             .child(recent_list),
+                    ),
+            )
+    }
+
+    fn render_play_config_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_colliders_in_play = self.host.borrow().show_colliders_in_play();
+        let right_offset = if cfg!(target_os = "windows") || cfg!(target_os = "linux") {
+            px(144.0)
+        } else {
+            px(10.0)
+        };
+
+        div()
+            .id("play-config-popover")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT + 2.0))
+            .right(right_offset)
+            .w(px(230.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Play Configuration"))
+            .child(
+                div()
+                    .id("play-config-show-collision-debug")
+                    .mx(px(4.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x2d3544)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_play_colliders(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(if show_colliders_in_play {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x475569)
+                                    })
+                                    .bg(if show_colliders_in_play {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x161922)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .child(if show_colliders_in_play { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xe5e9f0))
+                                    .child("Show Collision Debug"),
+                            ),
                     ),
             )
     }

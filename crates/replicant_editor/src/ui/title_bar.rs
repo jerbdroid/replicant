@@ -9,11 +9,14 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, Decorations, EventEmitter, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
-    rgb,
+    rgb, svg,
 };
 
 use crate::host::{EditorMode, EngineHost};
 use crate::ui::EditorChanged;
+use crate::ui::assets::{
+    ICON_CONTINUE, ICON_PAUSE, ICON_PLAY, ICON_SLIDERS, ICON_STEP_OVER, ICON_STOP,
+};
 use crate::ui::window_controls::{TITLE_BAR_HEIGHT, window_controls};
 
 /// Events emitted by [`TitleBar`] for workspace-level menus anchored below the bar.
@@ -21,6 +24,7 @@ use crate::ui::window_controls::{TITLE_BAR_HEIGHT, window_controls};
 pub enum TitleBarAction {
     ToggleHamburgerMenu,
     ToggleProjectSwitcher,
+    TogglePlayConfig,
 }
 
 /// Custom window title bar view modeled after Zed's title bar.
@@ -29,6 +33,7 @@ pub struct TitleBar {
     last_os_title: String,
     menu_open: bool,
     switcher_open: bool,
+    play_config_open: bool,
 }
 
 impl EventEmitter<EditorChanged> for TitleBar {}
@@ -41,6 +46,7 @@ impl TitleBar {
             last_os_title: String::new(),
             menu_open: false,
             switcher_open: false,
+            play_config_open: false,
         }
     }
 
@@ -48,11 +54,16 @@ impl TitleBar {
         &mut self,
         menu_open: bool,
         switcher_open: bool,
+        play_config_open: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_open != menu_open || self.switcher_open != switcher_open {
+        if self.menu_open != menu_open
+            || self.switcher_open != switcher_open
+            || self.play_config_open != play_config_open
+        {
             self.menu_open = menu_open;
             self.switcher_open = switcher_open;
+            self.play_config_open = play_config_open;
             cx.notify();
         }
     }
@@ -139,6 +150,7 @@ impl Render for TitleBar {
 
         let menu_open = self.menu_open;
         let switcher_open = self.switcher_open;
+        let play_config_open = self.play_config_open;
         let bar_color = if menu_open {
             rgb(0xffffff)
         } else {
@@ -238,7 +250,7 @@ impl Render for TitleBar {
                             }
                         })
                     })
-                    // Zed-style left cluster: hamburger menu + brand mark + active project name
+                    // Zed-style left cluster: hamburger menu + active project name
                     .child(
                         div()
                             .flex()
@@ -246,24 +258,6 @@ impl Render for TitleBar {
                             .items_center()
                             .gap(px(6.0))
                             .child(hamburger_btn)
-                            .child(
-                                div()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded(px(4.0))
-                                    .bg(if is_active {
-                                        rgb(0x3b82f6)
-                                    } else {
-                                        rgb(0x334155)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child("R"),
-                            )
                             .child(project_chip),
                     )
                     // Centered scene context
@@ -334,11 +328,11 @@ impl Render for TitleBar {
                     } else {
                         px(10.0)
                     })
-                    .child(titlebar_btn(
+                    .child(titlebar_icon_btn(
                         "title-pie-play",
-                        if is_edit { "Play" } else { "Stop" },
                         !is_edit,
                         has_project,
+                        if is_edit { ICON_PLAY } else { ICON_STOP },
                         cx.listener(|this, _, _, cx| {
                             let res = if this.host.borrow().editor_mode().is_edit() {
                                 this.host.borrow_mut().enter_play_mode()
@@ -352,26 +346,35 @@ impl Render for TitleBar {
                             cx.notify();
                         }),
                     ))
-                    .child(titlebar_btn(
+                    .child(titlebar_icon_btn(
                         "title-pie-pause",
-                        if is_paused { "Resume" } else { "Pause" },
                         is_paused,
                         has_project && !is_edit,
+                        if is_paused { ICON_CONTINUE } else { ICON_PAUSE },
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().toggle_pause_play_mode();
                             cx.emit(EditorChanged);
                             cx.notify();
                         }),
                     ))
-                    .child(titlebar_btn(
+                    .child(titlebar_icon_btn(
                         "title-pie-step",
-                        "Step",
                         false,
                         has_project && is_paused,
+                        ICON_STEP_OVER,
                         cx.listener(|this, _, _, cx| {
                             let _ = this.host.borrow_mut().step_play_frame();
                             cx.emit(EditorChanged);
                             cx.notify();
+                        }),
+                    ))
+                    .child(titlebar_icon_btn(
+                        "title-pie-config",
+                        play_config_open,
+                        true,
+                        ICON_SLIDERS,
+                        cx.listener(|_, _, _, cx| {
+                            cx.emit(TitleBarAction::TogglePlayConfig);
                         }),
                     ))
                     .when(show_window_controls, |el| {
@@ -382,32 +385,34 @@ impl Render for TitleBar {
     }
 }
 
-fn titlebar_btn(
+fn titlebar_icon_btn(
     id: &'static str,
-    label: &'static str,
     active: bool,
     enabled: bool,
+    icon_path: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let icon_color = if !enabled {
+        rgb(0x475569)
+    } else if active {
+        rgb(0xffffff)
+    } else {
+        rgb(0xd8dee9)
+    };
     let mut el = div()
         .id(id)
-        .px(px(6.0))
-        .py(px(2.0))
+        .w(px(24.0))
+        .h(px(22.0))
         .rounded(px(4.0))
-        .text_xs()
+        .flex()
+        .items_center()
+        .justify_center()
         .bg(if !enabled {
             rgb(0x1e2129)
         } else if active {
             rgb(0x3b82f6)
         } else {
             rgb(0x2b303b)
-        })
-        .text_color(if !enabled {
-            rgb(0x475569)
-        } else if active {
-            rgb(0xffffff)
-        } else {
-            rgb(0xd8dee9)
         });
     if enabled {
         el = el
@@ -422,5 +427,5 @@ fn titlebar_btn(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_click);
     }
-    el.child(label)
+    el.child(svg().path(icon_path).size(px(14.0)).text_color(icon_color))
 }

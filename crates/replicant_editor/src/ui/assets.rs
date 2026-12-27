@@ -8,17 +8,35 @@ pub const ICON_HIERARCHY: &str = "icons/hierarchy.svg";
 pub const ICON_ASSETS: &str = "icons/assets.svg";
 pub const ICON_CONSOLE: &str = "icons/console.svg";
 pub const ICON_INSPECTOR: &str = "icons/inspector.svg";
+pub const ICON_PLAY: &str = "icons/play.svg";
+pub const ICON_STOP: &str = "icons/stop.svg";
+pub const ICON_PAUSE: &str = "icons/pause.svg";
+pub const ICON_CONTINUE: &str = "icons/continue.svg";
+pub const ICON_STEP_OVER: &str = "icons/step-over.svg";
+pub const ICON_SLIDERS: &str = "icons/sliders.svg";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
 const ASSETS_SVG: &[u8] = include_bytes!("../../assets/icons/assets.svg");
 const CONSOLE_SVG: &[u8] = include_bytes!("../../assets/icons/console.svg");
 const INSPECTOR_SVG: &[u8] = include_bytes!("../../assets/icons/inspector.svg");
+const PLAY_SVG: &[u8] = include_bytes!("../../assets/icons/play.svg");
+const STOP_SVG: &[u8] = include_bytes!("../../assets/icons/stop.svg");
+const PAUSE_SVG: &[u8] = include_bytes!("../../assets/icons/pause.svg");
+const CONTINUE_SVG: &[u8] = include_bytes!("../../assets/icons/continue.svg");
+const STEP_OVER_SVG: &[u8] = include_bytes!("../../assets/icons/step-over.svg");
+const SLIDERS_SVG: &[u8] = include_bytes!("../../assets/icons/sliders.svg");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_HIERARCHY, HIERARCHY_SVG),
     (ICON_ASSETS, ASSETS_SVG),
     (ICON_CONSOLE, CONSOLE_SVG),
     (ICON_INSPECTOR, INSPECTOR_SVG),
+    (ICON_PLAY, PLAY_SVG),
+    (ICON_STOP, STOP_SVG),
+    (ICON_PAUSE, PAUSE_SVG),
+    (ICON_CONTINUE, CONTINUE_SVG),
+    (ICON_STEP_OVER, STEP_OVER_SVG),
+    (ICON_SLIDERS, SLIDERS_SVG),
 ];
 
 /// In-memory [`AssetSource`] serving compile-time embedded editor SVG icons.
