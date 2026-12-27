@@ -143,6 +143,8 @@ pub struct EditorSession {
     pub layout: EditorLayoutPrefs,
     #[serde(default = "default_format_on_save")]
     pub format_on_save: bool,
+    #[serde(default = "default_show_colliders_in_play")]
+    pub show_colliders_in_play: bool,
     #[serde(default)]
     pub recent_commands: Vec<String>,
 }
@@ -155,6 +157,10 @@ fn default_format_on_save() -> bool {
     true
 }
 
+fn default_show_colliders_in_play() -> bool {
+    true
+}
+
 impl Default for EditorSession {
     fn default() -> Self {
         Self {
@@ -163,6 +169,7 @@ impl Default for EditorSession {
             recent_projects: Vec::new(),
             layout: EditorLayoutPrefs::default(),
             format_on_save: default_format_on_save(),
+            show_colliders_in_play: default_show_colliders_in_play(),
             recent_commands: Vec::new(),
         }
     }

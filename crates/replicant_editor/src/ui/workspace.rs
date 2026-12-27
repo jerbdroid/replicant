@@ -493,6 +493,9 @@ impl EditorWorkspace {
         if let Some(ps) = initial_project_session {
             ws.apply_project_session(&ps, cx);
         }
+        ws.host
+            .borrow_mut()
+            .set_show_colliders_in_play(ws.session.show_colliders_in_play);
         if ws.host.borrow().has_active_project() {
             ws.refresh_workspace_files(cx);
         }
@@ -523,6 +526,19 @@ impl EditorWorkspace {
         if self.active_menu != ActiveMenu::None {
             self.set_active_menu(ActiveMenu::None, cx);
         }
+    }
+
+    fn toggle_play_colliders(&mut self, cx: &mut Context<Self>) {
+        let next = {
+            let mut h = self.host.borrow_mut();
+            h.toggle_show_colliders_in_play();
+            h.show_colliders_in_play()
+        };
+        if self.session.show_colliders_in_play != next {
+            self.session.show_colliders_in_play = next;
+            self.session.save();
+        }
+        self.notify_all(cx);
     }
 
     fn toggle_left_panel(&mut self, panel: LeftDockPanel, cx: &mut Context<Self>) {
@@ -1321,6 +1337,7 @@ impl EditorWorkspace {
             can_undo: h.can_undo(),
             can_redo: h.can_redo(),
             show_grid: h.show_grid(),
+            show_colliders_in_play: h.show_colliders_in_play(),
             format_on_save,
             is_3d_viewport: h.viewport_mode() == ViewportMode::Mode3D,
             hierarchy_open: self.left_panel == Some(LeftDockPanel::Hierarchy),
@@ -1433,6 +1450,9 @@ impl EditorWorkspace {
                     log::error!("Stop play mode failed: {err}");
                 }
                 self.notify_all(cx);
+            }
+            "play.toggle_collision_debug" => {
+                self.toggle_play_colliders(cx);
             }
             // Viewport & Gizmos
             "viewport.toggle_grid" => {
@@ -2105,6 +2125,7 @@ impl Render for EditorWorkspace {
         let (
             stats,
             show_grid,
+            show_colliders_in_play,
             can_undo,
             can_redo,
             is_dirty,
@@ -2118,6 +2139,7 @@ impl Render for EditorWorkspace {
             (
                 h.stats(),
                 h.show_grid(),
+                h.show_colliders_in_play(),
                 h.can_undo(),
                 h.can_redo(),
                 h.is_dirty(),
@@ -2279,6 +2301,19 @@ impl Render for EditorWorkspace {
                         cx.listener(|this, _, _, cx| {
                             this.host.borrow_mut().toggle_grid();
                             cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_btn(
+                        "play-colliders-toggle-btn",
+                        if show_colliders_in_play {
+                            "PlayCol"
+                        } else {
+                            "NoPlayCol"
+                        },
+                        show_colliders_in_play,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_play_colliders(cx);
                         }),
                     ))
                     .child(toolbar_btn(

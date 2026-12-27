@@ -21,7 +21,9 @@ use replicant::gfx::{
     ViewportDrawConfig, record_2d_pass, record_debug_draw_pass, record_overlay_pass,
     record_viewport_draw_lists_pass_with_depth,
 };
-use replicant::console::{CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line};
+use replicant::console::{
+    CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line, set_cvar_in_world,
+};
 use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
@@ -30,7 +32,7 @@ use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, Script
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, App, AppError, AssetPath,
     AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
-    CollisionBridge3d, CollisionDebugPlugin,
+    CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
     TYPE_NAME_COLLIDER_3D,
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
@@ -526,6 +528,8 @@ pub struct EngineHost {
     gamepad_poller: GamepadPoller,
     gamepad_event_scratch: Vec<InputEvent>,
     pie_window_active: bool,
+    show_colliders_in_play: bool,
+    edit_collision_debug_enabled: Option<bool>,
 }
 
 impl EngineHost {
@@ -642,6 +646,8 @@ impl EngineHost {
             gamepad_poller: GamepadPoller::new(),
             gamepad_event_scratch: Vec::new(),
             pie_window_active: true,
+            show_colliders_in_play: true,
+            edit_collision_debug_enabled: None,
         };
 
         if let Some(project) = config.initial_project {
@@ -2380,6 +2386,38 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .is_some_and(|c| c.show_grid)
     }
 
+    fn apply_collision_debug_draw(world: &mut World, enabled: bool) {
+        let raw = if enabled { "true" } else { "false" };
+        if set_cvar_in_world(world, "collision.debug_draw", raw).is_err()
+            && let Some(cfg) = world.resource_mut::<CollisionDebugConfig>()
+        {
+            cfg.enabled = enabled;
+        }
+    }
+
+    #[must_use]
+    pub const fn show_colliders_in_play(&self) -> bool {
+        self.show_colliders_in_play
+    }
+
+    pub fn set_show_colliders_in_play(&mut self, enabled: bool) {
+        self.show_colliders_in_play = enabled;
+        if self.editor_mode().is_playing_or_paused()
+            && let Some(app) = self.app.as_mut()
+        {
+            Self::apply_collision_debug_draw(app.world_mut(), enabled);
+        }
+        self.last_status = Some(if enabled {
+            "Collision boxes in Play mode: shown".to_string()
+        } else {
+            "Collision boxes in Play mode: hidden".to_string()
+        });
+    }
+
+    pub fn toggle_show_colliders_in_play(&mut self) {
+        self.set_show_colliders_in_play(!self.show_colliders_in_play);
+    }
+
     #[must_use]
     pub fn stats(&self) -> EditorStats {
         let Some(app) = self.app.as_ref() else {
@@ -2823,6 +2861,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             time.unpause();
             time.reset_clock();
         }
+        self.edit_collision_debug_enabled = app
+            .world()
+            .resource::<CollisionDebugConfig>()
+            .map(|c| c.enabled);
+        Self::apply_collision_debug_draw(app.world_mut(), self.show_colliders_in_play);
         self.gamepad_poller.on_focus_changed(false);
         self.gamepad_poller.on_focus_changed(self.pie_window_active);
         self.gamepad_poller.request_rescan();
@@ -2944,6 +2987,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
+        }
+        if let Some(prev) = self.edit_collision_debug_enabled.take() {
+            Self::apply_collision_debug_draw(app.world_mut(), prev);
         }
         self.gamepad_poller.on_focus_changed(false);
         self.sync_editor_camera_layers();
@@ -5715,6 +5761,51 @@ mod tests {
 
         host.set_pie_window_active(true);
         host.stop_play_mode().expect("stop_play_mode");
+        host.shutdown();
+    }
+
+    #[test]
+    fn play_mode_collision_debug_toggle_respects_preference_and_restores_edit_state() {
+        let mut host = EngineHost::new(EditorConfig {
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        let debug_enabled = |h: &EngineHost| {
+            h.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<CollisionDebugConfig>()
+                .unwrap()
+                .enabled
+        };
+
+        assert!(host.show_colliders_in_play());
+        assert!(debug_enabled(&host));
+
+        // Disabling Play colliders before entering Play leaves Edit mode unchanged.
+        host.set_show_colliders_in_play(false);
+        assert!(!host.show_colliders_in_play());
+        assert!(debug_enabled(&host));
+
+        // Entering Play hides collision boxes; exiting restores Edit mode's state.
+        host.enter_play_mode().expect("enter_play_mode");
+        assert!(!debug_enabled(&host));
+
+        // Toggling live during Play updates immediately.
+        host.toggle_show_colliders_in_play();
+        assert!(host.show_colliders_in_play());
+        assert!(debug_enabled(&host));
+
+        host.toggle_show_colliders_in_play();
+        assert!(!host.show_colliders_in_play());
+        assert!(!debug_enabled(&host));
+
+        host.stop_play_mode().expect("stop_play_mode");
+        assert!(debug_enabled(&host));
+
         host.shutdown();
     }
 }

@@ -17,6 +17,7 @@ pub struct CommandContext {
     pub can_undo: bool,
     pub can_redo: bool,
     pub show_grid: bool,
+    pub show_colliders_in_play: bool,
     pub format_on_save: bool,
     pub is_3d_viewport: bool,
     pub hierarchy_open: bool,
@@ -193,6 +194,13 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Stop Play Mode",
         shortcut: None,
         when: CommandWhen::ProjectPlayMode,
+    },
+    PaletteCommand {
+        id: "play.toggle_collision_debug",
+        category: "Play",
+        label: "Toggle Collision Boxes in Play Mode",
+        shortcut: None,
+        when: CommandWhen::HasProject,
     },
     // Viewport & Gizmos
     PaletteCommand {
@@ -491,6 +499,11 @@ fn command_detail(cmd: &PaletteCommand, ctx: &CommandContext) -> Option<String> 
             "Currently: Paused".to_string()
         } else {
             "Currently: Running".to_string()
+        }),
+        "play.toggle_collision_debug" => Some(if ctx.show_colliders_in_play {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
         }),
         "viewport.mode_2d" if !ctx.is_3d_viewport => Some("Active".to_string()),
         "viewport.mode_3d" if ctx.is_3d_viewport => Some("Active".to_string()),
