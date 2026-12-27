@@ -52,6 +52,7 @@ rust_library(
         "assets/icons/console.svg",
         "assets/icons/hierarchy.svg",
         "assets/icons/inspector.svg",
+        "assets/replicant_logo.png",
     ],
     edition = "2024",
     visibility = ["//visibility:public"],

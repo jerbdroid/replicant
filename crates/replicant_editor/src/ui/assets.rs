@@ -14,6 +14,7 @@ pub const ICON_PAUSE: &str = "icons/pause.svg";
 pub const ICON_CONTINUE: &str = "icons/continue.svg";
 pub const ICON_STEP_OVER: &str = "icons/step-over.svg";
 pub const ICON_SLIDERS: &str = "icons/sliders.svg";
+pub const ICON_REPLICANT_LOGO: &str = "replicant_logo.png";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
 const ASSETS_SVG: &[u8] = include_bytes!("../../assets/icons/assets.svg");
@@ -25,6 +26,7 @@ const PAUSE_SVG: &[u8] = include_bytes!("../../assets/icons/pause.svg");
 const CONTINUE_SVG: &[u8] = include_bytes!("../../assets/icons/continue.svg");
 const STEP_OVER_SVG: &[u8] = include_bytes!("../../assets/icons/step-over.svg");
 const SLIDERS_SVG: &[u8] = include_bytes!("../../assets/icons/sliders.svg");
+const REPLICANT_LOGO_PNG: &[u8] = include_bytes!("../../assets/replicant_logo.png");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_HIERARCHY, HIERARCHY_SVG),
@@ -44,6 +46,9 @@ pub struct EditorAssets;
 
 impl AssetSource for EditorAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == ICON_REPLICANT_LOGO {
+            return Ok(Some(Cow::Borrowed(REPLICANT_LOGO_PNG)));
+        }
         Ok(ALL_ICONS
             .iter()
             .find(|(p, _)| *p == path)

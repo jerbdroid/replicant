@@ -11,7 +11,7 @@ use gpui::{
     App, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px, rgb, rgba, svg,
+    Subscription, Task, Window, div, img, px, rgb, rgba, svg,
 };
 
 use cerberus::ecs::Entity as EcsEntity;
@@ -28,7 +28,9 @@ use crate::project::{
     MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession, ProjectTemplate,
     default_projects_parent_dir, sanitize_project_dir_name,
 };
-use crate::ui::assets::{ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR};
+use crate::ui::assets::{
+    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_REPLICANT_LOGO,
+};
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 use crate::ui::quick_input::command_registry::{CommandContext, filter_commands};
@@ -3185,18 +3187,12 @@ impl EditorWorkspace {
                             .items_center()
                             .gap(px(10.0))
                             .child(
-                                div()
+                                img(gpui::ImageSource::Resource(gpui::Resource::Embedded(
+                                    ICON_REPLICANT_LOGO.into(),
+                                )))
                                     .w(px(32.0))
                                     .h(px(32.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0x3b82f6))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child("R"),
+                                    .flex_shrink_0(),
                             )
                             .child(
                                 div()
