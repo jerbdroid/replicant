@@ -5,13 +5,15 @@ use std::time::Duration;
 use glam::{Quat, Vec2, Vec3};
 use replicant::collision_core::{Shape2d, Shape3d};
 use replicant::script_sdk::{
-    COLLISION_EVENT_2D_ENTER, ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptShape3d,
-    ScriptTriggerEvent, ScriptWorld, from_script_value,
+    COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d,
+    ScriptQueryFilter, ScriptShape2d, ScriptShape3d, ScriptTriggerEvent, ScriptWorld,
+    from_script_value,
 };
 use replicant::scripting::{ScriptHost, StaticRuntime};
 use replicant::{
-    App, Collider2d, Collider3d, CollisionPlugin, ScenePlugin, ScriptData, ScriptPlugin,
-    TimePlugin, Transform,
+    App, Camera2d, Collider2d, Collider3d, CollisionBridge2d, CollisionDebugPlugin,
+    CollisionPlugin, DebugDraw, DebugDrawPlugin, GlobalTransform, IsolationLayer, SceneId,
+    SceneMember, ScenePlugin, ScriptData, ScriptPlugin, Time, TimePlugin, Transform, ViewportScale,
 };
 
 const FIXED_DT: Duration = Duration::from_micros(16_667);
@@ -138,4 +140,216 @@ fn static_script_queries_move_and_slide_and_receives_sensor_events() {
     assert!(triggers[0].sensor.is_valid());
     assert!(triggers[0].other.is_valid());
     assert!(triggers[0].reason.is_none());
+}
+
+#[test]
+fn non_script_sensor_ids_are_valid_and_paused_edit_scene_is_ignored_in_pie() {
+    let enters: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let exits: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let slide2_grounded = Arc::new(Mutex::new(false));
+    let slide2_hit_entity_valid = Arc::new(Mutex::new(false));
+
+    let enters_c = Arc::clone(&enters);
+    let exits_c = Arc::clone(&exits);
+    let sg_c = Arc::clone(&slide2_grounded);
+    let she_c = Arc::clone(&slide2_hit_entity_valid);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        CollisionPlugin,
+        ScriptPlugin::default(),
+    ));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    {
+        let host = built.world_mut().resource_mut::<ScriptHost>().unwrap();
+        host.add_runtime(Box::new(StaticRuntime::new("pie_test", move |sapp| {
+            sapp.add_fixed_system(move |world: &mut ScriptWorld| {
+                // Default SOLID_ALL (isolation == 0) must still collide with PIE layer 1 floor.
+                if let Some(res) = world.move_and_slide_2d(ScriptMoveAndSlide2d {
+                    shape: ScriptShape2d::Circle { radius: 0.5 },
+                    position: Vec2::new(0.0, 1.0),
+                    rotation: 0.0,
+                    velocity: Vec2::new(0.0, -10.0),
+                    dt: 0.2,
+                    was_grounded: false,
+                    step_height: 0.1,
+                    floor_snap_distance: 0.1,
+                    max_slope_angle_rad: FRAC_PI_4,
+                    filter: ScriptQueryFilter::SOLID_ALL,
+                }) {
+                    *sg_c.lock().unwrap() = res.ground_state.is_grounded();
+                    if let replicant::script_sdk::ScriptGroundState2d::Grounded { entity, .. } =
+                        res.ground_state
+                    {
+                        *she_c.lock().unwrap() = entity.is_valid();
+                    }
+                }
+
+                for raw in world.events(COLLISION_EVENT_2D_ENTER) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        enters_c.lock().unwrap().push(ev);
+                    }
+                }
+                for raw in world.events(COLLISION_EVENT_2D_EXIT) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        exits_c.lock().unwrap().push(ev);
+                    }
+                }
+            });
+        })));
+    }
+
+    let edit_member = SceneMember {
+        scene: SceneId::new(1, 1),
+        layer: IsolationLayer::new(0).unwrap(),
+        simulating: false,
+        visible: false,
+    };
+    let pie_member = SceneMember {
+        scene: SceneId::new(2, 1),
+        layer: IsolationLayer::new(1).unwrap(),
+        simulating: true,
+        visible: true,
+    };
+
+    let w = built.world_mut();
+    // Paused Edit-scene overlapping sensor + kinematic pair (must NOT enter CollisionBridge2d!).
+    let edit_sensor = w.spawn();
+    w.add_component(edit_sensor, Transform::from_xyz(10.0, 0.0, 0.0)).unwrap();
+    w.add_component(edit_sensor, Collider2d::sensor(Shape2d::circle(2.0))).unwrap();
+    w.add_component(edit_sensor, edit_member).unwrap();
+
+    let edit_player = w.spawn();
+    w.add_component(edit_player, Transform::from_xyz(10.5, 0.0, 0.0)).unwrap();
+    w.add_component(edit_player, Collider2d::kinematic(Shape2d::circle(0.5))).unwrap();
+    w.add_component(edit_player, edit_member).unwrap();
+
+    // Active PIE-scene floor (NO ScriptData!) on IsolationLayer(1).
+    let pie_floor = w.spawn();
+    w.add_component(pie_floor, Transform::from_xyz(0.0, -0.5, 0.0)).unwrap();
+    w.add_component(
+        pie_floor,
+        Collider2d::new(Shape2d::box_half_extents(Vec2::new(5.0, 0.5))),
+    )
+    .unwrap();
+    w.add_component(pie_floor, pie_member).unwrap();
+
+    // Active PIE-scene SensorZone (NO ScriptData!) + Player (with ScriptData) on IsolationLayer(1).
+    let pie_sensor = w.spawn();
+    w.add_component(pie_sensor, Transform::from_xyz(10.0, 0.0, 0.0)).unwrap();
+    w.add_component(pie_sensor, Collider2d::sensor(Shape2d::circle(2.0))).unwrap();
+    w.add_component(pie_sensor, pie_member).unwrap();
+
+    let pie_player = w.spawn();
+    w.add_component(pie_player, Transform::from_xyz(10.5, 0.0, 0.0)).unwrap();
+    w.add_component(pie_player, Collider2d::kinematic(Shape2d::circle(0.5))).unwrap();
+    w.add_component(pie_player, ScriptData::default()).unwrap();
+    w.add_component(pie_player, pie_member).unwrap();
+
+    // Tick 1 + Tick 2: script queries PIE floor and receives exactly ONE TriggerEnter (from PIE only).
+    built.update_with_delta(FIXED_DT).unwrap();
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    assert!(
+        *slide2_grounded.lock().unwrap(),
+        "move_and_slide_2d with default SOLID_ALL must collide with PIE layer 1 floor"
+    );
+    assert!(
+        *slide2_hit_entity_valid.lock().unwrap(),
+        "non-ScriptData floor collider must resolve to a valid non-zero ScriptEntity"
+    );
+
+    let enter_list = enters.lock().unwrap();
+    assert_eq!(
+        enter_list.len(),
+        1,
+        "only the active PIE sensor pair should fire (paused Edit scene must be ignored), got: {enter_list:?}"
+    );
+    assert!(
+        enter_list[0].sensor.is_valid(),
+        "non-ScriptData SensorZone must have a valid non-zero ScriptEntity"
+    );
+    assert!(enter_list[0].other.is_valid());
+    assert!(
+        exits.lock().unwrap().is_empty(),
+        "no spurious TriggerExit should fire"
+    );
+
+    // Clearing CollisionBridge2d on PIE stop prevents stale Destroyed exits on next Play.
+    built
+        .world_mut()
+        .resource_mut::<CollisionBridge2d>()
+        .unwrap()
+        .clear();
+    assert_eq!(
+        built
+            .world()
+            .resource::<CollisionBridge2d>()
+            .unwrap()
+            .world
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn collision_debug_2d_projects_world_shapes_into_screen_space_even_when_paused() {
+    let observed_segments = Arc::new(Mutex::new(0usize));
+    let obs_clone = Arc::clone(&observed_segments);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        DebugDrawPlugin::default(),
+        CollisionPlugin,
+        CollisionDebugPlugin::enabled(),
+    ))
+    .add_systems(
+        replicant::ScheduleLabel::PostUpdate,
+        replicant::IntoSystemConfigs::after(
+            move |dd: cerberus::scheduler::Res<DebugDraw>| {
+                *obs_clone.lock().unwrap() = dd.segment_count();
+            },
+            replicant::PostUpdateSet::BoundsAndSpatial,
+        ),
+    );
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    // Pause simulation Time (simulating Editor Edit mode where FixedUpdate does not run).
+    built.world_mut().resource_mut::<Time>().unwrap().pause();
+    if let Some(scale) = built.world_mut().resource_mut::<ViewportScale>() {
+        scale.viewport_physical = (800, 600);
+        scale.scale_factor = 1.0;
+    }
+
+    let w = built.world_mut();
+    let cam_e = w.spawn();
+    let mut cam = Camera2d::default();
+    cam.viewport_physical = (800, 600);
+    cam.scale_factor = 1.0;
+    w.add_component(cam_e, Transform::default()).unwrap();
+    w.add_component(cam_e, GlobalTransform::default()).unwrap();
+    w.add_component(cam_e, cam).unwrap();
+
+    let box_e = w.spawn();
+    w.add_component(box_e, Transform::from_xyz(0.0, 0.0, 0.0)).unwrap();
+    w.add_component(
+        box_e,
+        Collider2d::new(Shape2d::box_half_extents(Vec2::new(1.0, 1.0))),
+    )
+    .unwrap();
+
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    let count = *observed_segments.lock().unwrap();
+    assert!(
+        count >= 4,
+        "2D collider box should submit 4 wireframe edges even when Time is paused (Edit mode), got {count}"
+    );
 }

@@ -115,41 +115,85 @@ impl WasmRuntime {
                 "replicant_collision_call",
                 |mut caller: Caller<'_, WasmHostState>, req_ptr: u32, req_len: u32| -> u64 {
                     let Some(host) = caller.data().collision_host.clone() else {
+                        log::warn!("[wasm] replicant_collision_call: collision_host is None");
                         return 0;
                     };
                     let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+                        log::warn!("[wasm] replicant_collision_call: missing exported `memory`");
                         return 0;
                     };
                     let Some(wasmtime::Extern::Func(alloc_fn)) =
                         caller.get_export("replicant_alloc")
                     else {
+                        log::warn!(
+                            "[wasm] replicant_collision_call: missing exported `replicant_alloc`"
+                        );
                         return 0;
                     };
-                    let Ok(alloc) = alloc_fn.typed::<u32, u32>(&caller) else {
-                        return 0;
+                    let alloc = match alloc_fn.typed::<u32, u32>(&caller) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            log::warn!(
+                                "[wasm] replicant_collision_call: `replicant_alloc` signature mismatch: {err}"
+                            );
+                            return 0;
+                        }
                     };
 
                     let mut req_bytes = vec![0u8; req_len as usize];
-                    if mem.read(&caller, req_ptr as usize, &mut req_bytes).is_err() {
+                    if let Err(err) = mem.read(&caller, req_ptr as usize, &mut req_bytes) {
+                        log::warn!(
+                            "[wasm] replicant_collision_call: mem.read({req_ptr}, {req_len}) failed: {err}"
+                        );
                         return 0;
                     }
-                    let Ok(req) = postcard::from_bytes::<ScriptCollisionRequest>(&req_bytes) else {
-                        return 0;
+                    let req = match postcard::from_bytes::<ScriptCollisionRequest>(&req_bytes) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            log::warn!(
+                                "[wasm] replicant_collision_call: postcard decode request ({req_len} bytes) failed: {err}"
+                            );
+                            return 0;
+                        }
                     };
                     let resp: ScriptCollisionResponse = host.handle_request(req);
-                    let Ok(resp_bytes) = postcard::to_stdvec(&resp) else {
-                        return 0;
+                    let resp_bytes = match postcard::to_stdvec(&resp) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            log::warn!(
+                                "[wasm] replicant_collision_call: postcard encode response failed: {err}"
+                            );
+                            return 0;
+                        }
                     };
                     if resp_bytes.is_empty() {
+                        log::warn!(
+                            "[wasm] replicant_collision_call: encoded response is empty"
+                        );
                         return 0;
                     }
-                    let Ok(out_ptr) = alloc.call(&mut caller, resp_bytes.len() as u32) else {
-                        return 0;
+                    let out_ptr = match alloc.call(&mut caller, resp_bytes.len() as u32) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            log::warn!(
+                                "[wasm] replicant_collision_call: `replicant_alloc({})` failed: {err}",
+                                resp_bytes.len()
+                            );
+                            return 0;
+                        }
                     };
                     if out_ptr == 0 {
+                        log::warn!(
+                            "[wasm] replicant_collision_call: `replicant_alloc({})` returned 0",
+                            resp_bytes.len()
+                        );
                         return 0;
                     }
-                    if mem.write(&mut caller, out_ptr as usize, &resp_bytes).is_err() {
+                    if let Err(err) = mem.write(&mut caller, out_ptr as usize, &resp_bytes) {
+                        log::warn!(
+                            "[wasm] replicant_collision_call: mem.write({out_ptr}, {}) failed: {err}",
+                            resp_bytes.len()
+                        );
                         return 0;
                     }
                     pack_ptr_len(out_ptr, resp_bytes.len() as u32)

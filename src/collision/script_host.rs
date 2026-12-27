@@ -35,6 +35,8 @@ pub struct EngineCollisionScriptHost {
     bridge_3d: Option<CollisionBridge3d>,
     entity_to_script: HashMap<Entity, ScriptEntity>,
     script_to_owner: HashMap<ScriptEntity, u64>,
+    script_to_isolation: HashMap<ScriptEntity, IsolationId>,
+    default_isolation: IsolationId,
 }
 
 impl EngineCollisionScriptHost {
@@ -42,28 +44,30 @@ impl EngineCollisionScriptHost {
     pub fn new(
         bridge_2d: Option<CollisionBridge2d>,
         bridge_3d: Option<CollisionBridge3d>,
-        host: &ScriptHost,
+        host: &mut ScriptHost,
+        default_isolation: IsolationId,
     ) -> Self {
         let mut entity_to_script = HashMap::new();
         let mut script_to_owner = HashMap::new();
+        let mut script_to_isolation = HashMap::new();
 
         if let Some(b2) = &bridge_2d {
-            for (h, _) in b2.world.iter_colliders() {
+            for (h, rec) in b2.world.iter_colliders() {
                 if let Some(e) = b2.entity_for_handle(h) {
-                    if let Some(se) = host.script_entity_for(e) {
-                        entity_to_script.insert(e, se);
-                        script_to_owner.insert(se, entity_owner_id(e));
-                    }
+                    let se = host.get_or_assign_entity(e);
+                    entity_to_script.insert(e, se);
+                    script_to_owner.insert(se, entity_owner_id(e));
+                    script_to_isolation.insert(se, rec.isolation);
                 }
             }
         }
         if let Some(b3) = &bridge_3d {
-            for (h, _) in b3.world.iter_colliders() {
+            for (h, rec) in b3.world.iter_colliders() {
                 if let Some(e) = b3.entity_for_handle(h) {
-                    if let Some(se) = host.script_entity_for(e) {
-                        entity_to_script.insert(e, se);
-                        script_to_owner.insert(se, entity_owner_id(e));
-                    }
+                    let se = host.get_or_assign_entity(e);
+                    entity_to_script.insert(e, se);
+                    script_to_owner.insert(se, entity_owner_id(e));
+                    script_to_isolation.insert(se, rec.isolation);
                 }
             }
         }
@@ -73,6 +77,8 @@ impl EngineCollisionScriptHost {
             bridge_3d,
             entity_to_script,
             script_to_owner,
+            script_to_isolation,
+            default_isolation,
         }
     }
 
@@ -82,10 +88,20 @@ impl EngineCollisionScriptHost {
     }
 
     fn map_filter(&self, f: ScriptQueryFilter) -> QueryFilter {
+        let isolation = if f.isolation != 0 {
+            IsolationId::new(f.isolation)
+        } else if let Some(se) = f.exclude_entity
+            && let Some(&iso) = self.script_to_isolation.get(&se)
+        {
+            iso
+        } else {
+            self.default_isolation
+        };
+
         let mut q = QueryFilter {
             layer_mask: f.layer_mask,
             group: f.group,
-            isolation: IsolationId::new(f.isolation),
+            isolation,
             include_static: f.include_static,
             include_kinematic: f.include_kinematic,
             include_sensors: f.include_sensors,
@@ -456,13 +472,22 @@ pub fn forward_collision_events_to_scripts_system(world: &mut World) {
                 Some(map_exit_reason(reason)),
             ),
         };
+        let (sensor, other) = if reason.is_some() {
+            (
+                host.script_entity_for(sensor_e)
+                    .unwrap_or(ScriptEntity::INVALID),
+                host.script_entity_for(other_e)
+                    .unwrap_or(ScriptEntity::INVALID),
+            )
+        } else {
+            (
+                host.get_or_assign_entity(sensor_e),
+                host.get_or_assign_entity(other_e),
+            )
+        };
         let payload = ScriptTriggerEvent {
-            sensor: host
-                .script_entity_for(sensor_e)
-                .unwrap_or(ScriptEntity::INVALID),
-            other: host
-                .script_entity_for(other_e)
-                .unwrap_or(ScriptEntity::INVALID),
+            sensor,
+            other,
             reason,
         };
         if let Ok(val) = to_script_value(&payload) {
@@ -490,13 +515,22 @@ pub fn forward_collision_events_to_scripts_system(world: &mut World) {
                 Some(map_exit_reason(reason)),
             ),
         };
+        let (sensor, other) = if reason.is_some() {
+            (
+                host.script_entity_for(sensor_e)
+                    .unwrap_or(ScriptEntity::INVALID),
+                host.script_entity_for(other_e)
+                    .unwrap_or(ScriptEntity::INVALID),
+            )
+        } else {
+            (
+                host.get_or_assign_entity(sensor_e),
+                host.get_or_assign_entity(other_e),
+            )
+        };
         let payload = ScriptTriggerEvent {
-            sensor: host
-                .script_entity_for(sensor_e)
-                .unwrap_or(ScriptEntity::INVALID),
-            other: host
-                .script_entity_for(other_e)
-                .unwrap_or(ScriptEntity::INVALID),
+            sensor,
+            other,
             reason,
         };
         if let Ok(val) = to_script_value(&payload) {

@@ -983,9 +983,29 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
     // scripts (both Static Native AOT and WASM) can issue spatial queries & move_and_slide.
     let b2 = world.remove_resource::<crate::collision::CollisionBridge2d>();
     let b3 = world.remove_resource::<crate::collision::CollisionBridge3d>();
+    let default_isolation = world
+        .resource::<SceneManager>()
+        .and_then(|mgr| {
+            mgr.active_scene()
+                .filter(|&id| mgr.state(id) == Some(crate::scene::SceneState::Active))
+                .and_then(|id| mgr.layer_of(id))
+        })
+        .map(crate::collision::isolation_from_layer)
+        .or_else(|| {
+            b2.as_ref()
+                .and_then(|b| b.world.iter_colliders().next().map(|(_, r)| r.isolation))
+        })
+        .or_else(|| {
+            b3.as_ref()
+                .and_then(|b| b.world.iter_colliders().next().map(|(_, r)| r.isolation))
+        })
+        .unwrap_or(replicant_collision::IsolationId::DEFAULT);
     let collision_host_arc = if b2.is_some() || b3.is_some() {
         let arc = std::sync::Arc::new(crate::collision::EngineCollisionScriptHost::new(
-            b2, b3, &host,
+            b2,
+            b3,
+            &mut host,
+            default_isolation,
         ));
         host.set_collision_host(Some(arc.clone()));
         Some(arc)
@@ -1014,13 +1034,20 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
     // Release and restore CollisionBridge2d/3d back to World before applying frame outputs.
     host.set_collision_host(None);
     if let Some(arc) = collision_host_arc {
-        if let Ok(engine_host) = std::sync::Arc::try_unwrap(arc) {
-            let (b2_back, b3_back) = engine_host.into_bridges();
-            if let Some(b2) = b2_back {
-                world.insert_resource(b2);
+        match std::sync::Arc::try_unwrap(arc) {
+            Ok(engine_host) => {
+                let (b2_back, b3_back) = engine_host.into_bridges();
+                if let Some(b2) = b2_back {
+                    world.insert_resource(b2);
+                }
+                if let Some(b3) = b3_back {
+                    world.insert_resource(b3);
+                }
             }
-            if let Some(b3) = b3_back {
-                world.insert_resource(b3);
+            Err(_) => {
+                log::error!(
+                    "[script] failed to unwrap EngineCollisionScriptHost Arc; CollisionBridge2d/3d could not be restored"
+                );
             }
         }
     }

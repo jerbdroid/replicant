@@ -17,7 +17,7 @@ use crate::collision::bridge::{
 use crate::collision::components::{
     Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d, PreviousTransform,
 };
-use crate::scene::{IsolationLayer, SceneMember, Transform};
+use crate::scene::{IsolationLayer, SceneMember, Transform, entity_is_simulating};
 
 /// Snapshots `Transform` into `PreviousTransform` at the start of each `FixedUpdate` tick.
 pub fn snapshot_previous_transforms_system(
@@ -39,14 +39,16 @@ pub fn sync_colliders_2d_system(
 
     query.for_each_slices(|entities, (transforms, colliders, members)| {
         for i in 0..entities.len() {
+            let member = members.and_then(|ms| ms.get(i));
+            if !entity_is_simulating(member) {
+                continue;
+            }
             let entity = entities[i];
             seen.insert(entity);
 
             let tf = &transforms[i];
             let col = &colliders[i];
-            let layer = members
-                .and_then(|ms| ms.get(i))
-                .map_or(IsolationLayer::DEFAULT, |m| m.layer);
+            let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
             let isolation = isolation_from_layer(layer);
             let world_pose = transform_to_pose_2d(tf);
 
@@ -96,14 +98,16 @@ pub fn sync_colliders_3d_system(
 
     query.for_each_slices(|entities, (transforms, colliders, members)| {
         for i in 0..entities.len() {
+            let member = members.and_then(|ms| ms.get(i));
+            if !entity_is_simulating(member) {
+                continue;
+            }
             let entity = entities[i];
             seen.insert(entity);
 
             let tf = &transforms[i];
             let col = &colliders[i];
-            let layer = members
-                .and_then(|ms| ms.get(i))
-                .map_or(IsolationLayer::DEFAULT, |m| m.layer);
+            let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
             let isolation = isolation_from_layer(layer);
             let world_pose = transform_to_pose_3d(tf);
 
@@ -154,12 +158,14 @@ pub fn finalize_sync_and_sensors_2d_system(
     let mut seen: HashSet<Entity> = HashSet::new();
     query.for_each_slices(|entities, (transforms, colliders, members)| {
         for i in 0..entities.len() {
+            let member = members.and_then(|ms| ms.get(i));
+            if !entity_is_simulating(member) {
+                continue;
+            }
             let entity = entities[i];
             seen.insert(entity);
             if let Some(handle) = bridge.primary_handle(entity) {
-                let layer = members
-                    .and_then(|ms| ms.get(i))
-                    .map_or(IsolationLayer::DEFAULT, |m| m.layer);
+                let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
                 bridge.world.set_pose(handle, transform_to_pose_2d(&transforms[i]));
                 bridge.world.set_enabled(handle, colliders[i].enabled);
                 bridge.world.set_filter(handle, colliders[i].filter);
@@ -290,12 +296,14 @@ pub fn finalize_sync_and_sensors_3d_system(
     let mut seen: HashSet<Entity> = HashSet::new();
     query.for_each_slices(|entities, (transforms, colliders, members)| {
         for i in 0..entities.len() {
+            let member = members.and_then(|ms| ms.get(i));
+            if !entity_is_simulating(member) {
+                continue;
+            }
             let entity = entities[i];
             seen.insert(entity);
             if let Some(handle) = bridge.primary_handle(entity) {
-                let layer = members
-                    .and_then(|ms| ms.get(i))
-                    .map_or(IsolationLayer::DEFAULT, |m| m.layer);
+                let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
                 bridge.world.set_pose(handle, transform_to_pose_3d(&transforms[i]));
                 bridge.world.set_enabled(handle, colliders[i].enabled);
                 bridge.world.set_filter(handle, colliders[i].filter);

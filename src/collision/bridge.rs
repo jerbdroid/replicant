@@ -108,6 +108,11 @@ impl CollisionBridge2d {
     pub(crate) fn clear_destroyed_this_tick(&mut self) {
         self.destroyed_this_tick.clear();
     }
+
+    /// Resets the collision world, sensor state, and all entity/handle mappings.
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
 }
 
 /// ECS resource bridging `Collider3d` entities with [`CollisionWorld3d`] and [`SensorState`].
@@ -174,5 +179,10 @@ impl CollisionBridge3d {
 
     pub(crate) fn clear_destroyed_this_tick(&mut self) {
         self.destroyed_this_tick.clear();
+    }
+
+    /// Resets the collision world, sensor state, and all entity/handle mappings.
+    pub fn clear(&mut self) {
+        *self = Self::new();
     }
 }

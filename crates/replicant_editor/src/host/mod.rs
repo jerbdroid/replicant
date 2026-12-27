@@ -29,7 +29,8 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, App, AppError, AssetPath,
-    AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionDebugPlugin,
+    AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
+    CollisionBridge3d, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
     TYPE_NAME_COLLIDER_3D,
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState,
@@ -542,7 +543,10 @@ impl EngineHost {
                 .add(Sprite2dPlugin {
                     headless_target_format: target_format,
                 })
-                .add(DebugDrawPlugin::default())
+                .add(DebugDrawPlugin {
+                    headless_target_format: target_format,
+                    ..DebugDrawPlugin::default()
+                })
                 .add(CollisionPlugin)
                 .add(CollisionDebugPlugin::enabled())
                 .add(ConsolePlugin {
@@ -2774,6 +2778,14 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
         scene_manager_lifecycle_system(app.world_mut());
 
+        // Reset collision bridges so the new PIE session starts with clean sensor state.
+        if let Some(b2) = app.world_mut().resource_mut::<CollisionBridge2d>() {
+            b2.clear();
+        }
+        if let Some(b3) = app.world_mut().resource_mut::<CollisionBridge3d>() {
+            b3.clear();
+        }
+
         // Spawn the live PIE session into its own dedicated IsolationLayer.
         let (pie_scene, pie_roots) =
             snapshot.spawn_isolated_pie(app.world_mut(), edit_scene, tab_source_path)?;
@@ -2897,6 +2909,13 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             mgr.activate(edit_scene);
         }
         scene_manager_lifecycle_system(app.world_mut());
+
+        if let Some(b2) = app.world_mut().resource_mut::<CollisionBridge2d>() {
+            b2.clear();
+        }
+        if let Some(b3) = app.world_mut().resource_mut::<CollisionBridge3d>() {
+            b3.clear();
+        }
 
         self.pie_selected = None;
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {

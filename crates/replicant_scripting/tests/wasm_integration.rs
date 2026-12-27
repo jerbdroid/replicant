@@ -395,3 +395,156 @@ pub fn apply_auto_velocity(world: &mut ScriptWorld) {
 
     let _ = std::fs::remove_dir_all(&tmp_crate);
 }
+
+#[test]
+fn wasm_guest_collision_move_and_slide_2d_roundtrip() {
+    use std::sync::Arc;
+    use replicant_script_sdk::{
+        ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptGroundState2d,
+        ScriptSlideResult2d, Vec2,
+    };
+
+    struct MockCollisionHost;
+    impl ScriptCollisionHost for MockCollisionHost {
+        fn handle_request(&self, request: ScriptCollisionRequest) -> ScriptCollisionResponse {
+            match request {
+                ScriptCollisionRequest::MoveAndSlide2d(req) => {
+                    ScriptCollisionResponse::MoveAndSlide2d(ScriptSlideResult2d {
+                        position: req.position + req.velocity * req.dt,
+                        velocity: req.velocity,
+                        ground_state: ScriptGroundState2d::Grounded {
+                            entity: ScriptEntity(7),
+                            normal: Vec2::Y,
+                            surface_tag: 42,
+                        },
+                        wall_hit: false,
+                        ceiling_hit: false,
+                        stepped_up: false,
+                        snapped_to_floor: true,
+                    })
+                }
+                _ => ScriptCollisionResponse::Unavailable,
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sdk_path = manifest_dir
+        .join("../replicant_script_sdk")
+        .canonicalize()
+        .unwrap();
+    let sdk_str = sdk_path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+
+    let tmp_crate = std::env::temp_dir().join(format!(
+        "replicant_wasm_collision_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_crate);
+    std::fs::create_dir_all(tmp_crate.join("src")).unwrap();
+
+    std::fs::write(
+        tmp_crate.join("Cargo.toml"),
+        format!(
+            "[package]\n\
+name = \"collision_guest\"\n\
+version = \"0.1.0\"\n\
+edition = \"2024\"\n\
+\n\
+[workspace]\n\
+\n\
+[lib]\n\
+crate-type = [\"cdylib\", \"rlib\"]\n\
+\n\
+[dependencies]\n\
+replicant_script_sdk = {{ path = \"{sdk_str}\" }}\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_crate.join("src/lib.rs"),
+        r#"
+use replicant_script_sdk::prelude::*;
+
+fn test_move_and_slide(world: &mut ScriptWorld) {
+    let res = world.move_and_slide_2d(ScriptMoveAndSlide2d {
+        shape: ScriptShape2d::Circle { radius: 0.5 },
+        position: Vec2::new(1.0, 2.0),
+        rotation: 0.0,
+        velocity: Vec2::new(4.0, 0.0),
+        dt: 0.5,
+        was_grounded: false,
+        step_height: 0.2,
+        floor_snap_distance: 0.1,
+        max_slope_angle_rad: 0.78,
+        filter: ScriptQueryFilter::SOLID_ALL,
+    });
+    match res {
+        Some(slide) => {
+            world.emit_event("test::slide_ok", &slide.position.x);
+        }
+        None => {
+            world.emit_event("test::slide_none", &true);
+        }
+    }
+}
+
+fn register(app: &mut ScriptApp) {
+    app.add_fixed_system(test_move_and_slide);
+}
+
+replicant_script_sdk::export_script_module!(register);
+"#,
+    )
+    .unwrap();
+
+    let target_dir = manifest_dir.join("../../target/wasm_fixture_target");
+    let output_dir = tmp_crate.join("out");
+    let cfg = ScriptBuildConfig::new(tmp_crate.join("Cargo.toml"), &output_dir)
+        .with_target_dir(&target_dir);
+    let result = ScriptBuildRunner::build_sync(&cfg).expect("build_sync should run");
+    assert!(
+        result.success,
+        "collision_guest wasm build failed: {:?}",
+        result.diagnostics
+    );
+
+    let bytes = std::fs::read(&result.wasm_outputs[0]).expect("read collision_guest.wasm");
+    let mut rt = WasmRuntime::from_bytes("collision_guest", &bytes).expect("instantiate");
+    rt.set_collision_host(Some(Arc::new(MockCollisionHost)));
+
+    let frame = ScriptFrameInput {
+        time: ScriptTime {
+            delta_seconds: 0.5,
+            elapsed_seconds: 0.0,
+            fixed_delta_seconds: 0.5,
+            frame_count: 1,
+            paused: false,
+        },
+        input: ScriptInputSnapshot::default(),
+        incoming_events: Vec::new(),
+        hydrated_entities: Vec::new(),
+        transform_updates: Vec::new(),
+        name_updates: Vec::new(),
+        despawned_entities: Vec::new(),
+        scene: Default::default(),
+    };
+
+    rt.sync_in(&frame).expect("sync_in");
+    rt.step_fixed(0.5).expect("step_fixed");
+    let out = rt.sync_out();
+    let _ = std::fs::remove_dir_all(&tmp_crate);
+
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            ScriptCommand::EmitEvent { channel, payload }
+                if channel == "test::slide_ok" && matches!(payload, ScriptValue::F64(x) if (*x - 3.0).abs() < 1e-4)
+        )),
+        "expected test::slide_ok(3.0), got commands: {:?}",
+        out.commands
+    );
+}
