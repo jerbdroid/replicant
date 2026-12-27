@@ -6,7 +6,9 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
-use replicant_gfx::{GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS};
+use replicant_gfx::{
+    GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM,
+};
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
@@ -69,10 +71,18 @@ impl AmbientLight2d {
     }
 }
 
-/// 2D point or cone light ECS component positioned by [`GlobalTransform::translation()`].
+/// Minimum half-angle (in radians, 0.5°) for a 2D cone frustum to keep the virtual apex finite.
+pub const FRUSTUM_MIN_OUTER_ANGLE_RAD: f32 = 0.5 * PI / 180.0;
+/// Maximum half-angle (in radians, 85°) for a 2D cone frustum so the flat near plane cuts both sides.
+pub const FRUSTUM_MAX_OUTER_ANGLE_RAD: f32 = 85.0 * PI / 180.0;
+
+/// 2D point, spotlight cone, or cone-frustum light ECS component positioned by
+/// [`GlobalTransform::translation()`].
 ///
 /// For directional 2D cones (`outer_angle_rad < PI`), the cone points along the entity's
-/// local `+X` axis (`GlobalTransform::right().truncate()`).
+/// local `+X` axis (`GlobalTransform::right().truncate()`). When `aperture_width > 0.0` on a
+/// directional cone, the entity's position is the center of the flat near emitter face and
+/// `radius` is the reach forward from that face.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PointLight2d {
     /// Linear RGB light color.
@@ -80,6 +90,7 @@ pub struct PointLight2d {
     /// Brightness multiplier.
     pub intensity: f32,
     /// Smoothly windowed cutoff radius in world units (> 0).
+    /// For frustum lights (`aperture_width > 0`), this is the forward reach from the emitter face.
     pub radius: f32,
     /// Radial falloff exponent (default `2.0`).
     pub falloff: f32,
@@ -87,6 +98,9 @@ pub struct PointLight2d {
     pub inner_angle_rad: f32,
     /// Half-angle of outer cone cutoff in radians (`>= PI` for 360° point light).
     pub outer_angle_rad: f32,
+    /// Width of the flat near emitter aperture in world units (`0.0` = point apex).
+    #[serde(default)]
+    pub aperture_width: f32,
     /// Virtual Z elevation above the 2D plane (for normal-mapped lighting).
     pub height_z: f32,
     /// Whether this light evaluates analytical 2D shadows against [`LightOccluder2d`]s.
@@ -105,6 +119,7 @@ impl Default for PointLight2d {
             falloff: 2.0,
             inner_angle_rad: std::f32::consts::PI,
             outer_angle_rad: std::f32::consts::PI,
+            aperture_width: 0.0,
             height_z: 0.5,
             casts_shadows: true,
             shadow_softness: 0.12,
@@ -143,6 +158,28 @@ impl PointLight2d {
         }
     }
 
+    /// Creates a 2D cone frustum light whose flat near emitter face (of width `aperture_width`)
+    /// sits at the entity's origin and projects forward along local `+X` for `radius` units.
+    #[must_use]
+    pub fn frustum(
+        color: [f32; 3],
+        intensity: f32,
+        radius: f32,
+        aperture_width: f32,
+        inner_half_angle_rad: f32,
+        outer_half_angle_rad: f32,
+    ) -> Self {
+        Self {
+            color,
+            intensity,
+            radius,
+            inner_angle_rad: inner_half_angle_rad,
+            outer_angle_rad: outer_half_angle_rad,
+            aperture_width: aperture_width.max(0.0),
+            ..Self::default()
+        }
+    }
+
     /// Returns a sensible flashlight-style 2D spotlight preset pointing along local `+X`.
     #[must_use]
     pub fn flashlight() -> Self {
@@ -153,6 +190,25 @@ impl PointLight2d {
             falloff: 1.8,
             inner_angle_rad: 15.0_f32.to_radians(),
             outer_angle_rad: 35.0_f32.to_radians(),
+            aperture_width: 0.0,
+            height_z: 0.5,
+            casts_shadows: true,
+            shadow_softness: 0.12,
+            enabled: true,
+        }
+    }
+
+    /// Returns a sensible headlight / searchlight 2D cone frustum preset pointing along local `+X`.
+    #[must_use]
+    pub fn headlight() -> Self {
+        Self {
+            color: [1.0, 0.96, 0.88],
+            intensity: 2.5,
+            radius: 8.0,
+            falloff: 1.8,
+            inner_angle_rad: 10.0_f32.to_radians(),
+            outer_angle_rad: 25.0_f32.to_radians(),
+            aperture_width: 1.2,
             height_z: 0.5,
             casts_shadows: true,
             shadow_softness: 0.12,
@@ -165,6 +221,14 @@ impl PointLight2d {
     #[must_use]
     pub fn is_spot(&self) -> bool {
         self.outer_angle_rad < std::f32::consts::PI - 1e-4
+    }
+
+    /// Returns `true` when this light is configured as a 2D cone frustum
+    /// (`is_spot()` and `aperture_width > 1e-4`).
+    #[inline]
+    #[must_use]
+    pub fn is_frustum(&self) -> bool {
+        self.is_spot() && self.aperture_width > 1e-4
     }
 
     #[inline]
@@ -180,6 +244,14 @@ impl PointLight2d {
     pub const fn with_cone(mut self, inner_half_angle_rad: f32, outer_half_angle_rad: f32) -> Self {
         self.inner_angle_rad = inner_half_angle_rad;
         self.outer_angle_rad = outer_half_angle_rad;
+        self
+    }
+
+    /// Sets the flat near emitter aperture width (in world units) for a 2D cone frustum.
+    #[inline]
+    #[must_use]
+    pub fn with_aperture_width(mut self, aperture_width: f32) -> Self {
+        self.aperture_width = aperture_width.max(0.0);
         self
     }
 
@@ -660,6 +732,70 @@ pub fn cone_bounds_2d(pos: Vec2, dir: Vec2, radius: f32, outer_angle_rad: f32) -
     Rect2d::new(min, max)
 }
 
+/// Computes the tight world-space AABB enclosing a 2D cone frustum with virtual apex `apex`,
+/// forward unit direction `dir`, planar near-clip distance `near_dist`, outer radius `far_radius`,
+/// and half-angle `outer_angle_rad`.
+///
+/// Unlike [`cone_bounds_2d`], the virtual apex is excluded when `near_dist > 0.0`.
+#[must_use]
+pub fn frustum_bounds_2d(
+    apex: Vec2,
+    dir: Vec2,
+    near_dist: f32,
+    far_radius: f32,
+    outer_angle_rad: f32,
+) -> Rect2d {
+    if near_dist <= 1e-4 {
+        return cone_bounds_2d(apex, dir, far_radius, outer_angle_rad);
+    }
+    let dir = dir.normalize_or(Vec2::X);
+    let right = Vec2::new(-dir.y, dir.x);
+    let outer = outer_angle_rad.clamp(FRUSTUM_MIN_OUTER_ANGLE_RAD, FRUSTUM_MAX_OUTER_ANGLE_RAD);
+    let cos_o = outer.cos();
+    let sin_o = outer.sin();
+
+    let near_center = apex + dir * near_dist;
+    let (n_left, n_right, f_left, f_right) = if near_dist <= far_radius * cos_o {
+        let near_half_w = near_dist * (sin_o / cos_o);
+        let left_dir = Vec2::new(
+            dir.x * cos_o - dir.y * sin_o,
+            dir.x * sin_o + dir.y * cos_o,
+        );
+        let right_dir = Vec2::new(
+            dir.x * cos_o + dir.y * sin_o,
+            -dir.x * sin_o + dir.y * cos_o,
+        );
+        (
+            near_center + right * near_half_w,
+            near_center - right * near_half_w,
+            apex + left_dir * far_radius,
+            apex + right_dir * far_radius,
+        )
+    } else {
+        let half_chord = (far_radius * far_radius - near_dist * near_dist)
+            .max(0.0)
+            .sqrt();
+        let p0 = near_center + right * half_chord;
+        let p1 = near_center - right * half_chord;
+        (p0, p1, p0, p1)
+    };
+
+    let mut min = n_left.min(n_right).min(f_left).min(f_right);
+    let mut max = n_left.max(n_right).max(f_left).max(f_right);
+
+    // Any cardinal axis inside the cone AND in front of the near plane achieves an outer-arc extremum.
+    for cardinal in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+        let proj = cardinal.dot(dir);
+        if proj >= cos_o && far_radius * proj >= near_dist {
+            let pt = apex + cardinal * far_radius;
+            min = min.min(pt);
+            max = max.max(pt);
+        }
+    }
+
+    Rect2d::new(min, max)
+}
+
 /// Worker-eligible system that extracts visible [`PointLight2d`]s and [`LightOccluder2d`]
 /// segments for the active primary [`Camera2d`].
 pub fn extract_lighting_2d_system(
@@ -721,9 +857,25 @@ pub fn extract_lighting_2d_system(
             }
             let pos = tf.translation().truncate();
             let dir = tf.right().truncate().normalize_or(Vec2::X);
-            let outer = light.outer_angle_rad.clamp(1e-4, std::f32::consts::PI);
-            let inner = light.inner_angle_rad.clamp(0.0, outer);
-            let light_bounds = cone_bounds_2d(pos, dir, light.radius, outer);
+            let is_frustum = light.is_frustum();
+
+            let (gpu_pos, gpu_radius, near_dist, outer, inner, light_bounds) = if is_frustum {
+                let outer = light
+                    .outer_angle_rad
+                    .clamp(FRUSTUM_MIN_OUTER_ANGLE_RAD, FRUSTUM_MAX_OUTER_ANGLE_RAD);
+                let inner = light.inner_angle_rad.clamp(0.0, outer);
+                let apex_offset = (0.5 * light.aperture_width) / outer.tan();
+                let apex = pos - dir * apex_offset;
+                let far_radius = light.radius + apex_offset;
+                let bounds = frustum_bounds_2d(apex, dir, apex_offset, far_radius, outer);
+                (apex, far_radius, apex_offset, outer, inner, bounds)
+            } else {
+                let outer = light.outer_angle_rad.clamp(1e-4, std::f32::consts::PI);
+                let inner = light.inner_angle_rad.clamp(0.0, outer);
+                let bounds = cone_bounds_2d(pos, dir, light.radius, outer);
+                (pos, light.radius, 0.0, outer, inner, bounds)
+            };
+
             if cam.culling {
                 stats.tested_lights += 1;
                 if !view_rect.intersects(light_bounds) {
@@ -733,7 +885,7 @@ pub fn extract_lighting_2d_system(
             }
 
             max_light_radius = max_light_radius.max(light.radius);
-            let (cos_inner, cos_outer) = if outer >= std::f32::consts::PI - 1e-4 {
+            let (cos_inner, cos_outer) = if !is_frustum && outer >= std::f32::consts::PI - 1e-4 {
                 (-1.0, -2.0)
             } else {
                 (inner.cos(), outer.cos())
@@ -743,9 +895,12 @@ pub fn extract_lighting_2d_system(
                 flags |= LIGHT_2D_FLAG_CASTS_SHADOWS;
                 any_shadow_caster = true;
             }
+            if is_frustum {
+                flags |= LIGHT_2D_FLAG_FRUSTUM;
+            }
 
             staging.lights.push(GpuLight2d {
-                pos_radius_falloff: [pos.x, pos.y, light.radius, light.falloff.max(0.1)],
+                pos_radius_falloff: [gpu_pos.x, gpu_pos.y, gpu_radius, light.falloff.max(0.1)],
                 color_intensity: [
                     light.color[0],
                     light.color[1],
@@ -755,7 +910,7 @@ pub fn extract_lighting_2d_system(
                 cone_params: [dir.x, dir.y, cos_inner, cos_outer],
                 height_softness: [light.height_z, light.shadow_softness.max(0.0)],
                 flags,
-                near_dist: 0.0,
+                near_dist,
             });
             stats.submitted_lights += 1;
         }

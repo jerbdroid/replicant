@@ -23,8 +23,9 @@ pub use extract_2d::{
 };
 pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_system};
 pub use lighting_2d::{
-    AmbientLight2d, FrameLight2dStaging, Light2dExtractionStats, LightOccluder2d, PointLight2d,
-    cone_bounds_2d, extract_lighting_2d_system,
+    AmbientLight2d, FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD, FrameLight2dStaging,
+    Light2dExtractionStats, LightOccluder2d, PointLight2d, cone_bounds_2d,
+    extract_lighting_2d_system, frustum_bounds_2d,
 };
 pub use particles_2d::{
     ColorGradient, ColorStop, Curve1d, EmitterShape2d, PARALLEL_PARTICLE_SIM_THRESHOLD,
@@ -844,6 +845,126 @@ mod tests {
         let full = cone_bounds_2d(Vec2::new(2.0, -3.0), Vec2::X, 4.0, std::f32::consts::PI);
         assert!((full.min - Vec2::new(-2.0, -7.0)).length() < 1e-4);
         assert!((full.max - Vec2::new(6.0, 1.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn frustum_bounds_2d_excludes_virtual_apex_and_bounds_rotated_frustum() {
+        // Virtual apex at (-2, 0), pointing +X, near_dist = 2 (emitter face at x = 0),
+        // far_radius = 10 (far arc at x = 8), 30-degree half-angle.
+        let outer = 30.0_f32.to_radians();
+        let b = frustum_bounds_2d(Vec2::new(-2.0, 0.0), Vec2::X, 2.0, 10.0, outer);
+        // Must exclude the virtual apex at x = -2 and start cleanly at x = 0!
+        assert!((b.min.x - 0.0).abs() < 1e-4);
+        assert!((b.max.x - 8.0).abs() < 1e-4);
+        assert!((b.min.y - (-5.0)).abs() < 1e-4);
+        assert!((b.max.y - 5.0).abs() < 1e-4);
+
+        // Rotated 90° (+Y): apex at (0, -2), near_dist = 2 (emitter at y = 0), far_radius = 10.
+        let b_up = frustum_bounds_2d(Vec2::new(0.0, -2.0), Vec2::Y, 2.0, 10.0, outer);
+        assert!((b_up.min.y - 0.0).abs() < 1e-4);
+        assert!((b_up.max.y - 8.0).abs() < 1e-4);
+        assert!((b_up.min.x - (-5.0)).abs() < 1e-4);
+        assert!((b_up.max.x - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extract_lighting_2d_encodes_frustum_and_culls_by_emitter_face() {
+        let mut runtime = EngineRuntime::new(None);
+        runtime.world_mut().insert_resource(AmbientLight2d::default());
+        runtime.world_mut().insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+
+        // Camera sees [-5, 5] x [-5, 5].
+        let cam_e = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam_e,
+                Camera2d::fixed_height(10.0).with_viewport(500, 500),
+            )
+            .unwrap();
+
+        // Off-screen frustum at x = 6, pointing +X, aperture_width = 2.0, outer = 30°.
+        // Virtual apex is at x = 6 - 1/tan(30°) ≈ 4.27 (INSIDE camera view!),
+        // but the emitter face starts at x = 6 (OUTSIDE camera view) -> must be culled!
+        let culled_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(6.0, 0.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                culled_e,
+                PointLight2d::frustum(
+                    [1.0, 0.9, 0.8],
+                    2.0,
+                    6.0,
+                    2.0,
+                    10.0_f32.to_radians(),
+                    30.0_f32.to_radians(),
+                ),
+            )
+            .unwrap();
+
+        // Visible frustum at emitter (1, 2), pointing +X, aperture_width = 2.0, outer = 45°, radius = 6.
+        // tan(45°) = 1.0 => apex_offset = 1.0 => virtual apex at (0, 2), far_radius = 7.0.
+        let vis_e = spawn_spatial(runtime.world_mut(), Transform::from_xyz(1.0, 2.0, 0.0));
+        runtime
+            .world_mut()
+            .add_component(
+                vis_e,
+                PointLight2d::frustum(
+                    [0.9, 0.95, 1.0],
+                    3.0,
+                    6.0,
+                    2.0,
+                    15.0_f32.to_radians(),
+                    45.0_f32.to_radians(),
+                ),
+            )
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("frustum_light_2d_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext);
+        let mut schedule = builder.build().unwrap();
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let stats = *runtime.world().resource::<Light2dExtractionStats>().unwrap();
+        assert_eq!(stats.tested_lights, 2);
+        assert_eq!(stats.culled_lights, 1);
+        assert_eq!(stats.submitted_lights, 1);
+
+        let staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert_eq!(staging.lights.len(), 1);
+        let gpu = staging.lights[0];
+        assert_ne!(gpu.flags & replicant_gfx::LIGHT_2D_FLAG_FRUSTUM, 0);
+        assert!((gpu.pos_radius_falloff[0] - 0.0).abs() < 1e-4);
+        assert!((gpu.pos_radius_falloff[1] - 2.0).abs() < 1e-4);
+        assert!((gpu.pos_radius_falloff[2] - 7.0).abs() < 1e-4);
+        assert!((gpu.near_dist - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn point_light_2d_deserializes_legacy_records_without_aperture_width() {
+        let legacy_ron = r#"(
+            color: (1.0, 0.9, 0.8),
+            intensity: 2.0,
+            radius: 6.0,
+            falloff: 2.0,
+            inner_angle_rad: 0.25,
+            outer_angle_rad: 0.5,
+            height_z: 0.5,
+            casts_shadows: true,
+            shadow_softness: 0.12,
+            enabled: true,
+        )"#;
+        let light: PointLight2d = ron::from_str(legacy_ron).unwrap();
+        assert_eq!(light.aperture_width, 0.0);
+        assert!(light.is_spot());
+        assert!(!light.is_frustum());
     }
 
     #[test]
