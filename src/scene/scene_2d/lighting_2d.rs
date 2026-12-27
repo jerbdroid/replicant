@@ -755,7 +755,7 @@ pub fn extract_lighting_2d_system(
                 cone_params: [dir.x, dir.y, cos_inner, cos_outer],
                 height_softness: [light.height_z, light.shadow_softness.max(0.0)],
                 flags,
-                _pad0: 0,
+                near_dist: 0.0,
             });
             stats.submitted_lights += 1;
         }

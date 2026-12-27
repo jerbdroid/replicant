@@ -16,6 +16,8 @@ use crate::sprite_2d::SPRITE_2D_HEADER_BYTES;
 
 /// Light flag: evaluate analytical 2D soft shadows against visible occluder segments.
 pub const LIGHT_2D_FLAG_CASTS_SHADOWS: u32 = 1 << 0;
+/// Light flag: clip the 2D spotlight cone by a flat near plane at `near_dist` along its forward axis.
+pub const LIGHT_2D_FLAG_FRUSTUM: u32 = 1 << 1;
 
 /// Default `Rgba16Float` HDR lightmap format.
 pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -37,7 +39,9 @@ pub struct GpuLight2d {
     pub height_softness: [f32; 2],
     /// Bitmask of `LIGHT_2D_FLAG_*`.
     pub flags: u32,
-    pub _pad0: u32,
+    /// Planar near-clip distance from the virtual apex along `cone_params.xy`
+    /// (used when `LIGHT_2D_FLAG_FRUSTUM` is set; `0.0` otherwise).
+    pub near_dist: f32,
 }
 
 impl GpuLight2d {
@@ -59,7 +63,7 @@ impl GpuLight2d {
             dst.extend_from_slice(&v.to_le_bytes());
         }
         dst.extend_from_slice(&self.flags.to_le_bytes());
-        dst.extend_from_slice(&self._pad0.to_le_bytes());
+        dst.extend_from_slice(&self.near_dist.to_le_bytes());
     }
 }
 
@@ -362,7 +366,7 @@ mod tests {
                 cone_params: [1.0, 0.0, -1.0, -2.0],
                 height_softness: [0.5, 0.15],
                 flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
-                _pad0: 0,
+                near_dist: 0.0,
             },
             GpuLight2d {
                 pos_radius_falloff: [-1.0, 0.5, 8.0, 1.8],
@@ -375,7 +379,20 @@ mod tests {
                 ],
                 height_softness: [0.5, 0.12],
                 flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
-                _pad0: 0,
+                near_dist: 0.0,
+            },
+            GpuLight2d {
+                pos_radius_falloff: [-2.0, -0.5, 9.5, 2.0],
+                color_intensity: [0.85, 0.95, 1.0, 2.2],
+                cone_params: [
+                    1.0,
+                    0.0,
+                    10.0_f32.to_radians().cos(),
+                    25.0_f32.to_radians().cos(),
+                ],
+                height_softness: [0.5, 0.10],
+                flags: LIGHT_2D_FLAG_CASTS_SHADOWS | LIGHT_2D_FLAG_FRUSTUM,
+                near_dist: 1.5,
             },
         ];
         let occluders = vec![GpuOccluderSegment2d {
@@ -386,7 +403,7 @@ mod tests {
         let data = renderer
             .upload_and_build(&mut engine, Mat4::IDENTITY, [0.1, 0.12, 0.18], 1.0, &lights, &occluders)
             .unwrap();
-        assert_eq!(data.light_count, 2);
+        assert_eq!(data.light_count, 3);
 
         let mut graph = RenderGraph::new();
         let albedo = graph.create_transient_texture(TextureDesc {

@@ -52,7 +52,8 @@ pub use hdr_pipeline::{
 pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
 pub use light_2d::{
     FrameLight2dData, GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
-    LIGHTMAP_2D_FORMAT, Light2dRenderer, record_composite_2d_pass, record_light_2d_pass,
+    LIGHT_2D_FLAG_FRUSTUM, LIGHTMAP_2D_FORMAT, Light2dRenderer, record_composite_2d_pass,
+    record_light_2d_pass,
 };
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
