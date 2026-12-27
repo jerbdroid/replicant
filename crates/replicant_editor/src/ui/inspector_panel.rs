@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use cerberus::ecs::Entity;
-use glam::{Quat, Vec2};
+use glam::{Quat, Vec2, Vec3};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, ElementId, EventEmitter, FocusHandle, InteractiveElement,
@@ -15,10 +15,15 @@ use gpui::{
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
     rgb, size,
 };
+use replicant::collision_core::{
+    ColliderMobility, ColliderRole, OneWayPolicy2d, OneWayPolicy3d, Shape2d, Shape3d,
+    ShapeSource2d, ShapeSource3d,
+};
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
-    Camera2d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
-    SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
+    Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d,
+    SceneValue, ScriptData, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind,
+    Transform,
 };
 
 use crate::commands::{
@@ -2937,6 +2942,696 @@ impl InspectorPanel {
         card.into_any_element()
     }
 
+    fn render_collider_2d_card(
+        &self,
+        entity: Entity,
+        collider: Collider2d,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("Collider2d");
+        let c_remove = collider.clone();
+        let mut card = section_card(
+            "col2d-toggle",
+            "Collider2d",
+            collapsed,
+            Some(
+                small_chip(
+                    "col2d-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(c_remove.clone()), None)
+                                    .with_label("Remove Collider2d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Collider2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let edit_cmd = move |prev: &Collider2d, next: Collider2d| -> Box<dyn EditorCommand> {
+            Box::new(
+                SetComponentCommand::new(entity, Some(prev.clone()), Some(next))
+                    .with_label("Edit Collider2d"),
+            )
+        };
+
+        // Top row: Enabled, Mobility, Role, One-Way
+        let c_en = collider.clone();
+        let c_mob = collider.clone();
+        let c_role = collider.clone();
+        let c_ow = collider.clone();
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "col2d-enabled",
+                    if collider.enabled { "Enabled" } else { "Disabled" },
+                    collider.enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_en.clone();
+                        next.enabled = !next.enabled;
+                        this.run_cmd(edit_cmd(&c_en, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-mobility",
+                    match collider.mobility {
+                        ColliderMobility::Static => "Static",
+                        ColliderMobility::Kinematic => "Kinematic",
+                    },
+                    collider.mobility == ColliderMobility::Kinematic,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_mob.clone();
+                        next.mobility = match next.mobility {
+                            ColliderMobility::Static => ColliderMobility::Kinematic,
+                            ColliderMobility::Kinematic => ColliderMobility::Static,
+                        };
+                        this.run_cmd(edit_cmd(&c_mob, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-role",
+                    match collider.role {
+                        ColliderRole::Solid => "Solid",
+                        ColliderRole::Sensor => "Sensor",
+                    },
+                    collider.role == ColliderRole::Sensor,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_role.clone();
+                        next.role = match next.role {
+                            ColliderRole::Solid => ColliderRole::Sensor,
+                            ColliderRole::Sensor => ColliderRole::Solid,
+                        };
+                        this.run_cmd(edit_cmd(&c_role, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-oneway",
+                    "One-Way",
+                    collider.one_way.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_ow.clone();
+                        next.one_way = if next.one_way.is_some() {
+                            None
+                        } else {
+                            Some(OneWayPolicy2d::UP)
+                        };
+                        this.run_cmd(edit_cmd(&c_ow, next), cx);
+                    }),
+                )),
+        );
+
+        // Shape selector chips: Box / Circle / Capsule
+        let (is_box, is_circle, is_capsule) = match &collider.shape {
+            ShapeSource2d::Inline(Shape2d::Box { .. }) => (true, false, false),
+            ShapeSource2d::Inline(Shape2d::Circle(_)) => (false, true, false),
+            ShapeSource2d::Inline(Shape2d::Capsule(_)) => (false, false, true),
+            _ => (false, false, false),
+        };
+        let c_box = collider.clone();
+        let c_cir = collider.clone();
+        let c_cap = collider.clone();
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "col2d-shape-box",
+                    "Box",
+                    is_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_box.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::splat(0.5)));
+                        this.run_cmd(edit_cmd(&c_box, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-shape-circle",
+                    "Circle",
+                    is_circle,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_cir.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::circle(0.5));
+                        this.run_cmd(edit_cmd(&c_cir, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-shape-capsule",
+                    "Capsule",
+                    is_capsule,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_cap.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::capsule(0.5, 0.25));
+                        this.run_cmd(edit_cmd(&c_cap, next), cx);
+                    }),
+                )),
+        );
+
+        // Shape dimension steppers
+        match &collider.shape {
+            ShapeSource2d::Inline(Shape2d::Box { half_extents }) => {
+                let he = *half_extents;
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                let (c4, c5, c6) = (collider.clone(), collider.clone(), collider.clone());
+                card = card
+                    .child(self.float_stepper_row(
+                        "col2d-he-x",
+                        "Half W",
+                        entity,
+                        he.x,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c1.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new((he.x - 0.1).max(0.01), he.y),
+                            ));
+                            this.run_cmd(edit_cmd(&c1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c2.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new(he.x + 0.1, he.y),
+                            ));
+                            this.run_cmd(edit_cmd(&c2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c3.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new(val.max(0.01), he.y),
+                            ));
+                            this.run_cmd(edit_cmd(&c3, next), cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col2d-he-y",
+                        "Half H",
+                        entity,
+                        he.y,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c4.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new(he.x, (he.y - 0.1).max(0.01)),
+                            ));
+                            this.run_cmd(edit_cmd(&c4, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c5.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new(he.x, he.y + 0.1),
+                            ));
+                            this.run_cmd(edit_cmd(&c5, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c6.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(
+                                Vec2::new(he.x, val.max(0.01)),
+                            ));
+                            this.run_cmd(edit_cmd(&c6, next), cx);
+                        },
+                        cx,
+                    ));
+            }
+            ShapeSource2d::Inline(Shape2d::Circle(circle)) => {
+                let r = circle.radius;
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                card = card.child(self.float_stepper_row(
+                    "col2d-radius",
+                    "Radius",
+                    entity,
+                    r,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c1.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::circle((r - 0.1).max(0.01)));
+                        this.run_cmd(edit_cmd(&c1, next), cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c2.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::circle(r + 0.1));
+                        this.run_cmd(edit_cmd(&c2, next), cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = c3.clone();
+                        next.shape = ShapeSource2d::Inline(Shape2d::circle(val.max(0.01)));
+                        this.run_cmd(edit_cmd(&c3, next), cx);
+                    },
+                    cx,
+                ));
+            }
+            ShapeSource2d::Inline(Shape2d::Capsule(cap)) => {
+                let (hh, r) = (cap.half_height, cap.radius);
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                let (c4, c5, c6) = (collider.clone(), collider.clone(), collider.clone());
+                card = card
+                    .child(self.float_stepper_row(
+                        "col2d-cap-hh",
+                        "Half H",
+                        entity,
+                        hh,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c1.clone();
+                            next.shape =
+                                ShapeSource2d::Inline(Shape2d::capsule((hh - 0.1).max(0.0), r));
+                            this.run_cmd(edit_cmd(&c1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c2.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::capsule(hh + 0.1, r));
+                            this.run_cmd(edit_cmd(&c2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c3.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::capsule(val.max(0.0), r));
+                            this.run_cmd(edit_cmd(&c3, next), cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col2d-cap-r",
+                        "Radius",
+                        entity,
+                        r,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c4.clone();
+                            next.shape =
+                                ShapeSource2d::Inline(Shape2d::capsule(hh, (r - 0.05).max(0.01)));
+                            this.run_cmd(edit_cmd(&c4, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c5.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::capsule(hh, r + 0.05));
+                            this.run_cmd(edit_cmd(&c5, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c6.clone();
+                            next.shape = ShapeSource2d::Inline(Shape2d::capsule(hh, val.max(0.01)));
+                            this.run_cmd(edit_cmd(&c6, next), cx);
+                        },
+                        cx,
+                    ));
+            }
+            _ => {}
+        }
+
+        // Local offset X/Y
+        let off = collider.local_pose.translation;
+        let (ox1, ox2, ox3) = (collider.clone(), collider.clone(), collider.clone());
+        let (oy1, oy2, oy3) = (collider.clone(), collider.clone(), collider.clone());
+        card = card
+            .child(self.float_stepper_row(
+                "col2d-off-x",
+                "Offset X",
+                entity,
+                off.x,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ox1.clone();
+                    next.local_pose.translation.x -= 0.1;
+                    this.run_cmd(edit_cmd(&ox1, next), cx);
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ox2.clone();
+                    next.local_pose.translation.x += 0.1;
+                    this.run_cmd(edit_cmd(&ox2, next), cx);
+                }),
+                move |this, val, cx| {
+                    let mut next = ox3.clone();
+                    next.local_pose.translation.x = val;
+                    this.run_cmd(edit_cmd(&ox3, next), cx);
+                },
+                cx,
+            ))
+            .child(self.float_stepper_row(
+                "col2d-off-y",
+                "Offset Y",
+                entity,
+                off.y,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = oy1.clone();
+                    next.local_pose.translation.y -= 0.1;
+                    this.run_cmd(edit_cmd(&oy1, next), cx);
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = oy2.clone();
+                    next.local_pose.translation.y += 0.1;
+                    this.run_cmd(edit_cmd(&oy2, next), cx);
+                }),
+                move |this, val, cx| {
+                    let mut next = oy3.clone();
+                    next.local_pose.translation.y = val;
+                    this.run_cmd(edit_cmd(&oy3, next), cx);
+                },
+                cx,
+            ));
+
+        card.into_any_element()
+    }
+
+    fn render_collider_3d_card(
+        &self,
+        entity: Entity,
+        collider: Collider3d,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("Collider3d");
+        let c_remove = collider.clone();
+        let mut card = section_card(
+            "col3d-toggle",
+            "Collider3d",
+            collapsed,
+            Some(
+                small_chip(
+                    "col3d-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(c_remove.clone()), None)
+                                    .with_label("Remove Collider3d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Collider3d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let edit_cmd = move |prev: &Collider3d, next: Collider3d| -> Box<dyn EditorCommand> {
+            Box::new(
+                SetComponentCommand::new(entity, Some(prev.clone()), Some(next))
+                    .with_label("Edit Collider3d"),
+            )
+        };
+
+        let c_en = collider.clone();
+        let c_mob = collider.clone();
+        let c_role = collider.clone();
+        let c_ow = collider.clone();
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "col3d-enabled",
+                    if collider.enabled { "Enabled" } else { "Disabled" },
+                    collider.enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_en.clone();
+                        next.enabled = !next.enabled;
+                        this.run_cmd(edit_cmd(&c_en, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-mobility",
+                    match collider.mobility {
+                        ColliderMobility::Static => "Static",
+                        ColliderMobility::Kinematic => "Kinematic",
+                    },
+                    collider.mobility == ColliderMobility::Kinematic,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_mob.clone();
+                        next.mobility = match next.mobility {
+                            ColliderMobility::Static => ColliderMobility::Kinematic,
+                            ColliderMobility::Kinematic => ColliderMobility::Static,
+                        };
+                        this.run_cmd(edit_cmd(&c_mob, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-role",
+                    match collider.role {
+                        ColliderRole::Solid => "Solid",
+                        ColliderRole::Sensor => "Sensor",
+                    },
+                    collider.role == ColliderRole::Sensor,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_role.clone();
+                        next.role = match next.role {
+                            ColliderRole::Solid => ColliderRole::Sensor,
+                            ColliderRole::Sensor => ColliderRole::Solid,
+                        };
+                        this.run_cmd(edit_cmd(&c_role, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-oneway",
+                    "One-Way",
+                    collider.one_way.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_ow.clone();
+                        next.one_way = if next.one_way.is_some() {
+                            None
+                        } else {
+                            Some(OneWayPolicy3d::UP)
+                        };
+                        this.run_cmd(edit_cmd(&c_ow, next), cx);
+                    }),
+                )),
+        );
+
+        let (is_box, is_sphere, is_capsule) = match &collider.shape {
+            ShapeSource3d::Inline(Shape3d::Box { .. }) => (true, false, false),
+            ShapeSource3d::Inline(Shape3d::Sphere(_)) => (false, true, false),
+            ShapeSource3d::Inline(Shape3d::Capsule(_)) => (false, false, true),
+            _ => (false, false, false),
+        };
+        let c_box = collider.clone();
+        let c_sph = collider.clone();
+        let c_cap = collider.clone();
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "col3d-shape-box",
+                    "Box",
+                    is_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_box.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(Vec3::splat(0.5)));
+                        this.run_cmd(edit_cmd(&c_box, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-shape-sphere",
+                    "Sphere",
+                    is_sphere,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_sph.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::sphere(0.5));
+                        this.run_cmd(edit_cmd(&c_sph, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-shape-capsule",
+                    "Capsule",
+                    is_capsule,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_cap.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::capsule(0.5, 0.35));
+                        this.run_cmd(edit_cmd(&c_cap, next), cx);
+                    }),
+                )),
+        );
+
+        match &collider.shape {
+            ShapeSource3d::Inline(Shape3d::Box { half_extents }) => {
+                let he = *half_extents;
+                let (cx1, cx2, cx3) = (collider.clone(), collider.clone(), collider.clone());
+                let (cy1, cy2, cy3) = (collider.clone(), collider.clone(), collider.clone());
+                let (cz1, cz2, cz3) = (collider.clone(), collider.clone(), collider.clone());
+                card = card
+                    .child(self.float_stepper_row(
+                        "col3d-he-x",
+                        "Half X",
+                        entity,
+                        he.x,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cx1.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new((he.x - 0.1).max(0.01), he.y, he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cx1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cx2.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x + 0.1, he.y, he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cx2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = cx3.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(val.max(0.01), he.y, he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cx3, next), cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col3d-he-y",
+                        "Half Y",
+                        entity,
+                        he.y,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cy1.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, (he.y - 0.1).max(0.01), he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cy1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cy2.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, he.y + 0.1, he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cy2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = cy3.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, val.max(0.01), he.z),
+                            ));
+                            this.run_cmd(edit_cmd(&cy3, next), cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col3d-he-z",
+                        "Half Z",
+                        entity,
+                        he.z,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cz1.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, he.y, (he.z - 0.1).max(0.01)),
+                            ));
+                            this.run_cmd(edit_cmd(&cz1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = cz2.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, he.y, he.z + 0.1),
+                            ));
+                            this.run_cmd(edit_cmd(&cz2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = cz3.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::box_half_extents(
+                                Vec3::new(he.x, he.y, val.max(0.01)),
+                            ));
+                            this.run_cmd(edit_cmd(&cz3, next), cx);
+                        },
+                        cx,
+                    ));
+            }
+            ShapeSource3d::Inline(Shape3d::Sphere(sphere)) => {
+                let r = sphere.radius;
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                card = card.child(self.float_stepper_row(
+                    "col3d-radius",
+                    "Radius",
+                    entity,
+                    r,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c1.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::sphere((r - 0.1).max(0.01)));
+                        this.run_cmd(edit_cmd(&c1, next), cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c2.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::sphere(r + 0.1));
+                        this.run_cmd(edit_cmd(&c2, next), cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = c3.clone();
+                        next.shape = ShapeSource3d::Inline(Shape3d::sphere(val.max(0.01)));
+                        this.run_cmd(edit_cmd(&c3, next), cx);
+                    },
+                    cx,
+                ));
+            }
+            ShapeSource3d::Inline(Shape3d::Capsule(cap)) => {
+                let (hh, r) = (cap.half_height, cap.radius);
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                let (c4, c5, c6) = (collider.clone(), collider.clone(), collider.clone());
+                card = card
+                    .child(self.float_stepper_row(
+                        "col3d-cap-hh",
+                        "Half H",
+                        entity,
+                        hh,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c1.clone();
+                            next.shape =
+                                ShapeSource3d::Inline(Shape3d::capsule((hh - 0.1).max(0.0), r));
+                            this.run_cmd(edit_cmd(&c1, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c2.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::capsule(hh + 0.1, r));
+                            this.run_cmd(edit_cmd(&c2, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c3.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::capsule(val.max(0.0), r));
+                            this.run_cmd(edit_cmd(&c3, next), cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col3d-cap-r",
+                        "Radius",
+                        entity,
+                        r,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c4.clone();
+                            next.shape =
+                                ShapeSource3d::Inline(Shape3d::capsule(hh, (r - 0.05).max(0.01)));
+                            this.run_cmd(edit_cmd(&c4, next), cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c5.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::capsule(hh, r + 0.05));
+                            this.run_cmd(edit_cmd(&c5, next), cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = c6.clone();
+                            next.shape = ShapeSource3d::Inline(Shape3d::capsule(hh, val.max(0.01)));
+                            this.run_cmd(edit_cmd(&c6, next), cx);
+                        },
+                        cx,
+                    ));
+            }
+            _ => {}
+        }
+
+        card.into_any_element()
+    }
+
     fn render_light_occluder_2d_card(
         &self,
         entity: Entity,
@@ -5156,6 +5851,12 @@ impl Render for InspectorPanel {
                     sprite_info,
                     cx,
                 ));
+            }
+            if let Some(collider) = info.collider_2d.clone() {
+                body = body.child(self.render_collider_2d_card(entity, collider, cx));
+            }
+            if let Some(collider) = info.collider_3d.clone() {
+                body = body.child(self.render_collider_3d_card(entity, collider, cx));
             }
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));

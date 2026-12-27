@@ -6,7 +6,8 @@
 use std::borrow::Cow;
 
 use cerberus::ecs::{Entity, World};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
+use replicant::collision_core::{Shape2d, Shape3d};
 use replicant::scene::{
     Camera, DirectionalLight, ParticleEffect2d, PointLight, SpotLight, TYPE_NAME_CAMERA,
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
@@ -15,8 +16,9 @@ use replicant::scene::{
     TYPE_NAME_SPRITE_SLICE,
 };
 use replicant::{
-    Camera2d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d, SortOrder2d, Sprite,
-    SpriteSheetAnimation, SpriteSlice,
+    Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d,
+    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, TYPE_NAME_COLLIDER_2D,
+    TYPE_NAME_COLLIDER_3D,
 };
 
 use crate::commands::{EditorCommand, SetComponentCommand};
@@ -240,6 +242,55 @@ impl EditorComponentRegistry {
                 Box::new(
                     SetComponentCommand::new(e, None, Some(occluder))
                         .with_label("Add LightOccluder2d"),
+                )
+            },
+        });
+
+        // 2D Physics / Collision
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_COLLIDER_2D,
+            display_name: "Collider2d",
+            category: "2D Physics",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<Collider2d>(e),
+            add_default_cmd: |e, world| {
+                // Match sibling Sprite bounds when available for instant WYSIWYG alignment.
+                let shape = if let Some(sprite) = world.get::<Sprite>(e) {
+                    let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+                    match sprite.shape {
+                        replicant::SpriteShape::Circle => Shape2d::circle(size.x.max(size.y) * 0.5),
+                        replicant::SpriteShape::Capsule => {
+                            let r = (size.x * 0.5).min(size.y * 0.5);
+                            let hh = ((size.y * 0.5) - r).max(0.0);
+                            Shape2d::capsule(hh, r)
+                        }
+                        _ => Shape2d::box_half_extents(size * 0.5),
+                    }
+                } else {
+                    Shape2d::box_half_extents(Vec2::splat(0.5))
+                };
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(Collider2d::new(shape)))
+                        .with_label("Add Collider2d"),
+                )
+            },
+        });
+
+        // 3D Physics / Collision
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_COLLIDER_3D,
+            display_name: "Collider3d",
+            category: "3D Physics",
+            domain: ComponentDomain::Only3D,
+            is_present: |w, e| w.has::<Collider3d>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(
+                        e,
+                        None,
+                        Some(Collider3d::new(Shape3d::box_half_extents(Vec3::splat(0.5)))),
+                    )
+                    .with_label("Add Collider3d"),
                 )
             },
         });
@@ -488,20 +539,55 @@ mod tests {
         assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SPRITE));
         assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA_2D));
         assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT_2D));
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_COLLIDER_2D));
         assert!(avail_2d.iter().any(|e| e.type_name == "test::SharedTag"));
         assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA));
         assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_DIRECTIONAL_LIGHT));
         assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT));
         assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SPOT_LIGHT));
+        assert!(!avail_2d.iter().any(|e| e.type_name == TYPE_NAME_COLLIDER_3D));
 
         let avail_3d = reg.available_for_mode(&world, entity, ViewportMode::Mode3D);
         assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA));
         assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_DIRECTIONAL_LIGHT));
         assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT));
         assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_SPOT_LIGHT));
+        assert!(avail_3d.iter().any(|e| e.type_name == TYPE_NAME_COLLIDER_3D));
         assert!(avail_3d.iter().any(|e| e.type_name == "test::SharedTag"));
         assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_SPRITE));
         assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_CAMERA_2D));
         assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_POINT_LIGHT_2D));
+        assert!(!avail_3d.iter().any(|e| e.type_name == TYPE_NAME_COLLIDER_2D));
+    }
+
+    #[test]
+    fn registry_adds_collider_2d_matching_sprite_and_collider_3d() {
+        let reg = EditorComponentRegistry::with_builtins();
+        let mut world = World::new();
+        let e2 = spawn_spatial(&mut world, Transform::IDENTITY);
+        world
+            .add_component(e2, Sprite::solid(Vec2::new(4.0, 2.0), Color::WHITE))
+            .unwrap();
+
+        let mut cmd2 = (reg
+            .get(TYPE_NAME_COLLIDER_2D)
+            .expect("Collider2d registered")
+            .add_default_cmd)(e2, &world);
+        cmd2.apply(&mut world).unwrap();
+        let col2 = world.get::<Collider2d>(e2).expect("Collider2d attached");
+        assert_eq!(
+            col2.shape,
+            replicant::collision_core::ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::new(
+                2.0, 1.0
+            )))
+        );
+
+        let e3 = spawn_spatial(&mut world, Transform::IDENTITY);
+        let mut cmd3 = (reg
+            .get(TYPE_NAME_COLLIDER_3D)
+            .expect("Collider3d registered")
+            .add_default_cmd)(e3, &world);
+        cmd3.apply(&mut world).unwrap();
+        assert!(world.has::<Collider3d>(e3));
     }
 }

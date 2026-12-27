@@ -29,7 +29,9 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, App, AppError, AssetPath,
-    AssetServer, BuiltApp, Camera2d, Children, Color, ConsolePlugin, DebugDrawPlugin,
+    AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionDebugPlugin,
+    CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
+    TYPE_NAME_COLLIDER_3D,
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState,
     IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
     Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
@@ -226,6 +228,8 @@ pub struct InspectedEntity {
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
     pub light_occluder_2d: Option<LightOccluder2d>,
+    pub collider_2d: Option<Collider2d>,
+    pub collider_3d: Option<Collider3d>,
     pub script_data: Option<ScriptData>,
     /// Exported script types (`(type_name, ScriptTypeKind, allow_multiple)`) from currently loaded script modules.
     pub available_script_types: Vec<(String, ScriptTypeKind, bool)>,
@@ -539,6 +543,8 @@ impl EngineHost {
                     headless_target_format: target_format,
                 })
                 .add(DebugDrawPlugin::default())
+                .add(CollisionPlugin)
+                .add(CollisionDebugPlugin::enabled())
                 .add(ConsolePlugin {
                     install_logger: false,
                     ..ConsolePlugin::default()
@@ -3528,6 +3534,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
         let light_occluder_2d = world.get::<LightOccluder2d>(entity).cloned();
+        let collider_2d = world.get::<Collider2d>(entity).cloned();
+        let collider_3d = world.get::<Collider3d>(entity).cloned();
         let script_data = world.get::<ScriptData>(entity).cloned();
 
         let mut available_script_types = Vec::new();
@@ -3567,6 +3575,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                             | TYPE_NAME_SORT_ORDER_2D
                             | TYPE_NAME_POINT_LIGHT_2D
                             | TYPE_NAME_LIGHT_OCCLUDER_2D
+                            | TYPE_NAME_COLLIDER_2D
+                            | TYPE_NAME_COLLIDER_3D
                             | TYPE_NAME_SCRIPT_DATA
                     ) {
                         continue;
@@ -3622,6 +3632,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             camera_2d,
             point_light_2d,
             light_occluder_2d,
+            collider_2d,
+            collider_3d,
             script_data,
             available_script_types,
             script_schemas,
