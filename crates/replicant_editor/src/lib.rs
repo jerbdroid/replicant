@@ -27,8 +27,8 @@ pub use editor::{RustHighlighter, ScriptDocument};
 pub use host::{
     ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorMode, EditorStats,
     EngineHost, EntityKind, HierarchyEntry, InspectedEntity, PlaySessionSnapshot,
-    ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrameSink,
-    ViewportSinkKind,
+    ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrame,
+    ViewportFrameSink, ViewportSinkKind,
 };
 pub use project::{
     EditorLayoutPrefs, EditorSession, LoadedProject, PROJECT_MANIFEST_FILE, ProjectManifest,
@@ -66,6 +66,7 @@ impl EditorApp {
         Self {
             config: EditorConfig {
                 spawn_demo_scene: false,
+                sink_kind: ViewportSinkKind::from_env_or_default(),
                 ..EditorConfig::default()
             },
             startup_project_path: None,
@@ -135,15 +136,6 @@ impl EditorApp {
         gpui_platform::application()
             .with_assets(EditorAssets)
             .run(move |cx| {
-            let host = match EngineHost::new(config.clone()) {
-                Ok(host) => Rc::new(RefCell::new(host)),
-                Err(err) => {
-                    log::error!("Failed to initialize Replicant EngineHost: {err}");
-                    cx.quit();
-                    return;
-                }
-            };
-
             let bounds = Bounds::centered(
                 None,
                 Size {
@@ -164,14 +156,28 @@ impl EditorApp {
                 ..Default::default()
             };
 
-            let host_for_window = Rc::clone(&host);
+            let config_for_window = config.clone();
             let session_for_window = session.clone();
             let proj_session_for_window = initial_project_session.clone();
             let err_for_window = startup_error.clone();
-            let _ = cx.open_window(window_options, move |_window, cx| {
+            let _ = cx.open_window(window_options, move |window, cx| {
+                let mut host_config = config_for_window;
+                #[cfg(target_os = "windows")]
+                if host_config.graphics.preferred_adapter_luid.is_none() {
+                    host_config.graphics.preferred_adapter_luid = window.adapter_luid();
+                }
+
+                let host = match EngineHost::new(host_config) {
+                    Ok(host) => Rc::new(RefCell::new(host)),
+                    Err(err) => {
+                        log::error!("Failed to initialize Replicant EngineHost: {err}");
+                        panic!("Failed to initialize Replicant EngineHost: {err}");
+                    }
+                };
+
                 cx.new(|cx| {
                     EditorWorkspace::new_with_session(
-                        host_for_window,
+                        host,
                         session_for_window,
                         proj_session_for_window,
                         err_for_window,

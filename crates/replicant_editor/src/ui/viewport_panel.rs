@@ -14,7 +14,7 @@ use gpui::{
 };
 use replicant::{InputEvent, WindowId};
 
-use crate::host::{EditorMode, EngineHost};
+use crate::host::{EditorMode, EngineHost, ViewportFrame};
 use crate::ui::EditorChanged;
 use crate::ui::key_map::{gpui_keystroke_to_key_code, gpui_mouse_button_to_platform};
 
@@ -289,9 +289,9 @@ impl Render for ViewportPanel {
             });
         });
 
-        let (latest_image, editor_mode) = {
+        let (latest_frame, editor_mode) = {
             let h = self.host.borrow();
-            (h.latest_image(), h.editor_mode())
+            (h.latest_frame(), h.editor_mode())
         };
         let bounds_slot = Rc::clone(&self.last_bounds);
 
@@ -324,8 +324,14 @@ impl Render for ViewportPanel {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .child(bounds_probe)
-            .when_some(latest_image, |el, render_image| {
-                el.child(img(render_image).size_full())
+            .when_some(latest_frame, |el, frame| match frame {
+                ViewportFrame::Image(render_image) => el.child(img(render_image).size_full()),
+                #[cfg(target_os = "windows")]
+                ViewportFrame::SharedSurface(surf) => el.child(
+                    gpui::surface(surf)
+                        .object_fit(gpui::ObjectFit::Fill)
+                        .size_full(),
+                ),
             });
 
         if editor_mode.is_playing_or_paused() {

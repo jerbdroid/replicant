@@ -3,10 +3,10 @@
 //! Provides two implementations behind [`ViewportFrameSink`]:
 //! - [`ReadbackFrameSink`]: Portable 3-slot ring-buffered CPU readback (`Bgra8Unorm` ->
 //!   `GpuToCpu` transfer pass -> [`gpui::RenderImage`]). Works across Vulkan, DX12, and Metal.
-//! - [`SharedSurfaceFrameSink`]: Zero-copy GPU interop sink negotiation layer
-//!   (Windows DXGI shared handle -> DX11/DirectComposition, macOS `IOSurface` -> `CVPixelBuffer`,
-//!   Linux DMA-BUF -> Blade/Vulkan). Automatically falls back to [`ReadbackFrameSink`] when
-//!   external-memory interop is not yet active on the RHI backend.
+//! - [`SharedSurfaceFrameSink`]: Zero-copy GPU interop sink (Windows D3D11 `SHARED_NTHANDLE` ->
+//!   Vulkan `VK_KHR_external_memory_win32` -> GPUI `D3D11Renderer::draw_surfaces`).
+//!   Automatically falls back to [`ReadbackFrameSink`] when external-memory interop is
+//!   unavailable on the active OS/GPU backend.
 
 use std::sync::Arc;
 
@@ -18,6 +18,28 @@ use replicant::rhi::{
     TextureDimension, TextureFormat, TextureId, TextureUsage,
 };
 
+/// Frame payload delivered from a [`ViewportFrameSink`] to GPUI's `ViewportPanel`.
+#[derive(Clone)]
+pub enum ViewportFrame {
+    /// CPU-backed BGRA/RGBA image rendered via `gpui::img(...)`.
+    Image(Arc<RenderImage>),
+    /// Zero-copy Windows DXGI/D3D11 shared texture rendered via `gpui::surface(...)`.
+    #[cfg(target_os = "windows")]
+    SharedSurface(gpui::Win32SharedSurface),
+}
+
+impl ViewportFrame {
+    /// Returns the CPU-backed [`RenderImage`] if this frame came from [`ReadbackFrameSink`].
+    #[must_use]
+    pub fn as_image(&self) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Image(img) => Some(Arc::clone(img)),
+            #[cfg(target_os = "windows")]
+            Self::SharedSurface(_) => None,
+        }
+    }
+}
+
 /// Requested viewport presentation transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportSinkKind {
@@ -26,6 +48,31 @@ pub enum ViewportSinkKind {
     Readback,
     /// Attempt zero-copy native shared-surface interop, falling back to `Readback` if unavailable.
     SharedSurface,
+}
+
+impl ViewportSinkKind {
+    /// Resolves the default sink kind for the current OS, honoring the optional
+    /// `REPLICANT_VIEWPORT_SINK=readback|shared` environment override.
+    #[must_use]
+    pub fn from_env_or_default() -> Self {
+        if let Ok(val) = std::env::var("REPLICANT_VIEWPORT_SINK") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "readback" | "cpu" => return Self::Readback,
+                "shared" | "shared_surface" | "zerocopy" | "zero_copy" => {
+                    return Self::SharedSurface;
+                }
+                _ => {}
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::SharedSurface
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::Readback
+        }
+    }
 }
 
 /// Platform capability report for zero-copy GPU surface sharing with GPUI.
@@ -37,23 +84,41 @@ pub struct SharedSurfaceCapabilities {
 }
 
 impl SharedSurfaceCapabilities {
-    /// Probes whether the active Replicant RHI backend + OS can share a zero-copy texture
-    /// directly with GPUI's native compositor.
+    /// Probes static OS + backend capability without a live [`GraphicsEngine`].
     #[must_use]
     pub fn probe(backend: Backend) -> Self {
-        let mechanism = match (std::env::consts::OS, backend) {
-            ("windows", Backend::Vulkan) => "VK_KHR_external_memory_win32 -> DXGI/D3D11",
-            ("windows", Backend::Dx12) => "ID3D12Device::CreateSharedHandle -> D3D11",
-            ("macos", Backend::Metal) => "IOSurface -> CVPixelBuffer -> gpui::surface",
-            ("linux", Backend::Vulkan) => "VK_KHR_external_memory_fd (DMA-BUF) -> Blade",
-            _ => "Unsupported OS/Backend pair",
-        };
-        // External-memory handle export is not yet exposed on `replicant_rhi::Device`;
-        // once added, flip `zero_copy_supported` to `true` for supported OS/backend pairs.
+        let mechanism = Self::mechanism_for(backend);
         Self {
             backend,
             zero_copy_supported: false,
             mechanism,
+        }
+    }
+
+    /// Probes whether the active [`GraphicsEngine`] + OS can share a zero-copy texture
+    /// directly with GPUI's native compositor.
+    #[must_use]
+    pub fn probe_engine(engine: &GraphicsEngine) -> Self {
+        let backend = engine.active_backend();
+        let mechanism = Self::mechanism_for(backend);
+        let zero_copy_supported = cfg!(target_os = "windows")
+            && backend == Backend::Vulkan
+            && engine.supports_external_memory_win32()
+            && engine.adapter_luid().is_some();
+        Self {
+            backend,
+            zero_copy_supported,
+            mechanism,
+        }
+    }
+
+    fn mechanism_for(backend: Backend) -> &'static str {
+        match (std::env::consts::OS, backend) {
+            ("windows", Backend::Vulkan) => "VK_KHR_external_memory_win32 <-> DXGI/D3D11",
+            ("windows", Backend::Dx12) => "ID3D12Device::OpenSharedHandle <-> D3D11",
+            ("macos", Backend::Metal) => "IOSurface -> CVPixelBuffer -> gpui::surface",
+            ("linux", Backend::Vulkan) => "VK_KHR_external_memory_fd (DMA-BUF) -> Blade",
+            _ => "Unsupported OS/Backend pair",
         }
     }
 }
@@ -75,17 +140,22 @@ pub trait ViewportFrameSink {
     /// Physical GPU texture ID for the offscreen color target, if allocated.
     fn target_texture(&self) -> Option<TextureId>;
 
-    /// Appends any post-render copy/resolve pass needed to publish `color_target` into the sink.
+    /// Appends any post-render copy/resolve/barrier needed to publish `color_target` into the sink.
     fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture);
 
     /// Records the timeline frame number returned by `GraphicsEngine::execute_frame`.
     fn on_frame_submitted(&mut self, frame_number: u64);
 
-    /// Polls for the newest completed frame and updates the cached GPUI [`RenderImage`].
+    /// Polls for the newest completed frame and returns it as a [`ViewportFrame`].
+    fn poll_latest_frame(&mut self, engine: &GraphicsEngine) -> RhiResult<Option<ViewportFrame>>;
+
+    /// Convenience helper returning the newest completed CPU-backed [`RenderImage`], if any.
     fn poll_latest_image(
         &mut self,
         engine: &GraphicsEngine,
-    ) -> RhiResult<Option<Arc<RenderImage>>>;
+    ) -> RhiResult<Option<Arc<RenderImage>>> {
+        Ok(self.poll_latest_frame(engine)?.and_then(|f| f.as_image()))
+    }
 
     /// Retires all GPU resources owned by the sink.
     fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()>;
@@ -251,12 +321,9 @@ impl ViewportFrameSink for ReadbackFrameSink {
         self.next_slot = (self.next_slot + 1) % self.slots.len();
     }
 
-    fn poll_latest_image(
-        &mut self,
-        engine: &GraphicsEngine,
-    ) -> RhiResult<Option<Arc<RenderImage>>> {
+    fn poll_latest_frame(&mut self, engine: &GraphicsEngine) -> RhiResult<Option<ViewportFrame>> {
         if self.slots.is_empty() {
-            return Ok(self.latest_image.clone());
+            return Ok(self.latest_image.clone().map(ViewportFrame::Image));
         }
         let completed = engine.completed_frame()?;
 
@@ -289,7 +356,7 @@ impl ViewportFrameSink for ReadbackFrameSink {
             }
         }
 
-        Ok(self.latest_image.clone())
+        Ok(self.latest_image.clone().map(ViewportFrame::Image))
     }
 
     fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
@@ -299,13 +366,325 @@ impl ViewportFrameSink for ReadbackFrameSink {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win32_shared {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use replicant::gfx::{GraphicsEngine, RhiResult};
+    use replicant::rhi::{
+        ExternalTextureHandle, TextureDesc, TextureDimension, TextureFormat, TextureId,
+        TextureUsage,
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, LUID};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+        ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIFactory1,
+        IDXGIResource1,
+    };
+    use windows::core::Interface;
+
+    const SHARED_RING_LEN: usize = 2;
+    const RETIRE_DELAY_FRAMES: u64 = 3;
+
+    static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct OwnedWin32Handle(HANDLE);
+
+    impl OwnedWin32Handle {
+        #[inline]
+        fn as_isize(&self) -> isize {
+            self.0.0 as isize
+        }
+    }
+
+    impl Drop for OwnedWin32Handle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SharedSlot {
+        surface_id: u64,
+        _d3d_texture: ID3D11Texture2D,
+        nt_handle: OwnedWin32Handle,
+        vk_texture: TextureId,
+        width: u32,
+        height: u32,
+        submitted_frame: u64,
+    }
+
+    struct RetiredSlot {
+        retire_after_frame: u64,
+        _d3d_texture: ID3D11Texture2D,
+        _nt_handle: OwnedWin32Handle,
+    }
+
+    pub(super) struct Win32SharedSurfacePool {
+        d3d_device: ID3D11Device,
+        format: TextureFormat,
+        dimensions: (u32, u32),
+        slots: Vec<SharedSlot>,
+        retired: Vec<RetiredSlot>,
+        next_slot: usize,
+        last_submitted_frame: u64,
+        latest_surface: Option<gpui::Win32SharedSurface>,
+    }
+
+    fn luid_to_bytes(luid: LUID) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+        out[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+        out
+    }
+
+    impl Win32SharedSurfacePool {
+        pub(super) fn new(format: TextureFormat, adapter_luid: [u8; 8]) -> Result<Self, String> {
+            if format != TextureFormat::Bgra8Unorm {
+                return Err(format!(
+                    "Win32SharedSurfacePool requires Bgra8Unorm (got {format:?})"
+                ));
+            }
+
+            let factory: IDXGIFactory1 =
+                unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+
+            let mut matching_adapter = None;
+            for i in 0..32 {
+                let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                    break;
+                };
+                if let Ok(desc) = unsafe { adapter.GetDesc1() }
+                    && luid_to_bytes(desc.AdapterLuid) == adapter_luid
+                {
+                    matching_adapter = Some(adapter);
+                    break;
+                }
+            }
+
+            let adapter = matching_adapter.ok_or_else(|| {
+                format!("No DXGI adapter found matching Vulkan LUID {adapter_luid:02x?}")
+            })?;
+
+            let mut d3d_device: Option<ID3D11Device> = None;
+            unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+
+            let d3d_device = d3d_device.ok_or_else(|| "D3D11CreateDevice returned null".to_string())?;
+
+            Ok(Self {
+                d3d_device,
+                format,
+                dimensions: (0, 0),
+                slots: Vec::with_capacity(SHARED_RING_LEN),
+                retired: Vec::new(),
+                next_slot: 0,
+                last_submitted_frame: 0,
+                latest_surface: None,
+            })
+        }
+
+        pub(super) fn dimensions(&self) -> (u32, u32) {
+            self.dimensions
+        }
+
+        pub(super) fn target_format(&self) -> TextureFormat {
+            self.format
+        }
+
+        pub(super) fn target_texture(&self) -> Option<TextureId> {
+            self.slots.get(self.next_slot).map(|s| s.vk_texture)
+        }
+
+        pub(super) fn resize(
+            &mut self,
+            engine: &mut GraphicsEngine,
+            width: u32,
+            height: u32,
+        ) -> Result<(), String> {
+            let width = width.max(1);
+            let height = height.max(1);
+            if self.dimensions == (width, height) && !self.slots.is_empty() {
+                return Ok(());
+            }
+
+            let mut new_slots: Vec<SharedSlot> = Vec::with_capacity(SHARED_RING_LEN);
+            for i in 0..SHARED_RING_LEN {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                        | D3D11_RESOURCE_MISC_SHARED.0) as u32,
+                };
+
+                let mut d3d_tex: Option<ID3D11Texture2D> = None;
+                unsafe {
+                    self.d3d_device
+                        .CreateTexture2D(&desc, None, Some(&mut d3d_tex))
+                }
+                .map_err(|e| format!("CreateTexture2D ({width}x{height}): {e}"))?;
+                let d3d_tex = d3d_tex.ok_or_else(|| "CreateTexture2D returned null".to_string())?;
+
+                let dxgi_res: IDXGIResource1 = d3d_tex
+                    .cast()
+                    .map_err(|e| format!("cast IDXGIResource1: {e}"))?;
+                let nt_handle = unsafe {
+                    dxgi_res.CreateSharedHandle(
+                        None,
+                        (DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0) as u32,
+                        None,
+                    )
+                }
+                .map_err(|e| format!("CreateSharedHandle: {e}"))?;
+                let nt_handle = OwnedWin32Handle(nt_handle);
+
+                let vk_tex = match engine.import_shared_texture(
+                    TextureDesc {
+                        label: Some(format!("editor_viewport_shared_{i}")),
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                        mip_levels: 1,
+                        format: self.format,
+                        usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                        dimension: TextureDimension::D2,
+                    },
+                    ExternalTextureHandle::Win32D3d11NtHandle(nt_handle.as_isize()),
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        for slot in new_slots {
+                            let _ = engine.retire_texture(slot.vk_texture);
+                        }
+                        return Err(format!("import_shared_texture: {err}"));
+                    }
+                };
+
+                new_slots.push(SharedSlot {
+                    surface_id: NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed),
+                    _d3d_texture: d3d_tex,
+                    nt_handle,
+                    vk_texture: vk_tex,
+                    width,
+                    height,
+                    submitted_frame: 0,
+                });
+            }
+
+            // Retire previous slots after the new ones are successfully allocated.
+            let retire_after = self.last_submitted_frame.saturating_add(RETIRE_DELAY_FRAMES);
+            for old in self.slots.drain(..) {
+                let _ = engine.retire_texture(old.vk_texture);
+                self.retired.push(RetiredSlot {
+                    retire_after_frame: retire_after,
+                    _d3d_texture: old._d3d_texture,
+                    _nt_handle: old.nt_handle,
+                });
+            }
+
+            self.slots = new_slots;
+            self.next_slot = 0;
+            self.dimensions = (width, height);
+            Ok(())
+        }
+
+        pub(super) fn on_frame_submitted(&mut self, frame_number: u64) {
+            self.last_submitted_frame = frame_number;
+            if !self.slots.is_empty() {
+                self.slots[self.next_slot].submitted_frame = frame_number;
+                self.next_slot = (self.next_slot + 1) % self.slots.len();
+            }
+            self.retired
+                .retain(|slot| frame_number < slot.retire_after_frame);
+        }
+
+        pub(super) fn poll_latest_surface(
+            &mut self,
+            engine: &GraphicsEngine,
+        ) -> RhiResult<Option<gpui::Win32SharedSurface>> {
+            if self.slots.is_empty() {
+                return Ok(self.latest_surface);
+            }
+            let completed = engine.completed_frame()?;
+
+            let mut best: Option<&SharedSlot> = None;
+            for slot in &self.slots {
+                if slot.submitted_frame > 0
+                    && slot.submitted_frame <= completed
+                    && best.is_none_or(|b| slot.submitted_frame > b.submitted_frame)
+                {
+                    best = Some(slot);
+                }
+            }
+
+            if let Some(slot) = best {
+                self.latest_surface = Some(gpui::Win32SharedSurface {
+                    id: slot.surface_id,
+                    nt_handle: slot.nt_handle.as_isize(),
+                    width: slot.width,
+                    height: slot.height,
+                });
+            }
+            Ok(self.latest_surface)
+        }
+
+        pub(super) fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+            for slot in self.slots.drain(..) {
+                engine.retire_texture(slot.vk_texture)?;
+            }
+            self.retired.clear();
+            self.latest_surface = None;
+            self.next_slot = 0;
+            Ok(())
+        }
+    }
+}
+
 /// Zero-copy native shared-surface sink with automatic fallback to [`ReadbackFrameSink`].
 pub struct SharedSurfaceFrameSink {
     caps: SharedSurfaceCapabilities,
+    #[cfg(target_os = "windows")]
+    win32: Option<win32_shared::Win32SharedSurfacePool>,
     fallback: ReadbackFrameSink,
 }
 
 impl SharedSurfaceFrameSink {
+    /// Creates a `SharedSurfaceFrameSink` without a live [`GraphicsEngine`] (falls back to
+    /// [`ReadbackFrameSink`]). Prefer [`Self::new_for_engine`] when a `GraphicsEngine` is available.
     #[must_use]
     pub fn new(format: TextureFormat, backend: Backend) -> Self {
         let caps = SharedSurfaceCapabilities::probe(backend);
@@ -318,6 +697,62 @@ impl SharedSurfaceFrameSink {
         }
         Self {
             caps,
+            #[cfg(target_os = "windows")]
+            win32: None,
+            fallback: ReadbackFrameSink::new(format),
+        }
+    }
+
+    /// Creates a `SharedSurfaceFrameSink` bound to `engine`, activating zero-copy GPU sharing
+    /// when supported and falling back to [`ReadbackFrameSink`] otherwise.
+    #[must_use]
+    pub fn new_for_engine(format: TextureFormat, engine: &GraphicsEngine) -> Self {
+        let mut caps = SharedSurfaceCapabilities::probe_engine(engine);
+
+        #[cfg(target_os = "windows")]
+        let win32 = if caps.zero_copy_supported {
+            match engine
+                .adapter_luid()
+                .ok_or_else(|| "Vulkan adapter LUID unavailable".to_string())
+                .and_then(|luid| win32_shared::Win32SharedSurfacePool::new(format, luid))
+            {
+                Ok(pool) => {
+                    log::info!(
+                        "SharedSurfaceFrameSink active ({})",
+                        caps.mechanism
+                    );
+                    Some(pool)
+                }
+                Err(err) => {
+                    log::warn!(
+                        "SharedSurfaceFrameSink initialization failed ({err}); falling back to ReadbackFrameSink"
+                    );
+                    caps.zero_copy_supported = false;
+                    None
+                }
+            }
+        } else {
+            log::info!(
+                "SharedSurfaceFrameSink ({}) unavailable on {:?}; using ReadbackFrameSink fallback",
+                caps.mechanism,
+                caps.backend
+            );
+            None
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        if !caps.zero_copy_supported {
+            log::info!(
+                "SharedSurfaceFrameSink ({}) unavailable on {:?}; using ReadbackFrameSink fallback",
+                caps.mechanism,
+                caps.backend
+            );
+        }
+
+        Self {
+            caps,
+            #[cfg(target_os = "windows")]
+            win32,
             fallback: ReadbackFrameSink::new(format),
         }
     }
@@ -338,37 +773,80 @@ impl ViewportFrameSink for SharedSurfaceFrameSink {
     }
 
     fn resize(&mut self, engine: &mut GraphicsEngine, width: u32, height: u32) -> RhiResult<()> {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_mut() {
+            match pool.resize(engine, width, height) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    log::warn!(
+                        "SharedSurfaceFrameSink resize failed ({err}); switching to ReadbackFrameSink fallback"
+                    );
+                    let _ = pool.retire(engine);
+                    self.win32 = None;
+                    self.caps.zero_copy_supported = false;
+                }
+            }
+        }
         self.fallback.resize(engine, width, height)
     }
 
     fn dimensions(&self) -> (u32, u32) {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_ref() {
+            return pool.dimensions();
+        }
         self.fallback.dimensions()
     }
 
     fn target_format(&self) -> TextureFormat {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_ref() {
+            return pool.target_format();
+        }
         self.fallback.target_format()
     }
 
     fn target_texture(&self) -> Option<TextureId> {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_ref() {
+            return pool.target_texture();
+        }
         self.fallback.target_texture()
     }
 
     fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture) {
+        #[cfg(target_os = "windows")]
+        if self.win32.is_some() {
+            graph.set_texture_final_state(color_target, ResourceState::ExternalRead);
+            return;
+        }
         self.fallback.record_publish_pass(graph, color_target);
     }
 
     fn on_frame_submitted(&mut self, frame_number: u64) {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_mut() {
+            pool.on_frame_submitted(frame_number);
+            return;
+        }
         self.fallback.on_frame_submitted(frame_number);
     }
 
-    fn poll_latest_image(
-        &mut self,
-        engine: &GraphicsEngine,
-    ) -> RhiResult<Option<Arc<RenderImage>>> {
-        self.fallback.poll_latest_image(engine)
+    fn poll_latest_frame(&mut self, engine: &GraphicsEngine) -> RhiResult<Option<ViewportFrame>> {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_mut() {
+            return Ok(pool
+                .poll_latest_surface(engine)?
+                .map(ViewportFrame::SharedSurface));
+        }
+        self.fallback.poll_latest_frame(engine)
     }
 
     fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        #[cfg(target_os = "windows")]
+        if let Some(mut pool) = self.win32.take() {
+            pool.retire(engine)?;
+        }
         self.fallback.retire(engine)
     }
 }
@@ -386,6 +864,20 @@ impl ActiveViewportSink {
             ViewportSinkKind::Readback => Self::Readback(ReadbackFrameSink::new(format)),
             ViewportSinkKind::SharedSurface => {
                 Self::SharedSurface(SharedSurfaceFrameSink::new(format, backend))
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn new_for_engine(
+        kind: ViewportSinkKind,
+        format: TextureFormat,
+        engine: &GraphicsEngine,
+    ) -> Self {
+        match kind {
+            ViewportSinkKind::Readback => Self::Readback(ReadbackFrameSink::new(format)),
+            ViewportSinkKind::SharedSurface => {
+                Self::SharedSurface(SharedSurfaceFrameSink::new_for_engine(format, engine))
             }
         }
     }
@@ -441,13 +933,10 @@ impl ViewportFrameSink for ActiveViewportSink {
         }
     }
 
-    fn poll_latest_image(
-        &mut self,
-        engine: &GraphicsEngine,
-    ) -> RhiResult<Option<Arc<RenderImage>>> {
+    fn poll_latest_frame(&mut self, engine: &GraphicsEngine) -> RhiResult<Option<ViewportFrame>> {
         match self {
-            Self::Readback(s) => s.poll_latest_image(engine),
-            Self::SharedSurface(s) => s.poll_latest_image(engine),
+            Self::Readback(s) => s.poll_latest_frame(engine),
+            Self::SharedSurface(s) => s.poll_latest_frame(engine),
         }
     }
 

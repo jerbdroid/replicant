@@ -69,7 +69,7 @@ use crate::viewport::{
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
     ActiveViewportSink, ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink,
-    ViewportFrameSink, ViewportSinkKind,
+    ViewportFrame, ViewportFrameSink, ViewportSinkKind,
 };
 
 /// File category displayed in the Asset Browser panel.
@@ -251,7 +251,7 @@ pub struct InspectedEntity {
 struct EditorViewportState {
     sink: ActiveViewportSink,
     desired_size: (u32, u32),
-    latest_image: Option<Arc<RenderImage>>,
+    latest_frame: Option<ViewportFrame>,
 }
 
 /// ECS resource synchronized by [`pie_scene_transition_sync_system`] when a script transitions
@@ -337,15 +337,20 @@ impl Plugin for EditorHostPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), AppError> {
-        let backend = app
-            .world()
-            .non_send_resource::<GraphicsEngine>()
-            .map(|e| e.active_backend())
-            .unwrap_or(replicant::rhi::Backend::Vulkan);
+        let sink = match app.world().non_send_resource::<GraphicsEngine>() {
+            Some(engine) => {
+                ActiveViewportSink::new_for_engine(self.sink_kind, self.target_format, engine)
+            }
+            None => ActiveViewportSink::new(
+                self.sink_kind,
+                self.target_format,
+                replicant::rhi::Backend::Vulkan,
+            ),
+        };
         app.insert_non_send_resource(EditorViewportState {
-            sink: ActiveViewportSink::new(self.sink_kind, self.target_format, backend),
+            sink,
             desired_size: self.initial_size,
-            latest_image: None,
+            latest_frame: None,
         });
         Ok(())
     }
@@ -421,7 +426,7 @@ fn render_editor_offscreen_viewport_system(
     })?;
 
     vp_state.sink.on_frame_submitted(frame_num);
-    vp_state.latest_image = vp_state.sink.poll_latest_image(&engine)?;
+    vp_state.latest_frame = vp_state.sink.poll_latest_frame(&engine)?;
     frame.frame_number = frame_num;
     frame.presented_frames += 1;
     Ok(())
@@ -2320,14 +2325,22 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         ))
     }
 
-    /// Returns the newest completed GPU viewport frame as a GPUI [`RenderImage`].
+    /// Returns the newest completed GPU viewport frame (either zero-copy shared surface or
+    /// CPU-backed [`RenderImage`]).
     #[must_use]
-    pub fn latest_image(&self) -> Option<Arc<RenderImage>> {
+    pub fn latest_frame(&self) -> Option<ViewportFrame> {
         self.app
             .as_ref()?
             .world()
             .non_send_resource::<EditorViewportState>()
-            .and_then(|s| s.latest_image.clone())
+            .and_then(|s| s.latest_frame.clone())
+    }
+
+    /// Returns the newest completed GPU viewport frame as a GPUI [`RenderImage`], if using
+    /// CPU readback.
+    #[must_use]
+    pub fn latest_image(&self) -> Option<Arc<RenderImage>> {
+        self.latest_frame().and_then(|f| f.as_image())
     }
 
     #[must_use]
@@ -4699,7 +4712,11 @@ mod tests {
         })
         .expect("EngineHost::new with SharedSurface fallback should succeed");
 
-        assert_eq!(host.stats().sink_name, "SharedSurface(Fallback)");
+        let sink_name = host.stats().sink_name;
+        assert!(
+            sink_name == "SharedSurface" || sink_name == "SharedSurface(Fallback)",
+            "unexpected sink_name: {sink_name}"
+        );
 
         // Console command execution & CVar snapshot
         host.run_console_command("help");
@@ -4717,11 +4734,37 @@ mod tests {
                 .any(|e| e.name == "demo.rscene.ron" && e.kind == AssetKind::Scene)
         );
 
-        // Step offscreen frames through SharedSurfaceFrameSink fallback
+        // Step offscreen frames through SharedSurfaceFrameSink (zero-copy on Windows, fallback elsewhere)
         for _ in 0..4 {
             host.step_frame().unwrap();
         }
-        assert!(host.latest_image().is_some());
+        if sink_name == "SharedSurface" {
+            #[cfg(target_os = "windows")]
+            {
+                match host.latest_frame() {
+                    Some(ViewportFrame::SharedSurface(surf)) => {
+                        assert_eq!((surf.width, surf.height), (96, 64));
+                        assert_ne!(surf.nt_handle, 0);
+                    }
+                    _ => panic!("expected ViewportFrame::SharedSurface when zero-copy is active"),
+                }
+
+                // Verify resize reallocates shared surfaces cleanly without panicking.
+                host.resize_viewport(128, 96, 1.0);
+                for _ in 0..4 {
+                    host.step_frame().unwrap();
+                }
+                match host.latest_frame() {
+                    Some(ViewportFrame::SharedSurface(surf)) => {
+                        assert_eq!((surf.width, surf.height), (128, 96));
+                        assert_ne!(surf.nt_handle, 0);
+                    }
+                    _ => panic!("expected resized ViewportFrame::SharedSurface"),
+                }
+            }
+        } else {
+            assert!(host.latest_image().is_some());
+        }
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_assets);
