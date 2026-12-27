@@ -11,7 +11,7 @@ use crate::collision::systems::{
     snapshot_previous_transforms_system, sync_colliders_2d_system, sync_colliders_3d_system,
 };
 use crate::console::CVarRegistry;
-use crate::scene::SceneTypeRegistry;
+use crate::scene::{SceneTypeRegistry, propagate_transforms_system};
 
 pub const TYPE_NAME_COLLIDER_2D: &str = "replicant::Collider2d";
 pub const TYPE_NAME_COLLIDER_3D: &str = "replicant::Collider3d";
@@ -40,19 +40,24 @@ impl Plugin for CollisionPlugin {
         }
 
         // Strict FixedUpdate synchronization contract: runs on every fixed tick.
+        // Propagate parent/child transforms before syncing colliders so child colliders
+        // follow parent movement and reparenting on the very first fixed tick.
         app.add_systems(
             ScheduleLabel::FixedUpdate,
             (
                 snapshot_previous_transforms_system,
+                propagate_transforms_system,
                 sync_colliders_2d_system,
                 sync_colliders_3d_system,
             )
+                .chain()
                 .in_set(FixedUpdateSet::PrePhysics),
         );
 
         app.add_systems(
             ScheduleLabel::FixedUpdate,
             (
+                propagate_transforms_system,
                 finalize_sync_and_sensors_2d_system,
                 finalize_sync_and_sensors_3d_system,
                 forward_collision_events_to_scripts_system,

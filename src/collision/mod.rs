@@ -15,8 +15,8 @@ pub mod script_host;
 pub mod systems;
 
 pub use bridge::{
-    CollisionBridge2d, CollisionBridge3d, entity_owner_id, isolation_from_layer,
-    transform_to_pose_2d, transform_to_pose_3d,
+    CollisionBridge2d, CollisionBridge3d, entity_owner_id, global_transform_to_pose_2d,
+    global_transform_to_pose_3d, isolation_from_layer, transform_to_pose_2d, transform_to_pose_3d,
 };
 pub use components::{
     Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d, PreviousTransform,

@@ -11,13 +11,13 @@ use replicant_collision::{
 };
 
 use crate::collision::bridge::{
-    CollisionBridge2d, CollisionBridge3d, entity_owner_id, isolation_from_layer,
-    transform_to_pose_2d, transform_to_pose_3d,
+    CollisionBridge2d, CollisionBridge3d, entity_owner_id, global_transform_to_pose_2d,
+    global_transform_to_pose_3d, isolation_from_layer, transform_to_pose_2d, transform_to_pose_3d,
 };
 use crate::collision::components::{
     Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d, PreviousTransform,
 };
-use crate::scene::{IsolationLayer, SceneMember, Transform, entity_is_simulating};
+use crate::scene::{GlobalTransform, IsolationLayer, SceneMember, Transform, entity_is_simulating};
 
 /// Snapshots `Transform` into `PreviousTransform` at the start of each `FixedUpdate` tick.
 pub fn snapshot_previous_transforms_system(
@@ -32,12 +32,17 @@ pub fn snapshot_previous_transforms_system(
 
 /// Synchronizes ECS `Collider2d` components into `CollisionBridge2d::world` (`FixedUpdateSet::PrePhysics`).
 pub fn sync_colliders_2d_system(
-    mut query: QueryView<(&Transform, &Collider2d, Option<&SceneMember>)>,
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&SceneMember>,
+    )>,
     mut bridge: ResMut<CollisionBridge2d>,
 ) {
     let mut seen: HashSet<Entity> = HashSet::new();
 
-    query.for_each_slices(|entities, (transforms, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -50,7 +55,9 @@ pub fn sync_colliders_2d_system(
             let col = &colliders[i];
             let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
             let isolation = isolation_from_layer(layer);
-            let world_pose = transform_to_pose_2d(tf);
+            let world_pose = globals
+                .and_then(|gts| gts.get(i))
+                .map_or_else(|| transform_to_pose_2d(tf), global_transform_to_pose_2d);
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
@@ -93,12 +100,17 @@ pub fn sync_colliders_2d_system(
 
 /// Synchronizes ECS `Collider3d` components into `CollisionBridge3d::world` (`FixedUpdateSet::PrePhysics`).
 pub fn sync_colliders_3d_system(
-    mut query: QueryView<(&Transform, &Collider3d, Option<&SceneMember>)>,
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider3d,
+        Option<&SceneMember>,
+    )>,
     mut bridge: ResMut<CollisionBridge3d>,
 ) {
     let mut seen: HashSet<Entity> = HashSet::new();
 
-    query.for_each_slices(|entities, (transforms, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -111,7 +123,9 @@ pub fn sync_colliders_3d_system(
             let col = &colliders[i];
             let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
             let isolation = isolation_from_layer(layer);
-            let world_pose = transform_to_pose_3d(tf);
+            let world_pose = globals
+                .and_then(|gts| gts.get(i))
+                .map_or_else(|| transform_to_pose_3d(tf), global_transform_to_pose_3d);
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
@@ -154,13 +168,18 @@ pub fn sync_colliders_3d_system(
 /// Finalizes 2D collider sync after `Simulation`, updates sensor overlaps, and publishes
 /// deterministically sorted `CollisionEvent2d` transitions (`FixedUpdateSet::PostSimulation`).
 pub fn finalize_sync_and_sensors_2d_system(
-    mut query: QueryView<(&Transform, &Collider2d, Option<&SceneMember>)>,
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&SceneMember>,
+    )>,
     mut bridge: ResMut<CollisionBridge2d>,
     mut events: EventWriter<CollisionEvent2d>,
 ) {
     // Re-sync any transforms modified during Simulation.
     let mut seen: HashSet<Entity> = HashSet::new();
-    query.for_each_slices(|entities, (transforms, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -170,7 +189,11 @@ pub fn finalize_sync_and_sensors_2d_system(
             seen.insert(entity);
             if let Some(handle) = bridge.primary_handle(entity) {
                 let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
-                bridge.world.set_pose(handle, transform_to_pose_2d(&transforms[i]));
+                let world_pose = globals.and_then(|gts| gts.get(i)).map_or_else(
+                    || transform_to_pose_2d(&transforms[i]),
+                    global_transform_to_pose_2d,
+                );
+                bridge.world.set_pose(handle, world_pose);
                 bridge.world.set_local_pose(handle, colliders[i].local_pose);
                 bridge.world.set_shape(handle, colliders[i].shape.clone());
                 bridge.world.set_enabled(handle, colliders[i].enabled);
@@ -296,12 +319,17 @@ pub fn finalize_sync_and_sensors_2d_system(
 /// Finalizes 3D collider sync after `Simulation`, updates sensor overlaps, and publishes
 /// deterministically sorted `CollisionEvent3d` transitions (`FixedUpdateSet::PostSimulation`).
 pub fn finalize_sync_and_sensors_3d_system(
-    mut query: QueryView<(&Transform, &Collider3d, Option<&SceneMember>)>,
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider3d,
+        Option<&SceneMember>,
+    )>,
     mut bridge: ResMut<CollisionBridge3d>,
     mut events: EventWriter<CollisionEvent3d>,
 ) {
     let mut seen: HashSet<Entity> = HashSet::new();
-    query.for_each_slices(|entities, (transforms, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -311,7 +339,11 @@ pub fn finalize_sync_and_sensors_3d_system(
             seen.insert(entity);
             if let Some(handle) = bridge.primary_handle(entity) {
                 let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
-                bridge.world.set_pose(handle, transform_to_pose_3d(&transforms[i]));
+                let world_pose = globals.and_then(|gts| gts.get(i)).map_or_else(
+                    || transform_to_pose_3d(&transforms[i]),
+                    global_transform_to_pose_3d,
+                );
+                bridge.world.set_pose(handle, world_pose);
                 bridge.world.set_local_pose(handle, colliders[i].local_pose);
                 bridge.world.set_shape(handle, colliders[i].shape.clone());
                 bridge.world.set_enabled(handle, colliders[i].enabled);

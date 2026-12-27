@@ -12,7 +12,8 @@ use replicant_collision::{
 use replicant_gfx::Color;
 
 use crate::collision::bridge::{
-    CollisionBridge2d, CollisionBridge3d, transform_to_pose_2d, transform_to_pose_3d,
+    CollisionBridge2d, CollisionBridge3d, global_transform_to_pose_2d,
+    global_transform_to_pose_3d, transform_to_pose_2d, transform_to_pose_3d,
 };
 use crate::collision::components::{Collider2d, Collider3d};
 use crate::plugins::{DebugDraw, ViewportScale};
@@ -61,8 +62,18 @@ pub fn draw_collision_debug_system(
     ),
     mut cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
     mut cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
-    mut colliders_2d: QueryView<(&Transform, &Collider2d, Option<&SceneMember>)>,
-    mut colliders_3d: QueryView<(&Transform, &Collider3d, Option<&SceneMember>)>,
+    mut colliders_2d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&SceneMember>,
+    )>,
+    mut colliders_3d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider3d,
+        Option<&SceneMember>,
+    )>,
     mut debug_draw: ResMut<DebugDraw>,
 ) {
     if !cfg.enabled {
@@ -96,7 +107,7 @@ pub fn draw_collision_debug_system(
             };
             let world_bounds = camera_2d_world_aabb(&cam, &cam_tf);
             let shapes = bridge_2d.world.shapes();
-            colliders_2d.for_each_slices(|_, (transforms, cols, members)| {
+            colliders_2d.for_each_slices(|_, (transforms, globals, cols, members)| {
                 for i in 0..cols.len() {
                     let col = &cols[i];
                     if !col.enabled {
@@ -112,7 +123,13 @@ pub fn draw_collision_debug_system(
                     };
                     if let Some(shape) = shape {
                         let color = pick_color(&cfg, col.mobility, col.role, col.one_way.is_some());
-                        let pose = transform_to_pose_2d(&transforms[i]).compose(col.local_pose);
+                        let world_pose = globals
+                            .and_then(|gts| gts.get(i))
+                            .map_or_else(
+                                || transform_to_pose_2d(&transforms[i]),
+                                global_transform_to_pose_2d,
+                            );
+                        let pose = world_pose.compose(col.local_pose);
                         draw_shape_2d(dd, shapes, shape, pose, color, Some(world_bounds), &project);
                     }
                 }
@@ -159,7 +176,7 @@ pub fn draw_collision_debug_system(
 
         let shapes = bridge_3d.world.shapes();
         let mut drew_any = false;
-        colliders_3d.for_each_slices(|_, (transforms, cols, members)| {
+        colliders_3d.for_each_slices(|_, (transforms, globals, cols, members)| {
             for i in 0..cols.len() {
                 let col = &cols[i];
                 if !col.enabled {
@@ -175,7 +192,13 @@ pub fn draw_collision_debug_system(
                 };
                 if let Some(shape) = shape {
                     let color = pick_color(&cfg, col.mobility, col.role, col.one_way.is_some());
-                    let pose = transform_to_pose_3d(&transforms[i]).compose(col.local_pose);
+                    let world_pose = globals
+                        .and_then(|gts| gts.get(i))
+                        .map_or_else(
+                            || transform_to_pose_3d(&transforms[i]),
+                            global_transform_to_pose_3d,
+                        );
+                    let pose = world_pose.compose(col.local_pose);
                     draw_shape_3d(dd, shapes, shape, pose, color, cam_pos_3d);
                     drew_any = true;
                 }

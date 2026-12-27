@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 
 use cerberus::ecs::Entity;
-use glam::{Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use replicant_collision::{
     ColliderHandle, CollisionWorld2d, CollisionWorld3d, IsolationId, Pose2d, Pose3d, SensorState,
 };
 
-use crate::scene::{IsolationLayer, Transform};
+use crate::scene::{GlobalTransform, IsolationLayer, Transform};
 
 /// Encodes an ECS `Entity` into a deterministic 64-bit `owner_id` for `QueryFilter::exclude_owner`.
 #[inline]
@@ -39,6 +39,53 @@ pub fn transform_to_pose_2d(tf: &Transform) -> Pose2d {
 #[must_use]
 pub fn transform_to_pose_3d(tf: &Transform) -> Pose3d {
     Pose3d::new(tf.translation, tf.rotation)
+}
+
+/// Extracts a 2D `Pose2d` from a world-space `GlobalTransform` (XY translation + Z rotation).
+#[inline]
+#[must_use]
+pub fn global_transform_to_pose_2d(gt: &GlobalTransform) -> Pose2d {
+    let mat = gt.to_mat4();
+    let t = mat.w_axis;
+    let mut x = Vec2::new(mat.x_axis.x, mat.x_axis.y);
+    let y = Vec2::new(mat.y_axis.x, mat.y_axis.y);
+    // Guard against reflection (negative 2D determinant) so mirroring along X doesn't flip rotation by PI.
+    if x.perp_dot(y) < 0.0 {
+        x = -x;
+    }
+    let rotation = if x.length_squared() > 1e-12 {
+        x.y.atan2(x.x)
+    } else {
+        0.0
+    };
+    Pose2d::new(Vec2::new(t.x, t.y), rotation)
+}
+
+/// Extracts a 3D `Pose3d` from a world-space `GlobalTransform`.
+#[inline]
+#[must_use]
+pub fn global_transform_to_pose_3d(gt: &GlobalTransform) -> Pose3d {
+    let mat = gt.to_mat4();
+    let translation = mat.w_axis.truncate();
+    let mut x = mat.x_axis.truncate();
+    let mut y = mat.y_axis.truncate();
+    let mut z = mat.z_axis.truncate();
+    let lx = x.length();
+    let ly = y.length();
+    let lz = z.length();
+    let rotation = if lx > 1e-6 && ly > 1e-6 && lz > 1e-6 {
+        x /= lx;
+        y /= ly;
+        z /= lz;
+        // Handle reflection (negative determinant) so Mat3 is a proper right-handed rotation.
+        if x.cross(y).dot(z) < 0.0 {
+            x = -x;
+        }
+        Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    Pose3d::new(translation, rotation)
 }
 
 /// ECS resource bridging `Collider2d` entities with [`CollisionWorld2d`] and [`SensorState`].
@@ -184,5 +231,50 @@ impl CollisionBridge3d {
     /// Resets the collision world, sensor state, and all entity/handle mappings.
     pub fn clear(&mut self) {
         *self = Self::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn global_transform_to_pose_2d_and_3d_handle_hierarchy_and_reflection() {
+        let parent = Transform::from_xyz(10.0, 5.0, 2.0)
+            .with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+        let child = Transform::from_xyz(3.0, 0.0, 0.0);
+        let gt = GlobalTransform::from_mat4(parent.to_mat4() * child.to_mat4());
+
+        let p2 = global_transform_to_pose_2d(&gt);
+        assert!((p2.translation - Vec2::new(10.0, 8.0)).length() < 1e-4);
+        assert!((p2.rotation - FRAC_PI_2).abs() < 1e-4);
+
+        let p3 = global_transform_to_pose_3d(&gt);
+        assert!((p3.translation - Vec3::new(10.0, 8.0, 2.0)).length() < 1e-4);
+        assert!(p3.rotation.angle_between(Quat::from_rotation_z(FRAC_PI_2)) < 1e-4);
+
+        // Mirrored X scale should not flip 2D/3D rotation by PI.
+        let mirrored = GlobalTransform::from_transform(
+            &Transform::from_xyz(4.0, -2.0, 0.0).with_scale(Vec3::new(-1.0, 1.0, 1.0)),
+        );
+        let pm2 = global_transform_to_pose_2d(&mirrored);
+        assert!((pm2.translation - Vec2::new(4.0, -2.0)).length() < 1e-4);
+        assert!(pm2.rotation.abs() < 1e-4);
+
+        let pm3 = global_transform_to_pose_3d(&mirrored);
+        assert!((pm3.translation - Vec3::new(4.0, -2.0, 0.0)).length() < 1e-4);
+        assert!(pm3.rotation.angle_between(Quat::IDENTITY) < 1e-4);
+
+        // Degenerate zero scale falls back safely to identity rotation without NaN.
+        let zero = GlobalTransform::from_transform(
+            &Transform::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::ZERO),
+        );
+        let pz2 = global_transform_to_pose_2d(&zero);
+        assert_eq!(pz2.translation, Vec2::new(1.0, 2.0));
+        assert_eq!(pz2.rotation, 0.0);
+        let pz3 = global_transform_to_pose_3d(&zero);
+        assert_eq!(pz3.translation, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(pz3.rotation, Quat::IDENTITY);
     }
 }

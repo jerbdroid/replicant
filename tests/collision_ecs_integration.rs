@@ -804,3 +804,190 @@ fn half_space_debug_draw_is_finite_with_rotated_2d_and_3d_cameras() {
         "off-screen 2D half-space should be clipped away ({total_3d_only} vs {total_with_both})"
     );
 }
+
+#[test]
+fn parented_collider_2d_and_3d_follow_parent_in_collision_world() {
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), ScenePlugin, CollisionPlugin));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    let parent = replicant::spawn_spatial(built.world_mut(), Transform::from_xyz(10.0, 5.0, 0.0));
+    let child = replicant::spawn_spatial(built.world_mut(), Transform::from_xyz(2.0, 0.0, 0.0));
+    built
+        .world_mut()
+        .add_component(child, Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5))))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(child, Collider3d::new(Shape3d::box_half_extents(Vec3::splat(0.5))))
+        .unwrap();
+    replicant::set_parent(built.world_mut(), child, parent).unwrap();
+
+    // First fixed tick: child collider must already be at parent + child_local = (12, 5, 0).
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let b2 = built.world().resource::<CollisionBridge2d>().unwrap();
+        let h2 = b2.primary_handle(child).expect("2D handle registered");
+        let pose2 = b2.world.get(h2).unwrap().world_pose;
+        assert!(
+            (pose2.translation - Vec2::new(12.0, 5.0)).length() < 1e-4,
+            "expected 2D child world translation (12, 5), got {:?}",
+            pose2.translation
+        );
+        // Raycast at world (12, 5) hits; raycast at local (2, 0) misses.
+        let hit_world = b2.world.raycast(
+            Ray2d::new(Vec2::new(12.0, 10.0), Vec2::NEG_Y).unwrap(),
+            20.0,
+            QueryFilter::ALL,
+        );
+        assert_eq!(hit_world.and_then(|h| b2.entity_for_handle(h.collider)), Some(child));
+        let miss_local = b2.world.raycast(
+            Ray2d::new(Vec2::new(2.0, 10.0), Vec2::NEG_Y).unwrap(),
+            20.0,
+            QueryFilter::ALL,
+        );
+        assert!(miss_local.is_none(), "collider must not remain at local (2, 0)");
+
+        let b3 = built.world().resource::<CollisionBridge3d>().unwrap();
+        let h3 = b3.primary_handle(child).expect("3D handle registered");
+        let pose3 = b3.world.get(h3).unwrap().world_pose;
+        assert!(
+            (pose3.translation - Vec3::new(12.0, 5.0, 0.0)).length() < 1e-4,
+            "expected 3D child world translation (12, 5, 0), got {:?}",
+            pose3.translation
+        );
+        let hit3 = b3.world.raycast(
+            Ray3d::new(Vec3::new(12.0, 10.0, 0.0), Vec3::NEG_Y).unwrap(),
+            20.0,
+            QueryFilter::ALL,
+        );
+        assert_eq!(hit3.and_then(|h| b3.entity_for_handle(h.collider)), Some(child));
+    }
+
+    // Move and rotate parent +90 deg around Z -> child local (2, 0, 0) becomes world (20, -1, 0).
+    {
+        let ptf = built.world_mut().get_mut::<Transform>(parent).unwrap();
+        ptf.translation = Vec3::new(20.0, -3.0, 0.0);
+        ptf.rotation = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    }
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let b2 = built.world().resource::<CollisionBridge2d>().unwrap();
+        let h2 = b2.primary_handle(child).unwrap();
+        let pose2 = b2.world.get(h2).unwrap().world_pose;
+        assert!(
+            (pose2.translation - Vec2::new(20.0, -1.0)).length() < 1e-4,
+            "expected rotated 2D child at (20, -1), got {:?}",
+            pose2.translation
+        );
+        assert!(
+            (pose2.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "expected 2D child rotation FRAC_PI_2, got {}",
+            pose2.rotation
+        );
+
+        let b3 = built.world().resource::<CollisionBridge3d>().unwrap();
+        let h3 = b3.primary_handle(child).unwrap();
+        let pose3 = b3.world.get(h3).unwrap().world_pose;
+        assert!(
+            (pose3.translation - Vec3::new(20.0, -1.0, 0.0)).length() < 1e-4,
+            "expected rotated 3D child at (20, -1, 0), got {:?}",
+            pose3.translation
+        );
+    }
+
+    // Unparent child -> returns to its local transform (2, 0, 0) with 0 rotation.
+    assert!(replicant::remove_parent(built.world_mut(), child));
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let b2 = built.world().resource::<CollisionBridge2d>().unwrap();
+        let h2 = b2.primary_handle(child).unwrap();
+        let pose2 = b2.world.get(h2).unwrap().world_pose;
+        assert!(
+            (pose2.translation - Vec2::new(2.0, 0.0)).length() < 1e-4,
+            "expected unparented 2D child at (2, 0), got {:?}",
+            pose2.translation
+        );
+        assert!(pose2.rotation.abs() < 1e-4);
+    }
+}
+
+#[test]
+fn parented_collider_2d_debug_draw_follows_parent_when_paused() {
+    let observed_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let obs = Arc::clone(&observed_count);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        ConsolePlugin::default(),
+        DebugDrawPlugin::default(),
+        CollisionPlugin,
+        CollisionDebugPlugin::enabled(),
+    ))
+    .add_systems(
+        ScheduleLabel::PostUpdate,
+        replicant::IntoSystemConfigs::after(
+            move |dd: cerberus::scheduler::Res<DebugDraw>| {
+                *obs.lock().unwrap() = dd.segment_count();
+            },
+            replicant::PostUpdateSet::BoundsAndSpatial,
+        ),
+    );
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    // Pause Time to simulate Editor Edit mode (FixedUpdate does not run; only PostUpdate does).
+    built
+        .world_mut()
+        .resource_mut::<replicant::Time>()
+        .unwrap()
+        .pause();
+
+    let cam = replicant::spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    let mut c2 = replicant::Camera2d::default();
+    c2.viewport_physical = (1280, 720);
+    built.world_mut().add_component(cam, c2).unwrap();
+
+    let parent = replicant::spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    let child = replicant::spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    built
+        .world_mut()
+        .add_component(child, Collider2d::sensor(Shape2d::half_space(Vec2::Y).unwrap()))
+        .unwrap();
+    replicant::set_parent(built.world_mut(), child, parent).unwrap();
+
+    // Parent at origin -> child half-space is visible inside camera viewport.
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert!(
+        *observed_count.lock().unwrap() > 0,
+        "child collider should render when parent is at origin"
+    );
+
+    // Move parent far off-screen while child local Transform stays at (0, 0, 0).
+    built
+        .world_mut()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .translation = Vec3::new(0.0, -100_000.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert_eq!(
+        *observed_count.lock().unwrap(),
+        0,
+        "child collider wireframe must follow parent off-screen instead of staying at local (0, 0)"
+    );
+
+    // Move parent back to origin -> child collider wireframe reappears.
+    built
+        .world_mut()
+        .get_mut::<Transform>(parent)
+        .unwrap()
+        .translation = Vec3::ZERO;
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert!(
+        *observed_count.lock().unwrap() > 0,
+        "child collider wireframe should reappear when parent returns to origin"
+    );
+}
