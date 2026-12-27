@@ -61,6 +61,19 @@ pub fn global_transform_to_pose_2d(gt: &GlobalTransform) -> Pose2d {
     Pose2d::new(Vec2::new(t.x, t.y), rotation)
 }
 
+/// Extracts the unsigned XY scale from a world-space `GlobalTransform`.
+#[inline]
+#[must_use]
+pub fn global_transform_scale_2d(gt: &GlobalTransform) -> Vec2 {
+    let mat = gt.to_mat4();
+    let sx = Vec2::new(mat.x_axis.x, mat.x_axis.y).length();
+    let sy = Vec2::new(mat.y_axis.x, mat.y_axis.y).length();
+    Vec2::new(
+        if sx.is_finite() { sx } else { 1.0 },
+        if sy.is_finite() { sy } else { 1.0 },
+    )
+}
+
 /// Extracts a 3D `Pose3d` from a world-space `GlobalTransform`.
 #[inline]
 #[must_use]

@@ -991,3 +991,109 @@ fn parented_collider_2d_debug_draw_follows_parent_when_paused() {
         "child collider wireframe should reappear when parent returns to origin"
     );
 }
+
+#[test]
+fn collider_2d_match_sprite_follows_sprite_resize_and_scale() {
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), CollisionPlugin));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    let follow = built.world_mut().spawn();
+    built
+        .world_mut()
+        .add_component(follow, Transform::from_xyz(0.0, 0.0, 0.0))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(
+            follow,
+            replicant::Sprite::solid(Vec2::new(2.0, 4.0), replicant::Color::WHITE)
+                .with_anchor(Vec2::new(0.5, 0.0)),
+        )
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(
+            follow,
+            Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5))).with_match_sprite(true),
+        )
+        .unwrap();
+
+    let manual = built.world_mut().spawn();
+    built
+        .world_mut()
+        .add_component(manual, Transform::from_xyz(10.0, 0.0, 0.0))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(
+            manual,
+            replicant::Sprite::solid(Vec2::new(2.0, 4.0), replicant::Color::WHITE),
+        )
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(
+            manual,
+            Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5))),
+        )
+        .unwrap();
+
+    // Tick 1: initial sync matches sprite size & bottom-center anchor.
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+        let fh = bridge.primary_handle(follow).unwrap();
+        let frec = bridge.world.get(fh).unwrap();
+        assert_eq!(
+            bridge.world.shapes().get(frec.shape_id),
+            Some(&Shape2d::box_half_extents(Vec2::new(1.0, 2.0)))
+        );
+        assert!((frec.local_pose.translation - Vec2::new(0.0, 2.0)).length() < 1e-5);
+
+        let mh = bridge.primary_handle(manual).unwrap();
+        let mrec = bridge.world.get(mh).unwrap();
+        assert_eq!(
+            bridge.world.shapes().get(mrec.shape_id),
+            Some(&Shape2d::box_half_extents(Vec2::splat(0.5)))
+        );
+    }
+
+    // Resize sprite & apply Transform::scale (like GizmoTool::Size + GizmoTool::Scale).
+    built
+        .world_mut()
+        .get_mut::<replicant::Sprite>(follow)
+        .unwrap()
+        .custom_size = Some(Vec2::new(6.0, 2.0));
+    built
+        .world_mut()
+        .get_mut::<Transform>(follow)
+        .unwrap()
+        .scale = Vec3::new(1.0, 1.5, 1.0);
+    built
+        .world_mut()
+        .get_mut::<replicant::Sprite>(manual)
+        .unwrap()
+        .custom_size = Some(Vec2::new(8.0, 8.0));
+
+    // Tick 2: follow collider updates; manual collider stays untouched.
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+        let fh = bridge.primary_handle(follow).unwrap();
+        let frec = bridge.world.get(fh).unwrap();
+        assert_eq!(
+            bridge.world.shapes().get(frec.shape_id),
+            Some(&Shape2d::box_half_extents(Vec2::new(3.0, 1.5)))
+        );
+        assert!((frec.local_pose.translation - Vec2::new(0.0, 1.5)).length() < 1e-5);
+
+        let mh = bridge.primary_handle(manual).unwrap();
+        let mrec = bridge.world.get(mh).unwrap();
+        assert_eq!(
+            bridge.world.shapes().get(mrec.shape_id),
+            Some(&Shape2d::box_half_extents(Vec2::splat(0.5)))
+        );
+    }
+}

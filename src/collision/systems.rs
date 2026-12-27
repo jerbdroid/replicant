@@ -5,19 +5,23 @@ use std::collections::HashSet;
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::events::EventWriter;
 use cerberus::scheduler::ResMut;
+use glam::Vec2;
 use replicant_collision::{
     ColliderDesc2d, ColliderDesc3d, ColliderHandle, ColliderRole, QueryFilter, RawSensorEvent,
     TriggerExitReason,
 };
 
 use crate::collision::bridge::{
-    CollisionBridge2d, CollisionBridge3d, entity_owner_id, global_transform_to_pose_2d,
-    global_transform_to_pose_3d, isolation_from_layer, transform_to_pose_2d, transform_to_pose_3d,
+    CollisionBridge2d, CollisionBridge3d, entity_owner_id, global_transform_scale_2d,
+    global_transform_to_pose_2d, global_transform_to_pose_3d, isolation_from_layer,
+    transform_to_pose_2d, transform_to_pose_3d,
 };
 use crate::collision::components::{
     Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d, PreviousTransform,
 };
-use crate::scene::{GlobalTransform, IsolationLayer, SceneMember, Transform, entity_is_simulating};
+use crate::scene::{
+    GlobalTransform, IsolationLayer, SceneMember, Sprite, Transform, entity_is_simulating,
+};
 
 /// Snapshots `Transform` into `PreviousTransform` at the start of each `FixedUpdate` tick.
 pub fn snapshot_previous_transforms_system(
@@ -36,13 +40,14 @@ pub fn sync_colliders_2d_system(
         &Transform,
         Option<&GlobalTransform>,
         &Collider2d,
+        Option<&Sprite>,
         Option<&SceneMember>,
     )>,
     mut bridge: ResMut<CollisionBridge2d>,
 ) {
     let mut seen: HashSet<Entity> = HashSet::new();
 
-    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, sprites, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -53,24 +58,30 @@ pub fn sync_colliders_2d_system(
 
             let tf = &transforms[i];
             let col = &colliders[i];
+            let sprite = sprites.and_then(|ss| ss.get(i));
             let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
             let isolation = isolation_from_layer(layer);
-            let world_pose = globals
-                .and_then(|gts| gts.get(i))
-                .map_or_else(|| transform_to_pose_2d(tf), global_transform_to_pose_2d);
+            let gt = globals.and_then(|gts| gts.get(i));
+            let world_pose =
+                gt.map_or_else(|| transform_to_pose_2d(tf), global_transform_to_pose_2d);
+            let world_scale = gt.map_or_else(
+                || Vec2::new(tf.scale.x.abs(), tf.scale.y.abs()),
+                global_transform_scale_2d,
+            );
+            let (shape, local_pose) = col.resolve_shape_and_pose(sprite, world_scale);
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
-                bridge.world.set_local_pose(handle, col.local_pose);
-                bridge.world.set_shape(handle, col.shape.clone());
+                bridge.world.set_local_pose(handle, local_pose);
+                bridge.world.set_shape(handle, shape);
                 bridge.world.set_enabled(handle, col.enabled);
                 bridge.world.set_filter(handle, col.filter);
                 bridge.world.set_isolation(handle, isolation);
                 bridge.world.set_one_way(handle, col.one_way);
             } else {
                 let desc = ColliderDesc2d {
-                    shape: col.shape.clone(),
-                    local_pose: col.local_pose,
+                    shape,
+                    local_pose,
                     world_pose,
                     mobility: col.mobility,
                     role: col.role,
@@ -172,6 +183,7 @@ pub fn finalize_sync_and_sensors_2d_system(
         &Transform,
         Option<&GlobalTransform>,
         &Collider2d,
+        Option<&Sprite>,
         Option<&SceneMember>,
     )>,
     mut bridge: ResMut<CollisionBridge2d>,
@@ -179,7 +191,7 @@ pub fn finalize_sync_and_sensors_2d_system(
 ) {
     // Re-sync any transforms modified during Simulation.
     let mut seen: HashSet<Entity> = HashSet::new();
-    query.for_each_slices(|entities, (transforms, globals, colliders, members)| {
+    query.for_each_slices(|entities, (transforms, globals, colliders, sprites, members)| {
         for i in 0..entities.len() {
             let member = members.and_then(|ms| ms.get(i));
             if !entity_is_simulating(member) {
@@ -189,13 +201,21 @@ pub fn finalize_sync_and_sensors_2d_system(
             seen.insert(entity);
             if let Some(handle) = bridge.primary_handle(entity) {
                 let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
-                let world_pose = globals.and_then(|gts| gts.get(i)).map_or_else(
+                let gt = globals.and_then(|gts| gts.get(i));
+                let world_pose = gt.map_or_else(
                     || transform_to_pose_2d(&transforms[i]),
                     global_transform_to_pose_2d,
                 );
+                let world_scale = gt.map_or_else(
+                    || Vec2::new(transforms[i].scale.x.abs(), transforms[i].scale.y.abs()),
+                    global_transform_scale_2d,
+                );
+                let sprite = sprites.and_then(|ss| ss.get(i));
+                let (shape, local_pose) =
+                    colliders[i].resolve_shape_and_pose(sprite, world_scale);
                 bridge.world.set_pose(handle, world_pose);
-                bridge.world.set_local_pose(handle, colliders[i].local_pose);
-                bridge.world.set_shape(handle, colliders[i].shape.clone());
+                bridge.world.set_local_pose(handle, local_pose);
+                bridge.world.set_shape(handle, shape);
                 bridge.world.set_enabled(handle, colliders[i].enabled);
                 bridge.world.set_filter(handle, colliders[i].filter);
                 bridge

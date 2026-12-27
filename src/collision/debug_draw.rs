@@ -12,14 +12,14 @@ use replicant_collision::{
 use replicant_gfx::Color;
 
 use crate::collision::bridge::{
-    CollisionBridge2d, CollisionBridge3d, global_transform_to_pose_2d,
+    CollisionBridge2d, CollisionBridge3d, global_transform_scale_2d, global_transform_to_pose_2d,
     global_transform_to_pose_3d, transform_to_pose_2d, transform_to_pose_3d,
 };
 use crate::collision::components::{Collider2d, Collider3d};
 use crate::plugins::{DebugDraw, ViewportScale};
 use crate::scene::scene_2d::prefer_active_camera_2d;
 use crate::scene::{
-    Camera, Camera2d, GlobalTransform, SceneMember, Transform, camera_is_visible,
+    Camera, Camera2d, GlobalTransform, SceneMember, Sprite, Transform, camera_is_visible,
     entity_visible_to_layers,
 };
 
@@ -66,6 +66,7 @@ pub fn draw_collision_debug_system(
         &Transform,
         Option<&GlobalTransform>,
         &Collider2d,
+        Option<&Sprite>,
         Option<&SceneMember>,
     )>,
     mut colliders_3d: QueryView<(
@@ -107,7 +108,7 @@ pub fn draw_collision_debug_system(
             };
             let world_bounds = camera_2d_world_aabb(&cam, &cam_tf);
             let shapes = bridge_2d.world.shapes();
-            colliders_2d.for_each_slices(|_, (transforms, globals, cols, members)| {
+            colliders_2d.for_each_slices(|_, (transforms, globals, cols, sprites, members)| {
                 for i in 0..cols.len() {
                     let col = &cols[i];
                     if !col.enabled {
@@ -117,19 +118,25 @@ pub fn draw_collision_debug_system(
                     if !entity_visible_to_layers(member, cam.render_layers) {
                         continue;
                     }
-                    let shape = match &col.shape {
+                    let sprite = sprites.and_then(|ss| ss.get(i));
+                    let gt = globals.and_then(|gts| gts.get(i));
+                    let world_pose = gt.map_or_else(
+                        || transform_to_pose_2d(&transforms[i]),
+                        global_transform_to_pose_2d,
+                    );
+                    let world_scale = gt.map_or_else(
+                        || Vec2::new(transforms[i].scale.x.abs(), transforms[i].scale.y.abs()),
+                        global_transform_scale_2d,
+                    );
+                    let (resolved_shape, local_pose) =
+                        col.resolve_shape_and_pose(sprite, world_scale);
+                    let shape = match &resolved_shape {
                         ShapeSource2d::Inline(s) => Some(s),
                         ShapeSource2d::Shared(id) => shapes.get(*id),
                     };
                     if let Some(shape) = shape {
                         let color = pick_color(&cfg, col.mobility, col.role, col.one_way.is_some());
-                        let world_pose = globals
-                            .and_then(|gts| gts.get(i))
-                            .map_or_else(
-                                || transform_to_pose_2d(&transforms[i]),
-                                global_transform_to_pose_2d,
-                            );
-                        let pose = world_pose.compose(col.local_pose);
+                        let pose = world_pose.compose(local_pose);
                         draw_shape_2d(dd, shapes, shape, pose, color, Some(world_bounds), &project);
                     }
                 }

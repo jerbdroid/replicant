@@ -2951,6 +2951,8 @@ impl InspectorPanel {
         &self,
         entity: Entity,
         collider: Collider2d,
+        sprite: Option<Sprite>,
+        scale_xy: Vec2,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("Collider2d");
@@ -2991,88 +2993,149 @@ impl InspectorPanel {
             )
         };
 
-        // Top row: Enabled, Mobility, Role, One-Way
+        let following_sprite = collider.match_sprite && sprite.is_some();
+
+        // Top row: Enabled, Mobility, Role, One-Way, Follow Sprite
         let c_en = collider.clone();
         let c_mob = collider.clone();
         let c_role = collider.clone();
         let c_ow = collider.clone();
-        card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .child(small_chip(
-                    "col2d-enabled",
-                    if collider.enabled { "Enabled" } else { "Disabled" },
-                    collider.enabled,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = c_en.clone();
-                        next.enabled = !next.enabled;
-                        this.run_cmd(edit_cmd(&c_en, next), cx);
-                    }),
-                ))
-                .child(small_chip(
-                    "col2d-mobility",
-                    match collider.mobility {
-                        ColliderMobility::Static => "Static",
-                        ColliderMobility::Kinematic => "Kinematic",
-                    },
-                    collider.mobility == ColliderMobility::Kinematic,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = c_mob.clone();
-                        next.mobility = match next.mobility {
-                            ColliderMobility::Static => ColliderMobility::Kinematic,
-                            ColliderMobility::Kinematic => ColliderMobility::Static,
-                        };
-                        this.run_cmd(edit_cmd(&c_mob, next), cx);
-                    }),
-                ))
-                .child(small_chip(
-                    "col2d-role",
-                    match collider.role {
-                        ColliderRole::Solid => "Solid",
-                        ColliderRole::Sensor => "Sensor",
-                    },
-                    collider.role == ColliderRole::Sensor,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = c_role.clone();
-                        next.role = match next.role {
-                            ColliderRole::Solid => ColliderRole::Sensor,
-                            ColliderRole::Sensor => ColliderRole::Solid,
-                        };
-                        this.run_cmd(edit_cmd(&c_role, next), cx);
-                    }),
-                ))
-                .child(small_chip(
-                    "col2d-oneway",
-                    "One-Way",
-                    collider.one_way.is_some(),
-                    cx.listener(move |this, _, _, cx| {
-                        let mut next = c_ow.clone();
-                        next.one_way = if next.one_way.is_some() {
-                            None
-                        } else {
-                            Some(OneWayPolicy2d::UP)
-                        };
-                        this.run_cmd(edit_cmd(&c_ow, next), cx);
-                    }),
-                )),
-        );
+        let mut top_row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .child(small_chip(
+                "col2d-enabled",
+                if collider.enabled { "Enabled" } else { "Disabled" },
+                collider.enabled,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = c_en.clone();
+                    next.enabled = !next.enabled;
+                    this.run_cmd(edit_cmd(&c_en, next), cx);
+                }),
+            ))
+            .child(small_chip(
+                "col2d-mobility",
+                match collider.mobility {
+                    ColliderMobility::Static => "Static",
+                    ColliderMobility::Kinematic => "Kinematic",
+                },
+                collider.mobility == ColliderMobility::Kinematic,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = c_mob.clone();
+                    next.mobility = match next.mobility {
+                        ColliderMobility::Static => ColliderMobility::Kinematic,
+                        ColliderMobility::Kinematic => ColliderMobility::Static,
+                    };
+                    this.run_cmd(edit_cmd(&c_mob, next), cx);
+                }),
+            ))
+            .child(small_chip(
+                "col2d-role",
+                match collider.role {
+                    ColliderRole::Solid => "Solid",
+                    ColliderRole::Sensor => "Sensor",
+                },
+                collider.role == ColliderRole::Sensor,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = c_role.clone();
+                    next.role = match next.role {
+                        ColliderRole::Solid => ColliderRole::Sensor,
+                        ColliderRole::Sensor => ColliderRole::Solid,
+                    };
+                    this.run_cmd(edit_cmd(&c_role, next), cx);
+                }),
+            ))
+            .child(small_chip(
+                "col2d-oneway",
+                "One-Way",
+                collider.one_way.is_some(),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = c_ow.clone();
+                    next.one_way = if next.one_way.is_some() {
+                        None
+                    } else {
+                        Some(OneWayPolicy2d::UP)
+                    };
+                    this.run_cmd(edit_cmd(&c_ow, next), cx);
+                }),
+            ));
+        if let Some(ref spr) = sprite {
+            let c_follow = collider.clone();
+            let spr_follow = spr.clone();
+            top_row = top_row.child(small_chip(
+                "col2d-follow-sprite",
+                "Follow Sprite",
+                collider.match_sprite,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = c_follow.clone();
+                    if next.match_sprite {
+                        let (resolved_shape, resolved_pose) =
+                            next.resolve_shape_and_pose(Some(&spr_follow), scale_xy);
+                        next.shape = resolved_shape;
+                        next.local_pose = resolved_pose;
+                        next.match_sprite = false;
+                    } else {
+                        next.match_sprite = true;
+                    }
+                    this.run_cmd(edit_cmd(&c_follow, next), cx);
+                }),
+            ));
+        }
+        card = card.child(top_row);
 
-        // Shape selector chips: Box / Circle / Capsule / HalfSpace
-        let (is_box, is_circle, is_capsule, is_half_space) = match &collider.shape {
-            ShapeSource2d::Inline(Shape2d::Box { .. }) => (true, false, false, false),
-            ShapeSource2d::Inline(Shape2d::Circle(_)) => (false, true, false, false),
-            ShapeSource2d::Inline(Shape2d::Capsule(_)) => (false, false, true, false),
-            ShapeSource2d::Inline(Shape2d::HalfSpace(_)) => (false, false, false, true),
-            _ => (false, false, false, false),
-        };
-        let c_box = collider.clone();
-        let c_cir = collider.clone();
-        let c_cap = collider.clone();
-        let c_hs = collider.clone();
-        card = card.child(
-            div()
+        if following_sprite {
+            let spr_ref = sprite.as_ref().unwrap();
+            let (resolved_shape, _) = collider.resolve_shape_and_pose(Some(spr_ref), scale_xy);
+            let shape_label = match resolved_shape {
+                ShapeSource2d::Inline(Shape2d::Box { .. }) => "Box",
+                ShapeSource2d::Inline(Shape2d::Circle(_)) => "Circle",
+                ShapeSource2d::Inline(Shape2d::Capsule(_)) => "Capsule",
+                _ => "Shape",
+            };
+            let c_bake = collider.clone();
+            let spr_bake = spr_ref.clone();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!("Following Sprite ({shape_label})")),
+                    )
+                    .child(small_chip(
+                        "col2d-bake-custom",
+                        "Bake to Custom",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = c_bake.clone();
+                            let (baked_shape, baked_pose) =
+                                next.resolve_shape_and_pose(Some(&spr_bake), scale_xy);
+                            next.shape = baked_shape;
+                            next.local_pose = baked_pose;
+                            next.match_sprite = false;
+                            this.run_cmd(edit_cmd(&c_bake, next), cx);
+                        }),
+                    )),
+            );
+        } else {
+            // Shape selector chips: Box / Circle / Capsule / HalfSpace (+ one-shot Match Sprite)
+            let (is_box, is_circle, is_capsule, is_half_space) = match &collider.shape {
+                ShapeSource2d::Inline(Shape2d::Box { .. }) => (true, false, false, false),
+                ShapeSource2d::Inline(Shape2d::Circle(_)) => (false, true, false, false),
+                ShapeSource2d::Inline(Shape2d::Capsule(_)) => (false, false, true, false),
+                ShapeSource2d::Inline(Shape2d::HalfSpace(_)) => (false, false, false, true),
+                _ => (false, false, false, false),
+            };
+            let c_box = collider.clone();
+            let c_cir = collider.clone();
+            let c_cap = collider.clone();
+            let c_hs = collider.clone();
+            let mut shape_row = div()
                 .flex()
                 .flex_wrap()
                 .gap(px(4.0))
@@ -3082,7 +3145,8 @@ impl InspectorPanel {
                     is_box,
                     cx.listener(move |this, _, _, cx| {
                         let mut next = c_box.clone();
-                        next.shape = ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::splat(0.5)));
+                        next.shape =
+                            ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::splat(0.5)));
                         this.run_cmd(edit_cmd(&c_box, next), cx);
                     }),
                 ))
@@ -3117,11 +3181,29 @@ impl InspectorPanel {
                             this.run_cmd(edit_cmd(&c_hs, next), cx);
                         }
                     }),
-                )),
-        );
+                ));
+            if let Some(ref spr) = sprite {
+                let c_match = collider.clone();
+                let spr_match = spr.clone();
+                shape_row = shape_row.child(small_chip(
+                    "col2d-preset-match-sprite",
+                    "Match Sprite",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_match.clone();
+                        let (matched_shape, matched_pose) =
+                            Collider2d::shape_from_sprite(&spr_match, scale_xy);
+                        next.shape = ShapeSource2d::Inline(matched_shape);
+                        next.local_pose = matched_pose;
+                        next.match_sprite = false;
+                        this.run_cmd(edit_cmd(&c_match, next), cx);
+                    }),
+                ));
+            }
+            card = card.child(shape_row);
 
-        // Shape dimension steppers
-        match &collider.shape {
+            // Shape dimension steppers
+            match &collider.shape {
             ShapeSource2d::Inline(Shape2d::Box { half_extents }) => {
                 let he = *half_extents;
                 let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
@@ -3396,7 +3478,8 @@ impl InspectorPanel {
                             )),
                     );
             }
-            _ => {}
+                _ => {}
+            }
         }
 
         // Local offset X/Y
@@ -6193,7 +6276,16 @@ impl Render for InspectorPanel {
                 ));
             }
             if let Some(collider) = info.collider_2d.clone() {
-                body = body.child(self.render_collider_2d_card(entity, collider, cx));
+                let scale_xy = info
+                    .transform
+                    .map_or(Vec2::ONE, |tf| Vec2::new(tf.scale.x.abs(), tf.scale.y.abs()));
+                body = body.child(self.render_collider_2d_card(
+                    entity,
+                    collider,
+                    info.sprite.clone(),
+                    scale_xy,
+                    cx,
+                ));
             }
             if let Some(collider) = info.collider_3d.clone() {
                 body = body.child(self.render_collider_3d_card(entity, collider, cx));
