@@ -171,11 +171,14 @@ pub fn finalize_sync_and_sensors_2d_system(
             if let Some(handle) = bridge.primary_handle(entity) {
                 let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
                 bridge.world.set_pose(handle, transform_to_pose_2d(&transforms[i]));
+                bridge.world.set_local_pose(handle, colliders[i].local_pose);
+                bridge.world.set_shape(handle, colliders[i].shape.clone());
                 bridge.world.set_enabled(handle, colliders[i].enabled);
                 bridge.world.set_filter(handle, colliders[i].filter);
                 bridge
                     .world
                     .set_isolation(handle, isolation_from_layer(layer));
+                bridge.world.set_one_way(handle, colliders[i].one_way);
             }
         }
     });
@@ -309,11 +312,14 @@ pub fn finalize_sync_and_sensors_3d_system(
             if let Some(handle) = bridge.primary_handle(entity) {
                 let layer = member.map_or(IsolationLayer::DEFAULT, |m| m.layer);
                 bridge.world.set_pose(handle, transform_to_pose_3d(&transforms[i]));
+                bridge.world.set_local_pose(handle, colliders[i].local_pose);
+                bridge.world.set_shape(handle, colliders[i].shape.clone());
                 bridge.world.set_enabled(handle, colliders[i].enabled);
                 bridge.world.set_filter(handle, colliders[i].filter);
                 bridge
                     .world
                     .set_isolation(handle, isolation_from_layer(layer));
+                bridge.world.set_one_way(handle, colliders[i].one_way);
             }
         }
     });
@@ -439,7 +445,11 @@ fn classify_exit_reason_2d(
     let (Some(s_rec), Some(o_rec)) = (world.get(sensor), world.get(other)) else {
         return TriggerExitReason::Destroyed;
     };
-    if !s_rec.enabled || !o_rec.enabled {
+    if !s_rec.enabled
+        || !o_rec.enabled
+        || world.validate_collider(sensor).is_err()
+        || world.validate_collider(other).is_err()
+    {
         return TriggerExitReason::Disabled;
     }
     if s_rec.isolation != o_rec.isolation {
@@ -463,7 +473,11 @@ fn classify_exit_reason_3d(
     let (Some(s_rec), Some(o_rec)) = (world.get(sensor), world.get(other)) else {
         return TriggerExitReason::Destroyed;
     };
-    if !s_rec.enabled || !o_rec.enabled {
+    if !s_rec.enabled
+        || !o_rec.enabled
+        || world.validate_collider(sensor).is_err()
+        || world.validate_collider(other).is_err()
+    {
         return TriggerExitReason::Disabled;
     }
     if s_rec.isolation != o_rec.isolation {

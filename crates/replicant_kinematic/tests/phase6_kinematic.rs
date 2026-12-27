@@ -680,3 +680,130 @@ fn move_and_slide_single_corner_within_ca_tolerance_does_not_lock() {
         );
     }
 }
+
+#[test]
+fn move_and_slide_and_depenetrate_against_half_space_2d_and_3d() {
+    // 2D solid infinite floor at y = 0 (normal +Y)
+    let mut w2 = CollisionWorld2d::new();
+    let floor2 = w2
+        .try_insert_collider(ColliderDesc2d::new(
+            Shape2d::half_space(Vec2::Y).unwrap(),
+            Pose2d::IDENTITY,
+        ))
+        .unwrap();
+    w2.flush_static_bvh();
+
+    let circle = Shape2d::circle(0.5);
+    let cfg2 = KinematicConfig2d::default();
+
+    // Falling diagonally far along X (x = 10_000): lands on infinite floor and slides horizontally
+    let slide2 = move_and_slide_2d(
+        &w2,
+        &circle,
+        Pose2d::from_translation(Vec2::new(10_000.0, 1.0)),
+        Vec2::new(10.0, -10.0),
+        0.2,
+        QueryFilter::SOLID_ALL,
+        &cfg2,
+        false,
+        None,
+        None,
+    );
+    assert!(slide2.ground_state.is_grounded());
+    assert_eq!(slide2.ground_state.ground_collider(), Some(floor2));
+    assert!(slide2.position.y >= 0.49 && slide2.position.y <= 0.55);
+    assert!(slide2.position.x > 10_001.5);
+
+    // Depenetrate circle completely inside half-space (center y = -3.0, radius 0.5 -> depth 3.5)
+    let dep2 = depenetrate_2d(
+        &w2,
+        &circle,
+        Pose2d::from_translation(Vec2::new(-5000.0, -3.0)),
+        QueryFilter::SOLID_ALL,
+        DepenetrationConfig::default(),
+    );
+    assert!(dep2.recovered);
+    assert_approx(dep2.corrected_position.y, 0.5, 2e-2);
+
+    // One-way HalfSpace2d floor at y = 5.0
+    let mut w2_ow = CollisionWorld2d::new();
+    let mut ow_desc = ColliderDesc2d::new(
+        Shape2d::half_space(Vec2::Y).unwrap(),
+        Pose2d::from_translation(Vec2::new(0.0, 5.0)),
+    );
+    ow_desc.one_way = Some(OneWayPolicy2d::UP);
+    let ow_floor = w2_ow.try_insert_collider(ow_desc).unwrap();
+
+    // Falling onto one-way half-space from above -> lands
+    let ow_land = move_and_slide_2d(
+        &w2_ow,
+        &circle,
+        Pose2d::from_translation(Vec2::new(0.0, 6.0)),
+        Vec2::new(0.0, -10.0),
+        0.2,
+        QueryFilter::SOLID_ALL,
+        &cfg2,
+        false,
+        None,
+        None,
+    );
+    assert!(ow_land.ground_state.is_grounded());
+    assert_eq!(ow_land.ground_state.ground_collider(), Some(ow_floor));
+
+    // Jumping upward from below -> passes through
+    let ow_jump = move_and_slide_2d(
+        &w2_ow,
+        &circle,
+        Pose2d::from_translation(Vec2::new(0.0, 3.0)),
+        Vec2::new(0.0, 20.0),
+        0.2,
+        QueryFilter::SOLID_ALL,
+        &cfg2,
+        false,
+        None,
+        None,
+    );
+    assert!(!ow_jump.ceiling_hit);
+    assert_approx(ow_jump.position.y, 7.0, 1e-3);
+
+    // 3D solid infinite floor at y = 0 (normal +Y)
+    let mut w3 = CollisionWorld3d::new();
+    let floor3 = w3
+        .try_insert_collider(ColliderDesc3d::new(
+            Shape3d::half_space(Vec3::Y).unwrap(),
+            Pose3d::IDENTITY,
+        ))
+        .unwrap();
+    w3.flush_static_bvh();
+
+    let cap3 = Shape3d::capsule(0.5, 0.4); // bottom at y - 0.9
+    let cfg3 = KinematicConfig3d::default();
+
+    let slide3 = move_and_slide_3d(
+        &w3,
+        &cap3,
+        Pose3d::from_translation(Vec3::new(5000.0, 1.4, -5000.0)),
+        Vec3::new(5.0, -10.0, 5.0),
+        0.2,
+        QueryFilter::SOLID_ALL,
+        &cfg3,
+        false,
+        None,
+        None,
+    );
+    assert!(slide3.ground_state.is_grounded());
+    assert_eq!(slide3.ground_state.ground_collider(), Some(floor3));
+    assert!(slide3.position.y >= 0.89 && slide3.position.y <= 0.95);
+    assert!(slide3.position.x > 5000.5 && slide3.position.z > -4999.5);
+
+    // Depenetrate 3D capsule completely inside half-space (center y = -2.0 -> bottom -2.9 -> depth 2.9)
+    let dep3 = depenetrate_3d(
+        &w3,
+        &cap3,
+        Pose3d::from_translation(Vec3::new(0.0, -2.0, 0.0)),
+        QueryFilter::SOLID_ALL,
+        DepenetrationConfig::default(),
+    );
+    assert!(dep3.recovered);
+    assert_approx(dep3.corrected_position.y, 0.9, 2e-2);
+}

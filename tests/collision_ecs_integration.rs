@@ -365,3 +365,356 @@ fn collider_shape_and_local_pose_edits_sync_live_in_play_mode() {
         assert!((hit3.distance - 4.0).abs() < 1e-4);
     }
 }
+
+#[test]
+fn ecs_half_space_2d_sensor_lifecycle_teleport_and_exit_reasons() {
+    let recorded: Arc<Mutex<Vec<CollisionEvent2d>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = Arc::clone(&recorded);
+
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), CollisionPlugin))
+        .add_systems(
+            ScheduleLabel::Update,
+            move |mut reader: EventReader<CollisionEvent2d>| {
+                let mut log = rec_clone.lock().unwrap();
+                for &ev in reader.read() {
+                    log.push(ev);
+                }
+            },
+        );
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    // Kill plane below y = -100 (normal = +Y)
+    let kill_plane = spawn_2d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, -100.0, 0.0),
+        Collider2d::sensor(Shape2d::half_space(Vec2::Y).unwrap()),
+    );
+    let player = spawn_2d(
+        built.world_mut(),
+        Transform::from_xyz(5000.0, 0.0, 0.0),
+        Collider2d::kinematic(Shape2d::circle(1.0)),
+    );
+
+    // Tick 1: outside -> no event
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert!(recorded.lock().unwrap().is_empty());
+
+    // Tick 2: large teleport deep into active region -> TriggerEnter (no tunneling!)
+    built
+        .world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = Vec3::new(5000.0, -5000.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerEnter { sensor, other, .. }
+                if sensor == kill_plane && other == player
+        ));
+        log.clear();
+    }
+
+    // Tick 3: remains inside -> TriggerStay
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerStay { sensor, other, .. }
+                if sensor == kill_plane && other == player
+        ));
+        log.clear();
+    }
+
+    // Tick 4: leaves active region -> TriggerExit(Separated)
+    built
+        .world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = Vec3::new(5000.0, 10.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                sensor,
+                other,
+                reason: TriggerExitReason::Separated,
+                ..
+            } if sensor == kill_plane && other == player
+        ));
+        log.clear();
+    }
+
+    // Tick 5: re-enter -> TriggerEnter
+    built
+        .world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = Vec3::new(0.0, -150.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    recorded.lock().unwrap().clear();
+
+    // Tick 6: flip normal to -Y (active region becomes y >= -100) -> TriggerExit(Separated)
+    built.world_mut().get_mut::<Collider2d>(kill_plane).unwrap().shape =
+        replicant_collision::ShapeSource2d::Inline(Shape2d::half_space(Vec2::NEG_Y).unwrap());
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                reason: TriggerExitReason::Separated,
+                ..
+            }
+        ));
+        log.clear();
+    }
+
+    // Tick 7: move into new active region (y = 0 >= -100) -> TriggerEnter
+    built
+        .world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = Vec3::new(0.0, 0.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    recorded.lock().unwrap().clear();
+
+    // Tick 8: disable sensor -> TriggerExit(Disabled)
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(kill_plane)
+        .unwrap()
+        .enabled = false;
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                reason: TriggerExitReason::Disabled,
+                ..
+            }
+        ));
+        log.clear();
+    }
+
+    // Tick 9: re-enable -> TriggerEnter
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(kill_plane)
+        .unwrap()
+        .enabled = true;
+    built.update_with_delta(FIXED_DT).unwrap();
+    recorded.lock().unwrap().clear();
+
+    // Tick 10: filter mismatch (mask = 0) -> TriggerExit(FilterChanged)
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(kill_plane)
+        .unwrap()
+        .filter = CollisionFilter::new(0b0001, 0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                reason: TriggerExitReason::FilterChanged,
+                ..
+            }
+        ));
+        log.clear();
+    }
+
+    // Tick 11: restore filter -> TriggerEnter
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(kill_plane)
+        .unwrap()
+        .filter = CollisionFilter::ALL;
+    built.update_with_delta(FIXED_DT).unwrap();
+    recorded.lock().unwrap().clear();
+
+    // Tick 12: isolation change -> TriggerExit(IsolationChanged)
+    built
+        .world_mut()
+        .add_component(player, SceneMember::new(SceneId::new(1, 1), IsolationLayer(2)))
+        .unwrap();
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                reason: TriggerExitReason::IsolationChanged,
+                ..
+            }
+        ));
+        log.clear();
+    }
+
+    // Tick 13: match isolation -> TriggerEnter, then destroy -> TriggerExit(Destroyed)
+    built
+        .world_mut()
+        .add_component(
+            kill_plane,
+            SceneMember::new(SceneId::new(1, 1), IsolationLayer(2)),
+        )
+        .unwrap();
+    built.update_with_delta(FIXED_DT).unwrap();
+    recorded.lock().unwrap().clear();
+
+    built.world_mut().destroy(player);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent2d::TriggerExit {
+                reason: TriggerExitReason::Destroyed,
+                ..
+            }
+        ));
+        log.clear();
+    }
+}
+
+#[test]
+fn ecs_half_space_3d_moving_and_rotating_sensor_same_tick() {
+    let recorded: Arc<Mutex<Vec<CollisionEvent3d>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = Arc::clone(&recorded);
+
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), CollisionPlugin))
+        .add_systems(
+            ScheduleLabel::Update,
+            move |mut reader: EventReader<CollisionEvent3d>| {
+                let mut log = rec_clone.lock().unwrap();
+                for &ev in reader.read() {
+                    log.push(ev);
+                }
+            },
+        );
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    let plane = spawn_3d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, -10.0, 0.0),
+        Collider3d::sensor(Shape3d::half_space(Vec3::Y).unwrap())
+            .with_mobility(ColliderMobility::Kinematic),
+    );
+    let player = spawn_3d(
+        built.world_mut(),
+        Transform::from_xyz(200.0, 0.0, -300.0),
+        Collider3d::kinematic(Shape3d::sphere(0.5)),
+    );
+
+    // Tick 1: outside -> no event
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert!(recorded.lock().unwrap().is_empty());
+
+    // Tick 2: move half-space up to y = 5 -> TriggerEnter in same tick
+    built
+        .world_mut()
+        .get_mut::<Transform>(plane)
+        .unwrap()
+        .translation = Vec3::new(0.0, 5.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent3d::TriggerEnter { sensor, other, .. }
+                if sensor == plane && other == player
+        ));
+        log.clear();
+    }
+
+    // Tick 3: rotate half-space 180 deg around X -> normal becomes -Y (active y >= 5) -> TriggerExit(Separated)
+    built
+        .world_mut()
+        .get_mut::<Transform>(plane)
+        .unwrap()
+        .rotation = glam::Quat::from_rotation_x(std::f32::consts::PI);
+    built.update_with_delta(FIXED_DT).unwrap();
+    {
+        let mut log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(matches!(
+            log[0],
+            CollisionEvent3d::TriggerExit {
+                sensor,
+                other,
+                reason: TriggerExitReason::Separated,
+                ..
+            } if sensor == plane && other == player
+        ));
+        log.clear();
+    }
+}
+
+#[test]
+fn ron_scene_round_trip_for_half_space_colliders_2d_and_3d() {
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), ScenePlugin, CollisionPlugin));
+    let mut built = app.build().expect("app build");
+
+    let hs2 = Shape2d::half_space(Vec2::new(0.6, 0.8)).unwrap();
+    let hs3 = Shape3d::half_space(Vec3::new(0.0, 1.0, 0.0)).unwrap();
+
+    spawn_2d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, -100.0, 0.0),
+        Collider2d::sensor(hs2.clone()),
+    );
+    spawn_3d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, -50.0, 0.0),
+        Collider3d::sensor(hs3.clone()),
+    );
+
+    let reg = built
+        .world()
+        .resource::<SceneTypeRegistry>()
+        .unwrap()
+        .clone();
+    let ron_str = save_world_to_ron(built.world(), &reg, &Default::default())
+        .expect("serialize half-space scene");
+
+    let mut target = World::new();
+    let loaded = spawn_scene_from_ron(&mut target, &reg, &ron_str, &Default::default())
+        .expect("deserialize half-space scene");
+    assert_eq!(loaded.roots.len(), 2);
+
+    let mut found_2d = false;
+    let mut found_3d = false;
+    for &e in &loaded.roots {
+        if let Some(c2_loaded) = target.get::<Collider2d>(e) {
+            assert_eq!(c2_loaded.shape, replicant_collision::ShapeSource2d::Inline(hs2.clone()));
+            assert_eq!(c2_loaded.role, ColliderRole::Sensor);
+            found_2d = true;
+        }
+        if let Some(c3_loaded) = target.get::<Collider3d>(e) {
+            assert_eq!(c3_loaded.shape, replicant_collision::ShapeSource3d::Inline(hs3.clone()));
+            assert_eq!(c3_loaded.role, ColliderRole::Sensor);
+            found_3d = true;
+        }
+    }
+    assert!(found_2d && found_3d);
+}
