@@ -203,7 +203,7 @@ impl SpriteShape {
     pub fn apply_to_instance(self, instance: &mut GpuSpriteInstance, hard_edges: bool) {
         match self {
             Self::Rect => {
-                instance.set_shape_raw(SpriteShapeKind::Rect, 0.0, 0, false);
+                instance.set_shape_raw(SpriteShapeKind::Rect, 0.0, 0, hard_edges);
             }
             Self::Circle => {
                 instance.set_shape_raw(SpriteShapeKind::Circle, 0.0, 0, hard_edges);

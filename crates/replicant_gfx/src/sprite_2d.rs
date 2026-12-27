@@ -868,7 +868,12 @@ fn record_2d_packets_pass(
                     current_scissor = Some(clamped);
                 }
 
-                encoder.set_push_constants(&packet.push_constants);
+                let mut pc = packet.push_constants;
+                // Stamp target viewport dimensions into bytes 24..32 (reserved padding in both
+                // `Sprite2dPushConstants` and `TilemapChunkPushConstants`) for VS analytic AA pad.
+                pc[24..28].copy_from_slice(&(width as f32).to_le_bytes());
+                pc[28..32].copy_from_slice(&(height as f32).to_le_bytes());
+                encoder.set_push_constants(&pc);
                 encoder.draw(6, packet.instance_count, 0, 0);
             }
         }
