@@ -9,7 +9,7 @@ pub mod fuzzy;
 use std::ops::Range;
 
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontWeight, HighlightStyle, InteractiveElement,
+    ClipboardKind, Context, EventEmitter, FocusHandle, FontWeight, HighlightStyle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollStrategy,
     StatefulInteractiveElement, Styled, StyledText, UniformListScrollHandle, Window, div, px, rgb,
     rgba, uniform_list,
@@ -589,7 +589,7 @@ impl QuickInputPanel {
                 return;
             }
             "v" if ctrl_or_cmd => {
-                if let Some(item) = cx.read_from_clipboard()
+                if let Some(item) = cx.read_clipboard(ClipboardKind::Standard)
                     && let Some(text) = item.text()
                 {
                     let single_line: String = text

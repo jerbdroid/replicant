@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton as GpuiMouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement, Styled,
+    Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled,
     Task, Window, div, px, rgb,
 };
 use replicant::{
@@ -1104,7 +1104,7 @@ impl ActionMapEditorPanel {
 
     fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3671,7 +3671,7 @@ impl Render for ActionMapEditorPanel {
                 cx.listener(Self::on_mouse_up),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(top_bar)
             .child(sub_bar)
             .child(

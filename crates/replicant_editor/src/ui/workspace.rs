@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, FontWeight,
+    App, AppContext, ClipboardItem, ClipboardKind, Context, CursorStyle, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, img, px, rgb, rgba, svg,
@@ -2010,7 +2010,7 @@ impl EditorWorkspace {
         let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && event.keystroke.key.as_str() == "v"
         {
-            cx.read_from_clipboard().and_then(|i| i.text())
+            cx.read_clipboard(ClipboardKind::Standard).and_then(|i| i.text())
         } else {
             None
         };
@@ -2021,7 +2021,7 @@ impl EditorWorkspace {
             s.input.handle_key_down(event, clip_in)
         };
         if let Some(txt) = clip_out {
-            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
         match action {
             InlineInputAction::Commit => self.commit_scene_rename(window, cx),

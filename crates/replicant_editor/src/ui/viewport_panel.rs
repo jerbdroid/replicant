@@ -9,7 +9,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Styled, Window, canvas,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled, Window, canvas,
     div, img, px, rgb,
 };
 use replicant::{InputEvent, WindowId};
@@ -218,7 +218,7 @@ impl ViewportPanel {
 
     fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -322,7 +322,7 @@ impl Render for ViewportPanel {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(bounds_probe)
             .when_some(latest_frame, |el, frame| match frame {
                 ViewportFrame::Image(render_image) => el.child(img(render_image).size_full()),

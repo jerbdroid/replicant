@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
+    ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
     ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Task, TextLayout,
@@ -1310,7 +1310,7 @@ impl ScriptEditorPanel {
         let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && event.keystroke.key.as_str() == "v"
         {
-            cx.read_from_clipboard().and_then(|i| i.text())
+            cx.read_clipboard(ClipboardKind::Standard).and_then(|i| i.text())
         } else {
             None
         };
@@ -1321,7 +1321,7 @@ impl ScriptEditorPanel {
             s.input.handle_key_down(event, clip_in)
         };
         if let Some(txt) = clip_out {
-            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
         match action {
             InlineInputAction::Commit => self.commit_tab_rename(window, cx),
@@ -1673,7 +1673,7 @@ impl ScriptEditorPanel {
         }
 
         let clip_in = if ctrl_or_cmd && ks.key.as_str() == "v" {
-            cx.read_from_clipboard().and_then(|i| i.text())
+            cx.read_clipboard(ClipboardKind::Standard).and_then(|i| i.text())
         } else {
             None
         };
@@ -1684,7 +1684,7 @@ impl ScriptEditorPanel {
             state.query_input.handle_key_down(event, clip_in)
         };
         if let Some(txt) = clip_out {
-            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
         match action {
             InlineInputAction::Changed => {
@@ -1775,7 +1775,7 @@ impl ScriptEditorPanel {
         }
 
         let clip_in = if ctrl_or_cmd && ks.key.as_str() == "v" {
-            cx.read_from_clipboard().and_then(|i| i.text())
+            cx.read_clipboard(ClipboardKind::Standard).and_then(|i| i.text())
         } else {
             None
         };
@@ -1786,7 +1786,7 @@ impl ScriptEditorPanel {
             state.replace_input.handle_key_down(event, clip_in)
         };
         if let Some(txt) = clip_out {
-            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
         match action {
             InlineInputAction::Cancel => self.close_search(Some(window), cx),
@@ -2149,7 +2149,10 @@ impl ScriptEditorPanel {
                     if let Some(tab) = self.tabs.get(self.active_tab)
                         && let Some(sel) = tab.doc.selected_text()
                     {
-                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(sel),
+                        );
                     }
                     return;
                 }
@@ -2157,7 +2160,10 @@ impl ScriptEditorPanel {
                     if let Some(tab) = self.active_tab_mut()
                         && let Some(sel) = tab.doc.selected_text()
                     {
-                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(sel),
+                        );
                         tab.doc.backspace();
                         tab.highlighter.sync(&tab.doc);
                         self.pending_lsp_sync = Some(Instant::now());
@@ -2167,7 +2173,9 @@ impl ScriptEditorPanel {
                     return;
                 }
                 "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    if let Some(text) = cx
+                        .read_clipboard(ClipboardKind::Standard)
+                        .and_then(|item| item.text())
                         && let Some(tab) = self.active_tab_mut()
                     {
                         tab.doc.insert_str(&text);

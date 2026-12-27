@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, InteractiveElement,
+    ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
@@ -156,7 +156,7 @@ impl AssetBrowserPanel {
         let clip_in = if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && event.keystroke.key.as_str() == "v"
         {
-            cx.read_from_clipboard().and_then(|i| i.text())
+            cx.read_clipboard(ClipboardKind::Standard).and_then(|i| i.text())
         } else {
             None
         };
@@ -167,7 +167,7 @@ impl AssetBrowserPanel {
             s.input.handle_key_down(event, clip_in)
         };
         if let Some(txt) = clip_out {
-            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
         match action {
             InlineInputAction::Commit => self.commit_rename(cx),

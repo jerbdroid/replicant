@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
+    ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, StyledText, TextLayout, Window, div, px, rgb, rgba,
@@ -105,7 +105,10 @@ impl ConsolePanel {
         } else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(text.to_string()),
+        );
     }
 
     fn index_for_mouse_position(&self, position: gpui::Point<gpui::Pixels>) -> Option<usize> {

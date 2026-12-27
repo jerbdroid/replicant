@@ -60,8 +60,6 @@ replicant_player = { path = "crates/replicant_player" }
 replicant_project = { path = "crates/replicant_project" }
 replicant_publish = { path = "crates/replicant_publish" }
 replicant_rhi = { path = "crates/replicant_rhi" }
-replicant_script_build = { path = "crates/replicant_script_build" }
-replicant_script_macros = { path = "crates/replicant_script_macros" }
 replicant_script_sdk = { path = "crates/replicant_script_sdk" }
 replicant_scripting = { path = "crates/replicant_scripting" }
 replicant_text = { path = "crates/replicant_text" }
@@ -93,5 +91,5 @@ replicant_kinematic.workspace = true
 replicant_platform.workspace = true
 replicant_rhi.workspace = true
 replicant_script_sdk.workspace = true
-replicant_scripting = { path = "crates/replicant_scripting", default-features = false }
+replicant_scripting = { workspace = true, default-features = false }
 replicant_text.workspace = true
