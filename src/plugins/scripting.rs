@@ -2,15 +2,15 @@
 //! Cerberus ECS, `SceneSimulating` isolation, `ActionMap`/`InputState`, `Time`/`FixedTime`,
 //! `Console`, and `ScheduleLabel::{FixedUpdate, Update}`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use cerberus::ecs::{Entity, World};
 use cerberus::events::{EventReader, Events};
 use cerberus::scheduler::{Res, ResMut};
 use replicant_app::{
-    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel, Time,
-    UpdateSet,
+    App, FixedTime, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, PreUpdateSet,
+    ScheduleLabel, Time, UpdateSet,
 };
 #[cfg(feature = "wasm-scripting")]
 use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
@@ -114,7 +114,8 @@ impl Plugin for ScriptPlugin {
         app.add_event::<ScriptEvent>()
             .add_event::<ScriptReloadEvent>()
             .init_resource::<ScriptHost>()
-            .init_resource::<ActivePlaySession>();
+            .init_resource::<ActivePlaySession>()
+            .init_resource::<FixedScriptInputBuffer>();
 
         #[cfg(feature = "wasm-scripting")]
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
@@ -130,6 +131,10 @@ impl Plugin for ScriptPlugin {
         }
 
         app.add_systems(
+            ScheduleLabel::PreUpdate,
+            latch_script_fixed_input_system.after(PreUpdateSet::Input),
+        )
+        .add_systems(
             ScheduleLabel::FixedUpdate,
             script_fixed_update_system.in_set(FixedUpdateSet::Simulation),
         )
@@ -389,7 +394,82 @@ fn snapshot_time(world: &World) -> ScriptTime {
     }
 }
 
-fn snapshot_input(world: &World) -> ScriptInputSnapshot {
+/// Accumulates edge-triggered action inputs (`just_pressed` / `just_released`) across render
+/// frames so `FixedUpdate` scripts never miss button presses when rendering faster than the
+/// fixed timestep (e.g., high-FPS / uncapped games vs 60 Hz `FixedUpdate`), and never double-fire
+/// when multiple `FixedUpdate` steps run in a single render frame.
+#[derive(Debug, Default)]
+struct FixedScriptInputBuffer {
+    just_pressed: BTreeSet<String>,
+    just_released: BTreeSet<String>,
+    last_latched_frame: Option<u64>,
+}
+
+fn latch_fixed_edges_from_world(world: &mut World) {
+    let frame_count = world.resource::<Time>().map_or(0, Time::frame_count);
+    let paused = world.resource::<Time>().is_some_and(Time::is_paused);
+
+    if paused {
+        if let Some(buf) = world.resource_mut::<FixedScriptInputBuffer>() {
+            buf.just_pressed.clear();
+            buf.just_released.clear();
+            buf.last_latched_frame = Some(frame_count);
+        }
+        return;
+    }
+
+    let mut pressed = Vec::new();
+    let mut released = Vec::new();
+    if let (Some(input), Some(actions)) = (
+        world.resource::<InputState>(),
+        world.resource::<ActionMap>(),
+    ) {
+        for name in actions.action_names() {
+            if actions.is_action_just_pressed(name, input) {
+                pressed.push(name.to_owned());
+            }
+            if actions.is_action_just_released(name, input) {
+                released.push(name.to_owned());
+            }
+        }
+    }
+
+    if let Some(buf) = world.resource_mut::<FixedScriptInputBuffer>() {
+        buf.just_pressed.extend(pressed);
+        buf.just_released.extend(released);
+        buf.last_latched_frame = Some(frame_count);
+    }
+}
+
+/// Exclusive system registered in `PreUpdate` (after `PreUpdateSet::Input`) that latches
+/// per-frame `just_pressed` / `just_released` action edges for the next `FixedUpdate` tick.
+pub fn latch_script_fixed_input_system(world: &mut World) {
+    latch_fixed_edges_from_world(world);
+}
+
+fn take_fixed_edges(world: &mut World) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    if !world.contains_resource::<FixedScriptInputBuffer>() {
+        return None;
+    }
+    let frame_count = world.resource::<Time>().map_or(0, Time::frame_count);
+    let already_latched = world
+        .resource::<FixedScriptInputBuffer>()
+        .is_some_and(|b| b.last_latched_frame == Some(frame_count));
+    if !already_latched {
+        latch_fixed_edges_from_world(world);
+    }
+    world.resource_mut::<FixedScriptInputBuffer>().map(|buf| {
+        (
+            std::mem::take(&mut buf.just_pressed),
+            std::mem::take(&mut buf.just_released),
+        )
+    })
+}
+
+fn snapshot_input(
+    world: &World,
+    fixed_edges: Option<(BTreeSet<String>, BTreeSet<String>)>,
+) -> ScriptInputSnapshot {
     let mut snap = ScriptInputSnapshot::default();
     let Some(input) = world.resource::<InputState>() else {
         return snap;
@@ -400,11 +480,13 @@ fn snapshot_input(world: &World) -> ScriptInputSnapshot {
             if actions.is_action_down(name, input) {
                 snap.actions_down.insert(name.to_owned());
             }
-            if actions.is_action_just_pressed(name, input) {
-                snap.actions_just_pressed.insert(name.to_owned());
-            }
-            if actions.is_action_just_released(name, input) {
-                snap.actions_just_released.insert(name.to_owned());
+            if fixed_edges.is_none() {
+                if actions.is_action_just_pressed(name, input) {
+                    snap.actions_just_pressed.insert(name.to_owned());
+                }
+                if actions.is_action_just_released(name, input) {
+                    snap.actions_just_released.insert(name.to_owned());
+                }
             }
         }
         for axis in actions.axis_1d_names() {
@@ -419,6 +501,10 @@ fn snapshot_input(world: &World) -> ScriptInputSnapshot {
                 snap.axes_2d.insert(axis.to_owned(), v);
             }
         }
+    }
+    if let Some((just_pressed, just_released)) = fixed_edges {
+        snap.actions_just_pressed = just_pressed;
+        snap.actions_just_released = just_released;
     }
     snap
 }
@@ -464,9 +550,19 @@ fn snapshot_scene_state(world: &World) -> ScriptSceneState {
     }
 }
 
+#[cfg(test)]
 fn build_frame_input(world: &World, host: &mut ScriptHost, is_fixed: bool) -> ScriptFrameInput {
+    build_frame_input_with_edges(world, host, is_fixed, None)
+}
+
+fn build_frame_input_with_edges(
+    world: &World,
+    host: &mut ScriptHost,
+    is_fixed: bool,
+    fixed_edges: Option<(BTreeSet<String>, BTreeSet<String>)>,
+) -> ScriptFrameInput {
     let time = snapshot_time(world);
-    let input = snapshot_input(world);
+    let input = snapshot_input(world, fixed_edges);
     let scene = snapshot_scene_state(world);
     let incoming_events = host.take_incoming_events_for(is_fixed);
 
@@ -969,7 +1065,12 @@ fn step_all_runtimes(world: &mut World, is_fixed: bool) {
         return;
     }
 
-    let frame = build_frame_input(world, &mut host, is_fixed);
+    let fixed_edges = if is_fixed {
+        take_fixed_edges(world)
+    } else {
+        None
+    };
+    let frame = build_frame_input_with_edges(world, &mut host, is_fixed, fixed_edges);
     let dt = if is_fixed {
         frame.time.fixed_delta_seconds
     } else {
@@ -2441,6 +2542,107 @@ mod tests {
 
         assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 2);
         assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 1);
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn fixed_update_latches_just_pressed_across_high_fps_frames_without_double_firing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use replicant_app::PluginGroup;
+        use replicant_platform::InputBinding;
+        use crate::plugins::{AssetPlugin, MinimalPlugins};
+
+        static FIXED_PRESS_COUNT: AtomicUsize = AtomicUsize::new(0);
+        FIXED_PRESS_COUNT.store(0, Ordering::SeqCst);
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct JumpCounter;
+
+        impl ScriptBehavior for JumpCounter {
+            fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                if ctx.is_action_just_pressed("jump") {
+                    FIXED_PRESS_COUNT.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
+            .add_plugins(ScriptPlugin::new().with_static_module("fixed_input_test", |sapp| {
+                sapp.register_behavior::<JumpCounter>("test::JumpCounter");
+            }));
+
+        let mut actions = ActionMap::new();
+        actions.bind_action("jump", InputBinding::Key(KeyCode::ControlLeft));
+        app.insert_resource(actions);
+        app.insert_resource(InputState::new());
+
+        let mut built = app.build().unwrap();
+        built.run_startup().unwrap();
+
+        let e = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(
+                e,
+                ScriptData::new()
+                    .with_behavior("test::JumpCounter", &JumpCounter)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let win = WindowId::new(1, 0);
+
+        // High-FPS frame 1 (4ms < 16.67ms): press Ctrl -> FixedUpdate does NOT run this frame.
+        if let Some(input) = built.world_mut().resource_mut::<InputState>() {
+            input.begin_frame();
+            input.apply_event(&InputEvent::Key {
+                window: win,
+                physical_key: KeyCode::ControlLeft,
+                pressed: true,
+                repeat: false,
+            });
+        }
+        built.update_with_delta(Duration::from_millis(4)).unwrap();
+        assert_eq!(FIXED_PRESS_COUNT.load(Ordering::SeqCst), 0);
+
+        // High-FPS frames 2..5 (4ms each): InputState::begin_frame() clears per-frame edge state,
+        // yet FixedUpdate still receives the latched press exactly once when it finally ticks.
+        for _ in 0..4 {
+            if let Some(input) = built.world_mut().resource_mut::<InputState>() {
+                input.begin_frame();
+            }
+            built.update_with_delta(Duration::from_millis(4)).unwrap();
+        }
+        assert_eq!(
+            FIXED_PRESS_COUNT.load(Ordering::SeqCst),
+            1,
+            "latched just_pressed must survive high-FPS frames until the next FixedUpdate tick"
+        );
+
+        // Lag-spike frame (40ms = 2 FixedUpdate ticks): a fresh press must fire ONCE, not twice.
+        if let Some(input) = built.world_mut().resource_mut::<InputState>() {
+            input.begin_frame();
+            input.apply_event(&InputEvent::Key {
+                window: win,
+                physical_key: KeyCode::ControlLeft,
+                pressed: false,
+                repeat: false,
+            });
+            input.apply_event(&InputEvent::Key {
+                window: win,
+                physical_key: KeyCode::ControlLeft,
+                pressed: true,
+                repeat: false,
+            });
+        }
+        built.update_with_delta(Duration::from_millis(40)).unwrap();
+        assert_eq!(
+            FIXED_PRESS_COUNT.load(Ordering::SeqCst),
+            2,
+            "multi-step FixedUpdate frame must consume just_pressed only once"
+        );
 
         built.shutdown().unwrap();
     }

@@ -46,9 +46,13 @@ pub fn generate_launcher_crate(
 
     let cargo_toml = format!(
         "[package]\n\
-name = \"{bin_name}\"\n\
+name = \"replicant_standalone_launcher\"\n\
 version = \"0.1.0\"\n\
 edition = \"2024\"\n\
+\n\
+[[bin]]\n\
+name = \"{bin_name}\"\n\
+path = \"src/main.rs\"\n\
 \n\
 [workspace]\n\
 \n\

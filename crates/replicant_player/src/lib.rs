@@ -16,11 +16,11 @@ use replicant::cerberus::events::EventReader;
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
     ActionMapAsset, ActiveActionMap, App, AppError, AssetPlugin, AssetServer, Camera, Camera2d,
-    ConsolePlugin, DefaultPlugins, DesktopStoragePaths, FileSystem, HdrForwardPlugin,
-    IntoSystemConfigs, IsolationLayer, LogicalSize, MinimalPlugins, Name, NativeFsBackend,
-    PakBackend, PluginGroup, PostUpdateSet, Render2dPlugin, ScalingMode2d, SceneEvent, SceneId,
-    SceneLoadOptions, SceneManager, SceneMember, SceneState, ScheduleLabel, ScriptPlugin,
-    Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform, UnknownTypePolicy,
+    CollisionPlugin, ConsolePlugin, DefaultPlugins, DesktopStoragePaths, FileSystem,
+    HdrForwardPlugin, IntoSystemConfigs, IsolationLayer, LogicalSize, MinimalPlugins, Name,
+    NativeFsBackend, PakBackend, PluginGroup, PostUpdateSet, Render2dPlugin, ScalingMode2d,
+    SceneEvent, SceneId, SceneLoadOptions, SceneManager, SceneMember, SceneState, ScheduleLabel,
+    ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform, UnknownTypePolicy,
     ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
@@ -248,6 +248,8 @@ pub fn run_with_options(
         }
     }
 
+    app.add_plugins(CollisionPlugin);
+
     if config.include_console {
         app.add_plugins(ConsolePlugin::default());
     }
@@ -289,6 +291,7 @@ fn run_headless(
 ) -> Result<(), PlayerError> {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
+        .add_plugins(CollisionPlugin)
         .add_plugins(ScriptPlugin::new().with_static_module("game_scripts", register_scripts));
     if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
         server.register_loader(TextureAssetLoader::default());
@@ -853,6 +856,108 @@ mod tests {
         assert!(
             REACHED_LEVEL_2.load(Ordering::SeqCst),
             "script should have transitioned player from level_1 to level_2"
+        );
+    }
+
+    #[test]
+    fn headless_player_loads_colliders_and_detects_2d_collisions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use replicant::{
+            Collider2d, PakWriter, SaveOptions, SceneTypeRegistry, ScriptData,
+            TYPE_NAME_COLLIDER_2D, Vec2, VfsPath, register_builtin_scene_types, save_world_to_ron,
+            spawn_spatial,
+        };
+        use replicant::collision_core::Shape2d;
+        use replicant_script_sdk::prelude::*;
+
+        static COLLISION_HIT: AtomicBool = AtomicBool::new(false);
+        COLLISION_HIT.store(false, Ordering::SeqCst);
+
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+        struct CollisionProbe;
+
+        impl ScriptBehavior for CollisionProbe {
+            fn on_fixed_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+                let hits = ctx.overlap_aabb_2d(
+                    Vec2::new(-0.5, -0.5),
+                    Vec2::new(0.5, 0.5),
+                    ScriptQueryFilter::default(),
+                );
+                if !hits.is_empty() {
+                    COLLISION_HIT.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        fn register_game(app: &mut ScriptApp) {
+            app.register_behavior::<CollisionProbe>("game::CollisionProbe");
+        }
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        reg.register::<Collider2d>(TYPE_NAME_COLLIDER_2D).unwrap();
+
+        let scene_ron = {
+            let mut w = World::new();
+            let wall = spawn_spatial(&mut w, Transform::IDENTITY);
+            w.add_component(wall, Name::new("Wall")).unwrap();
+            w.add_component(
+                wall,
+                Collider2d::new(Shape2d::Box {
+                    half_extents: Vec2::splat(1.0),
+                }),
+            )
+            .unwrap();
+
+            let probe = spawn_spatial(&mut w, Transform::from_xyz(5.0, 0.0, 0.0));
+            w.add_component(probe, Name::new("Probe")).unwrap();
+            let data = ScriptData::new()
+                .with_behavior("game::CollisionProbe", &CollisionProbe)
+                .unwrap();
+            w.add_component(probe, data).unwrap();
+            save_world_to_ron(&w, &reg, &SaveOptions::default()).unwrap()
+        };
+
+        let pak_path = std::env::temp_dir().join(format!(
+            "replicant_player_collision_test_{}.rpak",
+            std::process::id()
+        ));
+        let mut writer = PakWriter::new();
+        writer.add_entry(
+            VfsPath::new("scenes/main.rscene.ron").unwrap(),
+            scene_ron.into_bytes(),
+        );
+        writer.write_to_file(&pak_path).unwrap();
+
+        let cfg = PlayerConfig {
+            app_id: "collision_test".to_string(),
+            window_title: "Collision Test".to_string(),
+            window_size: (640, 480),
+            fullscreen: false,
+            resizable: false,
+            render_pipeline: RenderPipelinePreset::Mode2d,
+            default_scene: Some("scenes/main.rscene.ron".to_string()),
+            default_input_map: None,
+            bundle_mode: AssetBundleMode::SidecarPak,
+            sidecar_pak_name: DEFAULT_SIDECAR_PAK_NAME.to_string(),
+            include_console: false,
+        };
+
+        let res = run_with_options(
+            cfg,
+            register_game,
+            PlayerRunOptions {
+                headless_frames: Some(12),
+                pak_override: Some(pak_path.clone()),
+                dump_entities: false,
+            },
+        );
+        let _ = std::fs::remove_file(&pak_path);
+
+        res.expect("headless player should run collision test without error");
+        assert!(
+            COLLISION_HIT.load(Ordering::SeqCst),
+            "published player should deserialize Collider2d and detect 2D collisions"
         );
     }
 }

@@ -4313,7 +4313,8 @@ impl EditorWorkspace {
             signed_macos_app: modal.signed_macos_app,
             size_threshold_override: None,
         };
-        match self.host.borrow_mut().start_publish_game(options) {
+        let result = self.host.borrow_mut().start_publish_game(options);
+        match result {
             Ok(()) => {
                 if let Some(m) = self.publish_modal.as_mut() {
                     m.error = None;
