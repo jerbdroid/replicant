@@ -33,7 +33,8 @@ use replicant::{
     CollisionBridge3d, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
     TYPE_NAME_COLLIDER_3D,
-    DefaultPlugins, EntityMap, FileSystem, FrameControl, GraphicsPlugin, InputEvent, InputState,
+    DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
+    InputState,
     IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
     Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
     SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
@@ -522,6 +523,9 @@ pub struct EngineHost {
     last_script_revision: u64,
     pending_script_reload: bool,
     ui_dirty: bool,
+    gamepad_poller: GamepadPoller,
+    gamepad_event_scratch: Vec<InputEvent>,
+    pie_window_active: bool,
 }
 
 impl EngineHost {
@@ -635,6 +639,9 @@ impl EngineHost {
             last_script_revision: 0,
             pending_script_reload: false,
             ui_dirty: false,
+            gamepad_poller: GamepadPoller::new(),
+            gamepad_event_scratch: Vec::new(),
+            pie_window_active: true,
         };
 
         if let Some(project) = config.initial_project {
@@ -1460,6 +1467,9 @@ impl EngineHost {
     pub fn step_frame(&mut self) -> Result<(), AppError> {
         self.poll_script_build();
         self.poll_publish_job();
+        if self.editor_mode() == EditorMode::Play {
+            self.poll_pie_gamepads();
+        }
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
@@ -2813,6 +2823,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             time.unpause();
             time.reset_clock();
         }
+        self.gamepad_poller.on_focus_changed(false);
+        self.gamepad_poller.on_focus_changed(self.pie_window_active);
+        self.gamepad_poller.request_rescan();
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
         self.last_status = Some("Entered Play mode (isolated PIE layer)".to_string());
@@ -2848,6 +2861,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if self.editor_mode() != EditorMode::Paused {
             return Ok(());
         }
+        self.poll_pie_gamepads();
         let Some(app) = self.app.as_mut() else {
             return Ok(());
         };
@@ -2857,6 +2871,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let res = app.update_with_delta(Duration::from_millis(16));
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
+        }
+        if let Some(input) = app.world_mut().resource_mut::<InputState>() {
+            input.begin_frame();
         }
         res.map_err(|e| e.to_string())?;
         self.sync_pie_transition_state();
@@ -2928,6 +2945,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
         }
+        self.gamepad_poller.on_focus_changed(false);
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
         self.last_status = Some("Stopped Play mode (Edit scene restored)".to_string());
@@ -2938,6 +2956,44 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     // ActionMap (Input Map) & PIE Input Forwarding
     // -------------------------------------------------------------------------
 
+    /// Polls connected gamepads and forwards any new [`InputEvent`]s into the world's
+    /// [`InputState`] for Play-In-Editor simulation.
+    fn poll_pie_gamepads(&mut self) {
+        self.gamepad_event_scratch.clear();
+        self.gamepad_poller.poll(&mut self.gamepad_event_scratch);
+        if self.gamepad_event_scratch.is_empty() {
+            return;
+        }
+        if let Some(app) = self.app.as_mut()
+            && let Some(input) = app.world_mut().resource_mut::<InputState>()
+        {
+            for event in self.gamepad_event_scratch.drain(..) {
+                input.apply_event(&event);
+            }
+        } else {
+            self.gamepad_event_scratch.clear();
+        }
+    }
+
+    /// Updates whether the host editor window is active for PIE input & gamepad polling.
+    pub fn set_pie_window_active(&mut self, active: bool) {
+        if self.pie_window_active == active {
+            return;
+        }
+        self.pie_window_active = active;
+        if active {
+            if self.editor_mode().is_playing_or_paused() {
+                self.gamepad_poller.on_focus_changed(true);
+                self.gamepad_poller.request_rescan();
+            }
+        } else {
+            self.gamepad_poller.on_focus_changed(false);
+            if self.editor_mode().is_playing_or_paused() {
+                self.release_all_pie_input();
+            }
+        }
+    }
+
     /// Injects a single platform [`InputEvent`] into the world's [`InputState`] for PIE.
     pub fn apply_pie_input_event(&mut self, event: &InputEvent) {
         if let Some(app) = self.app.as_mut()
@@ -2947,12 +3003,17 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
-    /// Releases all held keys/mouse buttons in the world's [`InputState`] (e.g. on focus loss).
+    /// Releases all held keys/mouse buttons/gamepad controls in the world's [`InputState`]
+    /// (e.g. on focus loss).
     pub fn release_all_pie_input(&mut self) {
         if let Some(app) = self.app.as_mut()
             && let Some(input) = app.world_mut().resource_mut::<InputState>()
         {
             input.release_all_held();
+        }
+        self.gamepad_poller.on_focus_changed(false);
+        if self.pie_window_active && self.editor_mode().is_playing_or_paused() {
+            self.gamepad_poller.on_focus_changed(true);
         }
     }
 
@@ -5564,5 +5625,96 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn pie_gamepad_input_and_focus_release() {
+        use replicant::{Axis2DSource, GamepadAxis, GamepadButton, InputBinding};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (256, 256),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Bind a 2D gamepad stick axis and a gamepad jump button.
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            let actions = world.resource_mut::<ActionMap>().unwrap();
+            actions.bind_action(
+                "jump",
+                InputBinding::GamepadButton {
+                    gamepad_id: None,
+                    button: GamepadButton::South,
+                },
+            );
+            actions.bind_axis_2d(
+                "2d_movement",
+                Axis2DSource::GamepadLeftStick { gamepad_id: None },
+            );
+        }
+
+        host.enter_play_mode().expect("enter_play_mode");
+
+        // Use a synthetic gamepad ID outside XInput slots (0..4) so the test is deterministic
+        // even when a physical controller is connected on the test machine.
+        const TEST_PAD_ID: u32 = 99;
+        host.apply_pie_input_event(&InputEvent::GamepadConnected {
+            gamepad_id: TEST_PAD_ID,
+        });
+        host.apply_pie_input_event(&InputEvent::GamepadButton {
+            gamepad_id: TEST_PAD_ID,
+            button: GamepadButton::South,
+            pressed: true,
+        });
+        host.apply_pie_input_event(&InputEvent::GamepadAxis {
+            gamepad_id: TEST_PAD_ID,
+            axis: GamepadAxis::LeftStickX,
+            value: 0.75,
+        });
+
+        // Before step_frame finishes, the button is JustPressed and the stick axis is active.
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let input = world.resource::<InputState>().unwrap();
+            let actions = world.resource::<ActionMap>().unwrap();
+            assert!(actions.is_action_just_pressed("jump", input));
+            assert!(actions.is_action_down("jump", input));
+            let move_axis = actions.axis_2d("2d_movement", input);
+            assert!(
+                move_axis[0] > 0.5,
+                "expected positive LeftStickX, got {move_axis:?}"
+            );
+        }
+
+        // Stepping a frame advances JustPressed -> Held while preserving the held stick value.
+        host.step_frame().expect("step_frame in PIE");
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let input = world.resource::<InputState>().unwrap();
+            let actions = world.resource::<ActionMap>().unwrap();
+            assert!(!actions.is_action_just_pressed("jump", input));
+            assert!(actions.is_action_down("jump", input));
+            let move_axis = actions.axis_2d("2d_movement", input);
+            assert!(
+                move_axis[0] > 0.5,
+                "expected LeftStickX to remain held, got {move_axis:?}"
+            );
+        }
+
+        // Losing window focus releases held gamepad controls.
+        host.set_pie_window_active(false);
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let input = world.resource::<InputState>().unwrap();
+            let actions = world.resource::<ActionMap>().unwrap();
+            assert!(!actions.is_action_down("jump", input));
+            assert_eq!(actions.axis_2d("2d_movement", input), [0.0, 0.0]);
+        }
+
+        host.set_pie_window_active(true);
+        host.stop_play_mode().expect("stop_play_mode");
+        host.shutdown();
     }
 }

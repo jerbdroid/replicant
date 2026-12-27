@@ -5,8 +5,9 @@ use std::time::Duration;
 use glam::{Quat, Vec2, Vec3};
 use replicant::collision_core::{Shape2d, Shape3d};
 use replicant::script_sdk::{
-    COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d,
-    ScriptQueryFilter, ScriptShape2d, ScriptShape3d, ScriptTriggerEvent, ScriptWorld,
+    COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_3D_ENTER,
+    COLLISION_EVENT_3D_EXIT, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d, ScriptQueryFilter,
+    ScriptShape2d, ScriptShape3d, ScriptTriggerEvent, ScriptTriggerExitReason, ScriptWorld,
     from_script_value,
 };
 use replicant::scripting::{ScriptHost, StaticRuntime};
@@ -352,4 +353,125 @@ fn collision_debug_2d_projects_world_shapes_into_screen_space_even_when_paused()
         count >= 4,
         "2D collider box should submit 4 wireframe edges even when Time is paused (Edit mode), got {count}"
     );
+}
+
+#[test]
+fn multi_fixed_tick_frame_does_not_duplicate_trigger_enter_or_exit_events() {
+    let enters_2d: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let exits_2d: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let enters_3d: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let exits_3d: Arc<Mutex<Vec<ScriptTriggerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let e2 = Arc::clone(&enters_2d);
+    let x2 = Arc::clone(&exits_2d);
+    let e3 = Arc::clone(&enters_3d);
+    let x3 = Arc::clone(&exits_3d);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        CollisionPlugin,
+        ScriptPlugin::default(),
+    ));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    {
+        let host = built.world_mut().resource_mut::<ScriptHost>().unwrap();
+        host.add_runtime(Box::new(StaticRuntime::new("multi_tick_triggers", move |sapp| {
+            sapp.add_fixed_system(move |world: &mut ScriptWorld| {
+                for raw in world.events(COLLISION_EVENT_2D_ENTER) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        e2.lock().unwrap().push(ev);
+                    }
+                }
+                for raw in world.events(COLLISION_EVENT_2D_EXIT) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        x2.lock().unwrap().push(ev);
+                    }
+                }
+                for raw in world.events(COLLISION_EVENT_3D_ENTER) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        e3.lock().unwrap().push(ev);
+                    }
+                }
+                for raw in world.events(COLLISION_EVENT_3D_EXIT) {
+                    if let Ok(ev) = from_script_value::<ScriptTriggerEvent>(raw) {
+                        x3.lock().unwrap().push(ev);
+                    }
+                }
+            });
+        })));
+    }
+
+    let w = built.world_mut();
+    // 2D sensor + mover (initially overlapping).
+    let sensor2 = w.spawn();
+    w.add_component(sensor2, Transform::from_xyz(0.0, 0.0, 0.0)).unwrap();
+    w.add_component(sensor2, Collider2d::sensor(Shape2d::circle(2.0))).unwrap();
+
+    let mover2 = w.spawn();
+    w.add_component(mover2, Transform::from_xyz(0.5, 0.0, 0.0)).unwrap();
+    w.add_component(mover2, Collider2d::kinematic(Shape2d::circle(0.5))).unwrap();
+    w.add_component(mover2, ScriptData::default()).unwrap();
+
+    // 3D sensor + mover (initially overlapping).
+    let sensor3 = w.spawn();
+    w.add_component(sensor3, Transform::from_xyz(0.0, 0.0, 0.0)).unwrap();
+    w.add_component(sensor3, Collider3d::sensor(Shape3d::sphere(2.0))).unwrap();
+
+    let mover3 = w.spawn();
+    w.add_component(mover3, Transform::from_xyz(0.5, 0.0, 0.0)).unwrap();
+    w.add_component(mover3, Collider3d::kinematic(Shape3d::sphere(0.5))).unwrap();
+    w.add_component(mover3, ScriptData::default()).unwrap();
+
+    // Single frame spanning 3 FixedUpdate ticks: Events::update_all runs only at frame end.
+    // Tick 1 emits TriggerEnter; Ticks 2 & 3 emit TriggerStay. TriggerEnter must be forwarded once.
+    built.update_with_delta(FIXED_DT * 3).unwrap();
+    // Flush any event queued on the final fixed tick of the frame.
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    assert_eq!(
+        enters_2d.lock().unwrap().len(),
+        1,
+        "2D TriggerEnter must be forwarded exactly once across a multi-tick frame"
+    );
+    assert_eq!(
+        enters_3d.lock().unwrap().len(),
+        1,
+        "3D TriggerEnter must be forwarded exactly once across a multi-tick frame"
+    );
+    assert!(exits_2d.lock().unwrap().is_empty());
+    assert!(exits_3d.lock().unwrap().is_empty());
+
+    // Move both movers outside their sensor zones and run another 3-tick frame.
+    built
+        .world_mut()
+        .get_mut::<Transform>(mover2)
+        .unwrap()
+        .translation = Vec3::new(10.0, 0.0, 0.0);
+    built
+        .world_mut()
+        .get_mut::<Transform>(mover3)
+        .unwrap()
+        .translation = Vec3::new(10.0, 0.0, 0.0);
+
+    built.update_with_delta(FIXED_DT * 3).unwrap();
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    let x2_list = exits_2d.lock().unwrap();
+    let x3_list = exits_3d.lock().unwrap();
+    assert_eq!(
+        x2_list.len(),
+        1,
+        "2D TriggerExit must be forwarded exactly once across a multi-tick frame"
+    );
+    assert_eq!(x2_list[0].reason, Some(ScriptTriggerExitReason::Separated));
+    assert_eq!(
+        x3_list.len(),
+        1,
+        "3D TriggerExit must be forwarded exactly once across a multi-tick frame"
+    );
+    assert_eq!(x3_list[0].reason, Some(ScriptTriggerExitReason::Separated));
 }

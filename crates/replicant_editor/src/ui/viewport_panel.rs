@@ -272,6 +272,7 @@ impl Render for ViewportPanel {
         // Step one Replicant frame on the main thread and schedule the next animation frame.
         let ui_dirty = {
             let mut host = self.host.borrow_mut();
+            host.set_pie_window_active(window.is_window_active());
             if let Err(err) = host.step_frame() {
                 self.last_error = Some(err.to_string());
             }

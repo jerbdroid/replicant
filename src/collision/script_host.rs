@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use cerberus::ecs::{Entity, World};
-use cerberus::events::Events;
+use cerberus::events::{EventCursor, Events};
 use replicant_collision::{
     Aabb2d, Aabb3d, ColliderHandle, IsolationId, Pose2d, Pose3d, QueryFilter, Ray2d, Ray3d,
     Shape2d, Shape3d, SweepStatus, TriggerExitReason,
@@ -427,6 +427,15 @@ fn map_exit_reason(r: TriggerExitReason) -> ScriptTriggerExitReason {
     }
 }
 
+/// Persistent [`EventCursor`] state for [`forward_collision_events_to_scripts_system`]
+/// so each `CollisionEvent2d` / `CollisionEvent3d` is forwarded to [`ScriptHost`]
+/// exactly once even when multiple `FixedUpdate` ticks execute before `Events::update`.
+#[derive(Default, Clone)]
+struct CollisionScriptEventCursors {
+    events_2d: EventCursor<CollisionEvent2d>,
+    events_3d: EventCursor<CollisionEvent3d>,
+}
+
 /// Exclusive system forwarding `CollisionEvent2d` and `CollisionEvent3d` transitions
 /// into `ScriptHost` as `ScriptTriggerEvent` envelopes (no-op if `ScriptHost` is not registered).
 pub fn forward_collision_events_to_scripts_system(world: &mut World) {
@@ -434,15 +443,26 @@ pub fn forward_collision_events_to_scripts_system(world: &mut World) {
         return;
     }
 
+    let mut cursors = world
+        .resource::<CollisionScriptEventCursors>()
+        .cloned()
+        .unwrap_or_default();
+
     let events_2d: Vec<CollisionEvent2d> = world
         .resource::<Events<CollisionEvent2d>>()
-        .map(|ev| ev.current_update_events().iter().copied().collect())
+        .map(|ev| cursors.events_2d.read(ev).copied().collect())
         .unwrap_or_default();
 
     let events_3d: Vec<CollisionEvent3d> = world
         .resource::<Events<CollisionEvent3d>>()
-        .map(|ev| ev.current_update_events().iter().copied().collect())
+        .map(|ev| cursors.events_3d.read(ev).copied().collect())
         .unwrap_or_default();
+
+    if let Some(res) = world.resource_mut::<CollisionScriptEventCursors>() {
+        *res = cursors;
+    } else {
+        world.insert_resource(cursors);
+    }
 
     if events_2d.is_empty() && events_3d.is_empty() {
         return;
