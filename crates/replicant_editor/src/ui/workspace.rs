@@ -852,7 +852,7 @@ impl EditorWorkspace {
             error: None,
         });
         if let Some(win) = window {
-            win.focus(&self.modal_focus_handle);
+            win.focus(&self.modal_focus_handle, cx);
         }
         self.modal_cursor_blink
             .reset(cx, |this| &mut this.modal_cursor_blink);
@@ -1962,7 +1962,7 @@ impl EditorWorkspace {
             error: None,
         });
         if let Some(window) = window {
-            window.focus(&self.scene_rename_focus_handle);
+            window.focus(&self.scene_rename_focus_handle, cx);
         }
         cx.notify();
     }
@@ -1984,7 +1984,7 @@ impl EditorWorkspace {
             Ok(_) => {
                 self.scene_rename_state = None;
                 self.save_active_project_session(cx);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 self.notify_all(cx);
             }
             Err(err) => {
@@ -2027,7 +2027,7 @@ impl EditorWorkspace {
             InlineInputAction::Commit => self.commit_scene_rename(window, cx),
             InlineInputAction::Cancel => {
                 self.cancel_scene_rename(cx);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
             }
             InlineInputAction::Changed => {
                 if let Some(s) = self.scene_rename_state.as_mut() {
@@ -2170,7 +2170,7 @@ impl EditorWorkspace {
 impl Render for EditorWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(handle) = self.pending_restore_focus.take() {
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         let (
             stats,
@@ -2405,7 +2405,7 @@ impl Render for EditorWorkspace {
                                 });
                             }
                             let fh = this.action_map_editor.read(cx).focus_handle();
-                            window.focus(&fh);
+                            window.focus(&fh, cx);
                             cx.notify();
                         }),
                     ))
@@ -2663,7 +2663,7 @@ impl Render for EditorWorkspace {
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                window.focus(&this.scene_rename_focus_handle);
+                                window.focus(&this.scene_rename_focus_handle, cx);
                                 if let Some(s) = this.scene_rename_state.as_mut() {
                                     s.input.set_cursor_from_mouse(
                                         event.position,
@@ -2876,8 +2876,8 @@ impl Render for EditorWorkspace {
                                         .overflow_hidden()
                                         .child(
                                             div()
-                                                .flex_grow()
-                                                .flex_shrink()
+                                                .flex_grow(1.0)
+                                                .flex_shrink(1.0)
                                                 .flex_basis(gpui::relative(left_pct))
                                                 .min_w_0()
                                                 .h_full()
@@ -2910,8 +2910,8 @@ impl Render for EditorWorkspace {
                                         )
                                         .child(
                                             div()
-                                                .flex_grow()
-                                                .flex_shrink()
+                                                .flex_grow(1.0)
+                                                .flex_shrink(1.0)
                                                 .flex_basis(gpui::relative(right_pct))
                                                 .min_w_0()
                                                 .h_full()
@@ -4050,7 +4050,7 @@ impl EditorWorkspace {
                                     .text_sm()
                                     .text_color(rgb(0xe5e9f0))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        window.focus(&this.modal_focus_handle);
+                                        window.focus(&this.modal_focus_handle, cx);
                                         this.modal_cursor_blink
                                             .reset(cx, |this| &mut this.modal_cursor_blink);
                                         cx.notify();

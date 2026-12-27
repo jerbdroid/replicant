@@ -321,7 +321,7 @@ impl InspectorPanel {
         if let Some(existing) = &self.active_edit
             && existing.is_for(entity, &field)
         {
-            self.focus_handle.focus(window);
+            self.focus_handle.focus(window, cx);
             return;
         }
         self.commit_active_edit(cx);
@@ -335,7 +335,7 @@ impl InspectorPanel {
             mode,
             commit,
         });
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         cx.notify();
     }
@@ -494,7 +494,7 @@ impl InspectorPanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                         if let Some(ref mut e) = this.active_edit
                             && e.select_all
                         {
@@ -649,7 +649,7 @@ impl InspectorPanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                         if let Some(ref mut e) = this.active_edit
                             && e.select_all
                         {

@@ -122,7 +122,7 @@ impl ConsolePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         let Some(ix) = self.index_for_mouse_position(event.position) else {
             return;
@@ -506,7 +506,7 @@ impl Render for ConsolePanel {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                                 cx.stop_propagation();
                                 cx.notify();

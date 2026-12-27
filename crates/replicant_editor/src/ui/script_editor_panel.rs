@@ -869,7 +869,7 @@ impl ScriptEditorPanel {
         self.ensure_cursor_visible();
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         if let Some(win) = window {
-            win.focus(&self.focus_handle);
+            win.focus(&self.focus_handle, cx);
         }
         cx.notify();
         true
@@ -942,7 +942,7 @@ impl ScriptEditorPanel {
         self.ensure_cursor_visible();
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         if let Some(win) = window {
-            win.focus(&self.focus_handle);
+            win.focus(&self.focus_handle, cx);
         }
         cx.notify();
         true
@@ -960,7 +960,7 @@ impl ScriptEditorPanel {
         if let Some((line, col)) = line_col {
             self.jump_to_line_col(line, col, window, cx);
         } else if let Some(win) = window {
-            win.focus(&self.focus_handle);
+            win.focus(&self.focus_handle, cx);
         }
         Ok(())
     }
@@ -1024,7 +1024,7 @@ impl ScriptEditorPanel {
             self.ctrl_hover_symbol = None;
             self.last_mouse_line_col = None;
             if let Some(win) = window {
-                win.focus(&self.focus_handle);
+                win.focus(&self.focus_handle, cx);
             }
             cx.notify();
             return Ok(());
@@ -1045,7 +1045,7 @@ impl ScriptEditorPanel {
         self.last_mouse_line_col = None;
         self.line_layouts.borrow_mut().clear();
         if let Some(win) = window {
-            win.focus(&self.focus_handle);
+            win.focus(&self.focus_handle, cx);
         }
         cx.notify();
         Ok(())
@@ -1250,14 +1250,14 @@ impl ScriptEditorPanel {
             input: InlineTextInput::for_filename(file_name),
         });
         self.last_error = None;
-        window.focus(&self.rename_focus_handle);
+        window.focus(&self.rename_focus_handle, cx);
         cx.notify();
     }
 
     fn cancel_tab_rename(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.tab_rename.take().is_some() {
             if let Some(win) = window {
-                win.focus(&self.focus_handle);
+                win.focus(&self.focus_handle, cx);
             }
             cx.notify();
         }
@@ -1288,7 +1288,7 @@ impl ScriptEditorPanel {
                     cx.emit(ScriptFileRenamed { old_path, new_path });
                 }
                 cx.emit(EditorChanged);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
             }
             Err(err) => {
                 self.last_error = Some(err);
@@ -1401,9 +1401,9 @@ impl ScriptEditorPanel {
 
         if let Some(win) = window {
             if focus_replace {
-                win.focus(&self.replace_focus_handle);
+                win.focus(&self.replace_focus_handle, cx);
             } else {
-                win.focus(&self.search_focus_handle);
+                win.focus(&self.search_focus_handle, cx);
             }
         }
         cx.notify();
@@ -1417,7 +1417,7 @@ impl ScriptEditorPanel {
             self.search_selecting = false;
             self.replace_selecting = false;
             if let Some(win) = window {
-                win.focus(&self.focus_handle);
+                win.focus(&self.focus_handle, cx);
             }
             cx.notify();
         }
@@ -1636,7 +1636,7 @@ impl ScriptEditorPanel {
                     if let Some(state) = self.search.as_mut() {
                         state.replace_open = true;
                         state.replace_input.select_all();
-                        window.focus(&self.replace_focus_handle);
+                        window.focus(&self.replace_focus_handle, cx);
                         cx.notify();
                     }
                     return;
@@ -1660,7 +1660,7 @@ impl ScriptEditorPanel {
             }
             "tab" => {
                 if self.search.as_ref().is_some_and(|s| s.replace_open) {
-                    window.focus(&self.replace_focus_handle);
+                    window.focus(&self.replace_focus_handle, cx);
                     cx.notify();
                 }
                 return;
@@ -1740,7 +1740,7 @@ impl ScriptEditorPanel {
                 "f" => {
                     if let Some(state) = self.search.as_mut() {
                         state.query_input.select_all();
-                        window.focus(&self.search_focus_handle);
+                        window.focus(&self.search_focus_handle, cx);
                         cx.notify();
                     }
                     return;
@@ -1763,7 +1763,7 @@ impl ScriptEditorPanel {
                 return;
             }
             "tab" => {
-                window.focus(&self.search_focus_handle);
+                window.focus(&self.search_focus_handle, cx);
                 cx.notify();
                 return;
             }
@@ -1907,7 +1907,7 @@ impl ScriptEditorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         self.dismiss_completion();
         self.hover = None;
@@ -2455,7 +2455,7 @@ impl Render for ScriptEditorPanel {
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                window.focus(&this.rename_focus_handle);
+                                window.focus(&this.rename_focus_handle, cx);
                                 if let Some(r) = this.tab_rename.as_mut() {
                                     r.input.set_cursor_from_mouse(
                                         event.position,
@@ -2525,7 +2525,7 @@ impl Render for ScriptEditorPanel {
                         this.ctrl_hover_symbol = None;
                         this.last_mouse_line_col = None;
                         this.line_layouts.borrow_mut().clear();
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
                     .on_mouse_down(
@@ -2929,7 +2929,7 @@ impl Render for ScriptEditorPanel {
                         .collect()
                 },
             )
-            .track_scroll(self.scroll_handle.clone())
+            .track_scroll(&self.scroll_handle)
             .flex_1()
             .size_full();
 
@@ -3448,7 +3448,7 @@ impl Render for ScriptEditorPanel {
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                window.focus(&this.search_focus_handle);
+                                window.focus(&this.search_focus_handle, cx);
                                 if let Some(s) = this.search.as_mut() {
                                     if event.click_count >= 2 {
                                         s.query_input.select_all();
@@ -3699,7 +3699,7 @@ impl Render for ScriptEditorPanel {
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    window.focus(&this.replace_focus_handle);
+                                    window.focus(&this.replace_focus_handle, cx);
                                     if let Some(s) = this.search.as_mut() {
                                         if event.click_count >= 2 {
                                             s.replace_input.select_all();

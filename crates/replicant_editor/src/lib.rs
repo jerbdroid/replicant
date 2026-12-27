@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations,
+    AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowOptions, point, px,
 };
 
@@ -132,7 +132,9 @@ impl EditorApp {
             .as_ref()
             .and_then(ProjectSession::load);
 
-        Application::new().with_assets(EditorAssets).run(move |cx| {
+        gpui_platform::application()
+            .with_assets(EditorAssets)
+            .run(move |cx| {
             let host = match EngineHost::new(config.clone()) {
                 Ok(host) => Rc::new(RefCell::new(host)),
                 Err(err) => {

@@ -299,7 +299,7 @@ impl QuickInputPanel {
         self.rows.clear();
         self.selected_row = None;
         self.empty_message = None;
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
         self.emit_query_changed(cx);
         cx.notify();
@@ -826,7 +826,7 @@ impl Render for QuickInputPanel {
                     items
                 }),
             )
-            .track_scroll(self.scroll_handle.clone())
+            .track_scroll(&self.scroll_handle)
             .h(px(list_height))
             .w_full();
 

@@ -1034,7 +1034,7 @@ impl ActionMapEditorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         if matches!(self.capture, Some(CaptureTarget::ActionBinding { .. })) {
             let btn = gpui_mouse_button_to_platform(event.button);
             self.apply_captured_mouse(btn, cx);
@@ -1110,6 +1110,7 @@ impl ActionMapEditorPanel {
     ) {
         let (dx, dy): (f32, f32) = match event.delta {
             ScrollDelta::Lines(pt) => (pt.x, pt.y),
+            ScrollDelta::Pages(pt) => (pt.x * 10.0, pt.y * 10.0),
             ScrollDelta::Pixels(pt) => {
                 let px_x: f32 = pt.x.into();
                 let px_y: f32 = pt.y.into();
@@ -1430,7 +1431,7 @@ impl ActionMapEditorPanel {
                         rgb(0xe2e8f0)
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         this.editing_filter = true;
                         this.renaming = None;
                         this.editing_float = None;
@@ -1483,7 +1484,7 @@ impl ActionMapEditorPanel {
             .items_center()
             .justify_between()
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.selected = Some(sel_entry.clone());
                 this.renaming = None;
                 this.editing_float = None;
@@ -1572,7 +1573,7 @@ impl ActionMapEditorPanel {
                         .text_xs()
                         .text_color(rgb(0xffffff))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             this.add_action(cx);
                         }))
                         .child("+ Action"),
@@ -1627,7 +1628,7 @@ impl ActionMapEditorPanel {
                         .text_xs()
                         .text_color(rgb(0xffffff))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             this.add_axis_1d(cx);
                         }))
                         .child("+ 1D Axis"),
@@ -1682,7 +1683,7 @@ impl ActionMapEditorPanel {
                         .text_xs()
                         .text_color(rgb(0xffffff))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             this.add_axis_2d(cx);
                         }))
                         .child("+ 2D Axis"),
@@ -1783,7 +1784,7 @@ impl ActionMapEditorPanel {
                                 .text_xs()
                                 .text_color(rgb(0x94a3b8))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle);
+                                    window.focus(&this.focus_handle, cx);
                                     this.renaming = Some((
                                         rename_entry_btn.clone(),
                                         rename_name_btn.clone(),
@@ -2126,7 +2127,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xf8fafc))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.editing_float =
                                     Some((edit_target.clone(), format!("{threshold:.2}")));
                                 this.renaming = None;
@@ -2282,7 +2283,7 @@ impl ActionMapEditorPanel {
             .text_xs()
             .text_color(rgb(0xffffff))
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.capture = Some(CaptureTarget::ActionBinding {
                     action: cap_act.clone(),
                     index: idx,
@@ -2500,7 +2501,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xffffff))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.capture = Some(CaptureTarget::Axis1DKey {
                                     axis: cap_neg.clone(),
                                     index: idx,
@@ -2526,7 +2527,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xffffff))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.capture = Some(CaptureTarget::Axis1DKey {
                                     axis: cap_pos.clone(),
                                     index: idx,
@@ -2590,7 +2591,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xf8fafc))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.editing_float =
                                     Some((edit_target.clone(), format!("{sensitivity:.2}")));
                                 this.renaming = None;
@@ -2699,7 +2700,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xf8fafc))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.editing_float =
                                     Some((edit_target.clone(), format!("{scale:.2}")));
                                 cx.notify();
@@ -2839,7 +2840,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xf8fafc))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.editing_float =
                                     Some((edit_target.clone(), format!("{scale:.2}")));
                                 cx.notify();
@@ -2869,7 +2870,7 @@ impl ActionMapEditorPanel {
             .text_xs()
             .text_color(rgb(0xffffff))
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.capture_mouse_accum = 0.0;
                 this.capture = Some(CaptureTarget::Axis1DSource {
                     axis: cap_src_axis.clone(),
@@ -3165,7 +3166,7 @@ impl ActionMapEditorPanel {
                                 .text_xs()
                                 .text_color(rgb(0xffffff))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    window.focus(&this.focus_handle);
+                                    window.focus(&this.focus_handle, cx);
                                     this.capture = Some(CaptureTarget::Axis2DKey {
                                         axis: cap_ax.clone(),
                                         index: idx,
@@ -3277,7 +3278,7 @@ impl ActionMapEditorPanel {
                             .text_xs()
                             .text_color(rgb(0xf8fafc))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 this.editing_float =
                                     Some((edit_target.clone(), format!("{sensitivity:.3}")));
                                 cx.notify();
@@ -3354,7 +3355,7 @@ impl ActionMapEditorPanel {
             .text_xs()
             .text_color(rgb(0xffffff))
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.capture_mouse_accum = 0.0;
                 this.capture = Some(CaptureTarget::Axis2DSource {
                     axis: cap_src_axis.clone(),

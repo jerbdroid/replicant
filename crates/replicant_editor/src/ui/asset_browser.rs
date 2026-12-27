@@ -87,7 +87,7 @@ impl AssetBrowserPanel {
             input: InlineTextInput::for_filename(current_name),
             error: None,
         });
-        window.focus(&self.rename_focus_handle);
+        window.focus(&self.rename_focus_handle, cx);
         cx.notify();
     }
 
@@ -421,7 +421,7 @@ impl Render for AssetBrowserPanel {
                                     MouseButton::Left,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
-                                        window.focus(&this.rename_focus_handle);
+                                        window.focus(&this.rename_focus_handle, cx);
                                         if let Some(s) = this.rename_state.as_mut() {
                                             s.input.set_cursor_from_mouse(
                                                 event.position,

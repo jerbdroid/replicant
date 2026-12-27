@@ -106,7 +106,7 @@ impl ViewportPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         if self.host.borrow().editor_mode() == EditorMode::Play {
             self.host
                 .borrow_mut()
@@ -224,6 +224,7 @@ impl ViewportPanel {
     ) {
         let (delta_x, delta_y): (f32, f32) = match event.delta {
             ScrollDelta::Lines(pt) => (pt.x, pt.y),
+            ScrollDelta::Pages(pt) => (pt.x * 10.0, pt.y * 10.0),
             ScrollDelta::Pixels(pt) => {
                 let px_x: f32 = pt.x.into();
                 let px_y: f32 = pt.y.into();
