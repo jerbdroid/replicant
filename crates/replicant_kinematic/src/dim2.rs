@@ -100,7 +100,9 @@ pub fn move_and_collide_2d(
     let mut all_hits = Vec::new();
     world.shape_cast_all(shape, pose, delta, filter, Some(&ow_ctx), &mut all_hits);
 
-    // Filter out any one-way colliders actively suppressed by DropThroughState.
+    let delta_len = delta.length();
+    // Filter out any one-way colliders actively suppressed by DropThroughState,
+    // and ignore InitialOverlap contacts that the motion is separating from or moving tangentially along.
     let first_hit = all_hits.into_iter().find(|h| {
         if let Some(dt) = drop_through {
             if dt.is_ignored(h.collider)
@@ -108,6 +110,9 @@ pub fn move_and_collide_2d(
             {
                 return false;
             }
+        }
+        if h.status == SweepStatus::InitialOverlap && delta.dot(h.normal) >= -1e-5 * delta_len {
+            return false;
         }
         true
     });
@@ -122,7 +127,6 @@ pub fn move_and_collide_2d(
             hit: Some(hit),
         },
         Some(hit) => {
-            let delta_len = delta.length();
             let safe_backoff = if delta_len > 1e-9 {
                 (contact_tolerance / delta_len).min(hit.toi)
             } else {

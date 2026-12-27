@@ -158,6 +158,31 @@ pub fn sweep_2d(
         let cur_pose = Pose2d::new(pose_a.translation + delta * t, pose_a.rotation);
         match gjk_2d(shape_a, cur_pose, shape_b, pose_b) {
             GjkResult2d::Intersecting(_) => {
+                if !has_normal {
+                    // penetration_2d at t = 0 reported Separated, so shapes are within GJK's
+                    // origin tolerance. Probe slightly forward along delta to distinguish
+                    // entering contact from separating/tangential motion.
+                    let dir = delta / delta_len;
+                    let step = (2e-4f32).min(delta_len);
+                    let probe_pose = Pose2d::new(pose_a.translation + dir * step, pose_a.rotation);
+                    match penetration_2d(shape_a, probe_pose, shape_b, pose_b) {
+                        PenetrationStatus::Penetrating(m) => {
+                            let c = m.deepest().copied().unwrap_or_default();
+                            if delta.dot(c.normal) >= -1e-5 * delta_len {
+                                return LocalSweepHit2d::miss();
+                            }
+                            return LocalSweepHit2d {
+                                status: SweepStatus::Hit,
+                                toi: 0.0,
+                                point: c.point,
+                                normal: c.normal,
+                                feature: c.feature_b,
+                            };
+                        }
+                        PenetrationStatus::Separated => return LocalSweepHit2d::miss(),
+                        PenetrationStatus::Failed(_) => return LocalSweepHit2d::failed(),
+                    }
+                }
                 let toi = t.clamp(0.0, 1.0);
                 return refine_ca_hit_2d(
                     shape_a, pose_a, delta, shape_b, pose_b, toi, last_point, last_normal,
@@ -173,18 +198,40 @@ pub fn sweep_2d(
                     has_normal = true;
                 }
 
+                // Closing speed along the separating axis (positive when moving toward B).
+                // Checked before CA_TOLERANCE so shapes starting within CA_TOLERANCE can
+                // separate or slide tangentially instead of returning a false toi = 0.0 hit.
+                let closing = -delta.dot(last_normal);
+                if closing <= 1e-5 * delta_len {
+                    // Moving away or strictly parallel along separating plane -> guaranteed miss.
+                    return LocalSweepHit2d::miss();
+                }
+
                 if dist_res.distance <= CA_TOLERANCE {
+                    if t == 0.0 {
+                        // Near-contact normal from GJK can carry f32 rounding noise when
+                        // distance <= CA_TOLERANCE. By convexity of distance between convex
+                        // shapes, if a small forward step does not decrease distance, the
+                        // sweep is separating or tangential and can never collide.
+                        let probe_t = (2e-4f32 / delta_len).min(1.0);
+                        let probe_pose = Pose2d::new(
+                            pose_a.translation + delta * probe_t,
+                            pose_a.rotation,
+                        );
+                        match gjk_2d(shape_a, probe_pose, shape_b, pose_b) {
+                            GjkResult2d::Separated(d1)
+                                if d1.distance >= dist_res.distance - 1e-7 =>
+                            {
+                                return LocalSweepHit2d::miss();
+                            }
+                            GjkResult2d::Failed => return LocalSweepHit2d::failed(),
+                            _ => {}
+                        }
+                    }
                     let toi = t.clamp(0.0, 1.0);
                     return refine_ca_hit_2d(
                         shape_a, pose_a, delta, shape_b, pose_b, toi, last_point, last_normal,
                     );
-                }
-
-                // Closing speed along the separating axis (positive when moving toward B).
-                let closing = -delta.dot(dist_res.normal);
-                if closing <= 1e-8 {
-                    // Moving away or strictly parallel along separating plane -> guaranteed miss.
-                    return LocalSweepHit2d::miss();
                 }
 
                 let dt = dist_res.distance / closing;

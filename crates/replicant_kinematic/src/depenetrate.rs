@@ -10,6 +10,9 @@ use replicant_collision::{
 };
 use serde::{Deserialize, Serialize};
 
+const SEPARATION_SLOP: f32 = 2e-4;
+const INNER_SOLVER_ITERS: u8 = 24;
+
 /// Configuration for iterative depenetration passes.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DepenetrationConfig {
@@ -81,7 +84,7 @@ pub fn depenetrate_2d(
                 penetration_2d(shape, cur_pose, other_shape, rec.effective_pose())
             {
                 for c in m.as_slice() {
-                    if c.penetration_depth > config.tolerance {
+                    if c.penetration_depth > 0.0 {
                         contacts.push((c.penetration_depth, handle, c.feature_b, c.normal));
                     }
                 }
@@ -104,13 +107,21 @@ pub fn depenetrate_2d(
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        // Accumulate non-redundant push along deepest contacts.
+        // Accumulate non-redundant push along deepest contacts (iterative projection
+        // handles obtuse/narrow multi-contact wedges like two-corner saddles).
         let mut total_push = Vec2::ZERO;
-        for &(depth, _, _, normal) in &contacts {
-            let projected = total_push.dot(normal);
-            let needed = (depth - projected).max(0.0);
-            if needed > 0.0 {
-                total_push += normal * needed;
+        for _ in 0..INNER_SOLVER_ITERS {
+            let mut pushed = false;
+            for &(depth, _, _, normal) in &contacts {
+                let projected = total_push.dot(normal);
+                let needed = (depth + SEPARATION_SLOP - projected).max(0.0);
+                if needed > 1e-7 {
+                    total_push += normal * needed;
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                break;
             }
         }
 
@@ -196,7 +207,7 @@ pub fn depenetrate_3d(
                 penetration_3d(shape, cur_pose, other_shape, rec.effective_pose())
             {
                 for c in m.as_slice() {
-                    if c.penetration_depth > config.tolerance {
+                    if c.penetration_depth > 0.0 {
                         contacts.push((c.penetration_depth, handle, c.feature_b, c.normal));
                     }
                 }
@@ -219,11 +230,18 @@ pub fn depenetrate_3d(
         });
 
         let mut total_push = Vec3::ZERO;
-        for &(depth, _, _, normal) in &contacts {
-            let projected = total_push.dot(normal);
-            let needed = (depth - projected).max(0.0);
-            if needed > 0.0 {
-                total_push += normal * needed;
+        for _ in 0..INNER_SOLVER_ITERS {
+            let mut pushed = false;
+            for &(depth, _, _, normal) in &contacts {
+                let projected = total_push.dot(normal);
+                let needed = (depth + SEPARATION_SLOP - projected).max(0.0);
+                if needed > 1e-7 {
+                    total_push += normal * needed;
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                break;
             }
         }
 

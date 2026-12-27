@@ -255,3 +255,428 @@ fn pixel_grid_mover_2d_subpixel_accumulation_and_corner_nudge() {
     assert!(nudge.corner_nudged_x < 0);
     assert_eq!(nudge.position.y, 18.0);
 }
+
+#[test]
+fn move_and_slide_2d_two_corner_saddle_residual_overlap_escapes() {
+    // Reproduces level1.rscene.ron geometry with player circle radius = 2.7 (diameter 5.40 > 5.256 gap).
+    let mut world = CollisionWorld2d::new();
+    // Floor
+    world.insert_collider(ColliderDesc2d::new(
+        Shape2d::box_half_extents(Vec2::new(15.004355, 0.5)),
+        Pose2d::from_translation(Vec2::new(1.060289, 0.0)),
+    ));
+    // Wall: left-top corner at (3.75, 2.50)
+    world.insert_collider(ColliderDesc2d::new(
+        Shape2d::box_half_extents(Vec2::new(0.75, 1.0)),
+        Pose2d::from_translation(Vec2::new(4.5, 1.5)),
+    ));
+    // Platform: right-top corner at (-1.5, 2.75)
+    world.insert_collider(ColliderDesc2d::new(
+        Shape2d::box_half_extents(Vec2::new(2.0, 0.25)),
+        Pose2d::from_translation(Vec2::new(-3.5, 2.5)),
+    ));
+    world.flush_static_bvh();
+
+    let player = Shape2d::circle(2.7);
+    let corner_l = Vec2::new(-1.5, 2.75);
+    let corner_r = Vec2::new(3.75, 2.50);
+    let span = corner_r - corner_l;
+    let half_d = span.length() * 0.5;
+    let mid = (corner_l + corner_r) * 0.5;
+    let perp_up = Vec2::new(-span.y, span.x).normalize();
+    let h = (2.7_f32 * 2.7_f32 - half_d * half_d).sqrt();
+    let exact_saddle = mid + perp_up * h;
+
+    // Push slightly downward into the saddle so both corners have a tiny residual penetration (<= 1e-3).
+    let slightly_embedded = exact_saddle - Vec2::new(0.0, 2e-3);
+    let mut overlaps = Vec::new();
+    world.overlap_shape(
+        &player,
+        Pose2d::from_translation(slightly_embedded),
+        QueryFilter::SOLID_ALL,
+        &mut overlaps,
+    );
+    assert_eq!(overlaps.len(), 2, "circle should overlap both saddle corners");
+
+    // 1. depenetrate_2d must strictly separate even tiny (<= 1e-3) residual overlaps.
+    let depen = depenetrate_2d(
+        &world,
+        &player,
+        Pose2d::from_translation(slightly_embedded),
+        QueryFilter::SOLID_ALL,
+        DepenetrationConfig::default(),
+    );
+    assert!(depen.recovered);
+    assert_eq!(depen.remaining_penetration, 0.0);
+    overlaps.clear();
+    world.overlap_shape(
+        &player,
+        Pose2d::from_translation(depen.corrected_position),
+        QueryFilter::SOLID_ALL,
+        &mut overlaps,
+    );
+    assert!(
+        overlaps.is_empty(),
+        "depenetrate_2d should leave no residual overlap for subsequent sweeps"
+    );
+
+    // 2. Even with depenetration disabled (live InitialOverlap on both corners),
+    //    separating/tangential escape directions must not lock up at toi = 0.0.
+    let no_depen_cfg = KinematicConfig2d {
+        depenetration: DepenetrationConfig {
+            max_iterations: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dt = 1.0 / 60.0;
+
+    let escape_right = move_and_slide_2d(
+        &world,
+        &player,
+        Pose2d::from_translation(slightly_embedded),
+        Vec2::new(6.0, -24.0 * dt),
+        dt,
+        QueryFilter::SOLID_ALL,
+        &no_depen_cfg,
+        false,
+        None,
+        None,
+    );
+    assert!(
+        escape_right.velocity.x > 0.05 && escape_right.velocity.y > 0.1,
+        "rightward escape velocity should be preserved, got {:?}",
+        escape_right.velocity
+    );
+    assert!(
+        escape_right.position.x > slightly_embedded.x + 1e-3
+            && escape_right.position.y > slightly_embedded.y + 1e-3,
+        "mover should advance up-right out of saddle, moved by {:?}",
+        escape_right.position - slightly_embedded
+    );
+
+    let escape_left = move_and_slide_2d(
+        &world,
+        &player,
+        Pose2d::from_translation(slightly_embedded),
+        Vec2::new(-6.0, -24.0 * dt),
+        dt,
+        QueryFilter::SOLID_ALL,
+        &no_depen_cfg,
+        false,
+        None,
+        None,
+    );
+    assert!(
+        escape_left.velocity.x < -0.05 && escape_left.velocity.y > 0.1,
+        "leftward escape velocity should be preserved, got {:?}",
+        escape_left.velocity
+    );
+    assert!(
+        escape_left.position.x < slightly_embedded.x - 1e-3
+            && escape_left.position.y > slightly_embedded.y + 1e-3,
+        "mover should advance up-left out of saddle, moved by {:?}",
+        escape_left.position - slightly_embedded
+    );
+
+    let escape_up = move_and_slide_2d(
+        &world,
+        &player,
+        Pose2d::from_translation(slightly_embedded),
+        Vec2::new(0.0, 10.0),
+        dt,
+        QueryFilter::SOLID_ALL,
+        &no_depen_cfg,
+        false,
+        None,
+        None,
+    );
+    assert!(
+        escape_up.position.y > slightly_embedded.y + 0.1,
+        "upward jump from saddle should not stall at toi = 0.0"
+    );
+
+    // 3. Multi-tick fall-and-settle simulation matching level1.rscene.ron, then escape right.
+    let cfg = KinematicConfig2d::default();
+    let mut pos = Vec2::new(-1.152937, 10.047023);
+    let mut vel = Vec2::ZERO;
+    let mut grounded = false;
+    for _ in 0..180 {
+        vel.y -= 24.0 * dt;
+        let res = move_and_slide_2d(
+            &world,
+            &player,
+            Pose2d::from_translation(pos),
+            vel,
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg,
+            grounded,
+            None,
+            None,
+        );
+        pos = res.position;
+        vel = res.velocity;
+        grounded = res.ground_state.is_grounded();
+    }
+    let settled_pos = pos;
+    // Now hold right for 60 ticks and confirm the circle climbs out rather than freezing.
+    for _ in 0..60 {
+        vel.x = 6.0;
+        vel.y -= 24.0 * dt;
+        let res = move_and_slide_2d(
+            &world,
+            &player,
+            Pose2d::from_translation(pos),
+            vel,
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg,
+            grounded,
+            None,
+            None,
+        );
+        pos = res.position;
+        vel = res.velocity;
+        grounded = res.ground_state.is_grounded();
+    }
+    assert!(
+        pos.x > settled_pos.x + 0.5,
+        "circle should escape rightward from settled saddle (start={settled_pos:?}, end={pos:?})"
+    );
+}
+
+#[test]
+fn move_and_slide_3d_two_corner_saddle_residual_overlap_escapes() {
+    let mut world = CollisionWorld3d::new();
+    // Wall: left-top edge at x = 3.75, y = 2.50
+    world.insert_collider(ColliderDesc3d::new(
+        Shape3d::box_half_extents(Vec3::new(0.75, 1.0, 5.0)),
+        Pose3d::from_translation(Vec3::new(4.5, 1.5, 0.0)),
+    ));
+    // Platform: right-top edge at x = -1.5, y = 2.75
+    world.insert_collider(ColliderDesc3d::new(
+        Shape3d::box_half_extents(Vec3::new(2.0, 0.25, 5.0)),
+        Pose3d::from_translation(Vec3::new(-3.5, 2.5, 0.0)),
+    ));
+    world.flush_static_bvh();
+
+    let player = Shape3d::sphere(2.7);
+    let corner_l = Vec2::new(-1.5, 2.75);
+    let corner_r = Vec2::new(3.75, 2.50);
+    let span = corner_r - corner_l;
+    let half_d = span.length() * 0.5;
+    let mid = (corner_l + corner_r) * 0.5;
+    let perp_up = Vec2::new(-span.y, span.x).normalize();
+    let h = (2.7_f32 * 2.7_f32 - half_d * half_d).sqrt();
+    let exact_saddle = mid + perp_up * h;
+    let slightly_embedded = Vec3::new(exact_saddle.x, exact_saddle.y - 2e-3, 0.0);
+
+    // 1. depenetrate_3d strictly separates tiny (<= 1e-3) residual overlaps.
+    let depen = depenetrate_3d(
+        &world,
+        &player,
+        Pose3d::from_translation(slightly_embedded),
+        QueryFilter::SOLID_ALL,
+        DepenetrationConfig::default(),
+    );
+    assert!(depen.recovered);
+    assert_eq!(depen.remaining_penetration, 0.0);
+    let mut overlaps = Vec::new();
+    world.overlap_shape(
+        &player,
+        Pose3d::from_translation(depen.corrected_position),
+        QueryFilter::SOLID_ALL,
+        &mut overlaps,
+    );
+    assert!(
+        overlaps.is_empty(),
+        "depenetrate_3d should leave no residual overlap for subsequent sweeps"
+    );
+
+    // 2. With live InitialOverlap (depenetration disabled), escape along +X, +Z, and +Y succeeds.
+    let no_depen_cfg = KinematicConfig3d {
+        step_height: 0.0,
+        depenetration: DepenetrationConfig {
+            max_iterations: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dt = 1.0 / 60.0;
+
+    let escape_right = move_and_slide_3d(
+        &world,
+        &player,
+        Pose3d::from_translation(slightly_embedded),
+        Vec3::new(6.0, -24.0 * dt, 0.0),
+        dt,
+        QueryFilter::SOLID_ALL,
+        &no_depen_cfg,
+        false,
+        None,
+        None,
+    );
+    assert!(
+        escape_right.velocity.x > 0.05 && escape_right.velocity.y > 0.1,
+        "3D rightward escape velocity should be preserved, got {:?}",
+        escape_right.velocity
+    );
+    assert!(
+        escape_right.position.x > slightly_embedded.x + 1e-3
+            && escape_right.position.y > slightly_embedded.y + 1e-3,
+        "3D mover should advance up-right out of saddle, moved by {:?}",
+        escape_right.position - slightly_embedded
+    );
+
+    // Purely tangential crease motion along +Z should also progress without stalling.
+    let slide_z = move_and_slide_3d(
+        &world,
+        &player,
+        Pose3d::from_translation(slightly_embedded),
+        Vec3::new(0.0, 0.0, 6.0),
+        dt,
+        QueryFilter::SOLID_ALL,
+        &no_depen_cfg,
+        false,
+        None,
+        None,
+    );
+    assert!(
+        slide_z.position.z > slightly_embedded.z + 0.05,
+        "3D mover should slide along +Z crease without InitialOverlap lockup, moved by {:?}",
+        slide_z.position - slightly_embedded
+    );
+}
+
+#[test]
+fn move_and_slide_single_corner_within_ca_tolerance_does_not_lock() {
+    // Reproduces the circle perched on the Wall's right-top corner (5.25, 2.50) at tiny
+    // positive separations (<= CA_TOLERANCE = 1e-4 and <= GJK origin threshold 1e-6).
+    let mut world2 = CollisionWorld2d::new();
+    world2.insert_collider(ColliderDesc2d::new(
+        Shape2d::box_half_extents(Vec2::new(0.75, 1.0)),
+        Pose2d::from_translation(Vec2::new(4.5, 1.5)),
+    ));
+    world2.flush_static_bvh();
+
+    let circle = Shape2d::circle(2.7);
+    let corner = Vec2::new(5.25, 2.50);
+    let normal = Vec2::new(0.45, 2.66).normalize();
+    let cfg2 = KinematicConfig2d::default();
+    let dt = 1.0 / 60.0;
+
+    for sep in [0.0_f32, 5e-7, 1e-5, 5e-5] {
+        let start = corner + normal * (2.7 + sep);
+
+        let right = move_and_slide_2d(
+            &world2,
+            &circle,
+            Pose2d::from_translation(start),
+            Vec2::new(6.0, -24.0 * dt),
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg2,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            right.position.x > start.x + 0.05,
+            "2D circle at sep={sep} should move right off corner, moved by {:?}",
+            right.position - start
+        );
+
+        let left = move_and_slide_2d(
+            &world2,
+            &circle,
+            Pose2d::from_translation(start),
+            Vec2::new(-6.0, -24.0 * dt),
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg2,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            left.position.x < start.x - 0.05,
+            "2D circle at sep={sep} should slide left over corner, moved by {:?}",
+            left.position - start
+        );
+
+        let jump = move_and_slide_2d(
+            &world2,
+            &circle,
+            Pose2d::from_translation(start),
+            Vec2::new(0.0, 10.0),
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg2,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            jump.position.y > start.y + 0.1,
+            "2D circle at sep={sep} should jump off corner, moved by {:?}",
+            jump.position - start
+        );
+    }
+
+    // 3D equivalent: sphere perched on box edge at tiny separations <= CA_TOLERANCE.
+    let mut world3 = CollisionWorld3d::new();
+    world3.insert_collider(ColliderDesc3d::new(
+        Shape3d::box_half_extents(Vec3::new(0.75, 1.0, 5.0)),
+        Pose3d::from_translation(Vec3::new(4.5, 1.5, 0.0)),
+    ));
+    world3.flush_static_bvh();
+
+    let sphere = Shape3d::sphere(2.7);
+    let corner3 = Vec3::new(5.25, 2.50, 0.0);
+    let normal3 = Vec3::new(0.45, 2.66, 0.0).normalize();
+    let cfg3 = KinematicConfig3d {
+        step_height: 0.0,
+        ..Default::default()
+    };
+
+    for sep in [0.0_f32, 5e-7, 1e-5, 5e-5] {
+        let start = corner3 + normal3 * (2.7 + sep);
+
+        let right = move_and_slide_3d(
+            &world3,
+            &sphere,
+            Pose3d::from_translation(start),
+            Vec3::new(6.0, -24.0 * dt, 0.0),
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg3,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            right.position.x > start.x + 0.05,
+            "3D sphere at sep={sep} should move right off edge, moved by {:?}",
+            right.position - start
+        );
+
+        let left = move_and_slide_3d(
+            &world3,
+            &sphere,
+            Pose3d::from_translation(start),
+            Vec3::new(-6.0, -24.0 * dt, 0.0),
+            dt,
+            QueryFilter::SOLID_ALL,
+            &cfg3,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            left.position.x < start.x - 0.05,
+            "3D sphere at sep={sep} should slide left over edge, moved by {:?}",
+            left.position - start
+        );
+    }
+}
