@@ -26,9 +26,9 @@ use crate::surface::{
 };
 use crate::types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BindlessHeapConfig, BufferDesc, BufferUsage,
-    DeviceDesc, ExternalTextureHandle, InstanceDesc, LoadOp, MemoryLocation, QueueCapabilities,
-    ResourceState, StoreOp, TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat,
-    TextureUsage,
+    DeviceDesc, ExternalSemaphoreHandle, ExternalTextureHandle, InstanceDesc, LoadOp,
+    MemoryLocation, QueueCapabilities, ResourceState, StoreOp, TextureCompressionCaps, TextureDesc,
+    TextureDimension, TextureFormat, TextureUsage,
 };
 
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -363,6 +363,7 @@ impl VulkanInstance {
 
         let mut supports_dynamic_rendering = false;
         let mut supports_bindless = false;
+        let mut supports_timeline_semaphore = false;
         let mut supports_sampler_anisotropy = false;
         let mut enabled_features = vk::PhysicalDeviceFeatures::default();
         let mut enabled_vk12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -419,6 +420,11 @@ impl VulkanInstance {
                     .shader_storage_image_array_non_uniform_indexing(true);
             }
 
+            if queried_vk12.timeline_semaphore == vk::TRUE {
+                supports_timeline_semaphore = true;
+                enabled_vk12 = enabled_vk12.timeline_semaphore(true);
+            }
+
             if chosen.info.api_version >= ApiVersion::new(1, 3, 0)
                 && queried_vk13.dynamic_rendering == vk::TRUE
             {
@@ -470,11 +476,24 @@ impl VulkanInstance {
             }
         };
 
+        #[cfg(target_os = "windows")]
+        let enable_external_semaphore_win32 = supports_timeline_semaphore
+            && is_device_extension_available(
+                &self.instance,
+                chosen.handle,
+                ash::khr::external_semaphore_win32::NAME,
+            )
+            && supports_win32_d3d12_fence_import(&self.instance, chosen.handle);
+        #[cfg(target_os = "windows")]
+        if enable_external_semaphore_win32 {
+            device_extensions.push(ash::khr::external_semaphore_win32::NAME.as_ptr());
+        }
+
         let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_extensions)
             .enabled_features(&enabled_features);
-        if supports_bindless {
+        if supports_bindless || supports_timeline_semaphore {
             device_create_info = device_create_info.push_next(&mut enabled_vk12);
         }
         if supports_dynamic_rendering {
@@ -497,6 +516,9 @@ impl VulkanInstance {
         #[cfg(target_os = "windows")]
         let external_memory_win32 = enable_external_memory_win32
             .then(|| ash::khr::external_memory_win32::Device::new(&self.instance, &device));
+        #[cfg(target_os = "windows")]
+        let external_semaphore_win32 = enable_external_semaphore_win32
+            .then(|| ash::khr::external_semaphore_win32::Device::new(&self.instance, &device));
 
         // SAFETY: Queue family index and queue 0 were requested in `device_create_info`.
         let queue = unsafe { device.get_device_queue(chosen.primary_queue_family, 0) };
@@ -577,6 +599,8 @@ impl VulkanInstance {
             swapchain_loader,
             #[cfg(target_os = "windows")]
             external_memory_win32,
+            #[cfg(target_os = "windows")]
+            external_semaphore_win32,
             queue,
             command_pool,
             primary_cmd_buffer: cmd_buffer,
@@ -1387,6 +1411,14 @@ struct ActiveSwapchainFrame {
     suboptimal: bool,
 }
 
+enum VulkanFence {
+    CpuTracked(u64),
+    ExternalTimeline {
+        semaphore: vk::Semaphore,
+        last_signaled: u64,
+    },
+}
+
 pub struct VulkanDevice {
     physical_device: vk::PhysicalDevice,
     primary_queue_family: u32,
@@ -1402,6 +1434,8 @@ pub struct VulkanDevice {
     swapchain_loader: Option<ash::khr::swapchain::Device>,
     #[cfg(target_os = "windows")]
     external_memory_win32: Option<ash::khr::external_memory_win32::Device>,
+    #[cfg(target_os = "windows")]
+    external_semaphore_win32: Option<ash::khr::external_semaphore_win32::Device>,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     primary_cmd_buffer: vk::CommandBuffer,
@@ -1411,7 +1445,7 @@ pub struct VulkanDevice {
     samplers: HandlePool<SamplerTag, VulkanSampler>,
     shaders: HandlePool<ShaderModuleTag, VulkanShaderModule>,
     pipelines: HandlePool<PipelineTag, VulkanPipeline>,
-    fences: HandlePool<FenceTag, u64>,
+    fences: HandlePool<FenceTag, VulkanFence>,
     swapchains: HandlePool<SwapchainTag, VulkanSwapchain>,
     active_acquire: Option<ActiveSwapchainFrame>,
     pending_present: Option<ActiveSwapchainFrame>,
@@ -3038,16 +3072,115 @@ impl VulkanDevice {
     }
 
     pub fn create_timeline_fence(&mut self, initial_value: u64) -> RhiResult<FenceId> {
-        Ok(self.fences.insert(initial_value))
+        Ok(self.fences.insert(VulkanFence::CpuTracked(initial_value)))
+    }
+
+    pub fn supports_external_semaphore_win32(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.external_semaphore_win32.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn import_shared_timeline_fence(
+        &mut self,
+        initial_value: u64,
+        handle: ExternalSemaphoreHandle,
+    ) -> RhiResult<FenceId> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (initial_value, handle);
+            Err(RhiError::ApiError {
+                backend: Backend::Vulkan,
+                message: "Win32 external semaphore import is only supported on Windows".to_string(),
+            })
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ext_loader =
+                self.external_semaphore_win32
+                    .as_ref()
+                    .ok_or_else(|| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message:
+                            "VK_KHR_external_semaphore_win32 is not enabled on this VulkanDevice"
+                                .to_string(),
+                    })?;
+
+            let ExternalSemaphoreHandle::Win32D3d12FenceNtHandle(raw_handle) = handle;
+            if raw_handle == 0 {
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: "Win32D3d12FenceNtHandle must be non-null".to_string(),
+                });
+            }
+
+            let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(initial_value);
+            let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+
+            let semaphore = unsafe {
+                self.device
+                    .create_semaphore(&create_info, None)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkCreateSemaphore (timeline) failed: {err}"),
+                    })?
+            };
+
+            let import_info = vk::ImportSemaphoreWin32HandleInfoKHR::default()
+                .semaphore(semaphore)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
+                .handle(raw_handle as vk::HANDLE);
+
+            if let Err(err) = unsafe { ext_loader.import_semaphore_win32_handle(&import_info) } {
+                unsafe { self.device.destroy_semaphore(semaphore, None) };
+                return Err(RhiError::ApiError {
+                    backend: Backend::Vulkan,
+                    message: format!("vkImportSemaphoreWin32HandleKHR failed: {err}"),
+                });
+            }
+
+            Ok(self.fences.insert(VulkanFence::ExternalTimeline {
+                semaphore,
+                last_signaled: initial_value,
+            }))
+        }
+    }
+
+    pub fn destroy_fence(&mut self, fence: FenceId) -> RhiResult<()> {
+        let removed = self.fences.remove(fence).ok_or(RhiError::InvalidHandle {
+            resource_kind: "fence",
+        })?;
+        if let VulkanFence::ExternalTimeline { semaphore, .. } = removed {
+            unsafe {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+        }
+        Ok(())
     }
 
     pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
-        self.fences
-            .get(fence)
-            .copied()
-            .ok_or(RhiError::InvalidHandle {
+        match self.fences.get(fence) {
+            Some(VulkanFence::CpuTracked(v)) => Ok(*v),
+            Some(VulkanFence::ExternalTimeline { semaphore, .. }) => unsafe {
+                self.device
+                    .get_semaphore_counter_value(*semaphore)
+                    .map_err(|err| RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: format!("vkGetSemaphoreCounterValue failed: {err}"),
+                    })
+            },
+            None => Err(RhiError::InvalidHandle {
                 resource_kind: "fence",
-            })
+            }),
+        }
     }
 
     pub fn create_swapchain(
@@ -3405,11 +3538,60 @@ impl VulkanDevice {
         }
     }
 
+    #[cfg(test)]
     pub fn submit(
         &mut self,
         command_buffers: &[CommandBuffer],
         signal_fence: Option<(FenceId, u64)>,
     ) -> RhiResult<u64> {
+        self.submit_with_external_sync(command_buffers, signal_fence, None, None)
+    }
+
+    pub fn submit_with_external_sync(
+        &mut self,
+        command_buffers: &[CommandBuffer],
+        signal_fence: Option<(FenceId, u64)>,
+        external_wait: Option<(FenceId, u64)>,
+        external_signal: Option<(FenceId, u64)>,
+    ) -> RhiResult<u64> {
+        let ext_wait_sem = match external_wait {
+            Some((id, val)) => match self.fences.get(id) {
+                Some(VulkanFence::ExternalTimeline { semaphore, .. }) => Some((*semaphore, val)),
+                Some(_) => {
+                    return Err(RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: "external_wait fence is not an ExternalTimeline semaphore"
+                            .to_string(),
+                    });
+                }
+                None => {
+                    return Err(RhiError::InvalidHandle {
+                        resource_kind: "fence",
+                    });
+                }
+            },
+            None => None,
+        };
+
+        let ext_signal_sem = match external_signal {
+            Some((id, val)) => match self.fences.get(id) {
+                Some(VulkanFence::ExternalTimeline { semaphore, .. }) => Some((*semaphore, val)),
+                Some(_) => {
+                    return Err(RhiError::ApiError {
+                        backend: Backend::Vulkan,
+                        message: "external_signal fence is not an ExternalTimeline semaphore"
+                            .to_string(),
+                    });
+                }
+                None => {
+                    return Err(RhiError::InvalidHandle {
+                        resource_kind: "fence",
+                    });
+                }
+            },
+            None => None,
+        };
+
         let fence_info = vk::FenceCreateInfo::default();
         let vk_fence = unsafe {
             self.device
@@ -3453,21 +3635,46 @@ impl VulkanDevice {
                     })?;
 
                 let cmd_bufs = [self.primary_cmd_buffer];
-                let wait_sems;
-                let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-                let signal_sems;
+                let mut wait_sems: Vec<vk::Semaphore> = Vec::with_capacity(2);
+                let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::with_capacity(2);
+                let mut wait_values: Vec<u64> = Vec::with_capacity(2);
+                let mut signal_sems: Vec<vk::Semaphore> = Vec::with_capacity(2);
+                let mut signal_values: Vec<u64> = Vec::with_capacity(2);
 
-                let submit_info = if let Some(frame) = active_frame {
-                    wait_sems = [frame.wait_semaphore];
-                    signal_sems = [frame.signal_semaphore];
-                    vk::SubmitInfo::default()
-                        .command_buffers(&cmd_bufs)
+                if let Some(frame) = active_frame {
+                    wait_sems.push(frame.wait_semaphore);
+                    wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+                    wait_values.push(0);
+                    signal_sems.push(frame.signal_semaphore);
+                    signal_values.push(0);
+                }
+                if let Some((sem, val)) = ext_wait_sem {
+                    wait_sems.push(sem);
+                    wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+                    wait_values.push(val);
+                }
+                if let Some((sem, val)) = ext_signal_sem {
+                    signal_sems.push(sem);
+                    signal_values.push(val);
+                }
+
+                let has_timeline = ext_wait_sem.is_some() || ext_signal_sem.is_some();
+                let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&wait_values)
+                    .signal_semaphore_values(&signal_values);
+
+                let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmd_bufs);
+                if !wait_sems.is_empty() {
+                    submit_info = submit_info
                         .wait_semaphores(&wait_sems)
-                        .wait_dst_stage_mask(&wait_stages)
-                        .signal_semaphores(&signal_sems)
-                } else {
-                    vk::SubmitInfo::default().command_buffers(&cmd_bufs)
-                };
+                        .wait_dst_stage_mask(&wait_stages);
+                }
+                if !signal_sems.is_empty() {
+                    submit_info = submit_info.signal_semaphores(&signal_sems);
+                }
+                if has_timeline {
+                    submit_info = submit_info.push_next(&mut timeline_info);
+                }
 
                 self.device
                     .queue_submit(self.queue, &[submit_info], vk_fence)
@@ -3501,7 +3708,16 @@ impl VulkanDevice {
                 .ok_or(RhiError::InvalidHandle {
                     resource_kind: "fence",
                 })?;
-            *slot = value;
+            match slot {
+                VulkanFence::CpuTracked(v) => *v = value,
+                VulkanFence::ExternalTimeline { last_signaled, .. } => *last_signaled = value,
+            }
+        }
+        if let Some((fence_id, value)) = external_signal
+            && let Some(VulkanFence::ExternalTimeline { last_signaled, .. }) =
+                self.fences.get_mut(fence_id)
+        {
+            *last_signaled = value;
         }
         Ok(self.submission_serial)
     }
@@ -4715,6 +4931,14 @@ impl Drop for VulkanDevice {
         unsafe {
             let _ = self.device.device_wait_idle();
         }
+        let live_fences: Vec<VulkanFence> = self.fences.drain_values().collect();
+        for fence in live_fences {
+            if let VulkanFence::ExternalTimeline { semaphore, .. } = fence {
+                unsafe {
+                    self.device.destroy_semaphore(semaphore, None);
+                }
+            }
+        }
         let live_swapchains: Vec<VulkanSwapchain> = self.swapchains.drain_values().collect();
         for sc in live_swapchains {
             self.teardown_swapchain_resources(sc);
@@ -4916,6 +5140,26 @@ fn supports_win32_d3d11_texture_import(
             .external_memory_properties
             .external_memory_features
             .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+}
+
+#[cfg(target_os = "windows")]
+fn supports_win32_d3d12_fence_import(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    let sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE);
+    let mut sem_props = vk::ExternalSemaphoreProperties::default();
+    unsafe {
+        instance.get_physical_device_external_semaphore_properties(
+            physical_device,
+            &sem_info,
+            &mut sem_props,
+        );
+    }
+    sem_props
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
 }
 
 fn map_texture_format(format: TextureFormat) -> vk::Format {

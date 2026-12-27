@@ -101,8 +101,8 @@ pub use replicant_rhi::{
     BindlessStorageBufferIndex, BindlessStorageTextureArrayIndex, BindlessStorageTextureIndex,
     BindlessTextureIndex, BlendFactor, BlendOp, BorderColor, BufferDesc, BufferId,
     BufferTextureCopy, BufferUsage, ColorBlendState, ColorTargetState, CompareOp,
-    ComputePipelineDesc, CullMode, DepthStencilStateDesc, ExternalTextureHandle, FilterMode,
-    FrontFace, GraphicsPipelineDesc, HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp,
+    ComputePipelineDesc, CullMode, DepthStencilStateDesc, ExternalSemaphoreHandle,
+    ExternalTextureHandle, FilterMode, FrontFace, GraphicsPipelineDesc, HasDisplayHandle, HasWindowHandle, IndexFormat, LoadOp,
     MAX_PUSH_CONSTANT_BYTES, MemoryLocation, MipmapMode, PipelineId, PolygonMode, PresentMode,
     PrimitiveTopology, PushConstantBytes, QueueCapabilities, ResourceState, RhiError, RhiResult,
     SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, SlangShaderPackage, SlangTarget, StoreOp,
@@ -497,6 +497,8 @@ pub struct GraphicsEngine {
     pending_retirements: Vec<(u64, RetiredResource)>,
     task_pool: Option<TaskPool>,
     render_task_graph: TaskGraph,
+    next_external_wait: Option<(FenceId, u64)>,
+    next_external_signal: Option<(FenceId, u64)>,
 }
 
 impl GraphicsEngine {
@@ -543,6 +545,8 @@ impl GraphicsEngine {
             pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
+            next_external_wait: None,
+            next_external_signal: None,
         })
     }
 
@@ -615,6 +619,8 @@ impl GraphicsEngine {
             pending_retirements: Vec::new(),
             task_pool: None,
             render_task_graph: TaskGraph::with_name("render_graph"),
+            next_external_wait: None,
+            next_external_signal: None,
         };
         let viewport = ViewportSurface {
             surface_id,
@@ -714,6 +720,40 @@ impl GraphicsEngine {
     #[inline]
     pub fn supports_external_memory_win32(&self) -> bool {
         self.device.supports_external_memory_win32()
+    }
+
+    /// Returns `true` if the active RHI device can import Windows DXGI/D3D11.4/D3D12 shared
+    /// timeline fences for GPU-to-GPU cross-API synchronization.
+    #[inline]
+    pub fn supports_external_semaphore_win32(&self) -> bool {
+        self.device.supports_external_semaphore_win32()
+    }
+
+    /// Imports an externally allocated GPU timeline fence (e.g., a Windows D3D11.4 `ID3D11Fence`)
+    /// into the active device.
+    pub fn import_shared_timeline_fence(
+        &mut self,
+        initial_value: u64,
+        handle: ExternalSemaphoreHandle,
+    ) -> RhiResult<FenceId> {
+        self.device
+            .import_shared_timeline_fence(initial_value, handle)
+    }
+
+    /// Destroys a previously created or imported timeline fence.
+    pub fn destroy_fence(&mut self, fence: FenceId) -> RhiResult<()> {
+        self.device.destroy_fence(fence)
+    }
+
+    /// Queues an optional external GPU-to-GPU timeline fence wait/signal pair to be attached to
+    /// the next [`Self::execute_frame`] submission.
+    pub fn queue_next_frame_external_sync(
+        &mut self,
+        wait: Option<(FenceId, u64)>,
+        signal: Option<(FenceId, u64)>,
+    ) {
+        self.next_external_wait = wait;
+        self.next_external_signal = signal;
     }
 
     pub fn bindless_capacities(&self) -> BindlessHeapConfig {
@@ -1579,6 +1619,8 @@ impl GraphicsEngine {
 
         let compiled = graph.compile();
         self.frame_number += 1;
+        let external_wait = self.next_external_wait.take();
+        let external_signal = self.next_external_signal.take();
         let transients = if let Some(pool) = self.task_pool.as_ref()
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
@@ -1590,14 +1632,22 @@ impl GraphicsEngine {
                 &mut self.render_task_graph,
                 Some(&slot_gate),
             )?;
-            self.device
-                .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
+            self.device.submit_with_external_sync(
+                &cmd_buffers,
+                Some((self.frame_fence, self.frame_number)),
+                external_wait,
+                external_signal,
+            )?;
             transients
         } else {
             let (cmd_buffer, transients) =
                 compiled.encode_with_pool(&mut self.device, &mut self.transient_pool)?;
-            self.device
-                .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+            self.device.submit_with_external_sync(
+                &[cmd_buffer],
+                Some((self.frame_fence, self.frame_number)),
+                external_wait,
+                external_signal,
+            )?;
             transients
         };
         self.commit_slot(slot_idx, self.frame_number, transients)?;
@@ -1652,6 +1702,8 @@ impl GraphicsEngine {
 
         let compiled = graph.compile();
         self.frame_number += 1;
+        let external_wait = self.next_external_wait.take();
+        let external_signal = self.next_external_signal.take();
         let transients = if let Some(pool) = self.task_pool.as_ref()
             && compiled.pass_count() > 1
             && pool.thread_count() > 1
@@ -1663,14 +1715,22 @@ impl GraphicsEngine {
                 &mut self.render_task_graph,
                 Some(&slot_gate),
             )?;
-            self.device
-                .submit(&cmd_buffers, Some((self.frame_fence, self.frame_number)))?;
+            self.device.submit_with_external_sync(
+                &cmd_buffers,
+                Some((self.frame_fence, self.frame_number)),
+                external_wait,
+                external_signal,
+            )?;
             transients
         } else {
             let (cmd_buffer, transients) =
                 compiled.encode_with_pool(&mut self.device, &mut self.transient_pool)?;
-            self.device
-                .submit(&[cmd_buffer], Some((self.frame_fence, self.frame_number)))?;
+            self.device.submit_with_external_sync(
+                &[cmd_buffer],
+                Some((self.frame_fence, self.frame_number)),
+                external_wait,
+                external_signal,
+            )?;
             transients
         };
 

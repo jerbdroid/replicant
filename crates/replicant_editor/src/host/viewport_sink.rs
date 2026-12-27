@@ -143,6 +143,10 @@ pub trait ViewportFrameSink {
     /// Appends any post-render copy/resolve/barrier needed to publish `color_target` into the sink.
     fn record_publish_pass(&mut self, graph: &mut RenderGraph, color_target: GraphTexture);
 
+    /// Queues any per-frame GPU-to-GPU external synchronization (e.g. shared timeline fence signal)
+    /// on `engine` immediately prior to `GraphicsEngine::execute_frame`.
+    fn prepare_frame_sync(&mut self, _engine: &mut GraphicsEngine) {}
+
     /// Records the timeline frame number returned by `GraphicsEngine::execute_frame`.
     fn on_frame_submitted(&mut self, frame_number: u64);
 
@@ -372,18 +376,18 @@ mod win32_shared {
 
     use replicant::gfx::{GraphicsEngine, RhiResult};
     use replicant::rhi::{
-        ExternalTextureHandle, TextureDesc, TextureDimension, TextureFormat, TextureId,
-        TextureUsage,
+        ExternalSemaphoreHandle, ExternalTextureHandle, FenceId, TextureDesc, TextureDimension,
+        TextureFormat, TextureId, TextureUsage,
     };
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, LUID};
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-        ID3D11Texture2D,
+        D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+        ID3D11Device, ID3D11Device5, ID3D11Fence, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -424,6 +428,14 @@ mod win32_shared {
         width: u32,
         height: u32,
         submitted_frame: u64,
+        fence_signal_value: u64,
+    }
+
+    struct SharedTimelineFence {
+        _d3d_fence: ID3D11Fence,
+        nt_handle: OwnedWin32Handle,
+        vk_fence: FenceId,
+        next_value: u64,
     }
 
     struct RetiredSlot {
@@ -438,6 +450,8 @@ mod win32_shared {
         dimensions: (u32, u32),
         slots: Vec<SharedSlot>,
         retired: Vec<RetiredSlot>,
+        shared_fence: Option<SharedTimelineFence>,
+        fence_init_attempted: bool,
         next_slot: usize,
         last_submitted_frame: u64,
         latest_surface: Option<gpui::Win32SharedSurface>,
@@ -502,6 +516,8 @@ mod win32_shared {
                 dimensions: (0, 0),
                 slots: Vec::with_capacity(SHARED_RING_LEN),
                 retired: Vec::new(),
+                shared_fence: None,
+                fence_init_attempted: false,
                 next_slot: 0,
                 last_submitted_frame: 0,
                 latest_surface: None,
@@ -520,12 +536,76 @@ mod win32_shared {
             self.slots.get(self.next_slot).map(|s| s.vk_texture)
         }
 
+        fn ensure_shared_fence(&mut self, engine: &mut GraphicsEngine) {
+            if self.fence_init_attempted {
+                return;
+            }
+            self.fence_init_attempted = true;
+            if !engine.supports_external_semaphore_win32() {
+                return;
+            }
+            let Ok(device5) = self.d3d_device.cast::<ID3D11Device5>() else {
+                return;
+            };
+            let mut d3d_fence: Option<ID3D11Fence> = None;
+            if let Err(err) =
+                unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut d3d_fence) }
+            {
+                log::warn!("ID3D11Device5::CreateFence failed ({err}); continuing without GPU timeline fence");
+                return;
+            }
+            let Some(d3d_fence) = d3d_fence else {
+                return;
+            };
+            let nt_handle = match unsafe { d3d_fence.CreateSharedHandle(None, GENERIC_ALL.0, None) }
+            {
+                Ok(h) => OwnedWin32Handle(h),
+                Err(err) => {
+                    log::warn!("ID3D11Fence::CreateSharedHandle failed ({err}); continuing without GPU timeline fence");
+                    return;
+                }
+            };
+            match engine.import_shared_timeline_fence(
+                0,
+                ExternalSemaphoreHandle::Win32D3d12FenceNtHandle(nt_handle.as_isize()),
+            ) {
+                Ok(vk_fence) => {
+                    log::info!(
+                        "SharedSurfaceFrameSink GPU timeline fence active (VK_KHR_external_semaphore_win32 <-> ID3D11Fence)"
+                    );
+                    self.shared_fence = Some(SharedTimelineFence {
+                        _d3d_fence: d3d_fence,
+                        nt_handle,
+                        vk_fence,
+                        next_value: 0,
+                    });
+                }
+                Err(err) => {
+                    log::warn!(
+                        "import_shared_timeline_fence failed ({err}); continuing without GPU timeline fence"
+                    );
+                }
+            }
+        }
+
+        pub(super) fn prepare_frame_sync(&mut self, engine: &mut GraphicsEngine) {
+            self.ensure_shared_fence(engine);
+            if let (Some(fence), Some(slot)) =
+                (self.shared_fence.as_mut(), self.slots.get_mut(self.next_slot))
+            {
+                fence.next_value += 1;
+                slot.fence_signal_value = fence.next_value;
+                engine.queue_next_frame_external_sync(None, Some((fence.vk_fence, fence.next_value)));
+            }
+        }
+
         pub(super) fn resize(
             &mut self,
             engine: &mut GraphicsEngine,
             width: u32,
             height: u32,
         ) -> Result<(), String> {
+            self.ensure_shared_fence(engine);
             let width = width.max(1);
             let height = height.max(1);
             if self.dimensions == (width, height) && !self.slots.is_empty() {
@@ -602,6 +682,7 @@ mod win32_shared {
                     width,
                     height,
                     submitted_frame: 0,
+                    fence_signal_value: 0,
                 });
             }
 
@@ -652,11 +733,19 @@ mod win32_shared {
             }
 
             if let Some(slot) = best {
+                let (fence_nt_handle, fence_wait_value) = match self.shared_fence.as_ref() {
+                    Some(fence) if slot.fence_signal_value > 0 => {
+                        (fence.nt_handle.as_isize(), slot.fence_signal_value)
+                    }
+                    _ => (0, 0),
+                };
                 self.latest_surface = Some(gpui::Win32SharedSurface {
                     id: slot.surface_id,
                     nt_handle: slot.nt_handle.as_isize(),
                     width: slot.width,
                     height: slot.height,
+                    fence_nt_handle,
+                    fence_wait_value,
                 });
             }
             Ok(self.latest_surface)
@@ -665,6 +754,9 @@ mod win32_shared {
         pub(super) fn retire(&mut self, engine: &mut GraphicsEngine) -> RhiResult<()> {
             for slot in self.slots.drain(..) {
                 engine.retire_texture(slot.vk_texture)?;
+            }
+            if let Some(fence) = self.shared_fence.take() {
+                let _ = engine.destroy_fence(fence.vk_fence);
             }
             self.retired.clear();
             self.latest_surface = None;
@@ -823,6 +915,13 @@ impl ViewportFrameSink for SharedSurfaceFrameSink {
         self.fallback.record_publish_pass(graph, color_target);
     }
 
+    fn prepare_frame_sync(&mut self, engine: &mut GraphicsEngine) {
+        #[cfg(target_os = "windows")]
+        if let Some(pool) = self.win32.as_mut() {
+            pool.prepare_frame_sync(engine);
+        }
+    }
+
     fn on_frame_submitted(&mut self, frame_number: u64) {
         #[cfg(target_os = "windows")]
         if let Some(pool) = self.win32.as_mut() {
@@ -923,6 +1022,13 @@ impl ViewportFrameSink for ActiveViewportSink {
         match self {
             Self::Readback(s) => s.record_publish_pass(graph, color_target),
             Self::SharedSurface(s) => s.record_publish_pass(graph, color_target),
+        }
+    }
+
+    fn prepare_frame_sync(&mut self, engine: &mut GraphicsEngine) {
+        match self {
+            Self::Readback(s) => s.prepare_frame_sync(engine),
+            Self::SharedSurface(s) => s.prepare_frame_sync(engine),
         }
     }
 

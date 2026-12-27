@@ -18,8 +18,8 @@ use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{
-    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalTextureHandle,
-    InstanceDesc, TextureDesc,
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalSemaphoreHandle,
+    ExternalTextureHandle, InstanceDesc, TextureDesc,
 };
 
 /// Enum-dispatched backend instance enabling zero-vtable runtime selection
@@ -482,6 +482,43 @@ impl BackendDevice {
         }
     }
 
+    pub fn supports_external_semaphore_win32(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.supports_external_semaphore_win32(),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.supports_external_semaphore_win32(),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.supports_external_semaphore_win32(),
+        }
+    }
+
+    pub fn import_shared_timeline_fence(
+        &mut self,
+        initial_value: u64,
+        handle: ExternalSemaphoreHandle,
+    ) -> RhiResult<FenceId> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.import_shared_timeline_fence(initial_value, handle),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.import_shared_timeline_fence(initial_value, handle),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.import_shared_timeline_fence(initial_value, handle),
+        }
+    }
+
+    pub fn destroy_fence(&mut self, fence: FenceId) -> RhiResult<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(dev) => dev.destroy_fence(fence),
+            #[cfg(feature = "dx12")]
+            Self::Dx12(dev) => dev.destroy_fence(fence),
+            #[cfg(feature = "metal")]
+            Self::Metal(dev) => dev.destroy_fence(fence),
+        }
+    }
+
     pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
         match self {
             #[cfg(feature = "vulkan")]
@@ -581,18 +618,35 @@ impl BackendDevice {
         }
     }
 
-    pub fn submit(
+    pub fn submit_with_external_sync(
         &mut self,
         command_buffers: &[CommandBuffer],
         signal_fence: Option<(FenceId, u64)>,
+        external_wait: Option<(FenceId, u64)>,
+        external_signal: Option<(FenceId, u64)>,
     ) -> RhiResult<u64> {
         match self {
             #[cfg(feature = "vulkan")]
-            Self::Vulkan(dev) => dev.submit(command_buffers, signal_fence),
+            Self::Vulkan(dev) => dev.submit_with_external_sync(
+                command_buffers,
+                signal_fence,
+                external_wait,
+                external_signal,
+            ),
             #[cfg(feature = "dx12")]
-            Self::Dx12(dev) => dev.submit(command_buffers, signal_fence),
+            Self::Dx12(dev) => dev.submit_with_external_sync(
+                command_buffers,
+                signal_fence,
+                external_wait,
+                external_signal,
+            ),
             #[cfg(feature = "metal")]
-            Self::Metal(dev) => dev.submit(command_buffers, signal_fence),
+            Self::Metal(dev) => dev.submit_with_external_sync(
+                command_buffers,
+                signal_fence,
+                external_wait,
+                external_signal,
+            ),
         }
     }
 

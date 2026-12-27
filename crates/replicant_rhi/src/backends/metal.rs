@@ -11,8 +11,8 @@ use crate::sampler::SamplerDesc;
 use crate::shader::SlangShaderPackage;
 use crate::surface::{AcquireOutcome, PresentOutcome, RawSurfaceDesc, SwapchainDesc};
 use crate::types::{
-    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalTextureHandle,
-    InstanceDesc, TextureDesc,
+    AdapterInfo, Backend, BindlessHeapConfig, BufferDesc, DeviceDesc, ExternalSemaphoreHandle,
+    ExternalTextureHandle, InstanceDesc, TextureDesc,
 };
 
 /// Apple Metal 3 backend scaffold (`MTLDevice` / `CAMetalLayer` / `MTLSharedEvent` + MSL).
@@ -279,6 +279,28 @@ impl MetalDevice {
         })
     }
 
+    pub fn supports_external_semaphore_win32(&self) -> bool {
+        false
+    }
+
+    pub fn import_shared_timeline_fence(
+        &mut self,
+        _initial_value: u64,
+        _handle: ExternalSemaphoreHandle,
+    ) -> RhiResult<FenceId> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLSharedEvent external import pending",
+        })
+    }
+
+    pub fn destroy_fence(&mut self, _fence: FenceId) -> RhiResult<()> {
+        Err(RhiError::BackendNotImplemented {
+            backend: Backend::Metal,
+            detail: "MTLSharedEvent destruction pending",
+        })
+    }
+
     pub fn fence_value(&self, _fence: FenceId) -> RhiResult<u64> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,
@@ -333,10 +355,12 @@ impl MetalDevice {
         })
     }
 
-    pub fn submit(
+    pub fn submit_with_external_sync(
         &mut self,
         _command_buffers: &[CommandBuffer],
         _signal_fence: Option<(FenceId, u64)>,
+        _external_wait: Option<(FenceId, u64)>,
+        _external_signal: Option<(FenceId, u64)>,
     ) -> RhiResult<u64> {
         Err(RhiError::BackendNotImplemented {
             backend: Backend::Metal,

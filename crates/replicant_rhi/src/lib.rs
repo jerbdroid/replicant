@@ -41,10 +41,10 @@ pub use surface::{
 pub use types::{
     AdapterInfo, AdapterType, ApiVersion, Backend, BackendPreference, BackendReport, BarrierBatch,
     BindlessHeapConfig, BufferBarrier, BufferDesc, BufferUsage, ColorAttachmentDesc,
-    DepthAttachmentDesc, DeviceDesc, ExternalTextureHandle, InstanceDesc, LoadOp, MemoryLocation,
-    QueueCapabilities, RenderPassDesc, ResourceState, StoreOp, TextureBarrier,
-    TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat, TextureSubresourceRange,
-    TextureUsage,
+    DepthAttachmentDesc, DeviceDesc, ExternalSemaphoreHandle, ExternalTextureHandle, InstanceDesc,
+    LoadOp, MemoryLocation, QueueCapabilities, RenderPassDesc, ResourceState, StoreOp,
+    TextureBarrier, TextureCompressionCaps, TextureDesc, TextureDimension, TextureFormat,
+    TextureSubresourceRange, TextureUsage,
 };
 
 use backends::{BackendDevice, BackendInstance};
@@ -355,6 +355,27 @@ impl Device {
         self.inner.create_timeline_fence(initial_value)
     }
 
+    /// Returns `true` if this device can import Windows DXGI/D3D11.4/D3D12 shared timeline fences
+    /// (`VK_KHR_external_semaphore_win32` + Vulkan 1.2 timeline semaphores).
+    pub fn supports_external_semaphore_win32(&self) -> bool {
+        self.inner.supports_external_semaphore_win32()
+    }
+
+    /// Imports an externally allocated GPU timeline fence (e.g., a D3D11.4 `ID3D11Fence` shared
+    /// NT handle) for GPU-to-GPU cross-API synchronization.
+    pub fn import_shared_timeline_fence(
+        &mut self,
+        initial_value: u64,
+        handle: ExternalSemaphoreHandle,
+    ) -> RhiResult<FenceId> {
+        self.inner
+            .import_shared_timeline_fence(initial_value, handle)
+    }
+
+    pub fn destroy_fence(&mut self, fence: FenceId) -> RhiResult<()> {
+        self.inner.destroy_fence(fence)
+    }
+
     pub fn fence_value(&self, fence: FenceId) -> RhiResult<u64> {
         self.inner.fence_value(fence)
     }
@@ -399,7 +420,25 @@ impl Device {
         command_buffers: &[CommandBuffer],
         signal_fence: Option<(FenceId, u64)>,
     ) -> RhiResult<u64> {
-        self.inner.submit(command_buffers, signal_fence)
+        self.inner
+            .submit_with_external_sync(command_buffers, signal_fence, None, None)
+    }
+
+    /// Submits `command_buffers` with optional external GPU-to-GPU timeline fence wait/signal
+    /// pairs (e.g., signaling an imported D3D11.4 `ID3D11Fence` on completion).
+    pub fn submit_with_external_sync(
+        &mut self,
+        command_buffers: &[CommandBuffer],
+        signal_fence: Option<(FenceId, u64)>,
+        external_wait: Option<(FenceId, u64)>,
+        external_signal: Option<(FenceId, u64)>,
+    ) -> RhiResult<u64> {
+        self.inner.submit_with_external_sync(
+            command_buffers,
+            signal_fence,
+            external_wait,
+            external_signal,
+        )
     }
 
     pub fn wait_idle(&self) -> RhiResult<()> {

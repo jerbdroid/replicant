@@ -614,6 +614,14 @@ pub enum ExternalTextureHandle {
     Win32D3d11NtHandle(isize),
 }
 
+/// Platform-native handle to an externally allocated GPU timeline fence/semaphore imported into the RHI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalSemaphoreHandle {
+    /// Windows DXGI/D3D11.4/D3D12 shared timeline fence NT handle (`ID3D11Fence::CreateSharedHandle`).
+    #[cfg(target_os = "windows")]
+    Win32D3d12FenceNtHandle(isize),
+}
+
 /// Cross-API resource synchronization state synthesized by the engine Render Graph
 /// and lowered into `VkPipelineBarrier2` (VK), Enhanced Barriers (DX12), or `MTLBarrierScope` (Metal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

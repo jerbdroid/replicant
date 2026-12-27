@@ -388,6 +388,8 @@ fn render_editor_offscreen_viewport_system(
     let target_format = vp_state.sink.target_format();
     let dims = vp_state.sink.dimensions();
 
+    vp_state.sink.prepare_frame_sync(&mut engine);
+
     let frame_num = engine.execute_frame(|graph| {
         let target = graph.import_texture(target_tex, ResourceState::Undefined);
         match *mode {
@@ -4758,6 +4760,9 @@ mod tests {
                     Some(ViewportFrame::SharedSurface(surf)) => {
                         assert_eq!((surf.width, surf.height), (128, 96));
                         assert_ne!(surf.nt_handle, 0);
+                        if surf.fence_nt_handle != 0 {
+                            assert!(surf.fence_wait_value > 0);
+                        }
                     }
                     _ => panic!("expected resized ViewportFrame::SharedSurface"),
                 }

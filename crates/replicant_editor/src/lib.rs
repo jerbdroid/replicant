@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations,
+    AppContext, Bounds, Size, TaskExt, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowOptions, point, px,
 };
 
@@ -160,7 +160,7 @@ impl EditorApp {
             let session_for_window = session.clone();
             let proj_session_for_window = initial_project_session.clone();
             let err_for_window = startup_error.clone();
-            let _ = cx.open_window(window_options, move |window, cx| {
+            cx.open_window(window_options, move |window, cx| {
                 let mut host_config = config_for_window;
                 #[cfg(target_os = "windows")]
                 if host_config.graphics.preferred_adapter_luid.is_none() {
@@ -184,7 +184,8 @@ impl EditorApp {
                         cx,
                     )
                 })
-            });
+            })
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
     }
