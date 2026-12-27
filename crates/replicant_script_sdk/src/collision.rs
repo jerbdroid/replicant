@@ -93,19 +93,27 @@ impl ScriptQueryFilter {
 }
 
 /// Compact 2D primitive shape descriptor for script queries and kinematic moves.
+///
+/// ABI note: variants are append-only for postcard wire compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ScriptShape2d {
     Circle { radius: f32 },
     Box { half_extents: Vec2 },
     Capsule { half_height: f32, radius: f32 },
+    /// Infinite 2D half-space defined by an outward normal in local space (appended for ABI compatibility).
+    HalfSpace { normal: Vec2 },
 }
 
 /// Compact 3D primitive shape descriptor for script queries and kinematic moves.
+///
+/// ABI note: variants are append-only for postcard wire compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ScriptShape3d {
     Sphere { radius: f32 },
     Box { half_extents: Vec3 },
     Capsule { half_height: f32, radius: f32 },
+    /// Infinite 3D half-space defined by an outward normal in local space (appended for ABI compatibility).
+    HalfSpace { normal: Vec3 },
 }
 
 /// Read-only snapshot of an entity's attached 2D collider in the host `CollisionWorld2d`.
@@ -404,7 +412,39 @@ pub enum ScriptCollisionRequest {
     MoveAndSlideEntity3d(ScriptEntityMoveAndSlide3d),
 }
 
+/// Explicit error returned by the host collision ABI for invalid or unsupported operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScriptCollisionError {
+    /// Host collision backend is unavailable.
+    Unavailable,
+    /// A half-space normal was zero, near-zero, or non-finite (`NaN` / `Inf`).
+    InvalidHalfSpaceNormal,
+    /// Operation does not support an unbounded shape (e.g. `move_and_slide` with a `HalfSpace` mover).
+    UnsupportedUnboundedShape,
+    /// Referenced entity has no attached collider in the host collision world.
+    MissingCollider,
+}
+
+impl std::fmt::Display for ScriptCollisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "collision host backend is unavailable"),
+            Self::InvalidHalfSpaceNormal => {
+                write!(f, "half-space normal must be finite and non-zero")
+            }
+            Self::UnsupportedUnboundedShape => {
+                write!(f, "unbounded half-space shape is not supported for this operation")
+            }
+            Self::MissingCollider => write!(f, "entity does not have an attached collider"),
+        }
+    }
+}
+
+impl std::error::Error for ScriptCollisionError {}
+
 /// Unified response envelope returned by the host collision ABI.
+///
+/// ABI note: variants are append-only for postcard wire compatibility.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ScriptCollisionResponse {
     Raycast2d(Option<ScriptRayHit2d>),
@@ -417,6 +457,8 @@ pub enum ScriptCollisionResponse {
     Unavailable,
     Collider2d(Option<ScriptCollider2d>),
     Collider3d(Option<ScriptCollider3d>),
+    /// Explicit validation or unsupported-operation error (appended for ABI compatibility).
+    Error(ScriptCollisionError),
 }
 
 /// Host-side trait implemented by the engine's collision layer to service script queries
@@ -448,4 +490,66 @@ pub(crate) fn wasm_dispatch_collision(request: ScriptCollisionRequest) -> Script
     let resp = postcard::from_bytes(slice).unwrap_or(ScriptCollisionResponse::Unavailable);
     unsafe { crate::wasm_abi::guest_dealloc(ptr, len) };
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_space_postcard_round_trip_and_append_only_discriminants() {
+        // Verify existing variant discriminants are unchanged (0, 1, 2) and HalfSpace is appended at 3.
+        let c2 = postcard::to_stdvec(&ScriptShape2d::Circle { radius: 1.0 }).unwrap();
+        assert_eq!(c2[0], 0);
+        let b2 = postcard::to_stdvec(&ScriptShape2d::Box {
+            half_extents: Vec2::ONE,
+        })
+        .unwrap();
+        assert_eq!(b2[0], 1);
+        let cap2 = postcard::to_stdvec(&ScriptShape2d::Capsule {
+            half_height: 1.0,
+            radius: 0.5,
+        })
+        .unwrap();
+        assert_eq!(cap2[0], 2);
+        let hs2 = ScriptShape2d::HalfSpace { normal: Vec2::Y };
+        let hs2_bytes = postcard::to_stdvec(&hs2).unwrap();
+        assert_eq!(hs2_bytes[0], 3);
+        assert_eq!(
+            postcard::from_bytes::<ScriptShape2d>(&hs2_bytes).unwrap(),
+            hs2
+        );
+
+        let hs3 = ScriptShape3d::HalfSpace {
+            normal: Vec3::NEG_Z,
+        };
+        let hs3_bytes = postcard::to_stdvec(&hs3).unwrap();
+        assert_eq!(hs3_bytes[0], 3);
+        assert_eq!(
+            postcard::from_bytes::<ScriptShape3d>(&hs3_bytes).unwrap(),
+            hs3
+        );
+
+        // Round-trip request & explicit Error response over postcard (WASM wire format).
+        let req = ScriptCollisionRequest::ShapeCast2d {
+            shape: hs2,
+            position: Vec2::new(1.0, 2.0),
+            rotation: 0.25,
+            delta: Vec2::new(0.0, -5.0),
+            filter: ScriptQueryFilter::SOLID_ALL,
+        };
+        let req_bytes = postcard::to_stdvec(&req).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ScriptCollisionRequest>(&req_bytes).unwrap(),
+            req
+        );
+
+        let err_resp =
+            ScriptCollisionResponse::Error(ScriptCollisionError::InvalidHalfSpaceNormal);
+        let err_bytes = postcard::to_stdvec(&err_resp).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ScriptCollisionResponse>(&err_bytes).unwrap(),
+            err_resp
+        );
+    }
 }

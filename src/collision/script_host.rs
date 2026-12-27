@@ -17,11 +17,11 @@ use replicant_kinematic::{
 use replicant_script_sdk::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
     COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY, ScriptCollider2d,
-    ScriptCollider3d, ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse,
-    ScriptEntity, ScriptGroundState2d, ScriptGroundState3d, ScriptQueryFilter, ScriptRayHit2d,
-    ScriptRayHit3d, ScriptShape2d, ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d,
-    ScriptSweepHit2d, ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent,
-    ScriptTriggerExitReason, to_script_value,
+    ScriptCollider3d, ScriptCollisionError, ScriptCollisionHost, ScriptCollisionRequest,
+    ScriptCollisionResponse, ScriptEntity, ScriptGroundState2d, ScriptGroundState3d,
+    ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d, ScriptShape3d,
+    ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d,
+    ScriptSweepStatus, ScriptTriggerEvent, ScriptTriggerExitReason, to_script_value,
 };
 use replicant_scripting::ScriptHost;
 
@@ -176,25 +176,31 @@ impl EngineCollisionScriptHost {
     }
 }
 
-fn to_shape_2d(s: ScriptShape2d) -> Shape2d {
+fn to_shape_2d(s: ScriptShape2d) -> Result<Shape2d, ScriptCollisionError> {
     match s {
-        ScriptShape2d::Circle { radius } => Shape2d::circle(radius),
-        ScriptShape2d::Box { half_extents } => Shape2d::box_half_extents(half_extents),
+        ScriptShape2d::Circle { radius } => Ok(Shape2d::circle(radius)),
+        ScriptShape2d::Box { half_extents } => Ok(Shape2d::box_half_extents(half_extents)),
         ScriptShape2d::Capsule {
             half_height,
             radius,
-        } => Shape2d::capsule(half_height, radius),
+        } => Ok(Shape2d::capsule(half_height, radius)),
+        ScriptShape2d::HalfSpace { normal } => {
+            Shape2d::half_space(normal).ok_or(ScriptCollisionError::InvalidHalfSpaceNormal)
+        }
     }
 }
 
-fn to_shape_3d(s: ScriptShape3d) -> Shape3d {
+fn to_shape_3d(s: ScriptShape3d) -> Result<Shape3d, ScriptCollisionError> {
     match s {
-        ScriptShape3d::Sphere { radius } => Shape3d::sphere(radius),
-        ScriptShape3d::Box { half_extents } => Shape3d::box_half_extents(half_extents),
+        ScriptShape3d::Sphere { radius } => Ok(Shape3d::sphere(radius)),
+        ScriptShape3d::Box { half_extents } => Ok(Shape3d::box_half_extents(half_extents)),
         ScriptShape3d::Capsule {
             half_height,
             radius,
-        } => Shape3d::capsule(half_height, radius),
+        } => Ok(Shape3d::capsule(half_height, radius)),
+        ScriptShape3d::HalfSpace { normal } => {
+            Shape3d::half_space(normal).ok_or(ScriptCollisionError::InvalidHalfSpaceNormal)
+        }
     }
 }
 
@@ -206,6 +212,7 @@ fn from_shape_2d(s: &Shape2d) -> Option<ScriptShape2d> {
             half_height: c.half_height,
             radius: c.radius,
         }),
+        Shape2d::HalfSpace(hs) => Some(ScriptShape2d::HalfSpace { normal: hs.normal }),
         _ => None,
     }
 }
@@ -218,6 +225,7 @@ fn from_shape_3d(s: &Shape3d) -> Option<ScriptShape3d> {
             half_height: c.half_height,
             radius: c.radius,
         }),
+        Shape3d::HalfSpace(hs) => Some(ScriptShape3d::HalfSpace { normal: hs.normal }),
         _ => None,
     }
 }
@@ -293,10 +301,14 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 let Some(b2) = &self.bridge_2d else {
                     return ScriptCollisionResponse::Unavailable;
                 };
+                let shape = match to_shape_2d(shape) {
+                    Ok(s) => s,
+                    Err(e) => return ScriptCollisionResponse::Error(e),
+                };
                 let hit = b2
                     .world
                     .shape_cast(
-                        &to_shape_2d(shape),
+                        &shape,
                         Pose2d::new(position, rotation),
                         delta,
                         self.map_filter(filter),
@@ -322,10 +334,14 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 let Some(b3) = &self.bridge_3d else {
                     return ScriptCollisionResponse::Unavailable;
                 };
+                let shape = match to_shape_3d(shape) {
+                    Ok(s) => s,
+                    Err(e) => return ScriptCollisionResponse::Error(e),
+                };
                 let hit = b3
                     .world
                     .shape_cast(
-                        &to_shape_3d(shape),
+                        &shape,
                         Pose3d::new(position, rotation),
                         delta,
                         self.map_filter(filter),
@@ -377,6 +393,15 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 let Some(b2) = &self.bridge_2d else {
                     return ScriptCollisionResponse::Unavailable;
                 };
+                let shape = match to_shape_2d(req.shape) {
+                    Ok(s) => s,
+                    Err(e) => return ScriptCollisionResponse::Error(e),
+                };
+                if shape.is_unbounded() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::UnsupportedUnboundedShape,
+                    );
+                }
                 let cfg = KinematicConfig2d {
                     step_height: req.step_height,
                     floor_snap_distance: req.floor_snap_distance,
@@ -385,7 +410,7 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 };
                 let res = move_and_slide_2d(
                     &b2.world,
-                    &to_shape_2d(req.shape),
+                    &shape,
                     Pose2d::new(req.position, req.rotation),
                     req.velocity,
                     req.dt,
@@ -430,6 +455,15 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 let Some(b3) = &self.bridge_3d else {
                     return ScriptCollisionResponse::Unavailable;
                 };
+                let shape = match to_shape_3d(req.shape) {
+                    Ok(s) => s,
+                    Err(e) => return ScriptCollisionResponse::Error(e),
+                };
+                if shape.is_unbounded() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::UnsupportedUnboundedShape,
+                    );
+                }
                 let cfg = KinematicConfig3d {
                     step_height: req.step_height,
                     floor_snap_distance: req.floor_snap_distance,
@@ -438,7 +472,7 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 };
                 let res = move_and_slide_3d(
                     &b3.world,
-                    &to_shape_3d(req.shape),
+                    &shape,
                     Pose3d::new(req.position, req.rotation),
                     req.velocity,
                     req.dt,
@@ -547,8 +581,13 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                     return ScriptCollisionResponse::ShapeCast2d(None);
                 };
                 let Some(shape) = b2.world.shapes().get(rec.shape_id) else {
-                    return ScriptCollisionResponse::ShapeCast2d(None);
+                    return ScriptCollisionResponse::Error(ScriptCollisionError::MissingCollider);
                 };
+                if b2.world.validate_collider(handle).is_err() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::InvalidHalfSpaceNormal,
+                    );
+                }
                 let eff_pose = Pose2d::new(position, rotation).compose(rec.local_pose);
                 let q_filter = self.map_entity_filter(
                     entity,
@@ -591,8 +630,13 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                     return ScriptCollisionResponse::ShapeCast3d(None);
                 };
                 let Some(shape) = b3.world.shapes().get(rec.shape_id) else {
-                    return ScriptCollisionResponse::ShapeCast3d(None);
+                    return ScriptCollisionResponse::Error(ScriptCollisionError::MissingCollider);
                 };
+                if b3.world.validate_collider(handle).is_err() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::InvalidHalfSpaceNormal,
+                    );
+                }
                 let eff_pose = Pose3d::new(position, rotation).compose(rec.local_pose);
                 let q_filter = self.map_entity_filter(
                     entity,
@@ -629,8 +673,13 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                     return ScriptCollisionResponse::Unavailable;
                 };
                 let Some(shape) = b2.world.shapes().get(rec.shape_id) else {
-                    return ScriptCollisionResponse::Unavailable;
+                    return ScriptCollisionResponse::Error(ScriptCollisionError::MissingCollider);
                 };
+                if shape.is_unbounded() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::UnsupportedUnboundedShape,
+                    );
+                }
                 let world_pose = Pose2d::new(req.position, req.rotation);
                 let eff_pose = world_pose.compose(rec.local_pose);
                 let local_offset_world = world_pose.rotate_vec(rec.local_pose.translation);
@@ -705,8 +754,13 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                     return ScriptCollisionResponse::Unavailable;
                 };
                 let Some(shape) = b3.world.shapes().get(rec.shape_id) else {
-                    return ScriptCollisionResponse::Unavailable;
+                    return ScriptCollisionResponse::Error(ScriptCollisionError::MissingCollider);
                 };
+                if shape.is_unbounded() {
+                    return ScriptCollisionResponse::Error(
+                        ScriptCollisionError::UnsupportedUnboundedShape,
+                    );
+                }
                 let world_pose = Pose3d::new(req.position, req.rotation);
                 let eff_pose = world_pose.compose(rec.local_pose);
                 let local_offset_world = world_pose.rotate_vec(rec.local_pose.translation);

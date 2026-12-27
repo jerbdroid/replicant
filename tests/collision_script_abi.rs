@@ -6,8 +6,8 @@ use glam::{Quat, Vec2, Vec3};
 use replicant::collision_core::{Pose2d, Pose3d, Shape2d, Shape3d, ShapeSource2d, ShapeSource3d};
 use replicant::script_sdk::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_3D_ENTER,
-    COLLISION_EVENT_3D_EXIT, ScriptCollider2d, ScriptCollider3d, ScriptEntity,
-    ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d, ScriptMoveAndSlide2d,
+    COLLISION_EVENT_3D_EXIT, ScriptCollider2d, ScriptCollider3d, ScriptCollisionError,
+    ScriptEntity, ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d, ScriptMoveAndSlide2d,
     ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptShape2d, ScriptShape3d, ScriptTransform,
     ScriptTriggerEvent, ScriptTriggerExitReason, ScriptWorld, from_script_value,
 };
@@ -749,4 +749,231 @@ fn resizing_collider_3d_updates_script_collider_query_and_move_and_slide() {
         (y2 - 0.8).abs() < 0.05,
         "expected 3D sphere radius 0.9 with local_pose.y=+0.1 to land near y=0.8, got {y2}"
     );
+}
+
+#[test]
+fn script_host_half_space_queries_snapshots_triggers_and_explicit_errors() {
+    let observed_c2 = Arc::new(Mutex::new(None::<ScriptCollider2d>));
+    let observed_c3 = Arc::new(Mutex::new(None::<ScriptCollider3d>));
+    let bad_cast_2d = Arc::new(Mutex::new(None::<Result<_, ScriptCollisionError>>));
+    let bad_cast_3d = Arc::new(Mutex::new(None::<Result<_, ScriptCollisionError>>));
+    let bad_slide_2d = Arc::new(Mutex::new(None::<Result<_, ScriptCollisionError>>));
+    let bad_slide_3d = Arc::new(Mutex::new(None::<Result<_, ScriptCollisionError>>));
+    let bad_entity_slide_2d = Arc::new(Mutex::new(None::<Result<_, ScriptCollisionError>>));
+    let good_cast_against_plane = Arc::new(Mutex::new(false));
+    let good_slide_on_plane = Arc::new(Mutex::new(false));
+    let trigger_2d_count = Arc::new(Mutex::new(0usize));
+
+    let oc2 = Arc::clone(&observed_c2);
+    let oc3 = Arc::clone(&observed_c3);
+    let bc2 = Arc::clone(&bad_cast_2d);
+    let bc3 = Arc::clone(&bad_cast_3d);
+    let bs2 = Arc::clone(&bad_slide_2d);
+    let bs3 = Arc::clone(&bad_slide_3d);
+    let bes2 = Arc::clone(&bad_entity_slide_2d);
+    let gcp = Arc::clone(&good_cast_against_plane);
+    let gsp = Arc::clone(&good_slide_on_plane);
+    let t2c = Arc::clone(&trigger_2d_count);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        CollisionPlugin,
+        ScriptPlugin::default(),
+    ));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    {
+        let host = built.world_mut().resource_mut::<ScriptHost>().unwrap();
+        host.add_runtime(Box::new(StaticRuntime::new("hs_abi_test", move |sapp| {
+            sapp.add_fixed_system(move |world: &mut ScriptWorld| {
+                // Inspect HalfSpace collider snapshots by entity name.
+                let mut plane_2d_se = None;
+                let mut plane_3d_se = None;
+                for (se, _) in world.query::<(ScriptEntity, &ScriptTransform)>() {
+                    if world.name(se) == Some("plane_2d") {
+                        plane_2d_se = Some(se);
+                    } else if world.name(se) == Some("plane_3d") {
+                        plane_3d_se = Some(se);
+                    }
+                }
+                if let Some(se) = plane_2d_se {
+                    *oc2.lock().unwrap() = world.collider_2d(se);
+                    *bes2.lock().unwrap() = Some(world.try_move_and_slide_entity_2d(
+                        ScriptEntityMoveAndSlide2d {
+                            entity: se,
+                            position: Vec2::ZERO,
+                            rotation: 0.0,
+                            velocity: Vec2::new(1.0, 0.0),
+                            dt: 0.1,
+                            was_grounded: false,
+                            step_height: 0.0,
+                            floor_snap_distance: 0.0,
+                            max_slope_angle_rad: FRAC_PI_4,
+                            filter: None,
+                        },
+                    ));
+                }
+                if let Some(se) = plane_3d_se {
+                    *oc3.lock().unwrap() = world.collider_3d(se);
+                }
+
+                // Explicit error on invalid half-space normals (ZERO / NaN)
+                *bc2.lock().unwrap() = Some(world.try_shape_cast_2d(
+                    ScriptShape2d::HalfSpace { normal: Vec2::ZERO },
+                    Vec2::ZERO,
+                    0.0,
+                    Vec2::Y,
+                    ScriptQueryFilter::SOLID_ALL,
+                ));
+                *bc3.lock().unwrap() = Some(world.try_shape_cast_3d(
+                    ScriptShape3d::HalfSpace { normal: Vec3::NAN },
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    Vec3::Y,
+                    ScriptQueryFilter::SOLID_ALL,
+                ));
+
+                // Explicit error on HalfSpace as kinematic mover in move_and_slide
+                *bs2.lock().unwrap() = Some(world.try_move_and_slide_2d(ScriptMoveAndSlide2d {
+                    shape: ScriptShape2d::HalfSpace { normal: Vec2::Y },
+                    position: Vec2::ZERO,
+                    rotation: 0.0,
+                    velocity: Vec2::Y,
+                    dt: 0.1,
+                    was_grounded: false,
+                    step_height: 0.0,
+                    floor_snap_distance: 0.0,
+                    max_slope_angle_rad: FRAC_PI_4,
+                    filter: ScriptQueryFilter::SOLID_ALL,
+                }));
+                *bs3.lock().unwrap() = Some(world.try_move_and_slide_3d(ScriptMoveAndSlide3d {
+                    shape: ScriptShape3d::HalfSpace { normal: Vec3::Y },
+                    position: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    velocity: Vec3::Y,
+                    dt: 0.1,
+                    was_grounded: false,
+                    step_height: 0.0,
+                    floor_snap_distance: 0.0,
+                    max_slope_angle_rad: FRAC_PI_4,
+                    filter: ScriptQueryFilter::SOLID_ALL,
+                }));
+
+                // Valid shape cast and move_and_slide against solid HalfSpace2d floor at y = 0
+                if let Ok(Some(hit)) = world.try_shape_cast_2d(
+                    ScriptShape2d::Circle { radius: 0.5 },
+                    Vec2::new(500.0, 2.5),
+                    0.0,
+                    Vec2::new(0.0, -4.0),
+                    ScriptQueryFilter::SOLID_ALL,
+                ) {
+                    if (hit.toi - 0.5).abs() < 1e-3 {
+                        *gcp.lock().unwrap() = true;
+                    }
+                }
+                if let Ok(res) = world.try_move_and_slide_2d(ScriptMoveAndSlide2d {
+                    shape: ScriptShape2d::Circle { radius: 0.5 },
+                    position: Vec2::new(-500.0, 1.5),
+                    rotation: 0.0,
+                    velocity: Vec2::new(5.0, -10.0),
+                    dt: 0.2,
+                    was_grounded: false,
+                    step_height: 0.0,
+                    floor_snap_distance: 0.1,
+                    max_slope_angle_rad: FRAC_PI_4,
+                    filter: ScriptQueryFilter::SOLID_ALL,
+                }) {
+                    if res.ground_state.is_grounded() {
+                        *gsp.lock().unwrap() = true;
+                    }
+                }
+
+                for raw in world.events(COLLISION_EVENT_2D_ENTER) {
+                    if from_script_value::<ScriptTriggerEvent>(raw).is_ok() {
+                        *t2c.lock().unwrap() += 1;
+                    }
+                }
+            });
+        })));
+    }
+
+    let w = built.world_mut();
+    let plane_2d = w.spawn();
+    w.add_component(plane_2d, replicant::Name::new("plane_2d"))
+        .unwrap();
+    w.add_component(plane_2d, Transform::from_xyz(0.0, 0.0, 0.0))
+        .unwrap();
+    w.add_component(
+        plane_2d,
+        Collider2d::new(Shape2d::half_space(Vec2::Y).unwrap()),
+    )
+    .unwrap();
+    w.add_component(plane_2d, ScriptData::default()).unwrap();
+
+    let plane_3d = w.spawn();
+    w.add_component(plane_3d, replicant::Name::new("plane_3d"))
+        .unwrap();
+    w.add_component(plane_3d, Transform::from_xyz(0.0, 0.0, 0.0))
+        .unwrap();
+    w.add_component(
+        plane_3d,
+        Collider3d::sensor(Shape3d::half_space(Vec3::Y).unwrap()),
+    )
+    .unwrap();
+    w.add_component(plane_3d, ScriptData::default()).unwrap();
+
+    // 2D kill-plane sensor at y = -10 and overlapping player at y = -20
+    let kill_sensor = w.spawn();
+    w.add_component(kill_sensor, Transform::from_xyz(0.0, -10.0, 0.0))
+        .unwrap();
+    w.add_component(
+        kill_sensor,
+        Collider2d::sensor(Shape2d::half_space(Vec2::Y).unwrap()),
+    )
+    .unwrap();
+    let victim = w.spawn();
+    w.add_component(victim, Transform::from_xyz(999.0, -20.0, 0.0))
+        .unwrap();
+    w.add_component(victim, Collider2d::kinematic(Shape2d::circle(0.5)))
+        .unwrap();
+
+    // Tick 1: queries + TriggerEnter emitted
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert_eq!(
+        observed_c2.lock().unwrap().unwrap().shape,
+        Some(ScriptShape2d::HalfSpace { normal: Vec2::Y })
+    );
+    assert_eq!(
+        observed_c3.lock().unwrap().unwrap().shape,
+        Some(ScriptShape3d::HalfSpace { normal: Vec3::Y })
+    );
+    assert_eq!(
+        *bad_cast_2d.lock().unwrap(),
+        Some(Err(ScriptCollisionError::InvalidHalfSpaceNormal))
+    );
+    assert_eq!(
+        *bad_cast_3d.lock().unwrap(),
+        Some(Err(ScriptCollisionError::InvalidHalfSpaceNormal))
+    );
+    assert_eq!(
+        *bad_slide_2d.lock().unwrap(),
+        Some(Err(ScriptCollisionError::UnsupportedUnboundedShape))
+    );
+    assert_eq!(
+        *bad_slide_3d.lock().unwrap(),
+        Some(Err(ScriptCollisionError::UnsupportedUnboundedShape))
+    );
+    assert_eq!(
+        *bad_entity_slide_2d.lock().unwrap(),
+        Some(Err(ScriptCollisionError::UnsupportedUnboundedShape))
+    );
+    assert!(*good_cast_against_plane.lock().unwrap());
+    assert!(*good_slide_on_plane.lock().unwrap());
+
+    // Tick 2: forwarded 2D half-space TriggerEnter event received by script
+    built.update_with_delta(FIXED_DT).unwrap();
+    assert_eq!(*trigger_2d_count.lock().unwrap(), 1);
 }

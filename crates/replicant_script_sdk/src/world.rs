@@ -931,6 +931,144 @@ impl ScriptWorld {
         }
     }
 
+    /// Host-backed 2D swept shape cast query returning explicit validation/host errors.
+    pub fn try_shape_cast_2d(
+        &self,
+        shape: ScriptShape2d,
+        position: Vec2,
+        rotation: f32,
+        delta: Vec2,
+        filter: ScriptQueryFilter,
+    ) -> Result<Option<ScriptSweepHit2d>, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCast2d {
+            shape,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast2d(hit) => Ok(hit),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 3D swept shape cast query returning explicit validation/host errors.
+    pub fn try_shape_cast_3d(
+        &self,
+        shape: ScriptShape3d,
+        position: Vec3,
+        rotation: Quat,
+        delta: Vec3,
+        filter: ScriptQueryFilter,
+    ) -> Result<Option<ScriptSweepHit3d>, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCast3d {
+            shape,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast3d(hit) => Ok(hit),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 2D kinematic `move_and_slide` returning explicit validation/host errors.
+    pub fn try_move_and_slide_2d(
+        &self,
+        req: ScriptMoveAndSlide2d,
+    ) -> Result<ScriptSlideResult2d, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlide2d(req)) {
+            ScriptCollisionResponse::MoveAndSlide2d(res) => Ok(res),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 3D kinematic `move_and_slide` returning explicit validation/host errors.
+    pub fn try_move_and_slide_3d(
+        &self,
+        req: ScriptMoveAndSlide3d,
+    ) -> Result<ScriptSlideResult3d, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlide3d(req)) {
+            ScriptCollisionResponse::MoveAndSlide3d(res) => Ok(res),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 2D swept shape cast using `entity`'s attached `Collider2d`, returning explicit errors.
+    pub fn try_shape_cast_entity_2d(
+        &self,
+        entity: ScriptEntity,
+        position: Vec2,
+        rotation: f32,
+        delta: Vec2,
+        filter: Option<ScriptQueryFilter>,
+    ) -> Result<Option<ScriptSweepHit2d>, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCastEntity2d {
+            entity,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast2d(hit) => Ok(hit),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 3D swept shape cast using `entity`'s attached `Collider3d`, returning explicit errors.
+    pub fn try_shape_cast_entity_3d(
+        &self,
+        entity: ScriptEntity,
+        position: Vec3,
+        rotation: Quat,
+        delta: Vec3,
+        filter: Option<ScriptQueryFilter>,
+    ) -> Result<Option<ScriptSweepHit3d>, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCastEntity3d {
+            entity,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast3d(hit) => Ok(hit),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 2D kinematic `move_and_slide` using `req.entity`'s attached `Collider2d`,
+    /// returning explicit validation/host errors.
+    pub fn try_move_and_slide_entity_2d(
+        &self,
+        req: ScriptEntityMoveAndSlide2d,
+    ) -> Result<ScriptSlideResult2d, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlideEntity2d(req)) {
+            ScriptCollisionResponse::MoveAndSlide2d(res) => Ok(res),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
+    /// Host-backed 3D kinematic `move_and_slide` using `req.entity`'s attached `Collider3d`,
+    /// returning explicit validation/host errors.
+    pub fn try_move_and_slide_entity_3d(
+        &self,
+        req: ScriptEntityMoveAndSlide3d,
+    ) -> Result<ScriptSlideResult3d, crate::collision::ScriptCollisionError> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlideEntity3d(req)) {
+            ScriptCollisionResponse::MoveAndSlide3d(res) => Ok(res),
+            ScriptCollisionResponse::Error(err) => Err(err),
+            _ => Err(crate::collision::ScriptCollisionError::Unavailable),
+        }
+    }
+
     /// Host-backed 2D kinematic `move_and_slide` using `req.entity`'s attached `Collider2d`
     /// shape, `local_pose`, and (when `req.filter` is `None`) collision filter.
     #[must_use]
