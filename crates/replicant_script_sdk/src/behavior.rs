@@ -323,4 +323,66 @@ impl<'a> ScriptContext<'a> {
     ) -> Option<crate::collision::ScriptSlideResult3d> {
         self.world.move_and_slide_3d(req)
     }
+
+    /// Reads a snapshot of the owning entity's attached `Collider2d`.
+    #[inline]
+    #[must_use]
+    pub fn collider_2d(&self) -> Option<crate::collision::ScriptCollider2d> {
+        self.world.collider_2d(self.entity)
+    }
+
+    /// Reads a snapshot of the owning entity's attached `Collider3d`.
+    #[inline]
+    #[must_use]
+    pub fn collider_3d(&self) -> Option<crate::collision::ScriptCollider3d> {
+        self.world.collider_3d(self.entity)
+    }
+
+    /// 2D swept shape cast using the owning entity's attached `Collider2d`.
+    #[inline]
+    #[must_use]
+    pub fn shape_cast_entity_2d(
+        &self,
+        position: glam::Vec2,
+        rotation: f32,
+        delta: glam::Vec2,
+        filter: Option<crate::collision::ScriptQueryFilter>,
+    ) -> Option<crate::collision::ScriptSweepHit2d> {
+        self.world
+            .shape_cast_entity_2d(self.entity, position, rotation, delta, filter)
+    }
+
+    /// 3D swept shape cast using the owning entity's attached `Collider3d`.
+    #[inline]
+    #[must_use]
+    pub fn shape_cast_entity_3d(
+        &self,
+        position: glam::Vec3,
+        rotation: glam::Quat,
+        delta: glam::Vec3,
+        filter: Option<crate::collision::ScriptQueryFilter>,
+    ) -> Option<crate::collision::ScriptSweepHit3d> {
+        self.world
+            .shape_cast_entity_3d(self.entity, position, rotation, delta, filter)
+    }
+
+    /// 2D kinematic `move_and_slide` using an entity's attached `Collider2d`.
+    #[inline]
+    #[must_use]
+    pub fn move_and_slide_entity_2d(
+        &self,
+        req: crate::collision::ScriptEntityMoveAndSlide2d,
+    ) -> Option<crate::collision::ScriptSlideResult2d> {
+        self.world.move_and_slide_entity_2d(req)
+    }
+
+    /// 3D kinematic `move_and_slide` using an entity's attached `Collider3d`.
+    #[inline]
+    #[must_use]
+    pub fn move_and_slide_entity_3d(
+        &self,
+        req: crate::collision::ScriptEntityMoveAndSlide3d,
+    ) -> Option<crate::collision::ScriptSlideResult3d> {
+        self.world.move_and_slide_entity_3d(req)
+    }
 }

@@ -108,6 +108,40 @@ pub enum ScriptShape3d {
     Capsule { half_height: f32, radius: f32 },
 }
 
+/// Read-only snapshot of an entity's attached 2D collider in the host `CollisionWorld2d`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCollider2d {
+    /// Primitive shape of the collider, or `None` for non-primitive shapes
+    /// (e.g. `Segment`, `ConvexPolygon`, `Compound`, `Tilemap`).
+    pub shape: Option<ScriptShape2d>,
+    pub local_translation: Vec2,
+    pub local_rotation: f32,
+    pub membership: u32,
+    pub mask: u32,
+    pub group: i16,
+    pub is_sensor: bool,
+    pub is_kinematic: bool,
+    pub surface_tag: u16,
+    pub enabled: bool,
+}
+
+/// Read-only snapshot of an entity's attached 3D collider in the host `CollisionWorld3d`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCollider3d {
+    /// Primitive shape of the collider, or `None` for non-primitive shapes
+    /// (e.g. `Segment`, `Triangle`, `ConvexHull`, `Compound`, `TriMesh`).
+    pub shape: Option<ScriptShape3d>,
+    pub local_translation: Vec3,
+    pub local_rotation: Quat,
+    pub membership: u32,
+    pub mask: u32,
+    pub group: i16,
+    pub is_sensor: bool,
+    pub is_kinematic: bool,
+    pub surface_tag: u16,
+    pub enabled: bool,
+}
+
 /// Result of a 2D raycast from a script.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScriptRayHit2d {
@@ -262,6 +296,48 @@ pub struct ScriptSlideResult3d {
     pub snapped_to_floor: bool,
 }
 
+/// Configuration for entity-backed 2D `move_and_slide` using the entity's attached `Collider2d`.
+///
+/// The host resolves the shape, `local_pose`, and (when `filter` is `None`) collision filter
+/// directly from the entity's registered collider in `CollisionWorld2d`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScriptEntityMoveAndSlide2d {
+    pub entity: ScriptEntity,
+    pub position: Vec2,
+    pub rotation: f32,
+    pub velocity: Vec2,
+    pub dt: f32,
+    pub was_grounded: bool,
+    pub step_height: f32,
+    pub floor_snap_distance: f32,
+    pub max_slope_angle_rad: f32,
+    /// Optional query filter override. When `None`, uses the entity's collider filter
+    /// (`mask`, `group`, `isolation`) against solid static & kinematic colliders, excluding `entity`.
+    /// When `Some(f)`, if `f.exclude_entity` is `None`, `entity` is excluded automatically.
+    pub filter: Option<ScriptQueryFilter>,
+}
+
+/// Configuration for entity-backed 3D `move_and_slide` using the entity's attached `Collider3d`.
+///
+/// The host resolves the shape, `local_pose`, and (when `filter` is `None`) collision filter
+/// directly from the entity's registered collider in `CollisionWorld3d`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScriptEntityMoveAndSlide3d {
+    pub entity: ScriptEntity,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub velocity: Vec3,
+    pub dt: f32,
+    pub was_grounded: bool,
+    pub step_height: f32,
+    pub floor_snap_distance: f32,
+    pub max_slope_angle_rad: f32,
+    /// Optional query filter override. When `None`, uses the entity's collider filter
+    /// (`mask`, `group`, `isolation`) against solid static & kinematic colliders, excluding `entity`.
+    /// When `Some(f)`, if `f.exclude_entity` is `None`, `entity` is excluded automatically.
+    pub filter: Option<ScriptQueryFilter>,
+}
+
 /// Unified request envelope sent over the host collision ABI (postcard-encoded for WASM,
 /// direct call for Static Native AOT).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,6 +380,28 @@ pub enum ScriptCollisionRequest {
     },
     MoveAndSlide2d(ScriptMoveAndSlide2d),
     MoveAndSlide3d(ScriptMoveAndSlide3d),
+    GetCollider2d {
+        entity: ScriptEntity,
+    },
+    GetCollider3d {
+        entity: ScriptEntity,
+    },
+    ShapeCastEntity2d {
+        entity: ScriptEntity,
+        position: Vec2,
+        rotation: f32,
+        delta: Vec2,
+        filter: Option<ScriptQueryFilter>,
+    },
+    ShapeCastEntity3d {
+        entity: ScriptEntity,
+        position: Vec3,
+        rotation: Quat,
+        delta: Vec3,
+        filter: Option<ScriptQueryFilter>,
+    },
+    MoveAndSlideEntity2d(ScriptEntityMoveAndSlide2d),
+    MoveAndSlideEntity3d(ScriptEntityMoveAndSlide3d),
 }
 
 /// Unified response envelope returned by the host collision ABI.
@@ -317,6 +415,8 @@ pub enum ScriptCollisionResponse {
     MoveAndSlide2d(ScriptSlideResult2d),
     MoveAndSlide3d(ScriptSlideResult3d),
     Unavailable,
+    Collider2d(Option<ScriptCollider2d>),
+    Collider3d(Option<ScriptCollider3d>),
 }
 
 /// Host-side trait implemented by the engine's collision layer to service script queries

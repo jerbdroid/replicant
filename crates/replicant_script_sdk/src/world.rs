@@ -10,9 +10,11 @@ use glam::{Quat, Vec2, Vec3};
 use serde::Serialize;
 
 use crate::collision::{
-    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptMoveAndSlide2d,
-    ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d,
-    ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d,
+    ScriptCollider2d, ScriptCollider3d, ScriptCollisionHost, ScriptCollisionRequest,
+    ScriptCollisionResponse, ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d,
+    ScriptMoveAndSlide2d, ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d,
+    ScriptShape2d, ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d,
+    ScriptSweepHit3d,
 };
 
 use crate::query::{QueryIter, QueryWorldPtr, ReadOnlyWorldQuery, WorldQuery, validate_access};
@@ -862,6 +864,94 @@ impl ScriptWorld {
     #[must_use]
     pub fn move_and_slide_3d(&self, req: ScriptMoveAndSlide3d) -> Option<ScriptSlideResult3d> {
         match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlide3d(req)) {
+            ScriptCollisionResponse::MoveAndSlide3d(res) => Some(res),
+            _ => None,
+        }
+    }
+
+    /// Reads a snapshot of `entity`'s attached `Collider2d` from the host collision world.
+    #[must_use]
+    pub fn collider_2d(&self, entity: ScriptEntity) -> Option<ScriptCollider2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::GetCollider2d { entity }) {
+            ScriptCollisionResponse::Collider2d(col) => col,
+            _ => None,
+        }
+    }
+
+    /// Reads a snapshot of `entity`'s attached `Collider3d` from the host collision world.
+    #[must_use]
+    pub fn collider_3d(&self, entity: ScriptEntity) -> Option<ScriptCollider3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::GetCollider3d { entity }) {
+            ScriptCollisionResponse::Collider3d(col) => col,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 2D swept shape cast using `entity`'s attached `Collider2d` shape and `local_pose`.
+    #[must_use]
+    pub fn shape_cast_entity_2d(
+        &self,
+        entity: ScriptEntity,
+        position: Vec2,
+        rotation: f32,
+        delta: Vec2,
+        filter: Option<ScriptQueryFilter>,
+    ) -> Option<ScriptSweepHit2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCastEntity2d {
+            entity,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast2d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 3D swept shape cast using `entity`'s attached `Collider3d` shape and `local_pose`.
+    #[must_use]
+    pub fn shape_cast_entity_3d(
+        &self,
+        entity: ScriptEntity,
+        position: Vec3,
+        rotation: Quat,
+        delta: Vec3,
+        filter: Option<ScriptQueryFilter>,
+    ) -> Option<ScriptSweepHit3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::ShapeCastEntity3d {
+            entity,
+            position,
+            rotation,
+            delta,
+            filter,
+        }) {
+            ScriptCollisionResponse::ShapeCast3d(hit) => hit,
+            _ => None,
+        }
+    }
+
+    /// Host-backed 2D kinematic `move_and_slide` using `req.entity`'s attached `Collider2d`
+    /// shape, `local_pose`, and (when `req.filter` is `None`) collision filter.
+    #[must_use]
+    pub fn move_and_slide_entity_2d(
+        &self,
+        req: ScriptEntityMoveAndSlide2d,
+    ) -> Option<ScriptSlideResult2d> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlideEntity2d(req)) {
+            ScriptCollisionResponse::MoveAndSlide2d(res) => Some(res),
+            _ => None,
+        }
+    }
+
+    /// Host-backed 3D kinematic `move_and_slide` using `req.entity`'s attached `Collider3d`
+    /// shape, `local_pose`, and (when `req.filter` is `None`) collision filter.
+    #[must_use]
+    pub fn move_and_slide_entity_3d(
+        &self,
+        req: ScriptEntityMoveAndSlide3d,
+    ) -> Option<ScriptSlideResult3d> {
+        match self.dispatch_collision(ScriptCollisionRequest::MoveAndSlideEntity3d(req)) {
             ScriptCollisionResponse::MoveAndSlide3d(res) => Some(res),
             _ => None,
         }

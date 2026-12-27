@@ -23,8 +23,9 @@ pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
 pub use behavior::{ScriptBehavior, ScriptContext};
 pub use collision::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
-    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
-    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptGroundState2d,
+    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY, ScriptCollider2d,
+    ScriptCollider3d, ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse,
+    ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d, ScriptGroundState2d,
     ScriptGroundState3d, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d, ScriptQueryFilter,
     ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d, ScriptShape3d, ScriptSlideResult2d,
     ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent,
@@ -57,6 +58,7 @@ pub mod prelude {
     pub use crate::collision::{
         COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
         COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
+        ScriptCollider2d, ScriptCollider3d, ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d,
         ScriptGroundState2d, ScriptGroundState3d, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d,
         ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d, ScriptShape2d, ScriptShape3d,
         ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d, ScriptSweepHit3d,

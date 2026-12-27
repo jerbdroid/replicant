@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use cerberus::ecs::{Entity, World};
 use cerberus::events::{EventCursor, Events};
 use replicant_collision::{
-    Aabb2d, Aabb3d, ColliderHandle, IsolationId, Pose2d, Pose3d, QueryFilter, Ray2d, Ray3d,
-    Shape2d, Shape3d, SweepStatus, TriggerExitReason,
+    Aabb2d, Aabb3d, ColliderHandle, ColliderMobility, ColliderRole, CollisionFilter, IsolationId,
+    Pose2d, Pose3d, QueryFilter, Ray2d, Ray3d, Shape2d, Shape3d, SweepStatus, TriggerExitReason,
 };
 use replicant_kinematic::{
     GroundState2d, GroundState3d, KinematicConfig2d, KinematicConfig3d, move_and_slide_2d,
@@ -16,12 +16,12 @@ use replicant_kinematic::{
 };
 use replicant_script_sdk::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
-    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY,
-    ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse, ScriptEntity,
-    ScriptGroundState2d, ScriptGroundState3d, ScriptQueryFilter, ScriptRayHit2d, ScriptRayHit3d,
-    ScriptShape2d, ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d, ScriptSweepHit2d,
-    ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent, ScriptTriggerExitReason,
-    to_script_value,
+    COLLISION_EVENT_3D_ENTER, COLLISION_EVENT_3D_EXIT, COLLISION_EVENT_3D_STAY, ScriptCollider2d,
+    ScriptCollider3d, ScriptCollisionHost, ScriptCollisionRequest, ScriptCollisionResponse,
+    ScriptEntity, ScriptGroundState2d, ScriptGroundState3d, ScriptQueryFilter, ScriptRayHit2d,
+    ScriptRayHit3d, ScriptShape2d, ScriptShape3d, ScriptSlideResult2d, ScriptSlideResult3d,
+    ScriptSweepHit2d, ScriptSweepHit3d, ScriptSweepStatus, ScriptTriggerEvent,
+    ScriptTriggerExitReason, to_script_value,
 };
 use replicant_scripting::ScriptHost;
 
@@ -34,6 +34,7 @@ pub struct EngineCollisionScriptHost {
     bridge_2d: Option<CollisionBridge2d>,
     bridge_3d: Option<CollisionBridge3d>,
     entity_to_script: HashMap<Entity, ScriptEntity>,
+    script_to_entity: HashMap<ScriptEntity, Entity>,
     script_to_owner: HashMap<ScriptEntity, u64>,
     script_to_isolation: HashMap<ScriptEntity, IsolationId>,
     default_isolation: IsolationId,
@@ -48,6 +49,7 @@ impl EngineCollisionScriptHost {
         default_isolation: IsolationId,
     ) -> Self {
         let mut entity_to_script = HashMap::new();
+        let mut script_to_entity = HashMap::new();
         let mut script_to_owner = HashMap::new();
         let mut script_to_isolation = HashMap::new();
 
@@ -56,6 +58,7 @@ impl EngineCollisionScriptHost {
                 if let Some(e) = b2.entity_for_handle(h) {
                     let se = host.get_or_assign_entity(e);
                     entity_to_script.insert(e, se);
+                    script_to_entity.insert(se, e);
                     script_to_owner.insert(se, entity_owner_id(e));
                     script_to_isolation.insert(se, rec.isolation);
                 }
@@ -66,6 +69,7 @@ impl EngineCollisionScriptHost {
                 if let Some(e) = b3.entity_for_handle(h) {
                     let se = host.get_or_assign_entity(e);
                     entity_to_script.insert(e, se);
+                    script_to_entity.insert(se, e);
                     script_to_owner.insert(se, entity_owner_id(e));
                     script_to_isolation.insert(se, rec.isolation);
                 }
@@ -76,6 +80,7 @@ impl EngineCollisionScriptHost {
             bridge_2d,
             bridge_3d,
             entity_to_script,
+            script_to_entity,
             script_to_owner,
             script_to_isolation,
             default_isolation,
@@ -117,6 +122,43 @@ impl EngineCollisionScriptHost {
         q
     }
 
+    fn map_entity_filter(
+        &self,
+        entity: ScriptEntity,
+        handle: ColliderHandle,
+        col_filter: CollisionFilter,
+        col_isolation: IsolationId,
+        col_owner: u64,
+        override_filter: Option<ScriptQueryFilter>,
+    ) -> QueryFilter {
+        match override_filter {
+            Some(mut f) => {
+                if f.exclude_entity.is_none() {
+                    f.exclude_entity = Some(entity);
+                }
+                let mut q = self.map_filter(f);
+                if f.exclude_entity == Some(entity) {
+                    q.exclude_collider = Some(handle);
+                    if q.exclude_owner.is_none() {
+                        q.exclude_owner = Some(col_owner);
+                    }
+                }
+                q
+            }
+            None => QueryFilter {
+                layer_mask: col_filter.mask,
+                group: col_filter.group,
+                isolation: col_isolation,
+                include_static: true,
+                include_kinematic: true,
+                include_sensors: false,
+                include_solids: true,
+                exclude_collider: Some(handle),
+                exclude_owner: Some(col_owner),
+            },
+        }
+    }
+
     fn resolve_2d_entity(&self, h: ColliderHandle) -> ScriptEntity {
         self.bridge_2d
             .as_ref()
@@ -153,6 +195,30 @@ fn to_shape_3d(s: ScriptShape3d) -> Shape3d {
             half_height,
             radius,
         } => Shape3d::capsule(half_height, radius),
+    }
+}
+
+fn from_shape_2d(s: &Shape2d) -> Option<ScriptShape2d> {
+    match *s {
+        Shape2d::Circle(c) => Some(ScriptShape2d::Circle { radius: c.radius }),
+        Shape2d::Box { half_extents } => Some(ScriptShape2d::Box { half_extents }),
+        Shape2d::Capsule(c) => Some(ScriptShape2d::Capsule {
+            half_height: c.half_height,
+            radius: c.radius,
+        }),
+        _ => None,
+    }
+}
+
+fn from_shape_3d(s: &Shape3d) -> Option<ScriptShape3d> {
+    match *s {
+        Shape3d::Sphere(sp) => Some(ScriptShape3d::Sphere { radius: sp.radius }),
+        Shape3d::Box { half_extents } => Some(ScriptShape3d::Box { half_extents }),
+        Shape3d::Capsule(c) => Some(ScriptShape3d::Capsule {
+            half_height: c.half_height,
+            radius: c.radius,
+        }),
+        _ => None,
     }
 }
 
@@ -405,6 +471,294 @@ impl ScriptCollisionHost for EngineCollisionScriptHost {
                 };
                 ScriptCollisionResponse::MoveAndSlide3d(ScriptSlideResult3d {
                     position: res.position,
+                    velocity: res.velocity,
+                    ground_state,
+                    wall_hit: res.wall_hit,
+                    ceiling_hit: res.ceiling_hit,
+                    stepped_up: res.stepped_up,
+                    snapped_to_floor: res.snapped_to_floor,
+                })
+            }
+            ScriptCollisionRequest::GetCollider2d { entity } => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let col = self
+                    .script_to_entity
+                    .get(&entity)
+                    .copied()
+                    .and_then(|e| b2.primary_handle(e))
+                    .and_then(|h| b2.world.get(h))
+                    .map(|rec| ScriptCollider2d {
+                        shape: b2.world.shapes().get(rec.shape_id).and_then(from_shape_2d),
+                        local_translation: rec.local_pose.translation,
+                        local_rotation: rec.local_pose.rotation,
+                        membership: rec.filter.membership,
+                        mask: rec.filter.mask,
+                        group: rec.filter.group,
+                        is_sensor: rec.role == ColliderRole::Sensor,
+                        is_kinematic: rec.mobility == ColliderMobility::Kinematic,
+                        surface_tag: rec.surface_tag,
+                        enabled: rec.enabled,
+                    });
+                ScriptCollisionResponse::Collider2d(col)
+            }
+            ScriptCollisionRequest::GetCollider3d { entity } => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let col = self
+                    .script_to_entity
+                    .get(&entity)
+                    .copied()
+                    .and_then(|e| b3.primary_handle(e))
+                    .and_then(|h| b3.world.get(h))
+                    .map(|rec| ScriptCollider3d {
+                        shape: b3.world.shapes().get(rec.shape_id).and_then(from_shape_3d),
+                        local_translation: rec.local_pose.translation,
+                        local_rotation: rec.local_pose.rotation,
+                        membership: rec.filter.membership,
+                        mask: rec.filter.mask,
+                        group: rec.filter.group,
+                        is_sensor: rec.role == ColliderRole::Sensor,
+                        is_kinematic: rec.mobility == ColliderMobility::Kinematic,
+                        surface_tag: rec.surface_tag,
+                        enabled: rec.enabled,
+                    });
+                ScriptCollisionResponse::Collider3d(col)
+            }
+            ScriptCollisionRequest::ShapeCastEntity2d {
+                entity,
+                position,
+                rotation,
+                delta,
+                filter,
+            } => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ecs_entity) = self.script_to_entity.get(&entity).copied() else {
+                    return ScriptCollisionResponse::ShapeCast2d(None);
+                };
+                let Some(handle) = b2.primary_handle(ecs_entity) else {
+                    return ScriptCollisionResponse::ShapeCast2d(None);
+                };
+                let Some(rec) = b2.world.get(handle) else {
+                    return ScriptCollisionResponse::ShapeCast2d(None);
+                };
+                let Some(shape) = b2.world.shapes().get(rec.shape_id) else {
+                    return ScriptCollisionResponse::ShapeCast2d(None);
+                };
+                let eff_pose = Pose2d::new(position, rotation).compose(rec.local_pose);
+                let q_filter = self.map_entity_filter(
+                    entity,
+                    handle,
+                    rec.filter,
+                    rec.isolation,
+                    rec.owner_id,
+                    filter,
+                );
+                let hit = b2
+                    .world
+                    .shape_cast(shape, eff_pose, delta, q_filter, None)
+                    .map(|h| ScriptSweepHit2d {
+                        status: map_sweep_status(h.status),
+                        entity: self.resolve_2d_entity(h.collider),
+                        toi: h.toi,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::ShapeCast2d(hit)
+            }
+            ScriptCollisionRequest::ShapeCastEntity3d {
+                entity,
+                position,
+                rotation,
+                delta,
+                filter,
+            } => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ecs_entity) = self.script_to_entity.get(&entity).copied() else {
+                    return ScriptCollisionResponse::ShapeCast3d(None);
+                };
+                let Some(handle) = b3.primary_handle(ecs_entity) else {
+                    return ScriptCollisionResponse::ShapeCast3d(None);
+                };
+                let Some(rec) = b3.world.get(handle) else {
+                    return ScriptCollisionResponse::ShapeCast3d(None);
+                };
+                let Some(shape) = b3.world.shapes().get(rec.shape_id) else {
+                    return ScriptCollisionResponse::ShapeCast3d(None);
+                };
+                let eff_pose = Pose3d::new(position, rotation).compose(rec.local_pose);
+                let q_filter = self.map_entity_filter(
+                    entity,
+                    handle,
+                    rec.filter,
+                    rec.isolation,
+                    rec.owner_id,
+                    filter,
+                );
+                let hit = b3
+                    .world
+                    .shape_cast(shape, eff_pose, delta, q_filter, None)
+                    .map(|h| ScriptSweepHit3d {
+                        status: map_sweep_status(h.status),
+                        entity: self.resolve_3d_entity(h.collider),
+                        toi: h.toi,
+                        point: h.point,
+                        normal: h.normal,
+                        surface_tag: h.surface_tag,
+                    });
+                ScriptCollisionResponse::ShapeCast3d(hit)
+            }
+            ScriptCollisionRequest::MoveAndSlideEntity2d(req) => {
+                let Some(b2) = &self.bridge_2d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ecs_entity) = self.script_to_entity.get(&req.entity).copied() else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(handle) = b2.primary_handle(ecs_entity) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(rec) = b2.world.get(handle) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(shape) = b2.world.shapes().get(rec.shape_id) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let world_pose = Pose2d::new(req.position, req.rotation);
+                let eff_pose = world_pose.compose(rec.local_pose);
+                let local_offset_world = world_pose.rotate_vec(rec.local_pose.translation);
+                let q_filter = self.map_entity_filter(
+                    req.entity,
+                    handle,
+                    rec.filter,
+                    rec.isolation,
+                    rec.owner_id,
+                    req.filter,
+                );
+                let cfg = KinematicConfig2d {
+                    step_height: req.step_height,
+                    floor_snap_distance: req.floor_snap_distance,
+                    max_slope_angle_rad: req.max_slope_angle_rad,
+                    ..Default::default()
+                };
+                let res = move_and_slide_2d(
+                    &b2.world,
+                    shape,
+                    eff_pose,
+                    req.velocity,
+                    req.dt,
+                    q_filter,
+                    &cfg,
+                    req.was_grounded,
+                    None,
+                    None,
+                );
+                let ground_state = match res.ground_state {
+                    GroundState2d::Airborne => ScriptGroundState2d::Airborne,
+                    GroundState2d::Grounded {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState2d::Grounded {
+                        entity: self.resolve_2d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                    GroundState2d::Sliding {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState2d::Sliding {
+                        entity: self.resolve_2d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                };
+                ScriptCollisionResponse::MoveAndSlide2d(ScriptSlideResult2d {
+                    position: res.position - local_offset_world,
+                    velocity: res.velocity,
+                    ground_state,
+                    wall_hit: res.wall_hit,
+                    ceiling_hit: res.ceiling_hit,
+                    stepped_up: res.stepped_up,
+                    snapped_to_floor: res.snapped_to_floor,
+                })
+            }
+            ScriptCollisionRequest::MoveAndSlideEntity3d(req) => {
+                let Some(b3) = &self.bridge_3d else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(ecs_entity) = self.script_to_entity.get(&req.entity).copied() else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(handle) = b3.primary_handle(ecs_entity) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(rec) = b3.world.get(handle) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let Some(shape) = b3.world.shapes().get(rec.shape_id) else {
+                    return ScriptCollisionResponse::Unavailable;
+                };
+                let world_pose = Pose3d::new(req.position, req.rotation);
+                let eff_pose = world_pose.compose(rec.local_pose);
+                let local_offset_world = world_pose.rotate_vec(rec.local_pose.translation);
+                let q_filter = self.map_entity_filter(
+                    req.entity,
+                    handle,
+                    rec.filter,
+                    rec.isolation,
+                    rec.owner_id,
+                    req.filter,
+                );
+                let cfg = KinematicConfig3d {
+                    step_height: req.step_height,
+                    floor_snap_distance: req.floor_snap_distance,
+                    max_slope_angle_rad: req.max_slope_angle_rad,
+                    ..Default::default()
+                };
+                let res = move_and_slide_3d(
+                    &b3.world,
+                    shape,
+                    eff_pose,
+                    req.velocity,
+                    req.dt,
+                    q_filter,
+                    &cfg,
+                    req.was_grounded,
+                    None,
+                    None,
+                );
+                let ground_state = match res.ground_state {
+                    GroundState3d::Airborne => ScriptGroundState3d::Airborne,
+                    GroundState3d::Grounded {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState3d::Grounded {
+                        entity: self.resolve_3d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                    GroundState3d::Sliding {
+                        collider,
+                        normal,
+                        surface_tag,
+                    } => ScriptGroundState3d::Sliding {
+                        entity: self.resolve_3d_entity(collider),
+                        normal,
+                        surface_tag,
+                    },
+                };
+                ScriptCollisionResponse::MoveAndSlide3d(ScriptSlideResult3d {
+                    position: res.position - local_offset_world,
                     velocity: res.velocity,
                     ground_state,
                     wall_hit: res.wall_hit,

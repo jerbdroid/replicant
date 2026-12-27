@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glam::{Quat, Vec2, Vec3};
-use replicant::collision_core::{Shape2d, Shape3d};
+use replicant::collision_core::{Pose2d, Pose3d, Shape2d, Shape3d, ShapeSource2d, ShapeSource3d};
 use replicant::script_sdk::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_3D_ENTER,
-    COLLISION_EVENT_3D_EXIT, ScriptMoveAndSlide2d, ScriptMoveAndSlide3d, ScriptQueryFilter,
-    ScriptShape2d, ScriptShape3d, ScriptTriggerEvent, ScriptTriggerExitReason, ScriptWorld,
-    from_script_value,
+    COLLISION_EVENT_3D_EXIT, ScriptCollider2d, ScriptCollider3d, ScriptEntity,
+    ScriptEntityMoveAndSlide2d, ScriptEntityMoveAndSlide3d, ScriptMoveAndSlide2d,
+    ScriptMoveAndSlide3d, ScriptQueryFilter, ScriptShape2d, ScriptShape3d, ScriptTransform,
+    ScriptTriggerEvent, ScriptTriggerExitReason, ScriptWorld, from_script_value,
 };
 use replicant::scripting::{ScriptHost, StaticRuntime};
 use replicant::{
@@ -474,4 +475,278 @@ fn multi_fixed_tick_frame_does_not_duplicate_trigger_enter_or_exit_events() {
         "3D TriggerExit must be forwarded exactly once across a multi-tick frame"
     );
     assert_eq!(x3_list[0].reason, Some(ScriptTriggerExitReason::Separated));
+}
+
+#[test]
+fn resizing_collider_2d_updates_script_collider_query_shape_cast_and_move_and_slide() {
+    let observed_collider: Arc<Mutex<Option<ScriptCollider2d>>> = Arc::new(Mutex::new(None));
+    let observed_slide_y = Arc::new(Mutex::new(0.0f32));
+    let observed_grounded = Arc::new(Mutex::new(false));
+    let observed_cast_toi = Arc::new(Mutex::new(None::<f32>));
+
+    let col_c = Arc::clone(&observed_collider);
+    let sy_c = Arc::clone(&observed_slide_y);
+    let sg_c = Arc::clone(&observed_grounded);
+    let toi_c = Arc::clone(&observed_cast_toi);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        CollisionPlugin,
+        ScriptPlugin::default(),
+    ));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    {
+        let host = built.world_mut().resource_mut::<ScriptHost>().unwrap();
+        host.add_runtime(Box::new(StaticRuntime::new(
+            "collider_resize_2d",
+            move |sapp| {
+                sapp.add_fixed_system(move |world: &mut ScriptWorld| {
+                    let Some((player_se, _)) = world
+                        .query::<(ScriptEntity, &ScriptTransform)>()
+                        .find(|(e, _)| world.name(*e) == Some("player_2d"))
+                    else {
+                        return;
+                    };
+
+                    *col_c.lock().unwrap() = world.collider_2d(player_se);
+
+                    if let Some(res) = world.move_and_slide_entity_2d(ScriptEntityMoveAndSlide2d {
+                        entity: player_se,
+                        position: Vec2::new(0.0, 2.0),
+                        rotation: 0.0,
+                        velocity: Vec2::new(0.0, -20.0),
+                        dt: 0.2,
+                        was_grounded: false,
+                        step_height: 0.1,
+                        floor_snap_distance: 0.1,
+                        max_slope_angle_rad: FRAC_PI_4,
+                        filter: None,
+                    }) {
+                        *sg_c.lock().unwrap() = res.ground_state.is_grounded();
+                        *sy_c.lock().unwrap() = res.position.y;
+                    }
+
+                    *toi_c.lock().unwrap() = world
+                        .shape_cast_entity_2d(
+                            player_se,
+                            Vec2::new(0.0, 2.0),
+                            0.0,
+                            Vec2::new(0.0, -4.0),
+                            None,
+                        )
+                        .map(|h| h.toi);
+                });
+            },
+        )));
+    }
+
+    let w = built.world_mut();
+    // Static 2D floor with top surface at y = 0.0.
+    let floor = w.spawn();
+    w.add_component(floor, Transform::from_xyz(0.0, -0.5, 0.0))
+        .unwrap();
+    w.add_component(
+        floor,
+        Collider2d::new(Shape2d::box_half_extents(Vec2::new(5.0, 0.5))),
+    )
+    .unwrap();
+
+    // Player with initial Circle { radius: 0.5 }.
+    let player = w.spawn();
+    w.add_component(player, replicant::Name::new("player_2d"))
+        .unwrap();
+    w.add_component(player, Transform::from_xyz(0.0, 2.0, 0.0))
+        .unwrap();
+    w.add_component(player, Collider2d::kinematic(Shape2d::circle(0.5)))
+        .unwrap();
+    w.add_component(player, ScriptData::default()).unwrap();
+
+    // Tick 1: initial radius 0.5 -> lands at y ~= 0.5, shape_cast toi ~= (2.0 - 0.5) / 4.0 = 0.375.
+    built.update_with_delta(FIXED_DT).unwrap();
+    let c1 = observed_collider
+        .lock()
+        .unwrap()
+        .expect("collider_2d should return Some");
+    assert_eq!(c1.shape, Some(ScriptShape2d::Circle { radius: 0.5 }));
+    assert!(c1.is_kinematic);
+    assert!(!c1.is_sensor);
+    assert!(*observed_grounded.lock().unwrap());
+    let y1 = *observed_slide_y.lock().unwrap();
+    assert!(
+        (y1 - 0.5).abs() < 0.05,
+        "expected player with radius 0.5 to land near y=0.5, got {y1}"
+    );
+    let toi1 = observed_cast_toi
+        .lock()
+        .unwrap()
+        .expect("shape_cast_entity_2d should hit floor");
+    assert!(
+        (toi1 - 0.375).abs() < 0.02,
+        "expected toi ~= 0.375 for radius 0.5, got {toi1}"
+    );
+
+    // Resize Collider2d radius 0.5 -> 0.8 (simulating Inspector edit during Play mode).
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(player)
+        .unwrap()
+        .shape = ShapeSource2d::Inline(Shape2d::circle(0.8));
+
+    // Tick 2: next FixedUpdate syncs the resized shape -> lands at y ~= 0.8, toi ~= 0.30.
+    built.update_with_delta(FIXED_DT).unwrap();
+    let c2 = observed_collider
+        .lock()
+        .unwrap()
+        .expect("collider_2d should return Some after resize");
+    assert_eq!(c2.shape, Some(ScriptShape2d::Circle { radius: 0.8 }));
+    assert!(*observed_grounded.lock().unwrap());
+    let y2 = *observed_slide_y.lock().unwrap();
+    assert!(
+        (y2 - 0.8).abs() < 0.05,
+        "expected resized player (radius 0.8) to land near y=0.8, got {y2}"
+    );
+    let toi2 = observed_cast_toi
+        .lock()
+        .unwrap()
+        .expect("shape_cast_entity_2d should hit floor after resize");
+    assert!(
+        (toi2 - 0.30).abs() < 0.02,
+        "expected toi ~= 0.30 for radius 0.8, got {toi2}"
+    );
+
+    // Offset Collider2d local_pose by +0.2 in Y -> effective center is y + 0.2,
+    // so bottom touches y = 0.0 when entity world y ~= 0.8 - 0.2 = 0.6.
+    built
+        .world_mut()
+        .get_mut::<Collider2d>(player)
+        .unwrap()
+        .local_pose = Pose2d::from_translation(Vec2::new(0.0, 0.2));
+
+    built.update_with_delta(FIXED_DT).unwrap();
+    let c3 = observed_collider
+        .lock()
+        .unwrap()
+        .expect("collider_2d should return Some after local_pose update");
+    assert_eq!(c3.local_translation, Vec2::new(0.0, 0.2));
+    assert!(*observed_grounded.lock().unwrap());
+    let y3 = *observed_slide_y.lock().unwrap();
+    assert!(
+        (y3 - 0.6).abs() < 0.05,
+        "expected local_pose.y=+0.2 with radius 0.8 to land entity near y=0.6, got {y3}"
+    );
+}
+
+#[test]
+fn resizing_collider_3d_updates_script_collider_query_and_move_and_slide() {
+    let observed_collider: Arc<Mutex<Option<ScriptCollider3d>>> = Arc::new(Mutex::new(None));
+    let observed_slide_y = Arc::new(Mutex::new(0.0f32));
+    let observed_grounded = Arc::new(Mutex::new(false));
+
+    let col_c = Arc::clone(&observed_collider);
+    let sy_c = Arc::clone(&observed_slide_y);
+    let sg_c = Arc::clone(&observed_grounded);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        CollisionPlugin,
+        ScriptPlugin::default(),
+    ));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    {
+        let host = built.world_mut().resource_mut::<ScriptHost>().unwrap();
+        host.add_runtime(Box::new(StaticRuntime::new(
+            "collider_resize_3d",
+            move |sapp| {
+                sapp.add_fixed_system(move |world: &mut ScriptWorld| {
+                    let Some((player_se, _)) = world
+                        .query::<(ScriptEntity, &ScriptTransform)>()
+                        .find(|(e, _)| world.name(*e) == Some("player_3d"))
+                    else {
+                        return;
+                    };
+
+                    *col_c.lock().unwrap() = world.collider_3d(player_se);
+
+                    if let Some(res) = world.move_and_slide_entity_3d(ScriptEntityMoveAndSlide3d {
+                        entity: player_se,
+                        position: Vec3::new(0.0, 2.0, 0.0),
+                        rotation: Quat::IDENTITY,
+                        velocity: Vec3::new(0.0, -20.0, 0.0),
+                        dt: 0.2,
+                        was_grounded: false,
+                        step_height: 0.1,
+                        floor_snap_distance: 0.1,
+                        max_slope_angle_rad: FRAC_PI_4,
+                        filter: None,
+                    }) {
+                        *sg_c.lock().unwrap() = res.ground_state.is_grounded();
+                        *sy_c.lock().unwrap() = res.position.y;
+                    }
+                });
+            },
+        )));
+    }
+
+    let w = built.world_mut();
+    // Static 3D floor with top surface at y = 0.0.
+    let floor = w.spawn();
+    w.add_component(floor, Transform::from_xyz(0.0, -1.0, 0.0))
+        .unwrap();
+    w.add_component(
+        floor,
+        Collider3d::new(Shape3d::box_half_extents(Vec3::new(10.0, 1.0, 10.0))),
+    )
+    .unwrap();
+
+    let player = w.spawn();
+    w.add_component(player, replicant::Name::new("player_3d"))
+        .unwrap();
+    w.add_component(player, Transform::from_xyz(0.0, 2.0, 0.0))
+        .unwrap();
+    w.add_component(player, Collider3d::kinematic(Shape3d::sphere(0.5)))
+        .unwrap();
+    w.add_component(player, ScriptData::default()).unwrap();
+
+    // Tick 1: initial sphere radius 0.5 -> lands at y ~= 0.5.
+    built.update_with_delta(FIXED_DT).unwrap();
+    let c1 = observed_collider
+        .lock()
+        .unwrap()
+        .expect("collider_3d should return Some");
+    assert_eq!(c1.shape, Some(ScriptShape3d::Sphere { radius: 0.5 }));
+    assert!(*observed_grounded.lock().unwrap());
+    let y1 = *observed_slide_y.lock().unwrap();
+    assert!(
+        (y1 - 0.5).abs() < 0.05,
+        "expected 3D sphere radius 0.5 to land near y=0.5, got {y1}"
+    );
+
+    // Resize Collider3d sphere 0.5 -> 0.9 and offset local_pose.y = +0.1 -> lands at y ~= 0.8.
+    {
+        let col = built.world_mut().get_mut::<Collider3d>(player).unwrap();
+        col.shape = ShapeSource3d::Inline(Shape3d::sphere(0.9));
+        col.local_pose = Pose3d::from_translation(Vec3::new(0.0, 0.1, 0.0));
+    }
+
+    built.update_with_delta(FIXED_DT).unwrap();
+    let c2 = observed_collider
+        .lock()
+        .unwrap()
+        .expect("collider_3d should return Some after resize");
+    assert_eq!(c2.shape, Some(ScriptShape3d::Sphere { radius: 0.9 }));
+    assert_eq!(c2.local_translation, Vec3::new(0.0, 0.1, 0.0));
+    assert!(*observed_grounded.lock().unwrap());
+    let y2 = *observed_slide_y.lock().unwrap();
+    assert!(
+        (y2 - 0.8).abs() < 0.05,
+        "expected 3D sphere radius 0.9 with local_pose.y=+0.1 to land near y=0.8, got {y2}"
+    );
 }
