@@ -19,10 +19,24 @@ use crate::ui::assets::{
 };
 use crate::ui::window_controls::{TITLE_BAR_HEIGHT, window_controls};
 
+/// Width constants used to keep inline menu triggers and dropdown anchors aligned.
+pub const REPLICANT_MENU_WIDTH: f32 = 72.0;
+pub const FILE_MENU_WIDTH: f32 = 40.0;
+pub const MENU_BAR_GAP: f32 = 2.0;
+
+/// Top-level menu entries shown when the hamburger menu expands inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopMenu {
+    Replicant,
+    File,
+}
+
 /// Events emitted by [`TitleBar`] for workspace-level menus anchored below the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleBarAction {
-    ToggleHamburgerMenu,
+    ToggleMenuBar,
+    ClickTopMenu(TopMenu),
+    HoverTopMenu(TopMenu),
     ToggleProjectSwitcher,
     TogglePlayConfig,
 }
@@ -31,7 +45,7 @@ pub enum TitleBarAction {
 pub struct TitleBar {
     host: Rc<RefCell<EngineHost>>,
     last_os_title: String,
-    menu_open: bool,
+    active_top_menu: Option<TopMenu>,
     switcher_open: bool,
     play_config_open: bool,
 }
@@ -44,7 +58,7 @@ impl TitleBar {
         Self {
             host,
             last_os_title: String::new(),
-            menu_open: false,
+            active_top_menu: None,
             switcher_open: false,
             play_config_open: false,
         }
@@ -52,16 +66,16 @@ impl TitleBar {
 
     pub fn set_menu_states(
         &mut self,
-        menu_open: bool,
+        active_top_menu: Option<TopMenu>,
         switcher_open: bool,
         play_config_open: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.menu_open != menu_open
+        if self.active_top_menu != active_top_menu
             || self.switcher_open != switcher_open
             || self.play_config_open != play_config_open
         {
-            self.menu_open = menu_open;
+            self.active_top_menu = active_top_menu;
             self.switcher_open = switcher_open;
             self.play_config_open = play_config_open;
             cx.notify();
@@ -148,32 +162,17 @@ impl Render for TitleBar {
             EditorMode::Paused => Some(("PAUSED", rgb(0xd97706))),
         };
 
-        let menu_open = self.menu_open;
+        let active_top_menu = self.active_top_menu;
         let switcher_open = self.switcher_open;
         let play_config_open = self.play_config_open;
-        let bar_color = if menu_open {
-            rgb(0xffffff)
-        } else {
-            fg_primary
-        };
 
         let hamburger_btn = div()
             .id("title-hamburger-menu")
             .w(px(24.0))
             .h(px(22.0))
             .rounded(px(4.0))
-            .bg(if menu_open {
-                rgb(0x3b82f6)
-            } else {
-                rgb(0x20232b)
-            })
-            .hover(move |s| {
-                s.bg(if menu_open {
-                    rgb(0x2563eb)
-                } else {
-                    rgb(0x2e3440)
-                })
-            })
+            .bg(rgb(0x20232b))
+            .hover(|s| s.bg(rgb(0x2e3440)))
             .cursor_pointer()
             .flex()
             .flex_col()
@@ -182,40 +181,114 @@ impl Render for TitleBar {
             .gap(px(2.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(TitleBarAction::ToggleHamburgerMenu);
+                cx.emit(TitleBarAction::ToggleMenuBar);
             }))
-            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(bar_color))
-            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(bar_color))
-            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(bar_color));
+            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(fg_primary))
+            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(fg_primary))
+            .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(fg_primary));
 
-        let project_chip = div()
-            .id("title-project-chip")
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .bg(if switcher_open {
-                rgb(0x2e3440)
-            } else {
-                bar_bg
-            })
-            .hover(|s| s.bg(rgb(0x2b303b)))
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(TitleBarAction::ToggleProjectSwitcher);
-            }))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if has_project { fg_primary } else { fg_muted })
-                    .child(project_name.unwrap_or_else(|| "No Project".to_string())),
-            )
-            .child(div().text_xs().text_color(fg_muted).child("▾"));
+        let top_menu_button = |id: &'static str,
+                               label: &'static str,
+                               width: f32,
+                               menu: TopMenu,
+                               active: bool,
+                               cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .w(px(width))
+                .h(px(22.0))
+                .rounded(px(4.0))
+                .bg(if active { rgb(0x3b82f6) } else { bar_bg })
+                .hover(move |s| {
+                    s.bg(if active {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x2e3440)
+                    })
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { rgb(0xffffff) } else { fg_primary })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                    if *hovered {
+                        cx.emit(TitleBarAction::HoverTopMenu(menu));
+                    }
+                }))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(TitleBarAction::ClickTopMenu(menu));
+                }))
+                .child(label)
+        };
+
+        let left_cluster = if let Some(active_menu) = active_top_menu {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(MENU_BAR_GAP))
+                .child(top_menu_button(
+                    "title-menu-replicant",
+                    "Replicant",
+                    REPLICANT_MENU_WIDTH,
+                    TopMenu::Replicant,
+                    active_menu == TopMenu::Replicant,
+                    cx,
+                ))
+                .child(top_menu_button(
+                    "title-menu-file",
+                    "File",
+                    FILE_MENU_WIDTH,
+                    TopMenu::File,
+                    active_menu == TopMenu::File,
+                    cx,
+                ))
+        } else {
+            let project_chip = div()
+                .id("title-project-chip")
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(if switcher_open {
+                    rgb(0x2e3440)
+                } else {
+                    bar_bg
+                })
+                .hover(|s| s.bg(rgb(0x2b303b)))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(TitleBarAction::ToggleProjectSwitcher);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if has_project { fg_primary } else { fg_muted })
+                        .child(project_name.unwrap_or_else(|| "No Project".to_string())),
+                )
+                .child(div().text_xs().text_color(fg_muted).child("▾"));
+
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(hamburger_btn)
+                .child(project_chip)
+        };
 
         div()
             .id("custom-title-bar")
@@ -250,16 +323,8 @@ impl Render for TitleBar {
                             }
                         })
                     })
-                    // Zed-style left cluster: hamburger menu + active project name
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(hamburger_btn)
-                            .child(project_chip),
-                    )
+                    // Zed-style left cluster: hamburger menu (or expanded inline menus) + active project name
+                    .child(left_cluster)
                     // Centered scene context
                     .child(
                         div()

@@ -39,11 +39,12 @@ use crate::ui::quick_input::file_index::{
     parse_file_query, parse_line_col, scan_workspace_files,
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
+use crate::ui::title_bar::{MENU_BAR_GAP, REPLICANT_MENU_WIDTH};
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
     QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, ScriptFileRenamed, TitleBar, TitleBarAction, ViewportPanel,
+    ScriptEditorPanel, ScriptFileRenamed, TitleBar, TitleBarAction, TopMenu, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -163,7 +164,7 @@ impl RightDockPanel {
 enum ActiveMenu {
     #[default]
     None,
-    Hamburger,
+    MenuBar(TopMenu),
     ProjectSwitcher,
     PlayConfig,
 }
@@ -281,11 +282,25 @@ impl EditorWorkspace {
         });
         let sub_ta = cx.subscribe(&title_bar, |this, _, action: &TitleBarAction, cx| {
             let next = match action {
-                TitleBarAction::ToggleHamburgerMenu => {
-                    if this.active_menu == ActiveMenu::Hamburger {
+                TitleBarAction::ToggleMenuBar => {
+                    if matches!(this.active_menu, ActiveMenu::MenuBar(_)) {
                         ActiveMenu::None
                     } else {
-                        ActiveMenu::Hamburger
+                        ActiveMenu::MenuBar(TopMenu::Replicant)
+                    }
+                }
+                TitleBarAction::ClickTopMenu(menu) => {
+                    if this.active_menu == ActiveMenu::MenuBar(*menu) {
+                        ActiveMenu::None
+                    } else {
+                        ActiveMenu::MenuBar(*menu)
+                    }
+                }
+                TitleBarAction::HoverTopMenu(menu) => {
+                    if matches!(this.active_menu, ActiveMenu::MenuBar(_)) {
+                        ActiveMenu::MenuBar(*menu)
+                    } else {
+                        return;
                     }
                 }
                 TitleBarAction::ToggleProjectSwitcher => {
@@ -538,11 +553,14 @@ impl EditorWorkspace {
             self.hierarchy_context_menu = None;
         }
         self.active_menu = menu;
-        let menu_open = menu == ActiveMenu::Hamburger;
+        let active_top_menu = match menu {
+            ActiveMenu::MenuBar(top) => Some(top),
+            _ => None,
+        };
         let switcher_open = menu == ActiveMenu::ProjectSwitcher;
         let play_config_open = menu == ActiveMenu::PlayConfig;
         cx.update_entity(&self.title_bar, |bar, cx| {
-            bar.set_menu_states(menu_open, switcher_open, play_config_open, cx);
+            bar.set_menu_states(active_top_menu, switcher_open, play_config_open, cx);
         });
         cx.notify();
     }
@@ -3018,8 +3036,8 @@ impl Render for EditorWorkspace {
 
         root = root.child(self.title_bar.clone()).child(workspace_body);
 
-        if self.active_menu == ActiveMenu::Hamburger {
-            root = root.child(self.render_hamburger_menu(has_project, is_edit, cx));
+        if let ActiveMenu::MenuBar(top_menu) = self.active_menu {
+            root = root.child(self.render_menu_bar_dropdown(top_menu, has_project, is_edit, cx));
         } else if self.active_menu == ActiveMenu::ProjectSwitcher {
             root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
         } else if self.active_menu == ActiveMenu::PlayConfig {
@@ -3659,23 +3677,94 @@ impl EditorWorkspace {
             .child(menu)
     }
 
-    fn render_hamburger_menu(
+    fn render_menu_bar_dropdown(
         &self,
+        top_menu: TopMenu,
+        has_project: bool,
+        is_edit: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let base_left = if cfg!(target_os = "macos") {
+            76.0
+        } else {
+            8.0
+        };
+
+        let menu = match top_menu {
+            TopMenu::Replicant => self
+                .render_replicant_menu(px(base_left), cx)
+                .into_any_element(),
+            TopMenu::File => self
+                .render_file_menu(
+                    px(base_left + REPLICANT_MENU_WIDTH + MENU_BAR_GAP),
+                    has_project,
+                    is_edit,
+                    cx,
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id("menu-bar-backdrop")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_replicant_menu(
+        &self,
+        left_offset: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("replicant-menu-popover")
+            .absolute()
+            .top(px(2.0))
+            .left(left_offset)
+            .w(px(220.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_item(
+                "menu-quit",
+                "Quit Replicant",
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.save_active_project_session(cx);
+                    this.session.save();
+                    cx.quit();
+                }),
+            ))
+    }
+
+    fn render_file_menu(
+        &self,
+        left_offset: gpui::Pixels,
         has_project: bool,
         is_edit: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let recents: Vec<_> = self.session.recent_projects.iter().take(5).cloned().collect();
-        let left_offset = if cfg!(target_os = "macos") {
-            px(76.0)
-        } else {
-            px(8.0)
-        };
 
         let mut menu = div()
-            .id("hamburger-menu-popover")
+            .id("file-menu-popover")
             .absolute()
-            .top(px(TITLE_BAR_HEIGHT + 2.0))
+            .top(px(2.0))
             .left(left_offset)
             .w(px(250.0))
             .py(px(4.0))
@@ -3818,31 +3907,9 @@ impl EditorWorkspace {
                     this.close_menus(cx);
                     this.reveal_project_in_explorer();
                 }),
-            ))
-            .child(menu_divider())
-            .child(menu_item(
-                "menu-quit",
-                "Quit Replicant",
-                None,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.save_active_project_session(cx);
-                    this.session.save();
-                    cx.quit();
-                }),
             ));
 
-        div()
-            .id("hamburger-menu-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.close_menus(cx);
-                }),
-            )
-            .child(menu)
+        menu
     }
 
     fn render_project_switcher(
@@ -4254,7 +4321,7 @@ impl EditorWorkspace {
     }
 
     fn open_publish_modal(&mut self, cx: &mut Context<Self>) {
-        self.active_menu = ActiveMenu::None;
+        self.close_menus(cx);
         let host = self.host.borrow();
         let Some(project) = host.active_project() else {
             return;

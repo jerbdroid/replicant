@@ -45,6 +45,6 @@ pub use quick_input::{
     QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
 };
 pub use script_editor_panel::ScriptEditorPanel;
-pub use title_bar::{TitleBar, TitleBarAction};
+pub use title_bar::{TitleBar, TitleBarAction, TopMenu};
 pub use viewport_panel::ViewportPanel;
 pub use workspace::EditorWorkspace;
