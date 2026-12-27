@@ -18,8 +18,10 @@ use gpui::{
 
 use crate::editor::highlight::utf16_col_to_byte;
 use crate::editor::{
-    DocumentSymbolItem, RustHighlighter, ScriptDocument, TextPosition, apply_completion,
-    apply_lsp_text_edits, extract_local_symbols, filter_completions, format_rust_with_rustfmt,
+    DocumentSymbolItem, RustHighlighter, ScriptDocument, SearchMatch, SearchOptions, TextPosition,
+    apply_completion, apply_lsp_text_edits, extract_local_symbols, filter_completions,
+    find_matches, format_rust_with_rustfmt, line_match_byte_ranges, nearest_match_index,
+    replace_all_in_text,
 };
 use crate::host::EngineHost;
 use crate::lsp::{
@@ -78,6 +80,19 @@ struct TabRenameState {
     input: InlineTextInput,
 }
 
+struct BufferSearchState {
+    query_input: InlineTextInput,
+    replace_input: InlineTextInput,
+    replace_open: bool,
+    options: SearchOptions,
+    matches: Vec<SearchMatch>,
+    active_match: Option<usize>,
+    error: Option<String>,
+    anchor_char: usize,
+    doc_path: PathBuf,
+    doc_version: i32,
+}
+
 struct OpenScriptTab {
     doc: ScriptDocument,
     highlighter: RustHighlighter,
@@ -97,7 +112,14 @@ pub struct ScriptEditorPanel {
     host: Rc<RefCell<EngineHost>>,
     focus_handle: FocusHandle,
     rename_focus_handle: FocusHandle,
+    search_focus_handle: FocusHandle,
+    replace_focus_handle: FocusHandle,
     tab_rename: Option<TabRenameState>,
+    search: Option<BufferSearchState>,
+    last_search_query: String,
+    last_search_options: SearchOptions,
+    search_selecting: bool,
+    replace_selecting: bool,
     tabs: Vec<OpenScriptTab>,
     active_tab: usize,
     scroll_handle: UniformListScrollHandle,
@@ -141,7 +163,14 @@ impl ScriptEditorPanel {
             host,
             focus_handle: cx.focus_handle(),
             rename_focus_handle: cx.focus_handle(),
+            search_focus_handle: cx.focus_handle(),
+            replace_focus_handle: cx.focus_handle(),
             tab_rename: None,
+            search: None,
+            last_search_query: String::new(),
+            last_search_options: SearchOptions::default(),
+            search_selecting: false,
+            replace_selecting: false,
             tabs: Vec::new(),
             active_tab: 0,
             scroll_handle: UniformListScrollHandle::new(),
@@ -756,6 +785,9 @@ impl ScriptEditorPanel {
     pub fn is_text_input_focused(&self, window: &Window) -> bool {
         (!self.tabs.is_empty() && self.focus_handle.is_focused(window))
             || (self.tab_rename.is_some() && self.rename_focus_handle.is_focused(window))
+            || (self.search.is_some()
+                && (self.search_focus_handle.is_focused(window)
+                    || self.replace_focus_handle.is_focused(window)))
     }
 
     #[must_use]
@@ -943,6 +975,9 @@ impl ScriptEditorPanel {
         }
         self.tabs.clear();
         self.tab_rename = None;
+        self.search = None;
+        self.search_selecting = false;
+        self.replace_selecting = false;
         self.active_tab = 0;
         self.line_layouts.borrow_mut().clear();
         self.is_selecting = false;
@@ -1139,6 +1174,11 @@ impl ScriptEditorPanel {
             self.ctrl_hover_symbol = None;
             self.last_mouse_line_col = None;
         }
+        if self.tabs.is_empty() {
+            self.search = None;
+            self.search_selecting = false;
+            self.replace_selecting = false;
+        }
         self.line_layouts.borrow_mut().clear();
         cx.notify();
     }
@@ -1291,6 +1331,467 @@ impl ScriptEditorPanel {
                 cx.notify();
             }
             InlineInputAction::None => cx.notify(),
+        }
+    }
+
+    /// Opens (or focuses) the in-file buffer search bar, optionally expanding the Replace row.
+    /// Pre-populates the search query with the current single-line selection, if any.
+    pub fn open_search(
+        &mut self,
+        with_replace: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.dismiss_completion();
+        self.hover = None;
+        self.hover_mouse_inside_popup = false;
+        self.hover_dismiss_at = None;
+        self.pending_mouse_hover = None;
+
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+
+        let selected_single_line = tab
+            .doc
+            .selected_text()
+            .filter(|s| !s.is_empty() && !s.contains('\n'));
+        let anchor_char = tab
+            .doc
+            .selection_char_range()
+            .map_or(tab.doc.cursor_char(), |r| r.start);
+        let doc_path = normalize_path(tab.doc.path());
+        let doc_version = tab.doc.version();
+
+        let focus_replace = if let Some(state) = self.search.as_mut() {
+            let was_replace_open = state.replace_open;
+            if with_replace {
+                state.replace_open = true;
+            }
+            if let Some(sel) = selected_single_line {
+                state.query_input.set_text(sel);
+                state.anchor_char = anchor_char;
+            }
+            state.query_input.select_all();
+            with_replace && !was_replace_open && !state.query_input.text().is_empty()
+        } else {
+            let initial_query =
+                selected_single_line.unwrap_or_else(|| self.last_search_query.clone());
+            let mut query_input = InlineTextInput::new(initial_query);
+            query_input.select_all();
+            self.search = Some(BufferSearchState {
+                query_input,
+                replace_input: InlineTextInput::new(String::new()),
+                replace_open: with_replace,
+                options: self.last_search_options,
+                matches: Vec::new(),
+                active_match: None,
+                error: None,
+                anchor_char,
+                doc_path,
+                doc_version,
+            });
+            false
+        };
+
+        self.recompute_search_matches(true);
+
+        if let Some(win) = window {
+            if focus_replace {
+                win.focus(&self.replace_focus_handle);
+            } else {
+                win.focus(&self.search_focus_handle);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Closes the in-file buffer search bar and returns focus to the editor.
+    pub fn close_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(state) = self.search.take() {
+            self.last_search_query = state.query_input.text().to_owned();
+            self.last_search_options = state.options;
+            self.search_selecting = false;
+            self.replace_selecting = false;
+            if let Some(win) = window {
+                win.focus(&self.focus_handle);
+            }
+            cx.notify();
+        }
+    }
+
+    #[must_use]
+    pub fn search_focus_handle(&self) -> &FocusHandle {
+        &self.search_focus_handle
+    }
+
+    fn sync_search_if_needed(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.search = None;
+            return;
+        };
+        let norm = normalize_path(tab.doc.path());
+        let ver = tab.doc.version();
+        let needs_sync = self
+            .search
+            .as_ref()
+            .is_some_and(|s| s.doc_path != norm || s.doc_version != ver);
+        if needs_sync {
+            if let Some(state) = self.search.as_mut()
+                && state.doc_path != norm
+            {
+                state.anchor_char = tab.doc.cursor_char();
+            }
+            self.recompute_search_matches(false);
+        }
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_nearest: bool) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let text = tab.doc.text();
+        let norm = normalize_path(tab.doc.path());
+        let ver = tab.doc.version();
+
+        let target_char = {
+            let Some(state) = self.search.as_mut() else {
+                return;
+            };
+            let query = state.query_input.text().to_owned();
+            let options = state.options;
+            self.last_search_query = query.clone();
+            self.last_search_options = options;
+
+            let result = find_matches(&text, &query, options);
+            state.doc_path = norm;
+            state.doc_version = ver;
+            state.matches = result.matches;
+            state.error = result.error;
+            state.active_match = nearest_match_index(&state.matches, state.anchor_char);
+
+            if jump_to_nearest {
+                state
+                    .active_match
+                    .and_then(|idx| state.matches.get(idx))
+                    .map(|m| m.char_range.start)
+            } else {
+                None
+            }
+        };
+
+        if let Some(char_idx) = target_char
+            && let Some(tab) = self.tabs.get_mut(self.active_tab)
+        {
+            tab.doc.set_cursor(char_idx, false);
+            self.ensure_cursor_visible();
+        }
+    }
+
+    fn select_next_match(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        self.sync_search_if_needed();
+        let target_char = {
+            let Some(state) = self.search.as_mut() else {
+                return;
+            };
+            if state.matches.is_empty() {
+                return;
+            }
+            let len = state.matches.len();
+            let next_idx = match state.active_match {
+                Some(cur) if cur < len => {
+                    if backwards {
+                        if cur == 0 { len - 1 } else { cur - 1 }
+                    } else {
+                        (cur + 1) % len
+                    }
+                }
+                _ => {
+                    if backwards {
+                        len - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            state.active_match = Some(next_idx);
+            let start = state.matches[next_idx].char_range.start;
+            state.anchor_char = start;
+            start
+        };
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.doc.set_cursor(target_char, false);
+            self.ensure_cursor_visible();
+        }
+        cx.notify();
+    }
+
+    fn replace_active_match(&mut self, cx: &mut Context<Self>) {
+        self.sync_search_if_needed();
+        let (range, replacement) = {
+            let Some(state) = self.search.as_ref() else {
+                return;
+            };
+            let Some(idx) = state.active_match else {
+                return;
+            };
+            let Some(m) = state.matches.get(idx) else {
+                return;
+            };
+            (m.char_range.clone(), state.replace_input.text().to_owned())
+        };
+
+        let next_anchor = range.start + replacement.chars().count();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.doc.replace_char_range(range, &replacement);
+            tab.highlighter.sync(&tab.doc);
+            self.pending_lsp_sync = Some(Instant::now());
+        }
+        if let Some(state) = self.search.as_mut() {
+            state.anchor_char = next_anchor;
+        }
+        self.recompute_search_matches(true);
+        cx.notify();
+    }
+
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        self.sync_search_if_needed();
+        let (matches, replacement) = {
+            let Some(state) = self.search.as_ref() else {
+                return;
+            };
+            if state.matches.is_empty() {
+                return;
+            }
+            (state.matches.clone(), state.replace_input.text().to_owned())
+        };
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let replaced = replace_all_in_text(&tab.doc.text(), &matches, &replacement);
+            if tab.doc.replace_full_text_preserving_cursor(&replaced) {
+                tab.highlighter.sync(&tab.doc);
+                self.pending_lsp_sync = Some(Instant::now());
+                self.ensure_cursor_visible();
+            }
+        }
+        self.recompute_search_matches(false);
+        cx.notify();
+    }
+
+    fn toggle_search_option(&mut self, toggle: fn(&mut SearchOptions), cx: &mut Context<Self>) {
+        if let Some(state) = self.search.as_mut() {
+            toggle(&mut state.options);
+            self.recompute_search_matches(true);
+            cx.notify();
+        }
+    }
+
+    fn on_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+
+        if alt && !ctrl_or_cmd {
+            match ks.key.as_str() {
+                "c" => {
+                    self.toggle_search_option(|o| o.case_sensitive = !o.case_sensitive, cx);
+                    return;
+                }
+                "w" => {
+                    self.toggle_search_option(|o| o.whole_word = !o.whole_word, cx);
+                    return;
+                }
+                "r" => {
+                    self.toggle_search_option(|o| o.regex = !o.regex, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl_or_cmd && !alt {
+            match ks.key.as_str() {
+                "f" => {
+                    if let Some(state) = self.search.as_mut() {
+                        state.query_input.select_all();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "h" => {
+                    if let Some(state) = self.search.as_mut() {
+                        state.replace_open = true;
+                        state.replace_input.select_all();
+                        window.focus(&self.replace_focus_handle);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "g" => {
+                    self.select_next_match(shift, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match ks.key.as_str() {
+            "escape" => {
+                self.close_search(Some(window), cx);
+                return;
+            }
+            "f3" => {
+                self.select_next_match(shift, cx);
+                return;
+            }
+            "tab" => {
+                if self.search.as_ref().is_some_and(|s| s.replace_open) {
+                    window.focus(&self.replace_focus_handle);
+                    cx.notify();
+                }
+                return;
+            }
+            "enter" => {
+                self.select_next_match(shift, cx);
+                return;
+            }
+            _ => {}
+        }
+
+        let clip_in = if ctrl_or_cmd && ks.key.as_str() == "v" {
+            cx.read_from_clipboard().and_then(|i| i.text())
+        } else {
+            None
+        };
+        let (action, clip_out) = {
+            let Some(state) = self.search.as_mut() else {
+                return;
+            };
+            state.query_input.handle_key_down(event, clip_in)
+        };
+        if let Some(txt) = clip_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Changed => {
+                self.recompute_search_matches(true);
+                cx.notify();
+            }
+            InlineInputAction::Cancel => self.close_search(Some(window), cx),
+            InlineInputAction::Commit => self.select_next_match(shift, cx),
+            InlineInputAction::None => cx.notify(),
+        }
+    }
+
+    fn on_replace_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        let ks = &event.keystroke;
+        let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+
+        if ctrl_or_cmd && alt && ks.key.as_str() == "enter" {
+            self.replace_all_matches(cx);
+            return;
+        }
+
+        if alt && !ctrl_or_cmd {
+            match ks.key.as_str() {
+                "c" => {
+                    self.toggle_search_option(|o| o.case_sensitive = !o.case_sensitive, cx);
+                    return;
+                }
+                "w" => {
+                    self.toggle_search_option(|o| o.whole_word = !o.whole_word, cx);
+                    return;
+                }
+                "r" => {
+                    self.toggle_search_option(|o| o.regex = !o.regex, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl_or_cmd && !alt {
+            match ks.key.as_str() {
+                "f" => {
+                    if let Some(state) = self.search.as_mut() {
+                        state.query_input.select_all();
+                        window.focus(&self.search_focus_handle);
+                        cx.notify();
+                    }
+                    return;
+                }
+                "g" => {
+                    self.select_next_match(shift, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match ks.key.as_str() {
+            "escape" => {
+                self.close_search(Some(window), cx);
+                return;
+            }
+            "f3" => {
+                self.select_next_match(shift, cx);
+                return;
+            }
+            "tab" => {
+                window.focus(&self.search_focus_handle);
+                cx.notify();
+                return;
+            }
+            "enter" => {
+                self.replace_active_match(cx);
+                return;
+            }
+            _ => {}
+        }
+
+        let clip_in = if ctrl_or_cmd && ks.key.as_str() == "v" {
+            cx.read_from_clipboard().and_then(|i| i.text())
+        } else {
+            None
+        };
+        let (action, clip_out) = {
+            let Some(state) = self.search.as_mut() else {
+                return;
+            };
+            state.replace_input.handle_key_down(event, clip_in)
+        };
+        if let Some(txt) = clip_out {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Cancel => self.close_search(Some(window), cx),
+            InlineInputAction::Commit => self.replace_active_match(cx),
+            InlineInputAction::Changed | InlineInputAction::None => cx.notify(),
         }
     }
 
@@ -1534,6 +2035,8 @@ impl ScriptEditorPanel {
         _cx: &mut Context<Self>,
     ) {
         self.is_selecting = false;
+        self.search_selecting = false;
+        self.replace_selecting = false;
     }
 
     fn on_modifiers_changed(
@@ -1573,6 +2076,20 @@ impl ScriptEditorPanel {
 
         if ctrl_or_cmd && !ks.modifiers.alt {
             match ks.key.as_str() {
+                "f" => {
+                    self.open_search(false, Some(window), cx);
+                    return;
+                }
+                "h" => {
+                    self.open_search(true, Some(window), cx);
+                    return;
+                }
+                "g" => {
+                    if self.search.is_some() {
+                        self.select_next_match(shift, cx);
+                    }
+                    return;
+                }
                 "space" => {
                     self.trigger_completion(None);
                     cx.notify();
@@ -1705,6 +2222,17 @@ impl ScriptEditorPanel {
             return;
         }
 
+        // Next / Previous search match (F3 / Shift+F3)
+        if ks.key.as_str() == "f3" {
+            if self.search.is_some() {
+                self.select_next_match(shift, cx);
+            } else if !self.last_search_query.is_empty() {
+                self.open_search(false, None, cx);
+                self.select_next_match(shift, cx);
+            }
+            return;
+        }
+
         // Rename active script tab (F2)
         if ks.key.as_str() == "f2" {
             let idx = self.active_tab;
@@ -1812,10 +2340,16 @@ impl ScriptEditorPanel {
                 edited = true;
             }
             "escape" => {
+                let had_sel = tab.doc.selection_char_range().is_some();
+                let had_hover = self.hover.is_some();
                 let pos = tab.doc.cursor_char();
                 tab.doc.set_cursor(pos, false);
                 self.hover = None;
                 self.pending_mouse_hover = None;
+                if !had_sel && !had_hover && self.search.is_some() {
+                    self.close_search(Some(window), cx);
+                    return;
+                }
                 moved = true;
             }
             _ => {
@@ -1875,6 +2409,8 @@ impl ScriptEditorPanel {
 
 impl Render for ScriptEditorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search_if_needed();
+
         let is_focused = self.focus_handle.is_focused(window);
         self.cursor_blink.sync_active(
             is_focused && !self.tabs.is_empty(),
@@ -2021,6 +2557,7 @@ impl Render for ScriptEditorPanel {
             let dirty = tab.doc.is_dirty();
             let is_formatting = self.pending_format.is_some();
             let format_on_save = self.format_on_save;
+            let search_open = self.search.is_some();
             div()
                 .flex()
                 .items_center()
@@ -2030,6 +2567,33 @@ impl Render for ScriptEditorPanel {
                         .text_xs()
                         .text_color(rgb(0x94a3b8))
                         .child(format!("Ln {}, Col {}", line + 1, col + 1)),
+                )
+                .child(
+                    div()
+                        .id("script-find-btn")
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if search_open {
+                            rgb(0x1e3a5f)
+                        } else {
+                            rgb(0x2b303b)
+                        })
+                        .text_color(if search_open {
+                            rgb(0x93c5fd)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.search.is_some() {
+                                this.close_search(Some(window), cx);
+                            } else {
+                                this.open_search(false, Some(window), cx);
+                            }
+                        }))
+                        .child("Find"),
                 )
                 .child(
                     div()
@@ -2161,6 +2725,8 @@ impl Render for ScriptEditorPanel {
                         return Vec::new();
                     };
                     let sel_bg: Hsla = rgba(0x3b82f655).into();
+                    let match_bg: Hsla = rgba(0xeab30838).into();
+                    let active_match_bg: Hsla = rgba(0xf59e0b88).into();
                     let caret_bg: Hsla = rgba(0x60a5faaa).into();
                     let caret_fg: Hsla = rgb(0x0f172a).into();
                     let active_path_norm = normalize_path(tab.doc.path());
@@ -2239,12 +2805,29 @@ impl Render for ScriptEditorPanel {
                                 .map(|(_, range)| range.clone());
                             let ctrl_hover_on_line = ctrl_hover_bytes.is_some();
 
+                            let line_search_matches = view
+                                .search
+                                .as_ref()
+                                .map(|s| {
+                                    line_match_byte_ranges(
+                                        &s.matches,
+                                        s.active_match,
+                                        line_idx,
+                                        &raw_line,
+                                        line_char_range.clone(),
+                                    )
+                                })
+                                .unwrap_or_default();
+
                             let spans = tab.highlighter.spans_for_line(line_idx);
                             let highlights = build_line_highlights(
                                 &display_text,
                                 spans,
                                 &diag_spans,
                                 ctrl_hover_bytes,
+                                &line_search_matches,
+                                match_bg,
+                                active_match_bg,
                                 line_sel_bytes,
                                 sel_bg,
                                 caret_bytes,
@@ -2759,6 +3342,464 @@ impl Render for ScriptEditorPanel {
                     .child(cursor_diag_msg.unwrap_or_default()),
             );
 
+        let search_bar = if !self.tabs.is_empty()
+            && let Some(search) = &self.search
+        {
+            let search_focused = self.search_focus_handle.is_focused(window);
+            let replace_focused = self.replace_focus_handle.is_focused(window);
+            let query_empty = search.query_input.text().is_empty();
+            let replace_empty = search.replace_input.text().is_empty();
+            let has_error = search.error.is_some();
+            let no_matches = !query_empty && !has_error && search.matches.is_empty();
+            let match_count_text = if let Some(err) = &search.error {
+                truncate_str(err, 28)
+            } else if query_empty {
+                "0/0".to_string()
+            } else if let Some(active) = search.active_match {
+                format!("{}/{}", active + 1, search.matches.len())
+            } else {
+                format!("0/{}", search.matches.len())
+            };
+            let match_count_color = if has_error || no_matches {
+                rgb(0xf87171)
+            } else if query_empty {
+                rgb(0x64748b)
+            } else {
+                rgb(0xcbd5e1)
+            };
+
+            let query_border = if has_error {
+                rgb(0xef4444)
+            } else if no_matches {
+                rgb(0x991b1b)
+            } else if search_focused {
+                rgb(0x3b82f6)
+            } else {
+                rgb(0x2e3340)
+            };
+            let replace_border = if replace_focused {
+                rgb(0x3b82f6)
+            } else {
+                rgb(0x2e3340)
+            };
+
+            let query_styled = search.query_input.styled_text_focused(search_focused);
+            let replace_styled = search.replace_input.styled_text_focused(replace_focused);
+            let case_sensitive = search.options.case_sensitive;
+            let whole_word = search.options.whole_word;
+            let regex = search.options.regex;
+            let replace_open = search.replace_open;
+            let has_matches = !search.matches.is_empty();
+
+            let mut bar = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .bg(rgb(0x181b22))
+                .border_b_1()
+                .border_color(rgb(0x2e3340))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                );
+
+            let find_row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("search-toggle-replace-btn")
+                        .w(px(20.0))
+                        .h(px(22.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if replace_open {
+                            rgb(0x252b37)
+                        } else {
+                            rgb(0x181b22)
+                        })
+                        .hover(|s| s.bg(rgb(0x2b303b)))
+                        .text_color(rgb(0x94a3b8))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(s) = this.search.as_mut() {
+                                s.replace_open = !s.replace_open;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if replace_open { "▾" } else { "▸" }),
+                )
+                .child(
+                    div()
+                        .id("script-search-input")
+                        .track_focus(&self.search_focus_handle)
+                        .on_key_down(cx.listener(Self::on_search_key_down))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.search_focus_handle);
+                                if let Some(s) = this.search.as_mut() {
+                                    if event.click_count >= 2 {
+                                        s.query_input.select_all();
+                                        this.search_selecting = false;
+                                    } else {
+                                        s.query_input.set_cursor_from_mouse(
+                                            event.position,
+                                            event.modifiers.shift,
+                                        );
+                                        this.search_selecting = true;
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                            if this.search_selecting
+                                && let Some(s) = this.search.as_mut()
+                            {
+                                s.query_input.set_cursor_from_mouse(event.position, true);
+                                cx.notify();
+                            }
+                        }))
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(360.0))
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x14171f))
+                        .border_1()
+                        .border_color(query_border)
+                        .cursor(CursorStyle::IBeam)
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(rgb(0xe2e8f0))
+                        .child(if query_empty && !search_focused {
+                            div()
+                                .text_color(rgb(0x64748b))
+                                .child("Search...")
+                                .into_any_element()
+                        } else {
+                            div().relative().flex().items_center().child(query_styled).into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("search-opt-case")
+                                .px(px(5.0))
+                                .h(px(22.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .font_family(MONO_FONT)
+                                .text_xs()
+                                .bg(if case_sensitive {
+                                    rgb(0x1e3a5f)
+                                } else {
+                                    rgb(0x232733)
+                                })
+                                .border_1()
+                                .border_color(if case_sensitive {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x2e3340)
+                                })
+                                .text_color(if case_sensitive {
+                                    rgb(0x93c5fd)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_search_option(
+                                        |o| o.case_sensitive = !o.case_sensitive,
+                                        cx,
+                                    );
+                                }))
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("search-opt-word")
+                                .px(px(5.0))
+                                .h(px(22.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .font_family(MONO_FONT)
+                                .text_xs()
+                                .bg(if whole_word {
+                                    rgb(0x1e3a5f)
+                                } else {
+                                    rgb(0x232733)
+                                })
+                                .border_1()
+                                .border_color(if whole_word {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x2e3340)
+                                })
+                                .text_color(if whole_word {
+                                    rgb(0x93c5fd)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_search_option(
+                                        |o| o.whole_word = !o.whole_word,
+                                        cx,
+                                    );
+                                }))
+                                .child("\\b"),
+                        )
+                        .child(
+                            div()
+                                .id("search-opt-regex")
+                                .px(px(5.0))
+                                .h(px(22.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .font_family(MONO_FONT)
+                                .text_xs()
+                                .bg(if regex {
+                                    rgb(0x1e3a5f)
+                                } else {
+                                    rgb(0x232733)
+                                })
+                                .border_1()
+                                .border_color(if regex {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x2e3340)
+                                })
+                                .text_color(if regex {
+                                    rgb(0x93c5fd)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_search_option(|o| o.regex = !o.regex, cx);
+                                }))
+                                .child(".*"),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w(px(46.0))
+                        .text_xs()
+                        .font_family(MONO_FONT)
+                        .text_color(match_count_color)
+                        .child(match_count_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("search-prev-btn")
+                                .px(px(6.0))
+                                .h(px(22.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(0x232733))
+                                .hover(|s| s.bg(rgb(0x2e3444)))
+                                .text_color(if has_matches {
+                                    rgb(0xe2e8f0)
+                                } else {
+                                    rgb(0x475569)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_next_match(true, cx);
+                                }))
+                                .child("↑"),
+                        )
+                        .child(
+                            div()
+                                .id("search-next-btn")
+                                .px(px(6.0))
+                                .h(px(22.0))
+                                .rounded(px(3.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(0x232733))
+                                .hover(|s| s.bg(rgb(0x2e3444)))
+                                .text_color(if has_matches {
+                                    rgb(0xe2e8f0)
+                                } else {
+                                    rgb(0x475569)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_next_match(false, cx);
+                                }))
+                                .child("↓"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("search-close-btn")
+                        .px(px(5.0))
+                        .h(px(22.0))
+                        .rounded(px(3.0))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .hover(|s| s.bg(rgb(0x5c242b)).text_color(rgb(0xfecdd3)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_search(Some(window), cx);
+                        }))
+                        .child("×"),
+                );
+
+            bar = bar.child(find_row);
+
+            if replace_open {
+                let replace_row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(20.0)).h(px(22.0)))
+                    .child(
+                        div()
+                            .id("script-replace-input")
+                            .track_focus(&self.replace_focus_handle)
+                            .on_key_down(cx.listener(Self::on_replace_key_down))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.replace_focus_handle);
+                                    if let Some(s) = this.search.as_mut() {
+                                        if event.click_count >= 2 {
+                                            s.replace_input.select_all();
+                                            this.replace_selecting = false;
+                                        } else {
+                                            s.replace_input.set_cursor_from_mouse(
+                                                event.position,
+                                                event.modifiers.shift,
+                                            );
+                                            this.replace_selecting = true;
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if this.replace_selecting
+                                    && let Some(s) = this.search.as_mut()
+                                {
+                                    s.replace_input.set_cursor_from_mouse(event.position, true);
+                                    cx.notify();
+                                }
+                            }))
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w(px(360.0))
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x14171f))
+                            .border_1()
+                            .border_color(replace_border)
+                            .cursor(CursorStyle::IBeam)
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(if replace_empty && !replace_focused {
+                                div()
+                                    .text_color(rgb(0x64748b))
+                                    .child("Replace...")
+                                    .into_any_element()
+                            } else {
+                                div().child(replace_styled).into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("search-replace-one-btn")
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(0x232733))
+                            .hover(|s| s.bg(rgb(0x2e3444)))
+                            .text_color(if has_matches {
+                                rgb(0xe2e8f0)
+                            } else {
+                                rgb(0x475569)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.replace_active_match(cx);
+                            }))
+                            .child("Replace"),
+                    )
+                    .child(
+                        div()
+                            .id("search-replace-all-btn")
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(rgb(0x232733))
+                            .hover(|s| s.bg(rgb(0x2e3444)))
+                            .text_color(if has_matches {
+                                rgb(0xe2e8f0)
+                            } else {
+                                rgb(0x475569)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.replace_all_matches(cx);
+                            }))
+                            .child("Replace All"),
+                    );
+                bar = bar.child(replace_row);
+            }
+
+            Some(bar)
+        } else {
+            None
+        };
+
         let mut root = div()
             .id("script-editor-root")
             .track_focus(&self.focus_handle)
@@ -2816,6 +3857,7 @@ impl Render for ScriptEditorPanel {
             .flex_col()
             .bg(rgb(0x14171f))
             .child(tab_bar)
+            .children(search_bar)
             .child(body)
             .child(lsp_footer);
 
@@ -2885,14 +3927,17 @@ fn next_char_boundary_in(text: &str, byte_idx: usize) -> usize {
 }
 
 /// Combines syntax highlight spans, diagnostic underlines, optional Ctrl+Hover symbol link,
-/// optional selection range, and optional caret range into non-overlapping, strictly ordered
-/// GPUI `HighlightStyle` runs.
+/// search match highlights, optional selection range, and optional caret range into
+/// non-overlapping, strictly ordered GPUI `HighlightStyle` runs.
 #[allow(clippy::too_many_arguments)]
 fn build_line_highlights(
     text: &str,
     syntax_spans: &[crate::editor::HighlightSpan],
     diag_spans: &[(Range<usize>, DiagnosticSeverity)],
     ctrl_hover: Option<Range<usize>>,
+    search_matches: &[(Range<usize>, bool)],
+    match_bg: Hsla,
+    active_match_bg: Hsla,
     selection: Option<Range<usize>>,
     selection_bg: Hsla,
     caret: Option<Range<usize>>,
@@ -2905,7 +3950,9 @@ fn build_line_highlights(
     }
 
     // Collect all boundary points to partition the line cleanly without overlaps.
-    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + diag_spans.len() * 2 + 8);
+    let mut cuts = Vec::with_capacity(
+        syntax_spans.len() * 2 + diag_spans.len() * 2 + search_matches.len() * 2 + 8,
+    );
     cuts.push(0);
     cuts.push(len);
     for sp in syntax_spans {
@@ -2919,6 +3966,10 @@ fn build_line_highlights(
     if let Some(hover) = &ctrl_hover {
         cuts.push(hover.start.min(len));
         cuts.push(hover.end.min(len));
+    }
+    for (mr, _) in search_matches {
+        cuts.push(mr.start.min(len));
+        cuts.push(mr.end.min(len));
     }
     if let Some(sel) = &selection {
         cuts.push(sel.start.min(len));
@@ -2981,6 +4032,21 @@ fn build_line_highlights(
                 color: Some(link_color),
                 wavy: false,
             });
+        }
+
+        let match_state = search_matches
+            .iter()
+            .find(|(r, _)| r.start <= start && end <= r.end)
+            .map(|(_, is_active)| *is_active);
+        if let Some(is_active) = match_state {
+            style.background_color = Some(if is_active { active_match_bg } else { match_bg });
+            if is_active && style.underline.is_none() {
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(rgb(0xfbbf24).into()),
+                    wavy: false,
+                });
+            }
         }
 
         let in_sel = selection
@@ -3158,6 +4224,9 @@ mod tests {
             &[],
             &[],
             Some(0..7),
+            &[],
+            rgba(0xeab30838).into(),
+            rgba(0xf59e0b88).into(),
             None,
             rgba(0x3b82f655).into(),
             None,
@@ -3169,6 +4238,34 @@ mod tests {
         let underline = highlights[0].1.underline.expect("expected underline");
         assert!(!underline.wavy);
         assert!(highlights[0].1.color.is_some());
+    }
+
+    #[test]
+    fn search_match_highlights_distinguish_active_match() {
+        let line = "foo bar foo ";
+        let match_bg: Hsla = rgba(0xeab30838).into();
+        let active_bg: Hsla = rgba(0xf59e0b88).into();
+        let highlights = build_line_highlights(
+            line,
+            &[],
+            &[],
+            None,
+            &[(0..3, false), (8..11, true)],
+            match_bg,
+            active_bg,
+            None,
+            rgba(0x3b82f655).into(),
+            None,
+            rgba(0x60a5faaa).into(),
+            rgb(0x0f172a).into(),
+        );
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].0, 0..3);
+        assert_eq!(highlights[0].1.background_color, Some(match_bg));
+        assert!(highlights[0].1.underline.is_none());
+        assert_eq!(highlights[1].0, 8..11);
+        assert_eq!(highlights[1].1.background_color, Some(active_bg));
+        assert!(highlights[1].1.underline.is_some());
     }
 
     #[test]

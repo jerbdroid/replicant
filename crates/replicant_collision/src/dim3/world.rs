@@ -231,16 +231,77 @@ impl CollisionWorld3d {
     /// Updates a collider's world pose, immediately updating its dynamic broadphase proxy
     /// (or marking the static BVH dirty for static colliders).
     pub fn set_pose(&mut self, handle: ColliderHandle, world_pose: Pose3d) -> bool {
-        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
-            return false;
-        };
-        if slot.generation != handle.generation {
-            return false;
-        }
-        let Some(rec) = slot.record.as_mut() else {
+        let Some(rec) = self.get_mut_internal(handle) else {
             return false;
         };
         rec.world_pose = world_pose;
+        self.refresh_collider_bounds(handle);
+        true
+    }
+
+    /// Updates a collider's local pose relative to its world pose, refreshing its broadphase bounds.
+    pub fn set_local_pose(&mut self, handle: ColliderHandle, local_pose: Pose3d) -> bool {
+        let Some(rec) = self.get_mut_internal(handle) else {
+            return false;
+        };
+        if rec.local_pose == local_pose {
+            return true;
+        }
+        rec.local_pose = local_pose;
+        self.refresh_collider_bounds(handle);
+        true
+    }
+
+    /// Updates a collider's shape, refreshing its cached AABB and broadphase proxy.
+    ///
+    /// Returns `true` if the handle is valid, or `false` if it is stale or removed.
+    pub fn set_shape(&mut self, handle: ColliderHandle, shape: ShapeSource3d) -> bool {
+        let (old_shape_id, old_owns_shape) = {
+            let Some(rec) = self.get(handle) else {
+                return false;
+            };
+            (rec.shape_id, rec.owns_shape)
+        };
+
+        let (new_shape_id, new_owns_shape) = match shape {
+            ShapeSource3d::Inline(new_shape) => {
+                if old_owns_shape && self.shapes.get(old_shape_id) == Some(&new_shape) {
+                    return true;
+                }
+                if old_owns_shape {
+                    self.shapes.remove(old_shape_id);
+                }
+                (self.shapes.insert(new_shape), true)
+            }
+            ShapeSource3d::Shared(new_id) => {
+                if !old_owns_shape && old_shape_id == new_id {
+                    return true;
+                }
+                if old_owns_shape {
+                    self.shapes.remove(old_shape_id);
+                }
+                (new_id, false)
+            }
+        };
+
+        if let Some(rec) = self.get_mut_internal(handle) {
+            rec.shape_id = new_shape_id;
+            rec.owns_shape = new_owns_shape;
+        }
+        self.refresh_collider_bounds(handle);
+        true
+    }
+
+    fn refresh_collider_bounds(&mut self, handle: ColliderHandle) {
+        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
+            return;
+        };
+        if slot.generation != handle.generation {
+            return;
+        }
+        let Some(rec) = slot.record.as_mut() else {
+            return;
+        };
         let eff_pose = rec.effective_pose();
         let new_aabb = self
             .shapes
@@ -260,7 +321,6 @@ impl CollisionWorld3d {
                 }
             }
         }
-        true
     }
 
     pub fn set_enabled(&mut self, handle: ColliderHandle, enabled: bool) -> bool {

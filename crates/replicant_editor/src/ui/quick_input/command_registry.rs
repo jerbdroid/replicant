@@ -289,6 +289,20 @@ const COMMANDS: &[PaletteCommand] = &[
     },
     // Script Editor
     PaletteCommand {
+        id: "editor.find",
+        category: "Editor",
+        label: "Find in Active Script",
+        shortcut: Some("Ctrl+F"),
+        when: CommandWhen::HasActiveScript,
+    },
+    PaletteCommand {
+        id: "editor.replace",
+        category: "Editor",
+        label: "Find and Replace in Active Script",
+        shortcut: Some("Ctrl+H"),
+        when: CommandWhen::HasActiveScript,
+    },
+    PaletteCommand {
         id: "editor.format",
         category: "Editor",
         label: "Format Active Document",

@@ -118,6 +118,18 @@ impl InlineTextInput {
         }
     }
 
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.len_chars();
+    }
+
+    pub fn set_text(&mut self, text: String) {
+        let end = text.chars().count();
+        self.text = text;
+        self.cursor = end;
+        self.anchor = end;
+    }
+
     /// Deletes the active selection if any, returning `true` if text was removed.
     pub fn delete_selection(&mut self) -> bool {
         let Some(range) = self.selection_range() else {
@@ -274,8 +286,19 @@ impl InlineTextInput {
     /// Builds a GPUI `StyledText` with selection and block caret highlights, caching its layout
     /// so subsequent mouse clicks can map pixel coordinates to char positions.
     pub fn styled_text(&self) -> StyledText {
+        self.styled_text_focused(true)
+    }
+
+    /// Builds a GPUI `StyledText`, rendering the caret and selection only when `is_focused` is true.
+    pub fn styled_text_focused(&self, is_focused: bool) -> StyledText {
         let mut display = self.text.clone();
         display.push(' ');
+
+        if !is_focused {
+            let styled = StyledText::new(display);
+            *self.layout.borrow_mut() = Some(styled.layout().clone());
+            return styled;
+        }
 
         let sel_bg: Hsla = rgba(0x3b82f655).into();
         let caret_bg: Hsla = rgba(0x60a5faaa).into();

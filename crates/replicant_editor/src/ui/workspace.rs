@@ -1498,6 +1498,24 @@ impl EditorWorkspace {
                 self.notify_all(cx);
             }
             // Editor
+            "editor.find" => {
+                if self.center_mode == CenterViewMode::Scene {
+                    self.center_mode = CenterViewMode::Split;
+                }
+                cx.update_entity(&self.script_editor, |ed, cx| {
+                    ed.open_search(false, None, cx);
+                });
+                custom_focus = Some(self.script_editor.read(cx).search_focus_handle().clone());
+            }
+            "editor.replace" => {
+                if self.center_mode == CenterViewMode::Scene {
+                    self.center_mode = CenterViewMode::Split;
+                }
+                cx.update_entity(&self.script_editor, |ed, cx| {
+                    ed.open_search(true, None, cx);
+                });
+                custom_focus = Some(self.script_editor.read(cx).search_focus_handle().clone());
+            }
             "editor.format" => {
                 cx.update_entity(&self.script_editor, |ed, cx| ed.format_active(cx));
                 custom_focus = Some(self.script_editor.read(cx).focus_handle().clone());
@@ -2004,6 +2022,26 @@ impl EditorWorkspace {
             "z" if ctrl_or_cmd => self.do_undo(cx),
             "y" if ctrl_or_cmd => self.do_redo(cx),
             "s" if ctrl_or_cmd => self.do_save(cx),
+            "f" if ctrl_or_cmd
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && matches!(self.center_mode, CenterViewMode::Code | CenterViewMode::Split)
+                && self.script_editor.read(cx).has_open_tabs() =>
+            {
+                cx.update_entity(&self.script_editor, |ed, cx| {
+                    ed.open_search(false, Some(window), cx);
+                });
+            }
+            "h" if ctrl_or_cmd
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && matches!(self.center_mode, CenterViewMode::Code | CenterViewMode::Split)
+                && self.script_editor.read(cx).has_open_tabs() =>
+            {
+                cx.update_entity(&self.script_editor, |ed, cx| {
+                    ed.open_search(true, Some(window), cx);
+                });
+            }
             "b" if ctrl_or_cmd => {
                 let _ = self.host.borrow_mut().build_scripts();
                 cx.notify();

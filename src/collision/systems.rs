@@ -54,6 +54,8 @@ pub fn sync_colliders_2d_system(
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
+                bridge.world.set_local_pose(handle, col.local_pose);
+                bridge.world.set_shape(handle, col.shape.clone());
                 bridge.world.set_enabled(handle, col.enabled);
                 bridge.world.set_filter(handle, col.filter);
                 bridge.world.set_isolation(handle, isolation);
@@ -113,6 +115,8 @@ pub fn sync_colliders_3d_system(
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
+                bridge.world.set_local_pose(handle, col.local_pose);
+                bridge.world.set_shape(handle, col.shape.clone());
                 bridge.world.set_enabled(handle, col.enabled);
                 bridge.world.set_filter(handle, col.filter);
                 bridge.world.set_isolation(handle, isolation);

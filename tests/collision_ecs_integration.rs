@@ -287,3 +287,81 @@ fn collision_debug_plugin_cvar_and_draw_submission() {
         "CollisionDebugPlugin should submit wireframe segments to DebugDraw"
     );
 }
+
+#[test]
+fn collider_shape_and_local_pose_edits_sync_live_in_play_mode() {
+    let mut app = App::new();
+    app.add_plugins((TimePlugin::default(), ScenePlugin, CollisionPlugin));
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    let e2 = spawn_2d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5))),
+    );
+    let e3 = spawn_3d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        Collider3d::new(Shape3d::box_half_extents(Vec3::splat(0.5))),
+    );
+
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    // Initially a point at x=1.5 is outside both unit boxes.
+    {
+        let b2 = built.world().resource::<CollisionBridge2d>().unwrap();
+        assert!(
+            b2.world
+                .raycast(
+                    Ray2d::new(Vec2::new(1.5, 5.0), -Vec2::Y).unwrap(),
+                    10.0,
+                    QueryFilter::SOLID_ALL,
+                )
+                .is_none()
+        );
+        let b3 = built.world().resource::<CollisionBridge3d>().unwrap();
+        assert!(
+            b3.world
+                .raycast(
+                    replicant_collision::Ray3d::new(Vec3::new(1.5, 5.0, 0.0), -Vec3::Y).unwrap(),
+                    10.0,
+                    QueryFilter::SOLID_ALL,
+                )
+                .is_none()
+        );
+    }
+
+    // Resize both colliders in place (as the Inspector does during Play mode).
+    built.world_mut().get_mut::<Collider2d>(e2).unwrap().shape =
+        replicant_collision::ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::new(2.0, 1.0)));
+    built.world_mut().get_mut::<Collider3d>(e3).unwrap().shape =
+        replicant_collision::ShapeSource3d::Inline(Shape3d::box_half_extents(Vec3::new(2.0, 1.0, 1.0)));
+
+    built.update_with_delta(FIXED_DT).unwrap();
+
+    // After the next FixedUpdate sync, raycasts at x=1.5 must hit the resized colliders.
+    {
+        let b2 = built.world().resource::<CollisionBridge2d>().unwrap();
+        let hit2 = b2
+            .world
+            .raycast(
+                Ray2d::new(Vec2::new(1.5, 5.0), -Vec2::Y).unwrap(),
+                10.0,
+                QueryFilter::SOLID_ALL,
+            )
+            .expect("resized 2D collider should be hit");
+        assert!((hit2.distance - 4.0).abs() < 1e-4);
+
+        let b3 = built.world().resource::<CollisionBridge3d>().unwrap();
+        let hit3 = b3
+            .world
+            .raycast(
+                replicant_collision::Ray3d::new(Vec3::new(1.5, 5.0, 0.0), -Vec3::Y).unwrap(),
+                10.0,
+                QueryFilter::SOLID_ALL,
+            )
+            .expect("resized 3D collider should be hit");
+        assert!((hit3.distance - 4.0).abs() < 1e-4);
+    }
+}
