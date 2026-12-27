@@ -138,6 +138,15 @@ impl ActionMapEditorPanel {
     }
 
     #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        (self.renaming.is_some()
+            || self.editing_float.is_some()
+            || self.editing_filter
+            || self.capture.is_some())
+            && self.focus_handle.is_focused(window)
+    }
+
+    #[must_use]
     pub fn file_path(&self) -> Option<&Path> {
         self.file_path.as_deref()
     }

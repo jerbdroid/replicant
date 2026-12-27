@@ -1951,6 +1951,17 @@ impl EditorWorkspace {
         }
     }
 
+    fn is_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.has_blocking_modal()
+            || self.scene_rename_state.is_some()
+            || self.quick_input.read(cx).is_open()
+            || self.console.read(cx).is_text_input_focused(window)
+            || self.inspector.read(cx).is_text_input_focused(window)
+            || self.script_editor.read(cx).is_text_input_focused(window)
+            || self.asset_browser.read(cx).is_text_input_focused(window)
+            || self.action_map_editor.read(cx).is_text_input_focused(window)
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
@@ -1972,6 +1983,9 @@ impl EditorWorkspace {
                 return;
             }
         }
+        if self.has_blocking_modal() {
+            return;
+        }
         if ctrl_or_cmd && ks.modifiers.shift && ks.key == "n" {
             self.open_new_project_modal(Some(window), cx);
             return;
@@ -1983,6 +1997,8 @@ impl EditorWorkspace {
         if !self.host.borrow().has_active_project() {
             return;
         }
+        let text_input_focused = self.is_text_input_focused(window, cx);
+        let allow_single_key = !text_input_focused && !ctrl_or_cmd && !ks.modifiers.alt;
         match ks.key.as_str() {
             "z" if ctrl_or_cmd && ks.modifiers.shift => self.do_redo(cx),
             "z" if ctrl_or_cmd => self.do_undo(cx),
@@ -2005,36 +2021,36 @@ impl EditorWorkspace {
                     self.notify_all(cx);
                 }
             }
-            "q" if !ctrl_or_cmd => {
+            "q" if allow_single_key => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
                 cx.notify();
             }
-            "w" if !ctrl_or_cmd => {
+            "w" if allow_single_key => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
                 cx.notify();
             }
-            "e" if !ctrl_or_cmd => {
+            "e" if allow_single_key => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
                 cx.notify();
             }
-            "r" if !ctrl_or_cmd => {
+            "r" if allow_single_key => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
                 cx.notify();
             }
-            "t" if !ctrl_or_cmd => {
+            "t" if allow_single_key => {
                 self.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
                 cx.notify();
             }
-            "x" if !ctrl_or_cmd => {
+            "x" if allow_single_key => {
                 self.host.borrow_mut().toggle_gizmo_space();
                 self.save_active_project_session(cx);
                 cx.notify();
             }
-            "f" if !ctrl_or_cmd => {
+            "f" if allow_single_key => {
                 self.host.borrow_mut().focus_selected();
                 cx.notify();
             }
-            "delete" | "backspace" => {
+            "delete" | "backspace" if allow_single_key => {
                 let _ = self.host.borrow_mut().delete_selected();
                 self.notify_all(cx);
             }

@@ -58,6 +58,11 @@ impl AssetBrowserPanel {
         }
     }
 
+    #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        self.rename_state.is_some() && self.rename_focus_handle.is_focused(window)
+    }
+
     /// Resets navigation state when switching or closing projects.
     pub fn reset_for_project(&mut self, cx: &mut Context<Self>) {
         self.browse_root = BrowseRoot::Assets;

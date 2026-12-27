@@ -68,6 +68,11 @@ impl ConsolePanel {
         }
     }
 
+    #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        self.tab == ConsoleTab::Logs && self.focus_handle.is_focused(window)
+    }
+
     fn run_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
         self.host.borrow_mut().run_console_command(cmd);
         cx.emit(EditorChanged);
@@ -203,11 +208,14 @@ impl ConsolePanel {
                     }
                     cx.stop_propagation();
                 }
+                "backspace" | "delete" if self.tab == ConsoleTab::Logs => {
+                    cx.stop_propagation();
+                }
                 _ => {}
             }
             return;
         }
-        if ks.modifiers.alt {
+        if ks.modifiers.alt || self.tab != ConsoleTab::Logs {
             return;
         }
         match ks.key.as_str() {
@@ -216,7 +224,9 @@ impl ConsolePanel {
                 cx.stop_propagation();
                 cx.notify();
             }
+            "escape" => {}
             "enter" => {
+                cx.stop_propagation();
                 let cmd = std::mem::take(&mut self.input_buffer);
                 self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 if !cmd.trim().is_empty() {
@@ -224,24 +234,33 @@ impl ConsolePanel {
                 }
             }
             "backspace" => {
+                cx.stop_propagation();
                 self.input_buffer.pop();
                 self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 cx.notify();
             }
+            "delete" => {
+                cx.stop_propagation();
+            }
             "space" => {
+                cx.stop_propagation();
                 self.input_buffer.push(' ');
                 self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                 cx.notify();
             }
             _ => {
                 if let Some(ch) = &ks.key_char {
-                    self.input_buffer.push_str(ch);
-                    self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
-                    cx.notify();
+                    if !ch.is_empty() && !ch.chars().all(char::is_control) {
+                        self.input_buffer.push_str(ch);
+                        self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
                 } else if ks.key.len() == 1 {
                     self.input_buffer.push_str(&ks.key);
                     self.cursor_blink.reset(cx, |this| &mut this.cursor_blink);
                     cx.notify();
+                    cx.stop_propagation();
                 }
             }
         }

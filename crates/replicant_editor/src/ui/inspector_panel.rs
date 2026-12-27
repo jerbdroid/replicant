@@ -285,6 +285,11 @@ impl InspectorPanel {
         }
     }
 
+    #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        self.active_edit.is_some() && self.focus_handle.is_focused(window)
+    }
+
     fn toggle_component_collapsed(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.collapsed_components.remove(key) {
             self.collapsed_components.insert(key.to_string());

@@ -753,6 +753,12 @@ impl ScriptEditorPanel {
     }
 
     #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        (!self.tabs.is_empty() && self.focus_handle.is_focused(window))
+            || (self.tab_rename.is_some() && self.rename_focus_handle.is_focused(window))
+    }
+
+    #[must_use]
     pub fn has_open_tabs(&self) -> bool {
         !self.tabs.is_empty()
     }
