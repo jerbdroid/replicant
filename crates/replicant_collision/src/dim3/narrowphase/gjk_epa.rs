@@ -601,7 +601,8 @@ pub fn gjk_epa_contact_3d(
     }
 }
 
-/// Exact 3D shape-to-shape separation distance query (`None` if overlapping or unsupported).
+/// Exact 3D shape-to-shape separation distance query (`None` if overlapping or unsupported,
+/// except for `HalfSpace` which returns `distance = 0.0` when touching/inside).
 #[must_use]
 pub fn distance_3d(
     shape_a: &Shape3d,
@@ -609,6 +610,38 @@ pub fn distance_3d(
     shape_b: &Shape3d,
     pose_b: Pose3d,
 ) -> Option<DistanceResult3d> {
+    if let Shape3d::HalfSpace(hs_b) = shape_b {
+        if matches!(
+            shape_a,
+            Shape3d::HalfSpace(_) | Shape3d::TriMesh(_) | Shape3d::Compound(_)
+        ) {
+            return None;
+        }
+        let n = hs_b.world_normal(&pose_b)?;
+        let s = shape_a.support_world(pose_a, -n)?;
+        let d = crate::dim3::shape::HalfSpace3d::signed_distance_world(pose_b.translation, n, s);
+        return if d > 0.0 {
+            Some(DistanceResult3d {
+                distance: d,
+                point_a: s,
+                point_b: s - n * d,
+                normal: n,
+            })
+        } else {
+            Some(DistanceResult3d {
+                distance: 0.0,
+                point_a: s,
+                point_b: s,
+                normal: n,
+            })
+        };
+    }
+    if let Shape3d::HalfSpace(_) = shape_a {
+        let mut res = distance_3d(shape_b, pose_b, shape_a, pose_a)?;
+        std::mem::swap(&mut res.point_a, &mut res.point_b);
+        res.normal = -res.normal;
+        return Some(res);
+    }
     match gjk_3d(shape_a, pose_a, shape_b, pose_b) {
         GjkResult3d::Separated(res) => Some(res),
         GjkResult3d::Intersecting(_) | GjkResult3d::Failed => None,

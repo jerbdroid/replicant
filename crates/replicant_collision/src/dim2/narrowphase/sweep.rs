@@ -74,6 +74,84 @@ pub fn sweep_2d(
         return LocalSweepHit2d::failed();
     }
 
+    if let Shape2d::HalfSpace(hs_b) = shape_b {
+        if matches!(shape_a, Shape2d::Compound(_)) {
+            return LocalSweepHit2d::failed();
+        }
+        if matches!(shape_a, Shape2d::HalfSpace(_) | Shape2d::Tilemap(_)) {
+            return LocalSweepHit2d::miss();
+        }
+        let Some(n) = hs_b.world_normal(&pose_b) else {
+            return LocalSweepHit2d::failed();
+        };
+        let Some(s) = shape_a.support_world(pose_a, -n) else {
+            return LocalSweepHit2d::miss();
+        };
+        let d0 = crate::dim2::shape::HalfSpace2d::signed_distance_world(pose_b.translation, n, s);
+        if d0 <= 0.0 {
+            return LocalSweepHit2d {
+                status: SweepStatus::InitialOverlap,
+                toi: 0.0,
+                point: s,
+                normal: n,
+                feature: FeatureId::Face(0),
+            };
+        }
+        let v = delta.dot(n);
+        if v < -1e-12 {
+            let toi = -d0 / v;
+            if (0.0..=1.0).contains(&toi) {
+                return LocalSweepHit2d {
+                    status: SweepStatus::Hit,
+                    toi,
+                    point: s + delta * toi,
+                    normal: n,
+                    feature: FeatureId::Face(0),
+                };
+            }
+        }
+        return LocalSweepHit2d::miss();
+    }
+    if let Shape2d::HalfSpace(hs_a) = shape_a {
+        if matches!(shape_b, Shape2d::Compound(_)) {
+            return LocalSweepHit2d::failed();
+        }
+        if matches!(shape_b, Shape2d::HalfSpace(_) | Shape2d::Tilemap(_)) {
+            return LocalSweepHit2d::miss();
+        }
+        let Some(n) = hs_a.world_normal(&pose_a) else {
+            return LocalSweepHit2d::failed();
+        };
+        let Some(s_b) = shape_b.support_world(pose_b, -n) else {
+            return LocalSweepHit2d::miss();
+        };
+        let d0 =
+            crate::dim2::shape::HalfSpace2d::signed_distance_world(pose_a.translation, n, s_b);
+        if d0 <= 0.0 {
+            return LocalSweepHit2d {
+                status: SweepStatus::InitialOverlap,
+                toi: 0.0,
+                point: s_b,
+                normal: -n,
+                feature: FeatureId::Vertex(0),
+            };
+        }
+        let v_rel = (-delta).dot(n);
+        if v_rel < -1e-12 {
+            let toi = -d0 / v_rel;
+            if (0.0..=1.0).contains(&toi) {
+                return LocalSweepHit2d {
+                    status: SweepStatus::Hit,
+                    toi,
+                    point: s_b,
+                    normal: -n,
+                    feature: FeatureId::Vertex(0),
+                };
+            }
+        }
+        return LocalSweepHit2d::miss();
+    }
+
     if let Shape2d::Tilemap(tm) = shape_b {
         return tm.sweep(shape_a, pose_a, delta, pose_b);
     }

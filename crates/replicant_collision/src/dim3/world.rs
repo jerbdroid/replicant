@@ -9,7 +9,7 @@ use crate::contact::{
     RayHit3d, SweepHit3d, SweepStatus,
 };
 use crate::dim3::narrowphase::analytic::{
-    closest_point_shape_3d, contains_point_shape_3d, raycast_shape_3d,
+    closest_point_shape_3d, contains_point_shape_3d, half_space_overlaps_aabb_3d, raycast_shape_3d,
 };
 use crate::dim3::narrowphase::gjk_epa::distance_3d;
 use crate::dim3::narrowphase::manifold::penetration_3d;
@@ -19,6 +19,7 @@ use crate::dim3::shape::{Shape3d, ShapeSource3d, ShapeStore3d};
 use crate::filter::{ColliderMobility, ColliderRole, CollisionFilter, QueryFilter};
 use crate::handle::{ColliderHandle, IsolationId, ShapeId};
 use crate::policy::{OneWayContext3d, OneWayPolicy3d, accept_one_way_3d};
+use crate::validation::ShapeValidationError;
 
 /// Descriptor used to insert a 3D collider into `CollisionWorld3d`.
 #[derive(Debug, Clone)]
@@ -101,6 +102,7 @@ pub struct CollisionWorld3d {
     static_bvh: StaticBvh<Aabb3d>,
     static_dirty: bool,
     dynamic_tree: DynamicAabbTree<Aabb3d>,
+    unbounded: Vec<ColliderHandle>,
 }
 
 impl CollisionWorld3d {
@@ -133,17 +135,87 @@ impl CollisionWorld3d {
         self.active_count == 0
     }
 
+    /// Returns the slice of active, valid unbounded collider handles (e.g. `HalfSpace3d`).
+    #[inline]
+    #[must_use]
+    pub fn unbounded_colliders(&self) -> &[ColliderHandle] {
+        &self.unbounded
+    }
+
+    /// Validates a registered collider's shape and effective pose (Layer 1 & 3 validation).
+    pub fn validate_collider(&self, handle: ColliderHandle) -> Result<(), ShapeValidationError> {
+        let Some(rec) = self.get(handle) else {
+            return Ok(());
+        };
+        let eff_pose = rec.effective_pose();
+        if !eff_pose.translation.is_finite() || !eff_pose.rotation.is_finite() {
+            return Err(ShapeValidationError::NonFinitePose);
+        }
+        self.shapes.validate_shape_id(rec.shape_id)?;
+        if let Some(Shape3d::HalfSpace(hs)) = self.shapes.get(rec.shape_id) {
+            if hs.world_normal(&eff_pose).is_none() {
+                return Err(ShapeValidationError::InvalidHalfSpaceNormal);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validated collider insertion (Layer 1 enforcement).
+    ///
+    /// Rejects invalid half-space normals, non-finite poses, missing shared shapes,
+    /// and `Compound` shapes containing `HalfSpace` or invalid children.
+    pub fn try_insert_collider(
+        &mut self,
+        desc: ColliderDesc3d,
+    ) -> Result<ColliderHandle, ShapeValidationError> {
+        if !desc.world_pose.translation.is_finite()
+            || !desc.world_pose.rotation.is_finite()
+            || !desc.local_pose.translation.is_finite()
+            || !desc.local_pose.rotation.is_finite()
+        {
+            return Err(ShapeValidationError::NonFinitePose);
+        }
+        let eff_pose = desc.world_pose.compose(desc.local_pose);
+        match &desc.shape {
+            ShapeSource3d::Inline(s) => {
+                self.shapes.validate_shape(s)?;
+                if let Shape3d::HalfSpace(hs) = s {
+                    if hs.world_normal(&eff_pose).is_none() {
+                        return Err(ShapeValidationError::InvalidHalfSpaceNormal);
+                    }
+                }
+            }
+            ShapeSource3d::Shared(id) => {
+                self.shapes.validate_shape_id(*id)?;
+                if let Some(Shape3d::HalfSpace(hs)) = self.shapes.get(*id) {
+                    if hs.world_normal(&eff_pose).is_none() {
+                        return Err(ShapeValidationError::InvalidHalfSpaceNormal);
+                    }
+                }
+            }
+        }
+        Ok(self.insert_collider(desc))
+    }
+
     /// Inserts a collider and returns its generational `ColliderHandle`.
+    ///
+    /// Invalid geometry (e.g. a deserialized `HalfSpace3d` with a zero/NaN normal or a `Compound`
+    /// containing a `HalfSpace3d`) is safely excluded from broadphase and unbounded registries.
     pub fn insert_collider(&mut self, desc: ColliderDesc3d) -> ColliderHandle {
         let (shape_id, owns_shape) = match desc.shape {
             ShapeSource3d::Inline(s) => (self.shapes.insert(s), true),
             ShapeSource3d::Shared(id) => (id, false),
         };
         let eff_pose = desc.world_pose.compose(desc.local_pose);
-        let aabb = self
-            .shapes
-            .compute_world_aabb(shape_id, eff_pose)
-            .unwrap_or_else(|| Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO));
+        let is_unbounded = self.is_unbounded_shape(shape_id);
+        let is_valid = self.is_valid_geometry(shape_id, eff_pose);
+        let aabb = if is_unbounded {
+            Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO)
+        } else {
+            self.shapes
+                .compute_world_aabb(shape_id, eff_pose)
+                .unwrap_or_else(|| Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO))
+        };
 
         let (index, generation) = if let Some(idx) = self.free_list.pop() {
             let generation = self.slots[idx as usize].generation;
@@ -158,16 +230,25 @@ impl CollisionWorld3d {
         };
 
         let handle = ColliderHandle::new(index, generation);
-        let proxy_id = match desc.mobility {
-            ColliderMobility::Static => {
-                self.static_dirty = true;
-                ProxyId::INVALID
+        let proxy_id = if is_unbounded {
+            if desc.enabled && is_valid {
+                self.add_unbounded(handle);
             }
-            ColliderMobility::Kinematic => {
-                if desc.enabled {
-                    self.dynamic_tree.insert(aabb, handle)
-                } else {
+            ProxyId::INVALID
+        } else if !is_valid {
+            ProxyId::INVALID
+        } else {
+            match desc.mobility {
+                ColliderMobility::Static => {
+                    self.static_dirty = true;
                     ProxyId::INVALID
+                }
+                ColliderMobility::Kinematic => {
+                    if desc.enabled {
+                        self.dynamic_tree.insert(aabb, handle)
+                    } else {
+                        ProxyId::INVALID
+                    }
                 }
             }
         };
@@ -203,11 +284,16 @@ impl CollisionWorld3d {
         self.free_list.push(handle.index);
         self.active_count -= 1;
 
-        match record.mobility {
-            ColliderMobility::Static => self.static_dirty = true,
-            ColliderMobility::Kinematic => {
-                if record.proxy_id.is_valid() {
-                    self.dynamic_tree.remove(record.proxy_id);
+        let was_unbounded = self.is_unbounded_shape(record.shape_id);
+        if was_unbounded {
+            self.remove_unbounded(handle);
+        } else {
+            match record.mobility {
+                ColliderMobility::Static => self.static_dirty = true,
+                ColliderMobility::Kinematic => {
+                    if record.proxy_id.is_valid() {
+                        self.dynamic_tree.remove(record.proxy_id);
+                    }
                 }
             }
         }
@@ -252,16 +338,51 @@ impl CollisionWorld3d {
         true
     }
 
-    /// Updates a collider's shape, refreshing its cached AABB and broadphase proxy.
+    /// Validated shape update (Layer 1 enforcement).
+    ///
+    /// Returns `Ok(false)` if `handle` is stale/removed, `Err` if `shape` fails validation,
+    /// or `Ok(true)` if the shape was updated.
+    pub fn try_set_shape(
+        &mut self,
+        handle: ColliderHandle,
+        shape: ShapeSource3d,
+    ) -> Result<bool, ShapeValidationError> {
+        let Some(rec) = self.get(handle) else {
+            return Ok(false);
+        };
+        let eff_pose = rec.effective_pose();
+        match &shape {
+            ShapeSource3d::Inline(s) => {
+                self.shapes.validate_shape(s)?;
+                if let Shape3d::HalfSpace(hs) = s {
+                    if hs.world_normal(&eff_pose).is_none() {
+                        return Err(ShapeValidationError::InvalidHalfSpaceNormal);
+                    }
+                }
+            }
+            ShapeSource3d::Shared(id) => {
+                self.shapes.validate_shape_id(*id)?;
+                if let Some(Shape3d::HalfSpace(hs)) = self.shapes.get(*id) {
+                    if hs.world_normal(&eff_pose).is_none() {
+                        return Err(ShapeValidationError::InvalidHalfSpaceNormal);
+                    }
+                }
+            }
+        }
+        Ok(self.set_shape(handle, shape))
+    }
+
+    /// Updates a collider's shape, refreshing its cached AABB and broadphase/unbounded registry.
     ///
     /// Returns `true` if the handle is valid, or `false` if it is stale or removed.
     pub fn set_shape(&mut self, handle: ColliderHandle, shape: ShapeSource3d) -> bool {
-        let (old_shape_id, old_owns_shape) = {
+        let (old_shape_id, old_owns_shape, old_mobility) = {
             let Some(rec) = self.get(handle) else {
                 return false;
             };
-            (rec.shape_id, rec.owns_shape)
+            (rec.shape_id, rec.owns_shape, rec.mobility)
         };
+        let was_unbounded = self.is_unbounded_shape(old_shape_id);
 
         let (new_shape_id, new_owns_shape) = match shape {
             ShapeSource3d::Inline(new_shape) => {
@@ -284,6 +405,13 @@ impl CollisionWorld3d {
             }
         };
 
+        let is_now_unbounded = self.is_unbounded_shape(new_shape_id);
+        if was_unbounded && !is_now_unbounded {
+            self.remove_unbounded(handle);
+        } else if !was_unbounded && is_now_unbounded && old_mobility == ColliderMobility::Static {
+            self.static_dirty = true;
+        }
+
         if let Some(rec) = self.get_mut_internal(handle) {
             rec.shape_id = new_shape_id;
             rec.owns_shape = new_owns_shape;
@@ -293,58 +421,135 @@ impl CollisionWorld3d {
     }
 
     fn refresh_collider_bounds(&mut self, handle: ColliderHandle) {
-        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
-            return;
+        let (shape_id, eff_pose, mobility, enabled, old_proxy_id) = {
+            let Some(rec) = self.get(handle) else {
+                return;
+            };
+            (
+                rec.shape_id,
+                rec.effective_pose(),
+                rec.mobility,
+                rec.enabled,
+                rec.proxy_id,
+            )
         };
-        if slot.generation != handle.generation {
-            return;
-        }
-        let Some(rec) = slot.record.as_mut() else {
-            return;
-        };
-        let eff_pose = rec.effective_pose();
-        let new_aabb = self
-            .shapes
-            .compute_world_aabb(rec.shape_id, eff_pose)
-            .unwrap_or_else(|| Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO));
-        rec.cached_aabb = new_aabb;
 
-        match rec.mobility {
-            ColliderMobility::Static => self.static_dirty = true,
-            ColliderMobility::Kinematic => {
-                if rec.enabled {
-                    if rec.proxy_id.is_valid() {
-                        self.dynamic_tree.update(rec.proxy_id, new_aabb);
-                    } else {
-                        rec.proxy_id = self.dynamic_tree.insert(new_aabb, handle);
-                    }
+        let is_unbounded = self.is_unbounded_shape(shape_id);
+        let is_valid = self.is_valid_geometry(shape_id, eff_pose);
+
+        if is_unbounded {
+            if old_proxy_id.is_valid() {
+                self.dynamic_tree.remove(old_proxy_id);
+                if let Some(rec) = self.get_mut_internal(handle) {
+                    rec.proxy_id = ProxyId::INVALID;
                 }
             }
+            if let Some(rec) = self.get_mut_internal(handle) {
+                rec.cached_aabb = Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO);
+            }
+            if enabled && is_valid {
+                self.add_unbounded(handle);
+            } else {
+                self.remove_unbounded(handle);
+            }
+            return;
+        }
+
+        self.remove_unbounded(handle);
+        let new_aabb = self
+            .shapes
+            .compute_world_aabb(shape_id, eff_pose)
+            .unwrap_or_else(|| Aabb3d::from_center_half_extents(eff_pose.translation, Vec3::ZERO));
+
+        if !is_valid {
+            if old_proxy_id.is_valid() {
+                self.dynamic_tree.remove(old_proxy_id);
+            }
+            if mobility == ColliderMobility::Static {
+                self.static_dirty = true;
+            }
+            if let Some(rec) = self.get_mut_internal(handle) {
+                rec.cached_aabb = new_aabb;
+                rec.proxy_id = ProxyId::INVALID;
+            }
+            return;
+        }
+
+        let new_proxy = match mobility {
+            ColliderMobility::Static => {
+                self.static_dirty = true;
+                old_proxy_id
+            }
+            ColliderMobility::Kinematic => {
+                if enabled {
+                    if old_proxy_id.is_valid() {
+                        self.dynamic_tree.update(old_proxy_id, new_aabb);
+                        old_proxy_id
+                    } else {
+                        self.dynamic_tree.insert(new_aabb, handle)
+                    }
+                } else if old_proxy_id.is_valid() {
+                    self.dynamic_tree.remove(old_proxy_id);
+                    ProxyId::INVALID
+                } else {
+                    ProxyId::INVALID
+                }
+            }
+        };
+
+        if let Some(rec) = self.get_mut_internal(handle) {
+            rec.cached_aabb = new_aabb;
+            rec.proxy_id = new_proxy;
         }
     }
 
     pub fn set_enabled(&mut self, handle: ColliderHandle, enabled: bool) -> bool {
-        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
-            return false;
+        let (shape_id, eff_pose, mobility, old_enabled, old_proxy_id, cached_aabb) = {
+            let Some(rec) = self.get(handle) else {
+                return false;
+            };
+            (
+                rec.shape_id,
+                rec.effective_pose(),
+                rec.mobility,
+                rec.enabled,
+                rec.proxy_id,
+                rec.cached_aabb,
+            )
         };
-        if slot.generation != handle.generation {
-            return false;
-        }
-        let Some(rec) = slot.record.as_mut() else {
-            return false;
-        };
-        if rec.enabled == enabled {
+        if old_enabled == enabled {
             return true;
         }
-        rec.enabled = enabled;
-        match rec.mobility {
+        if let Some(rec) = self.get_mut_internal(handle) {
+            rec.enabled = enabled;
+        }
+
+        if self.is_unbounded_shape(shape_id) {
+            if enabled && self.is_valid_geometry(shape_id, eff_pose) {
+                self.add_unbounded(handle);
+            } else {
+                self.remove_unbounded(handle);
+            }
+            return true;
+        }
+
+        if !self.is_valid_geometry(shape_id, eff_pose) {
+            return true;
+        }
+
+        match mobility {
             ColliderMobility::Static => self.static_dirty = true,
             ColliderMobility::Kinematic => {
-                if enabled && !rec.proxy_id.is_valid() {
-                    rec.proxy_id = self.dynamic_tree.insert(rec.cached_aabb, handle);
-                } else if !enabled && rec.proxy_id.is_valid() {
-                    self.dynamic_tree.remove(rec.proxy_id);
-                    rec.proxy_id = ProxyId::INVALID;
+                if enabled && !old_proxy_id.is_valid() {
+                    let proxy = self.dynamic_tree.insert(cached_aabb, handle);
+                    if let Some(rec) = self.get_mut_internal(handle) {
+                        rec.proxy_id = proxy;
+                    }
+                } else if !enabled && old_proxy_id.is_valid() {
+                    self.dynamic_tree.remove(old_proxy_id);
+                    if let Some(rec) = self.get_mut_internal(handle) {
+                        rec.proxy_id = ProxyId::INVALID;
+                    }
                 }
             }
         }
@@ -387,6 +592,37 @@ impl CollisionWorld3d {
         }
     }
 
+    fn is_unbounded_shape(&self, shape_id: ShapeId) -> bool {
+        self.shapes
+            .get(shape_id)
+            .is_some_and(Shape3d::is_unbounded)
+    }
+
+    fn is_valid_geometry(&self, shape_id: ShapeId, eff_pose: Pose3d) -> bool {
+        if !eff_pose.translation.is_finite() || !eff_pose.rotation.is_finite() {
+            return false;
+        }
+        if self.shapes.validate_shape_id(shape_id).is_err() {
+            return false;
+        }
+        if let Some(Shape3d::HalfSpace(hs)) = self.shapes.get(shape_id) {
+            return hs.world_normal(&eff_pose).is_some();
+        }
+        true
+    }
+
+    fn add_unbounded(&mut self, handle: ColliderHandle) {
+        if !self.unbounded.contains(&handle) {
+            self.unbounded.push(handle);
+        }
+    }
+
+    fn remove_unbounded(&mut self, handle: ColliderHandle) {
+        if !self.unbounded.is_empty() {
+            self.unbounded.retain(|&h| h != handle);
+        }
+    }
+
     /// Rebuilds the static BVH if any static colliders were added, removed, or moved.
     pub fn flush_static_bvh(&mut self) {
         if !self.static_dirty {
@@ -395,7 +631,11 @@ impl CollisionWorld3d {
         let mut entries = Vec::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(rec) = &slot.record {
-                if rec.enabled && rec.mobility == ColliderMobility::Static {
+                if rec.enabled
+                    && rec.mobility == ColliderMobility::Static
+                    && !self.is_unbounded_shape(rec.shape_id)
+                    && self.is_valid_geometry(rec.shape_id, rec.effective_pose())
+                {
                     entries.push((rec.cached_aabb, ColliderHandle::new(idx as u32, slot.generation)));
                 }
             }
@@ -431,6 +671,8 @@ impl CollisionWorld3d {
                     if let Some(rec) = &slot.record {
                         if rec.enabled
                             && rec.mobility == ColliderMobility::Static
+                            && !self.is_unbounded_shape(rec.shape_id)
+                            && self.is_valid_geometry(rec.shape_id, rec.effective_pose())
                             && rec.cached_aabb.intersects(query)
                         {
                             visit(ColliderHandle::new(idx as u32, slot.generation));
@@ -441,6 +683,43 @@ impl CollisionWorld3d {
         }
         if filter.include_kinematic {
             self.dynamic_tree.query_aabb(query, |h| visit(h));
+        }
+        if !self.unbounded.is_empty() {
+            for &h in &self.unbounded {
+                if let Some(rec) = self.get(h) {
+                    let mobility_ok = match rec.mobility {
+                        ColliderMobility::Static => filter.include_static,
+                        ColliderMobility::Kinematic => filter.include_kinematic,
+                    };
+                    if mobility_ok {
+                        visit(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_bounded_candidates<F: FnMut(ColliderHandle)>(
+        &self,
+        filter: QueryFilter,
+        mut visit: F,
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(rec) = &slot.record {
+                if !rec.enabled
+                    || self.is_unbounded_shape(rec.shape_id)
+                    || !self.is_valid_geometry(rec.shape_id, rec.effective_pose())
+                {
+                    continue;
+                }
+                let mobility_ok = match rec.mobility {
+                    ColliderMobility::Static => filter.include_static,
+                    ColliderMobility::Kinematic => filter.include_kinematic,
+                };
+                if mobility_ok {
+                    visit(ColliderHandle::new(idx as u32, slot.generation));
+                }
+            }
         }
     }
 
@@ -460,7 +739,11 @@ impl CollisionWorld3d {
             } else {
                 for (idx, slot) in self.slots.iter().enumerate() {
                     if let Some(rec) = &slot.record {
-                        if rec.enabled && rec.mobility == ColliderMobility::Static {
+                        if rec.enabled
+                            && rec.mobility == ColliderMobility::Static
+                            && !self.is_unbounded_shape(rec.shape_id)
+                            && self.is_valid_geometry(rec.shape_id, rec.effective_pose())
+                        {
                             if let Some((t_enter, _)) = rec.cached_aabb.ray_intersect(ray, max_dist) {
                                 max_dist = visit(
                                     ColliderHandle::new(idx as u32, slot.generation),
@@ -478,6 +761,19 @@ impl CollisionWorld3d {
                 max_dist = visit(h, t).min(max_dist);
                 max_dist
             });
+        }
+        if !self.unbounded.is_empty() {
+            for &h in &self.unbounded {
+                if let Some(rec) = self.get(h) {
+                    let mobility_ok = match rec.mobility {
+                        ColliderMobility::Static => filter.include_static,
+                        ColliderMobility::Kinematic => filter.include_kinematic,
+                    };
+                    if mobility_ok {
+                        max_dist = visit(h, 0.0).min(max_dist);
+                    }
+                }
+            }
         }
     }
 
@@ -500,16 +796,39 @@ impl CollisionWorld3d {
         }
     }
 
-    fn for_each_primitive<F: FnMut(&Shape3d, Pose3d)>(&self, shape_id: ShapeId, pose: Pose3d, visit: &mut F) {
+    fn for_each_primitive<F: FnMut(&Shape3d, Pose3d)>(
+        &self,
+        shape_id: ShapeId,
+        pose: Pose3d,
+        visit: &mut F,
+    ) {
+        self.for_each_primitive_inner(shape_id, pose, false, visit);
+    }
+
+    fn for_each_primitive_inner<F: FnMut(&Shape3d, Pose3d)>(
+        &self,
+        shape_id: ShapeId,
+        pose: Pose3d,
+        inside_compound: bool,
+        visit: &mut F,
+    ) {
         let Some(shape) = self.shapes.get(shape_id) else {
             return;
         };
         match shape {
             Shape3d::Compound(children) => {
                 for child in children {
-                    self.for_each_primitive(child.shape_id, pose.compose(child.pose), visit);
+                    self.for_each_primitive_inner(
+                        child.shape_id,
+                        pose.compose(child.pose),
+                        true,
+                        visit,
+                    );
                 }
             }
+            // Layer 3 defensive enforcement: never allow an unbounded HalfSpace inside a Compound
+            // to enter narrowphase traversal.
+            Shape3d::HalfSpace(_) if inside_compound => {}
             _ => visit(shape, pose),
         }
     }
@@ -625,12 +944,14 @@ impl CollisionWorld3d {
         one_way_ctx: Option<&OneWayContext3d>,
         out: &mut Vec<SweepHit3d>,
     ) {
-        let start_aabb = shape.world_aabb(pose);
-        let end_aabb = shape.world_aabb(Pose3d::new(pose.translation + delta, pose.rotation));
-        let swept_aabb = start_aabb.union(end_aabb);
+        if let Shape3d::HalfSpace(hs) = shape {
+            if hs.world_normal(&pose).is_none() {
+                return;
+            }
+        }
 
         let start_len = out.len();
-        self.visit_aabb_candidates(swept_aabb, filter, |handle| {
+        let test_candidate = |handle: ColliderHandle| {
             let Some(rec) = self.passes_filter(handle, filter) else {
                 return;
             };
@@ -642,6 +963,9 @@ impl CollisionWorld3d {
             }
             let mut best_for_collider: Option<SweepHit3d> = None;
             self.for_each_primitive(rec.shape_id, eff_pose, &mut |other_shape, other_pose| {
+                if is_unsupported_half_space_pair_3d(shape, other_shape) {
+                    return;
+                }
                 let hit = sweep_3d(shape, pose, delta, other_shape, other_pose);
                 if matches!(hit.status, SweepStatus::Hit | SweepStatus::InitialOverlap) {
                     let cand = SweepHit3d {
@@ -661,7 +985,16 @@ impl CollisionWorld3d {
             if let Some(hit) = best_for_collider {
                 out.push(hit);
             }
-        });
+        };
+
+        if shape.is_unbounded() {
+            self.visit_bounded_candidates(filter, test_candidate);
+        } else {
+            let start_aabb = shape.world_aabb(pose);
+            let end_aabb = shape.world_aabb(Pose3d::new(pose.translation + delta, pose.rotation));
+            let swept_aabb = start_aabb.union(end_aabb);
+            self.visit_aabb_candidates(swept_aabb, filter, test_candidate);
+        }
 
         out[start_len..].sort_by(|a, b| {
             a.toi
@@ -670,12 +1003,18 @@ impl CollisionWorld3d {
         });
     }
 
-    /// Appends all colliders whose AABB overlaps `aabb` to `out`, deterministically sorted by `ColliderHandle`.
+    /// Appends all colliders whose AABB (or half-space region) overlaps `aabb` to `out`,
+    /// deterministically sorted by `ColliderHandle`.
     pub fn overlap_aabb(&self, aabb: Aabb3d, filter: QueryFilter, out: &mut Vec<ColliderHandle>) {
         let start_len = out.len();
         self.visit_aabb_candidates(aabb, filter, |handle| {
             if let Some(rec) = self.passes_filter(handle, filter) {
-                if rec.cached_aabb.intersects(aabb) {
+                let overlaps = if let Some(Shape3d::HalfSpace(hs)) = self.shapes.get(rec.shape_id) {
+                    half_space_overlaps_aabb_3d(*hs, rec.effective_pose(), aabb)
+                } else {
+                    rec.cached_aabb.intersects(aabb)
+                };
+                if overlaps {
                     out.push(handle);
                 }
             }
@@ -691,15 +1030,21 @@ impl CollisionWorld3d {
         filter: QueryFilter,
         out: &mut Vec<ColliderHandle>,
     ) {
-        let query_aabb = shape.world_aabb(pose);
+        if let Shape3d::HalfSpace(hs) = shape {
+            if hs.world_normal(&pose).is_none() {
+                return;
+            }
+        }
+
         let start_len = out.len();
-        self.visit_aabb_candidates(query_aabb, filter, |handle| {
+        let test_candidate = |handle: ColliderHandle| {
             let Some(rec) = self.passes_filter(handle, filter) else {
                 return;
             };
             let mut hit = false;
             self.for_each_primitive(rec.shape_id, rec.effective_pose(), &mut |other_shape, other_pose| {
                 if !hit
+                    && !is_unsupported_half_space_pair_3d(shape, other_shape)
                     && matches!(
                         penetration_3d(shape, pose, other_shape, other_pose),
                         PenetrationStatus::Penetrating(_)
@@ -711,7 +1056,14 @@ impl CollisionWorld3d {
             if hit {
                 out.push(handle);
             }
-        });
+        };
+
+        if shape.is_unbounded() {
+            self.visit_bounded_candidates(filter, test_candidate);
+        } else {
+            let query_aabb = shape.world_aabb(pose);
+            self.visit_aabb_candidates(query_aabb, filter, test_candidate);
+        }
         sort_and_dedup_tail(out, start_len);
     }
 
@@ -804,14 +1156,21 @@ impl CollisionWorld3d {
         if max_dist < 0.0 || !max_dist.is_finite() {
             return None;
         }
-        let search_aabb = shape.world_aabb(pose).expand(max_dist);
+        if let Shape3d::HalfSpace(hs) = shape {
+            if hs.world_normal(&pose).is_none() {
+                return None;
+            }
+        }
         let mut best: Option<(ColliderHandle, DistanceResult3d)> = None;
 
-        self.visit_aabb_candidates(search_aabb, filter, |handle| {
+        let test_candidate = |handle: ColliderHandle| {
             let Some(rec) = self.passes_filter(handle, filter) else {
                 return;
             };
             self.for_each_primitive(rec.shape_id, rec.effective_pose(), &mut |other_shape, other_pose| {
+                if is_unsupported_half_space_pair_3d(shape, other_shape) {
+                    return;
+                }
                 if let Some(res) = distance_3d(shape, pose, other_shape, other_pose) {
                     if res.distance <= max_dist {
                         let replace = match best {
@@ -828,7 +1187,14 @@ impl CollisionWorld3d {
                     }
                 }
             });
-        });
+        };
+
+        if shape.is_unbounded() {
+            self.visit_bounded_candidates(filter, test_candidate);
+        } else {
+            let search_aabb = shape.world_aabb(pose).expand(max_dist);
+            self.visit_aabb_candidates(search_aabb, filter, test_candidate);
+        }
 
         best
     }
@@ -846,11 +1212,18 @@ impl CollisionWorld3d {
         if !rec_a.enabled || !rec_b.enabled {
             return PenetrationStatus::Separated;
         }
+        // Layer 3 defensive enforcement: explicitly report invalid geometry rather than silently skipping.
+        if self.validate_collider(a).is_err() || self.validate_collider(b).is_err() {
+            return PenetrationStatus::Failed(EpaFailureReason::InvalidGeometry);
+        }
         let mut combined = ContactManifold3d::new();
         let mut failed: Option<EpaFailureReason> = None;
 
         self.for_each_primitive(rec_a.shape_id, rec_a.effective_pose(), &mut |sa, pa| {
             self.for_each_primitive(rec_b.shape_id, rec_b.effective_pose(), &mut |sb, pb| {
+                if is_unsupported_half_space_pair_3d(sa, sb) {
+                    return;
+                }
                 match penetration_3d(sa, pa, sb, pb) {
                     PenetrationStatus::Penetrating(m) => {
                         for &c in m.as_slice() {
@@ -872,6 +1245,15 @@ impl CollisionWorld3d {
             PenetrationStatus::Separated
         }
     }
+}
+
+#[inline]
+fn is_unsupported_half_space_pair_3d(a: &Shape3d, b: &Shape3d) -> bool {
+    matches!(
+        (a, b),
+        (Shape3d::HalfSpace(_), Shape3d::HalfSpace(_) | Shape3d::TriMesh(_))
+            | (Shape3d::TriMesh(_), Shape3d::HalfSpace(_))
+    )
 }
 
 fn sort_and_dedup_tail(out: &mut Vec<ColliderHandle>, start_len: usize) {

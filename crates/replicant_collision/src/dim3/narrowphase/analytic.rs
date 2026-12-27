@@ -7,7 +7,7 @@ use glam::{Mat3, Vec3};
 
 use crate::contact::{ClosestPoint3d, Contact3d};
 use crate::dim3::pose::{Aabb3d, Pose3d, Ray3d};
-use crate::dim3::shape::{Capsule3d, Segment3d, Shape3d, Sphere3d, Triangle3d};
+use crate::dim3::shape::{Capsule3d, HalfSpace3d, Segment3d, Shape3d, Sphere3d, Triangle3d};
 use crate::handle::FeatureId;
 
 const EPS: f32 = 1e-6;
@@ -245,8 +245,42 @@ pub fn closest_point_shape_3d(shape: &Shape3d, pose: Pose3d, point: Vec3) -> Opt
             })
         }
         Shape3d::TriMesh(mesh) => mesh.closest_point(pose, point),
+        Shape3d::HalfSpace(hs) => {
+            let n = hs.world_normal(&pose)?;
+            let d = HalfSpace3d::signed_distance_world(pose.translation, n, point);
+            if d <= 0.0 {
+                Some(ClosestPoint3d {
+                    point,
+                    distance: 0.0,
+                    is_inside: true,
+                    feature: FeatureId::Face(0),
+                })
+            } else {
+                Some(ClosestPoint3d {
+                    point: point - n * d,
+                    distance: d,
+                    is_inside: false,
+                    feature: FeatureId::Face(0),
+                })
+            }
+        }
         Shape3d::ConvexHull(_) | Shape3d::Compound(_) => None,
     }
+}
+
+/// Returns `true` if the 3D AABB overlaps the infinite half-space at `pose`.
+#[inline]
+#[must_use]
+pub fn half_space_overlaps_aabb_3d(hs: HalfSpace3d, pose: Pose3d, aabb: Aabb3d) -> bool {
+    let Some(n) = hs.world_normal(&pose) else {
+        return false;
+    };
+    let p_min = Vec3::new(
+        if n.x >= 0.0 { aabb.min.x } else { aabb.max.x },
+        if n.y >= 0.0 { aabb.min.y } else { aabb.max.y },
+        if n.z >= 0.0 { aabb.min.z } else { aabb.max.z },
+    );
+    HalfSpace3d::signed_distance_world(pose.translation, n, p_min) <= 0.0
 }
 
 /// Returns `true` if `point` lies inside or on the boundary of `shape`.
@@ -283,6 +317,31 @@ pub fn raycast_shape_3d(
         Shape3d::Capsule(cap) => raycast_capsule_local(*cap, local_ray, max_dist)?,
         Shape3d::Triangle(tri) => raycast_triangle_local(*tri, local_ray, max_dist)?,
         Shape3d::TriMesh(mesh) => return mesh.raycast(pose, ray, max_dist),
+        Shape3d::HalfSpace(hs) => {
+            let n = hs.world_normal(&pose)?;
+            let d0 = HalfSpace3d::signed_distance_world(pose.translation, n, ray.origin);
+            if d0 <= 0.0 {
+                return Some(LocalRayHit3d {
+                    distance: 0.0,
+                    point: ray.origin,
+                    normal: n,
+                    feature: FeatureId::Face(0),
+                });
+            }
+            let denom = ray.dir().dot(n);
+            if denom < -1e-12 {
+                let t = -d0 / denom;
+                if (0.0..=max_dist).contains(&t) {
+                    return Some(LocalRayHit3d {
+                        distance: t,
+                        point: ray.point_at(t),
+                        normal: n,
+                        feature: FeatureId::Face(0),
+                    });
+                }
+            }
+            return None;
+        }
         Shape3d::Segment(_) | Shape3d::ConvexHull(_) | Shape3d::Compound(_) => return None,
     };
 

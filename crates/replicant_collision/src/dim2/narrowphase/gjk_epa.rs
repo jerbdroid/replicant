@@ -427,7 +427,8 @@ pub fn gjk_epa_contact_2d(
     }
 }
 
-/// Exact 2D shape-to-shape separation distance query (`None` if overlapping or unsupported).
+/// Exact 2D shape-to-shape separation distance query (`None` if overlapping or unsupported,
+/// except for `HalfSpace` which returns `distance = 0.0` when touching/inside).
 #[must_use]
 pub fn distance_2d(
     shape_a: &Shape2d,
@@ -435,6 +436,38 @@ pub fn distance_2d(
     shape_b: &Shape2d,
     pose_b: Pose2d,
 ) -> Option<DistanceResult2d> {
+    if let Shape2d::HalfSpace(hs_b) = shape_b {
+        if matches!(
+            shape_a,
+            Shape2d::HalfSpace(_) | Shape2d::Tilemap(_) | Shape2d::Compound(_)
+        ) {
+            return None;
+        }
+        let n = hs_b.world_normal(&pose_b)?;
+        let s = shape_a.support_world(pose_a, -n)?;
+        let d = crate::dim2::shape::HalfSpace2d::signed_distance_world(pose_b.translation, n, s);
+        return if d > 0.0 {
+            Some(DistanceResult2d {
+                distance: d,
+                point_a: s,
+                point_b: s - n * d,
+                normal: n,
+            })
+        } else {
+            Some(DistanceResult2d {
+                distance: 0.0,
+                point_a: s,
+                point_b: s,
+                normal: n,
+            })
+        };
+    }
+    if let Shape2d::HalfSpace(_) = shape_a {
+        let mut res = distance_2d(shape_b, pose_b, shape_a, pose_a)?;
+        std::mem::swap(&mut res.point_a, &mut res.point_b);
+        res.normal = -res.normal;
+        return Some(res);
+    }
     match gjk_2d(shape_a, pose_a, shape_b, pose_b) {
         GjkResult2d::Separated(res) => Some(res),
         GjkResult2d::Intersecting(_) | GjkResult2d::Failed => None,

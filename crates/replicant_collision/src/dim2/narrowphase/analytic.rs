@@ -7,7 +7,7 @@ use glam::Vec2;
 
 use crate::contact::{ClosestPoint2d, Contact2d};
 use crate::dim2::pose::{Aabb2d, Pose2d, Ray2d};
-use crate::dim2::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
+use crate::dim2::shape::{Capsule2d, Circle2d, ConvexPolygon2d, HalfSpace2d, Segment2d, Shape2d};
 use crate::handle::FeatureId;
 
 const EPS: f32 = 1e-6;
@@ -228,8 +228,41 @@ pub fn closest_point_shape_2d(shape: &Shape2d, pose: Pose2d, point: Vec2) -> Opt
             })
         }
         Shape2d::Tilemap(tm) => tm.closest_point(pose, point),
+        Shape2d::HalfSpace(hs) => {
+            let n = hs.world_normal(&pose)?;
+            let d = HalfSpace2d::signed_distance_world(pose.translation, n, point);
+            if d <= 0.0 {
+                Some(ClosestPoint2d {
+                    point,
+                    distance: 0.0,
+                    is_inside: true,
+                    feature: FeatureId::Face(0),
+                })
+            } else {
+                Some(ClosestPoint2d {
+                    point: point - n * d,
+                    distance: d,
+                    is_inside: false,
+                    feature: FeatureId::Face(0),
+                })
+            }
+        }
         Shape2d::Compound(_) => None,
     }
+}
+
+/// Returns `true` if the 2D AABB overlaps the infinite half-space at `pose`.
+#[inline]
+#[must_use]
+pub fn half_space_overlaps_aabb_2d(hs: HalfSpace2d, pose: Pose2d, aabb: Aabb2d) -> bool {
+    let Some(n) = hs.world_normal(&pose) else {
+        return false;
+    };
+    let p_min = Vec2::new(
+        if n.x >= 0.0 { aabb.min.x } else { aabb.max.x },
+        if n.y >= 0.0 { aabb.min.y } else { aabb.max.y },
+    );
+    HalfSpace2d::signed_distance_world(pose.translation, n, p_min) <= 0.0
 }
 
 /// Returns `true` if `point` lies inside or on the boundary of `shape`.
@@ -267,6 +300,31 @@ pub fn raycast_shape_2d(
         Shape2d::Segment(seg) => raycast_segment_local(*seg, local_ray, max_dist)?,
         Shape2d::ConvexPolygon(poly) => raycast_convex_poly_local(poly, local_ray, max_dist)?,
         Shape2d::Tilemap(tm) => return tm.raycast(pose, ray, max_dist),
+        Shape2d::HalfSpace(hs) => {
+            let n = hs.world_normal(&pose)?;
+            let d0 = HalfSpace2d::signed_distance_world(pose.translation, n, ray.origin);
+            if d0 <= 0.0 {
+                return Some(LocalRayHit2d {
+                    distance: 0.0,
+                    point: ray.origin,
+                    normal: n,
+                    feature: FeatureId::Face(0),
+                });
+            }
+            let denom = ray.dir().dot(n);
+            if denom < -1e-12 {
+                let t = -d0 / denom;
+                if (0.0..=max_dist).contains(&t) {
+                    return Some(LocalRayHit2d {
+                        distance: t,
+                        point: ray.point_at(t),
+                        normal: n,
+                        feature: FeatureId::Face(0),
+                    });
+                }
+            }
+            return None;
+        }
         Shape2d::Compound(_) => return None,
     };
 

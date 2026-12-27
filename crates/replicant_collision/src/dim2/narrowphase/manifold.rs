@@ -2,11 +2,11 @@
 
 use glam::Vec2;
 
-use crate::contact::{Contact2d, ContactManifold2d, PenetrationStatus};
+use crate::contact::{Contact2d, ContactManifold2d, EpaFailureReason, PenetrationStatus};
 use crate::dim2::narrowphase::analytic::analytic_contact_2d;
 use crate::dim2::narrowphase::gjk_epa::gjk_epa_contact_2d;
 use crate::dim2::pose::Pose2d;
-use crate::dim2::shape::{ConvexPolygon2d, Shape2d};
+use crate::dim2::shape::{ConvexPolygon2d, HalfSpace2d, Shape2d};
 use crate::handle::FeatureId;
 
 /// Computes a full 2D `ContactManifold2d` (up to 4 contacts with `FeatureId`s) for any
@@ -21,6 +21,23 @@ pub fn penetration_2d(
     shape_b: &Shape2d,
     pose_b: Pose2d,
 ) -> PenetrationStatus<ContactManifold2d> {
+    // HalfSpace analytic dispatch (explicit pair-order orientation handling).
+    if let Shape2d::HalfSpace(hs_b) = shape_b {
+        return penetration_vs_half_space_2d(shape_a, pose_a, *hs_b, pose_b);
+    }
+    if let Shape2d::HalfSpace(hs_a) = shape_a {
+        return match penetration_vs_half_space_2d(shape_b, pose_b, *hs_a, pose_a) {
+            PenetrationStatus::Penetrating(mut m) => {
+                for c in m.as_mut_slice() {
+                    c.normal = -c.normal;
+                    std::mem::swap(&mut c.feature_a, &mut c.feature_b);
+                }
+                PenetrationStatus::Penetrating(m)
+            }
+            other => other,
+        };
+    }
+
     // Tilemap static world geometry dispatch.
     if let Shape2d::Tilemap(tm) = shape_b {
         return tm.penetration(shape_a, pose_a, pose_b);
@@ -86,6 +103,38 @@ pub fn penetration_2d(
             PenetrationStatus::Penetrating(ContactManifold2d::from_single(c))
         }
         PenetrationStatus::Failed(reason) => PenetrationStatus::Failed(reason),
+    }
+}
+
+fn penetration_vs_half_space_2d(
+    shape_a: &Shape2d,
+    pose_a: Pose2d,
+    hs_b: HalfSpace2d,
+    pose_b: Pose2d,
+) -> PenetrationStatus<ContactManifold2d> {
+    if matches!(shape_a, Shape2d::Compound(_)) {
+        return PenetrationStatus::Failed(EpaFailureReason::InvalidGeometry);
+    }
+    if matches!(shape_a, Shape2d::HalfSpace(_) | Shape2d::Tilemap(_)) {
+        return PenetrationStatus::Separated;
+    }
+    let Some(n) = hs_b.world_normal(&pose_b) else {
+        return PenetrationStatus::Failed(EpaFailureReason::InvalidGeometry);
+    };
+    let Some(s) = shape_a.support_world(pose_a, -n) else {
+        return PenetrationStatus::Separated;
+    };
+    let d_min = HalfSpace2d::signed_distance_world(pose_b.translation, n, s);
+    if d_min <= 0.0 {
+        PenetrationStatus::Penetrating(ContactManifold2d::from_single(Contact2d {
+            point: s,
+            normal: n,
+            penetration_depth: -d_min,
+            feature_a: FeatureId::Vertex(0),
+            feature_b: FeatureId::Face(0),
+        }))
+    } else {
+        PenetrationStatus::Separated
     }
 }
 

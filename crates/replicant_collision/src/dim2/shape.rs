@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::dim2::pose::{Aabb2d, Pose2d};
 use crate::dim2::tilemap::TilemapGridCollider2d;
 use crate::handle::ShapeId;
+use crate::validation::{ShapeValidationError, normalize_vec2_scale_aware};
 
 /// 2D circle centered at local origin.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -134,6 +135,52 @@ impl ConvexPolygon2d {
     }
 }
 
+/// Infinite 2D half-space defined by an outward unit normal in local space.
+///
+/// Points `p` with `(p - origin).dot(world_normal) <= 0.0` lie inside the active/solid region.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HalfSpace2d {
+    /// Outward unit normal in local space.
+    pub normal: Vec2,
+}
+
+impl HalfSpace2d {
+    /// Creates a `HalfSpace2d` with a scale-aware normalized outward normal.
+    /// Returns `None` if `normal` is zero, near-zero, or non-finite.
+    #[inline]
+    #[must_use]
+    pub fn new(normal: Vec2) -> Option<Self> {
+        normalize_vec2_scale_aware(normal).map(|normal| Self { normal })
+    }
+
+    /// Returns `true` if `self.normal` is finite and non-degenerate.
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        normalize_vec2_scale_aware(self.normal).is_some()
+    }
+
+    /// Computes the validated unit outward normal in world space for rigid `pose`.
+    /// Returns `None` if `self.normal` or `pose` is invalid/non-finite.
+    #[inline]
+    #[must_use]
+    pub fn world_normal(&self, pose: &Pose2d) -> Option<Vec2> {
+        if !pose.rotation.is_finite() || !pose.translation.is_finite() {
+            return None;
+        }
+        let local_unit = normalize_vec2_scale_aware(self.normal)?;
+        normalize_vec2_scale_aware(pose.rotate_vec(local_unit))
+    }
+
+    /// Signed distance from `point` to the half-space boundary plane `(origin, unit_normal)`.
+    /// Values `<= 0.0` are inside/on the half-space; values `> 0.0` are outside.
+    #[inline]
+    #[must_use]
+    pub fn signed_distance_world(origin: Vec2, unit_normal: Vec2, point: Vec2) -> f32 {
+        (point - origin).dot(unit_normal)
+    }
+}
+
 /// Reference to a shareable shape inside a `ShapeStore2d` with a local pose.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ShapeInstance2d {
@@ -161,6 +208,8 @@ pub enum Shape2d {
     Compound(Vec<ShapeInstance2d>),
     /// Static 2D tilemap with merged exterior boundary edges and internal-edge elimination.
     Tilemap(#[serde(with = "arc_tilemap_serde")] Arc<TilemapGridCollider2d>),
+    /// Infinite 2D half-space bounded by a plane through the local origin.
+    HalfSpace(HalfSpace2d),
 }
 
 mod arc_tilemap_serde {
@@ -211,6 +260,19 @@ impl Shape2d {
         Self::Segment(Segment2d { a, b })
     }
 
+    #[inline]
+    #[must_use]
+    pub fn half_space(normal: Vec2) -> Option<Self> {
+        HalfSpace2d::new(normal).map(Self::HalfSpace)
+    }
+
+    /// Returns `true` if this shape has unbounded spatial extent (cannot be placed in a finite BVH).
+    #[inline]
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        matches!(self, Self::HalfSpace(_))
+    }
+
     /// Computes a tight world-space AABB for primitive shapes.
     /// For `Compound`, use `ShapeStore2d::compute_world_aabb`.
     #[must_use]
@@ -259,6 +321,9 @@ impl Shape2d {
                 Aabb2d::from_center_half_extents(pose.translation, Vec2::ZERO)
             }
             Self::Tilemap(tm) => tm.world_aabb(pose),
+            Self::HalfSpace(_) => {
+                Aabb2d::from_center_half_extents(pose.translation, Vec2::ZERO)
+            }
         }
     }
 
@@ -291,7 +356,7 @@ impl Shape2d {
                 }
             }
             Self::ConvexPolygon(poly) => poly.support_local(local_dir).1,
-            Self::Compound(_) | Self::Tilemap(_) => return None,
+            Self::Compound(_) | Self::Tilemap(_) | Self::HalfSpace(_) => return None,
         };
         Some(pose.transform_point(local_pt))
     }
@@ -368,11 +433,64 @@ impl ShapeStore2d {
         self.active_count == 0
     }
 
-    /// Computes a world-space AABB for any shape in the store, including `Compound`.
+    /// Validates `shape` against this store (Layer 1 & 2 validation).
+    ///
+    /// Rejects invalid half-space normals and `Compound` shapes that reference missing,
+    /// invalid, or unbounded (`HalfSpace`) children, reporting the exact offending child index.
+    pub fn validate_shape(&self, shape: &Shape2d) -> Result<(), ShapeValidationError> {
+        match shape {
+            Shape2d::HalfSpace(hs) => {
+                if hs.is_valid() {
+                    Ok(())
+                } else {
+                    Err(ShapeValidationError::InvalidHalfSpaceNormal)
+                }
+            }
+            Shape2d::Compound(children) => {
+                for (child_index, child) in children.iter().enumerate() {
+                    let Some(child_shape) = self.get(child.shape_id) else {
+                        return Err(ShapeValidationError::MissingCompoundChild {
+                            child_index,
+                            shape_id: child.shape_id,
+                        });
+                    };
+                    if child_shape.is_unbounded() {
+                        return Err(ShapeValidationError::UnboundedShapeInCompound { child_index });
+                    }
+                    if let Err(reason) = self.validate_shape(child_shape) {
+                        return Err(ShapeValidationError::InvalidCompoundChild {
+                            child_index,
+                            reason: Box::new(reason),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Validates an already-stored `ShapeId`.
+    pub fn validate_shape_id(&self, id: ShapeId) -> Result<(), ShapeValidationError> {
+        let Some(shape) = self.get(id) else {
+            return Err(ShapeValidationError::MissingSharedShape { shape_id: id });
+        };
+        self.validate_shape(shape)
+    }
+
+    /// Inserts `shape` only if it passes validation, returning `ShapeValidationError` otherwise.
+    pub fn try_insert(&mut self, shape: Shape2d) -> Result<ShapeId, ShapeValidationError> {
+        self.validate_shape(&shape)?;
+        Ok(self.insert(shape))
+    }
+
+    /// Computes a world-space AABB for any bounded shape in the store, including `Compound`.
+    /// Returns `None` for unbounded shapes (`HalfSpace`) or invalid/empty compounds.
     #[must_use]
     pub fn compute_world_aabb(&self, id: ShapeId, pose: Pose2d) -> Option<Aabb2d> {
         let shape = self.get(id)?;
         match shape {
+            Shape2d::HalfSpace(_) => None,
             Shape2d::Compound(children) => {
                 let mut iter = children.iter().filter_map(|child| {
                     self.compute_world_aabb(child.shape_id, pose.compose(child.pose))

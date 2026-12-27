@@ -3,11 +3,11 @@
 
 use glam::{Mat3, Vec3};
 
-use crate::contact::{Contact3d, ContactManifold3d, PenetrationStatus};
+use crate::contact::{Contact3d, ContactManifold3d, EpaFailureReason, PenetrationStatus};
 use crate::dim3::narrowphase::analytic::{analytic_contact_3d, box_vs_box, box_vs_triangle};
 use crate::dim3::narrowphase::gjk_epa::gjk_epa_contact_3d;
 use crate::dim3::pose::Pose3d;
-use crate::dim3::shape::{Shape3d, Triangle3d};
+use crate::dim3::shape::{HalfSpace3d, Shape3d, Triangle3d};
 use crate::handle::FeatureId;
 
 /// Computes a full 3D `ContactManifold3d` (up to 4 contacts with `FeatureId`s) for any
@@ -19,6 +19,23 @@ pub fn penetration_3d(
     shape_b: &Shape3d,
     pose_b: Pose3d,
 ) -> PenetrationStatus<ContactManifold3d> {
+    // HalfSpace analytic dispatch (explicit pair-order orientation handling).
+    if let Shape3d::HalfSpace(hs_b) = shape_b {
+        return penetration_vs_half_space_3d(shape_a, pose_a, *hs_b, pose_b);
+    }
+    if let Shape3d::HalfSpace(hs_a) = shape_a {
+        return match penetration_vs_half_space_3d(shape_b, pose_b, *hs_a, pose_a) {
+            PenetrationStatus::Penetrating(mut m) => {
+                for c in m.as_mut_slice() {
+                    c.normal = -c.normal;
+                    std::mem::swap(&mut c.feature_a, &mut c.feature_b);
+                }
+                PenetrationStatus::Penetrating(m)
+            }
+            other => other,
+        };
+    }
+
     // Static TriMesh dispatch (with internal-edge mitigation).
     if let Shape3d::TriMesh(mesh) = shape_b {
         return mesh.penetration(shape_a, pose_a, pose_b);
@@ -81,6 +98,38 @@ pub fn penetration_3d(
             PenetrationStatus::Penetrating(ContactManifold3d::from_single(c))
         }
         PenetrationStatus::Failed(reason) => PenetrationStatus::Failed(reason),
+    }
+}
+
+fn penetration_vs_half_space_3d(
+    shape_a: &Shape3d,
+    pose_a: Pose3d,
+    hs_b: HalfSpace3d,
+    pose_b: Pose3d,
+) -> PenetrationStatus<ContactManifold3d> {
+    if matches!(shape_a, Shape3d::Compound(_)) {
+        return PenetrationStatus::Failed(EpaFailureReason::InvalidGeometry);
+    }
+    if matches!(shape_a, Shape3d::HalfSpace(_) | Shape3d::TriMesh(_)) {
+        return PenetrationStatus::Separated;
+    }
+    let Some(n) = hs_b.world_normal(&pose_b) else {
+        return PenetrationStatus::Failed(EpaFailureReason::InvalidGeometry);
+    };
+    let Some(s) = shape_a.support_world(pose_a, -n) else {
+        return PenetrationStatus::Separated;
+    };
+    let d_min = HalfSpace3d::signed_distance_world(pose_b.translation, n, s);
+    if d_min <= 0.0 {
+        PenetrationStatus::Penetrating(ContactManifold3d::from_single(Contact3d {
+            point: s,
+            normal: n,
+            penetration_depth: -d_min,
+            feature_a: FeatureId::Vertex(0),
+            feature_b: FeatureId::Face(0),
+        }))
+    } else {
+        PenetrationStatus::Separated
     }
 }
 

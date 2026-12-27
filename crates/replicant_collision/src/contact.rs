@@ -271,7 +271,7 @@ impl ContactManifold3d {
     }
 }
 
-/// Explicit failure reasons for EPA penetration extraction.
+/// Explicit failure reasons for narrowphase penetration extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EpaFailureReason {
     DegenerateSimplex,
@@ -280,6 +280,10 @@ pub enum EpaFailureReason {
     PolytopeCapacityExceeded,
     IterationLimitReached,
     NonFiniteNumericalError,
+    /// Geometry failed validation (e.g. invalid half-space normal or unbounded shape inside compound).
+    InvalidGeometry,
+    /// Unsupported shape pair reached narrowphase.
+    UnsupportedShapePair,
 }
 
 /// Outcome of a narrowphase penetration query.

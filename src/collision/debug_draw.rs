@@ -262,6 +262,9 @@ fn draw_shape_2d(
                 dd.line_2d(a, b, color);
             }
         }
+        Shape2d::HalfSpace(_) => {
+            // Viewport-clipped 2D half-space debug visualization is implemented in Phase 4.
+        }
     }
 }
 
@@ -338,6 +341,9 @@ fn draw_shape_3d(
                     dd.line(c, a, color);
                 }
             }
+        }
+        Shape3d::HalfSpace(_) => {
+            // Camera-centered 3D half-space plane grid debug visualization is implemented in Phase 4.
         }
     }
 }
