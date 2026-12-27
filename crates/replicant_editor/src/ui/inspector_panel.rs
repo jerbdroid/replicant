@@ -3059,16 +3059,18 @@ impl InspectorPanel {
                 )),
         );
 
-        // Shape selector chips: Box / Circle / Capsule
-        let (is_box, is_circle, is_capsule) = match &collider.shape {
-            ShapeSource2d::Inline(Shape2d::Box { .. }) => (true, false, false),
-            ShapeSource2d::Inline(Shape2d::Circle(_)) => (false, true, false),
-            ShapeSource2d::Inline(Shape2d::Capsule(_)) => (false, false, true),
-            _ => (false, false, false),
+        // Shape selector chips: Box / Circle / Capsule / HalfSpace
+        let (is_box, is_circle, is_capsule, is_half_space) = match &collider.shape {
+            ShapeSource2d::Inline(Shape2d::Box { .. }) => (true, false, false, false),
+            ShapeSource2d::Inline(Shape2d::Circle(_)) => (false, true, false, false),
+            ShapeSource2d::Inline(Shape2d::Capsule(_)) => (false, false, true, false),
+            ShapeSource2d::Inline(Shape2d::HalfSpace(_)) => (false, false, false, true),
+            _ => (false, false, false, false),
         };
         let c_box = collider.clone();
         let c_cir = collider.clone();
         let c_cap = collider.clone();
+        let c_hs = collider.clone();
         card = card.child(
             div()
                 .flex()
@@ -3102,6 +3104,18 @@ impl InspectorPanel {
                         let mut next = c_cap.clone();
                         next.shape = ShapeSource2d::Inline(Shape2d::capsule(0.5, 0.25));
                         this.run_cmd(edit_cmd(&c_cap, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col2d-shape-half-space",
+                    "HalfSpace",
+                    is_half_space,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_hs.clone();
+                        if let Some(hs) = Shape2d::half_space(Vec2::Y) {
+                            next.shape = ShapeSource2d::Inline(hs);
+                            this.run_cmd(edit_cmd(&c_hs, next), cx);
+                        }
                     }),
                 )),
         );
@@ -3247,6 +3261,140 @@ impl InspectorPanel {
                         },
                         cx,
                     ));
+            }
+            ShapeSource2d::Inline(Shape2d::HalfSpace(hs)) => {
+                let n = hs.normal;
+                let (c1, c2, c3) = (collider.clone(), collider.clone(), collider.clone());
+                let (c4, c5, c6) = (collider.clone(), collider.clone(), collider.clone());
+                let c_flip = collider.clone();
+                let (p_kill, p_ceil, p_px, p_nx) = (
+                    collider.clone(),
+                    collider.clone(),
+                    collider.clone(),
+                    collider.clone(),
+                );
+                card = card
+                    .child(self.float_stepper_row(
+                        "col2d-hs-nx",
+                        "Normal X",
+                        entity,
+                        n.x,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c1, Vec2::new(n.x - 0.1, n.y))
+                            {
+                                this.run_cmd(edit_cmd(&c1, next), cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c2, Vec2::new(n.x + 0.1, n.y))
+                            {
+                                this.run_cmd(edit_cmd(&c2, next), cx);
+                            }
+                        }),
+                        move |this, val, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c3, Vec2::new(val, n.y))
+                            {
+                                this.run_cmd(edit_cmd(&c3, next), cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col2d-hs-ny",
+                        "Normal Y",
+                        entity,
+                        n.y,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c4, Vec2::new(n.x, n.y - 0.1))
+                            {
+                                this.run_cmd(edit_cmd(&c4, next), cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c5, Vec2::new(n.x, n.y + 0.1))
+                            {
+                                this.run_cmd(edit_cmd(&c5, next), cx);
+                            }
+                        }),
+                        move |this, val, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_2d(&c6, Vec2::new(n.x, val))
+                            {
+                                this.run_cmd(edit_cmd(&c6, next), cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(active_side_label_2d(n)),
+                            )
+                            .child(small_chip(
+                                "col2d-hs-flip",
+                                "Flip Normal",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(next) = flip_half_space_normal_2d(&c_flip) {
+                                        this.run_cmd(edit_cmd(&c_flip, next), cx);
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(small_chip(
+                                "col2d-hs-preset-kill",
+                                "Kill Plane (Y)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_2d(&p_kill, Vec2::Y);
+                                    this.run_cmd(edit_cmd(&p_kill, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col2d-hs-preset-ceil",
+                                "Ceiling (-Y)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_2d(&p_ceil, Vec2::NEG_Y);
+                                    this.run_cmd(edit_cmd(&p_ceil, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col2d-hs-preset-px",
+                                "Trigger (+X)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_2d(&p_px, Vec2::NEG_X);
+                                    this.run_cmd(edit_cmd(&p_px, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col2d-hs-preset-nx",
+                                "Trigger (-X)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_2d(&p_nx, Vec2::X);
+                                    this.run_cmd(edit_cmd(&p_nx, next), cx);
+                                }),
+                            )),
+                    );
             }
             _ => {}
         }
@@ -3415,15 +3563,17 @@ impl InspectorPanel {
                 )),
         );
 
-        let (is_box, is_sphere, is_capsule) = match &collider.shape {
-            ShapeSource3d::Inline(Shape3d::Box { .. }) => (true, false, false),
-            ShapeSource3d::Inline(Shape3d::Sphere(_)) => (false, true, false),
-            ShapeSource3d::Inline(Shape3d::Capsule(_)) => (false, false, true),
-            _ => (false, false, false),
+        let (is_box, is_sphere, is_capsule, is_half_space) = match &collider.shape {
+            ShapeSource3d::Inline(Shape3d::Box { .. }) => (true, false, false, false),
+            ShapeSource3d::Inline(Shape3d::Sphere(_)) => (false, true, false, false),
+            ShapeSource3d::Inline(Shape3d::Capsule(_)) => (false, false, true, false),
+            ShapeSource3d::Inline(Shape3d::HalfSpace(_)) => (false, false, false, true),
+            _ => (false, false, false, false),
         };
         let c_box = collider.clone();
         let c_sph = collider.clone();
         let c_cap = collider.clone();
+        let c_hs = collider.clone();
         card = card.child(
             div()
                 .flex()
@@ -3457,6 +3607,18 @@ impl InspectorPanel {
                         let mut next = c_cap.clone();
                         next.shape = ShapeSource3d::Inline(Shape3d::capsule(0.5, 0.35));
                         this.run_cmd(edit_cmd(&c_cap, next), cx);
+                    }),
+                ))
+                .child(small_chip(
+                    "col3d-shape-half-space",
+                    "HalfSpace",
+                    is_half_space,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = c_hs.clone();
+                        if let Some(hs) = Shape3d::half_space(Vec3::Y) {
+                            next.shape = ShapeSource3d::Inline(hs);
+                            this.run_cmd(edit_cmd(&c_hs, next), cx);
+                        }
                     }),
                 )),
         );
@@ -3630,6 +3792,179 @@ impl InspectorPanel {
                         },
                         cx,
                     ));
+            }
+            ShapeSource3d::Inline(Shape3d::HalfSpace(hs)) => {
+                let n = hs.normal;
+                let (cx1, cx2, cx3) = (collider.clone(), collider.clone(), collider.clone());
+                let (cy1, cy2, cy3) = (collider.clone(), collider.clone(), collider.clone());
+                let (cz1, cz2, cz3) = (collider.clone(), collider.clone(), collider.clone());
+                let c_flip = collider.clone();
+                let (p_kill, p_px, p_nx, p_pz, p_nz) = (
+                    collider.clone(),
+                    collider.clone(),
+                    collider.clone(),
+                    collider.clone(),
+                    collider.clone(),
+                );
+                card = card
+                    .child(self.float_stepper_row(
+                        "col3d-hs-nx",
+                        "Normal X",
+                        entity,
+                        n.x,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cx1, Vec3::new(n.x - 0.1, n.y, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cx1, next), cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cx2, Vec3::new(n.x + 0.1, n.y, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cx2, next), cx);
+                            }
+                        }),
+                        move |this, val, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cx3, Vec3::new(val, n.y, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cx3, next), cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col3d-hs-ny",
+                        "Normal Y",
+                        entity,
+                        n.y,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cy1, Vec3::new(n.x, n.y - 0.1, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cy1, next), cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cy2, Vec3::new(n.x, n.y + 0.1, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cy2, next), cx);
+                            }
+                        }),
+                        move |this, val, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cy3, Vec3::new(n.x, val, n.z))
+                            {
+                                this.run_cmd(edit_cmd(&cy3, next), cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.float_stepper_row(
+                        "col3d-hs-nz",
+                        "Normal Z",
+                        entity,
+                        n.z,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cz1, Vec3::new(n.x, n.y, n.z - 0.1))
+                            {
+                                this.run_cmd(edit_cmd(&cz1, next), cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cz2, Vec3::new(n.x, n.y, n.z + 0.1))
+                            {
+                                this.run_cmd(edit_cmd(&cz2, next), cx);
+                            }
+                        }),
+                        move |this, val, cx| {
+                            if let Some(next) =
+                                half_space_normal_edit_3d(&cz3, Vec3::new(n.x, n.y, val))
+                            {
+                                this.run_cmd(edit_cmd(&cz3, next), cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(active_side_label_3d(n)),
+                            )
+                            .child(small_chip(
+                                "col3d-hs-flip",
+                                "Flip Normal",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(next) = flip_half_space_normal_3d(&c_flip) {
+                                        this.run_cmd(edit_cmd(&c_flip, next), cx);
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(small_chip(
+                                "col3d-hs-preset-kill",
+                                "Kill Plane (Y)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_3d(&p_kill, Vec3::Y);
+                                    this.run_cmd(edit_cmd(&p_kill, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col3d-hs-preset-px",
+                                "Trigger (+X)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_3d(&p_px, Vec3::NEG_X);
+                                    this.run_cmd(edit_cmd(&p_px, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col3d-hs-preset-nx",
+                                "Trigger (-X)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_3d(&p_nx, Vec3::X);
+                                    this.run_cmd(edit_cmd(&p_nx, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col3d-hs-preset-pz",
+                                "Trigger (+Z)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_3d(&p_pz, Vec3::NEG_Z);
+                                    this.run_cmd(edit_cmd(&p_pz, next), cx);
+                                }),
+                            ))
+                            .child(small_chip(
+                                "col3d-hs-preset-nz",
+                                "Trigger (-Z)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let next = apply_half_space_preset_3d(&p_nz, Vec3::Z);
+                                    this.run_cmd(edit_cmd(&p_nz, next), cx);
+                                }),
+                            )),
+                    );
             }
             _ => {}
         }
@@ -6392,4 +6727,120 @@ mod tests {
         assert!(is_allowed_edit_char('_', EditMode::Text));
         assert!(!is_allowed_edit_char('\n', EditMode::Text));
     }
+
+    #[test]
+    fn half_space_inspector_helpers_flip_presets_and_undo_redo() {
+        let mut world = cerberus::ecs::World::new();
+        let e2 = world.spawn();
+        let initial2 = Collider2d::sensor(Shape2d::half_space(Vec2::Y).unwrap());
+        world.add_component(e2, initial2.clone()).unwrap();
+
+        // Scale-aware normal edit rejects invalid normals and normalizes valid ones
+        assert!(half_space_normal_edit_2d(&initial2, Vec2::ZERO).is_none());
+        assert!(half_space_normal_edit_2d(&initial2, Vec2::NAN).is_none());
+        let angled2 = half_space_normal_edit_2d(&initial2, Vec2::new(3.0, 4.0)).unwrap();
+        assert_eq!(
+            angled2.shape,
+            ShapeSource2d::Inline(Shape2d::half_space(Vec2::new(0.6, 0.8)).unwrap())
+        );
+
+        // Flip Normal via SetComponentCommand undo/redo restores exact prior state
+        let flipped2 = flip_half_space_normal_2d(&initial2).unwrap();
+        assert_eq!(
+            flipped2.shape,
+            ShapeSource2d::Inline(Shape2d::half_space(Vec2::NEG_Y).unwrap())
+        );
+        let mut cmd = SetComponentCommand::new(e2, Some(initial2.clone()), Some(flipped2.clone()));
+        cmd.apply(&mut world).unwrap();
+        assert_eq!(world.get::<Collider2d>(e2).unwrap().shape, flipped2.shape);
+        cmd.undo(&mut world).unwrap();
+        assert_eq!(world.get::<Collider2d>(e2).unwrap().shape, initial2.shape);
+
+        // Preset sets role = Sensor, mobility = Static, and normalized normal
+        let solid2 = Collider2d::kinematic(Shape2d::circle(1.0));
+        let preset2 = apply_half_space_preset_2d(&solid2, Vec2::NEG_X);
+        assert_eq!(preset2.role, ColliderRole::Sensor);
+        assert_eq!(preset2.mobility, ColliderMobility::Static);
+        assert_eq!(
+            preset2.shape,
+            ShapeSource2d::Inline(Shape2d::half_space(Vec2::NEG_X).unwrap())
+        );
+
+        // 3D mirror
+        let initial3 = Collider3d::sensor(Shape3d::half_space(Vec3::Y).unwrap());
+        assert!(half_space_normal_edit_3d(&initial3, Vec3::ZERO).is_none());
+        let flipped3 = flip_half_space_normal_3d(&initial3).unwrap();
+        assert_eq!(
+            flipped3.shape,
+            ShapeSource3d::Inline(Shape3d::half_space(Vec3::NEG_Y).unwrap())
+        );
+        let preset3 = apply_half_space_preset_3d(&Collider3d::kinematic(Shape3d::sphere(1.0)), Vec3::NEG_Z);
+        assert_eq!(preset3.role, ColliderRole::Sensor);
+        assert_eq!(preset3.mobility, ColliderMobility::Static);
+        assert_eq!(
+            preset3.shape,
+            ShapeSource3d::Inline(Shape3d::half_space(Vec3::NEG_Z).unwrap())
+        );
+    }
+}
+
+fn half_space_normal_edit_2d(col: &Collider2d, normal: Vec2) -> Option<Collider2d> {
+    let hs = Shape2d::half_space(normal)?;
+    let mut next = col.clone();
+    next.shape = ShapeSource2d::Inline(hs);
+    Some(next)
+}
+
+fn half_space_normal_edit_3d(col: &Collider3d, normal: Vec3) -> Option<Collider3d> {
+    let hs = Shape3d::half_space(normal)?;
+    let mut next = col.clone();
+    next.shape = ShapeSource3d::Inline(hs);
+    Some(next)
+}
+
+fn flip_half_space_normal_2d(col: &Collider2d) -> Option<Collider2d> {
+    let ShapeSource2d::Inline(Shape2d::HalfSpace(hs)) = &col.shape else {
+        return None;
+    };
+    half_space_normal_edit_2d(col, -hs.normal)
+}
+
+fn flip_half_space_normal_3d(col: &Collider3d) -> Option<Collider3d> {
+    let ShapeSource3d::Inline(Shape3d::HalfSpace(hs)) = &col.shape else {
+        return None;
+    };
+    half_space_normal_edit_3d(col, -hs.normal)
+}
+
+fn apply_half_space_preset_2d(col: &Collider2d, normal: Vec2) -> Collider2d {
+    let mut next = col.clone();
+    next.role = ColliderRole::Sensor;
+    next.mobility = ColliderMobility::Static;
+    if let Some(hs) = Shape2d::half_space(normal) {
+        next.shape = ShapeSource2d::Inline(hs);
+    }
+    next
+}
+
+fn apply_half_space_preset_3d(col: &Collider3d, normal: Vec3) -> Collider3d {
+    let mut next = col.clone();
+    next.role = ColliderRole::Sensor;
+    next.mobility = ColliderMobility::Static;
+    if let Some(hs) = Shape3d::half_space(normal) {
+        next.shape = ShapeSource3d::Inline(hs);
+    }
+    next
+}
+
+fn active_side_label_2d(normal: Vec2) -> String {
+    let inward = -normal;
+    format!("Active side: ({:.2}, {:.2})", inward.x, inward.y)
+}
+
+fn active_side_label_3d(normal: Vec3) -> String {
+    let inward = -normal;
+    format!(
+        "Active side: ({:.2}, {:.2}, {:.2})",
+        inward.x, inward.y, inward.z
+    )
 }

@@ -718,3 +718,89 @@ fn ron_scene_round_trip_for_half_space_colliders_2d_and_3d() {
     }
     assert!(found_2d && found_3d);
 }
+
+#[test]
+fn half_space_debug_draw_is_finite_with_rotated_2d_and_3d_cameras() {
+    let observed_count = Arc::new(Mutex::new(0usize));
+    let obs = Arc::clone(&observed_count);
+
+    let mut app = App::new();
+    app.add_plugins((
+        TimePlugin::default(),
+        ScenePlugin,
+        ConsolePlugin::default(),
+        DebugDrawPlugin::default(),
+        CollisionPlugin,
+        CollisionDebugPlugin::enabled(),
+    ))
+    .add_systems(
+        ScheduleLabel::PostUpdate,
+        replicant::IntoSystemConfigs::after(
+            move |dd: cerberus::scheduler::Res<DebugDraw>| {
+                *obs.lock().unwrap() = dd.segment_count();
+            },
+            replicant::PostUpdateSet::BoundsAndSpatial,
+        ),
+    );
+    let mut built = app.build().expect("app build");
+    built.run_startup().unwrap();
+
+    // Active rotated 2D camera
+    let cam2 = built.world_mut().spawn();
+    let mut c2 = replicant::Camera2d::default();
+    c2.viewport_physical = (1280, 720);
+    built.world_mut().add_component(cam2, c2).unwrap();
+    let cam2_tf = Transform::from_xyz(0.0, 0.0, 0.0)
+        .with_rotation(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_6));
+    built.world_mut().add_component(cam2, cam2_tf).unwrap();
+    built
+        .world_mut()
+        .add_component(cam2, replicant::GlobalTransform::from(cam2_tf))
+        .unwrap();
+
+    // Active 3D camera
+    let cam3 = built.world_mut().spawn();
+    built
+        .world_mut()
+        .add_component(cam3, replicant::Camera::default())
+        .unwrap();
+    let cam3_tf = Transform::from_xyz(25.0, 10.0, -15.0);
+    built.world_mut().add_component(cam3, cam3_tf).unwrap();
+    built
+        .world_mut()
+        .add_component(cam3, replicant::GlobalTransform::from(cam3_tf))
+        .unwrap();
+
+    // 2D and 3D HalfSpace sensors
+    let hs2 = spawn_2d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        Collider2d::sensor(Shape2d::half_space(Vec2::Y).unwrap()),
+    );
+    spawn_3d(
+        built.world_mut(),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        Collider3d::sensor(Shape3d::half_space(Vec3::Y).unwrap()),
+    );
+
+    built.update_with_delta(FIXED_DT).unwrap();
+    let total_with_both = *observed_count.lock().unwrap();
+    assert!(
+        total_with_both > 30,
+        "expected finite 2D clipped line+ticks and 3D camera-centered plane grid, got {total_with_both} segments"
+    );
+
+    // Move 2D half-space far outside the 2D camera viewport -> fewer segments (2D clipped away cleanly)
+    built
+        .world_mut()
+        .get_mut::<Transform>(hs2)
+        .unwrap()
+        .translation = Vec3::new(0.0, -100_000.0, 0.0);
+    built.update_with_delta(FIXED_DT).unwrap();
+    let total_3d_only = *observed_count.lock().unwrap();
+    assert!(total_3d_only > 20, "3D half-space grid should still render");
+    assert!(
+        total_3d_only < total_with_both,
+        "off-screen 2D half-space should be clipped away ({total_3d_only} vs {total_with_both})"
+    );
+}
