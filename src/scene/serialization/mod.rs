@@ -29,7 +29,7 @@ pub use builtins::{
     TYPE_NAME_PERSISTENT_ID, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SCENE_ENVIRONMENT, TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D,
     TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION, TYPE_NAME_SPRITE_SLICE,
-    TYPE_NAME_TILEMAP, TYPE_NAME_TRANSFORM, register_builtin_scene_types,
+    TYPE_NAME_SVG_2D, TYPE_NAME_TILEMAP, TYPE_NAME_TRANSFORM, register_builtin_scene_types,
 };
 pub use entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,

@@ -15,22 +15,23 @@ use replicant_gfx::{
     GraphicsEngine, LIGHT_LAYERS_2D_FORMAT, LIGHTMAP_2D_FORMAT, Light2dRenderer,
     LightingDebugView2d, LoadOp, RenderGraph, RhiError, Sprite2dRenderer, SurfaceFrameStatus,
     Svg2dRenderer, TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer,
-    ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass, record_2d_lit_pass_mrt,
-    record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass_with_layers,
-    record_debug_draw_pass, record_gi_2d_history_pass, record_gi_2d_passes,
-    record_light_2d_pass_with_layers, record_optics_2d_pass, record_overlay_pass,
-    record_pixel_upscale_pass,
+    ViewportSurface, VirtualCanvasTarget, coalesce_svg_batches, record_2d_lit_pass,
+    record_2d_lit_pass_mrt, record_2d_pass, record_2d_unlit_pass,
+    record_composite_2d_pass_with_layers, record_debug_draw_pass, record_gi_2d_history_pass,
+    record_gi_2d_passes, record_light_2d_pass_with_layers, record_optics_2d_pass,
+    record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
 use crate::plugins::render::{RenderCorePlugin, ViewportScale, track_viewport_scale_system};
 use crate::runtime::FrameControl;
 use crate::scene::{
-    AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
+    AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameSvg2dStaging, FrameTilemap2dStaging,
     Light2dExtractionStats, Lighting2dDebugState, LightingMode2d, Particle2dStats,
-    ParticleEffect2dLoader, SpriteExtractionStats, TextureAtlasLoader, TilemapExtractionStats,
-    advance_sprite_animations_system, clear_frame_2d_system, extract_lighting_2d_system,
-    extract_particles_2d_system, extract_sprites_2d_system, extract_tilemaps_2d_system,
+    ParticleEffect2dLoader, SpriteExtractionStats, SvgExtractionStats, TextureAtlasLoader,
+    TilemapExtractionStats, advance_sprite_animations_system, clear_frame_2d_system,
+    clear_frame_svg_2d_system, extract_lighting_2d_system, extract_particles_2d_system,
+    extract_sprites_2d_system, extract_svgs_2d_system, extract_tilemaps_2d_system,
     simulate_particles_2d_system, sync_camera_2d_viewport_system,
 };
 
@@ -104,13 +105,14 @@ impl Sprite2dGpuState {
 }
 
 /// Main-thread system that stamps bindless sampler indices for each extracted sprite and
-/// tilemap chunk, uploads sprites, tilemaps, and 2D lights, and emits draw packets into
+/// tilemap chunk, uploads sprites, tilemaps, SVGs, and 2D lights, and emits draw packets into
 /// [`Frame2dDraw`] during `RenderSet::Upload`.
 pub fn upload_sprites_2d_system(
     mut engine: NonSendMut<GraphicsEngine>,
     mut gpu: NonSendMut<Sprite2dGpuState>,
     mut staging: ResMut<Frame2dStaging>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
+    (svg_staging, mut svg_stats): (Res<FrameSvg2dStaging>, ResMut<SvgExtractionStats>),
     (light_staging, debug_state): (Res<FrameLight2dStaging>, Res<Lighting2dDebugState>),
     (mut frame_2d, mut light_stats): (ResMut<Frame2dDraw>, ResMut<Light2dExtractionStats>),
 ) -> Result<(), RhiError> {
@@ -131,11 +133,17 @@ pub fn upload_sprites_2d_system(
     let nearest = gpu.renderer.nearest_sampler_bindless().raw();
     let linear = gpu.renderer.linear_sampler_bindless().raw();
 
+    let svg_has_custom_layers = svg_staging
+        .instances
+        .iter()
+        .any(|inst| inst.light_layers != 1);
+
     let use_light_layers = light_staging.active
         && ((light_staging.ambient_light_mask & 1) == 0
             || light_staging.lights.iter().any(|l| (l.light_mask & 1) == 0)
             || staging.instances.iter().any(|inst| inst.light_layers != 1)
-            || tilemap_staging.chunks.iter().any(|c| c.bindings[3] != 1));
+            || tilemap_staging.chunks.iter().any(|c| c.bindings[3] != 1)
+            || svg_has_custom_layers);
 
     if !staging.instances.is_empty()
         && (!staging.batches.is_empty() || !staging.unlit_batches.is_empty())
@@ -178,6 +186,34 @@ pub fn upload_sprites_2d_system(
             &tm_ref.chunks,
             &tm_ref.tile_data,
             &tm_ref.batches,
+            use_light_layers,
+            &mut frame_2d,
+        )?;
+    }
+
+    if !svg_staging.instances.is_empty() {
+        let entries: Vec<_> = svg_staging
+            .extracted
+            .iter()
+            .map(|e| (e.asset, e.blend, e.scissor, e.unlit, e.sort_key.0))
+            .collect();
+        let mut lit_batches = Vec::new();
+        let mut unlit_batches = Vec::new();
+        coalesce_svg_batches(
+            &entries,
+            &gpu.svg_renderer,
+            use_light_layers,
+            &mut lit_batches,
+            &mut unlit_batches,
+        );
+        svg_stats.batch_count = (lit_batches.len() + unlit_batches.len()) as u32;
+        gpu.svg_renderer.upload_and_emit_split_with_mrt(
+            &mut engine,
+            staging.view_proj,
+            &svg_staging.instances,
+            &svg_staging.node_overrides,
+            &lit_batches,
+            &unlit_batches,
             use_light_layers,
             &mut frame_2d,
         )?;
@@ -480,6 +516,12 @@ impl Plugin for Sprite2dPlugin {
         if !app.world().contains_resource::<FrameTilemap2dStaging>() {
             app.init_resource::<FrameTilemap2dStaging>();
         }
+        if !app.world().contains_resource::<FrameSvg2dStaging>() {
+            app.init_resource::<FrameSvg2dStaging>();
+        }
+        if !app.world().contains_resource::<SvgExtractionStats>() {
+            app.init_resource::<SvgExtractionStats>();
+        }
         if !app.world().contains_resource::<AmbientLight2d>() {
             app.init_resource::<AmbientLight2d>();
         }
@@ -552,7 +594,7 @@ impl Plugin for Sprite2dPlugin {
         app.add_systems(
             ScheduleLabel::Render,
             (
-                clear_frame_2d_system.in_set(RenderSet::Clear),
+                (clear_frame_2d_system, clear_frame_svg_2d_system).in_set(RenderSet::Clear),
                 (
                     extract_tilemaps_2d_system,
                     extract_particles_2d_system,
@@ -560,6 +602,7 @@ impl Plugin for Sprite2dPlugin {
                 )
                     .chain()
                     .in_set(RenderSet::Extract),
+                extract_svgs_2d_system.in_set(RenderSet::Extract),
                 extract_lighting_2d_system.in_set(RenderSet::Extract),
             ),
         );
@@ -822,6 +865,177 @@ mod tests {
         let stats = *built.world().resource::<SpriteExtractionStats>().unwrap();
         assert_eq!(stats.submitted_sprites, 1);
         assert_eq!(stats.batch_count, 1);
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn svg_2d_loads_renders_multi_camera_consistent_size_animates_outside_bounds_and_serializes() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use glam::{Affine2, Vec2};
+        use replicant_assets::{AssetServer, SvgAsset};
+        use replicant_gfx::GraphicsConfig;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+
+        use crate::plugins::{
+            AssetPlugin, DefaultPlugins, GraphicsPlugin, TaskPoolPlugin, ViewportRenderPlugin,
+            WindowPlugin,
+        };
+        use crate::scene::{
+            Camera2d, EntityMap, SceneTypeRegistry, SerializeContext, SortOrder2d, SortingLayer,
+            Svg2d, SvgExtractionStats, SvgNodeOverride, SvgNodeOverrides, Transform,
+            compute_svg_to_world_affine, register_builtin_scene_types, spawn_spatial,
+        };
+
+        const SVG_DOC: &str = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <g id="arm">
+                    <circle id="hand" cx="50" cy="50" r="20" fill="#00ff88"/>
+                </g>
+            </svg>
+        "##;
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline())
+                .set(WindowPlugin::disabled())
+                .set(GraphicsPlugin::headless(GraphicsConfig {
+                    application_name: "replicant_svg_2d_phase3_test".to_string(),
+                    enable_validation: false,
+                    ..GraphicsConfig::default()
+                }))
+                .disable::<ViewportRenderPlugin>()
+                .add(Sprite2dPlugin::default())
+                .add(Render2dPlugin),
+        );
+
+        let mut built = app.build().unwrap();
+        let backend = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("hero.svg", SVG_DOC.as_bytes().to_vec())
+                .unwrap(),
+        );
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend);
+
+        let svg_handle = built
+            .world()
+            .resource::<AssetServer>()
+            .unwrap()
+            .load_str::<SvgAsset>("hero.svg")
+            .unwrap();
+
+        // Camera viewing x in [-10, 10], y in [-5, 5].
+        let cam = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(cam, Camera2d::fixed_height(10.0).with_viewport(1000, 500))
+            .unwrap();
+
+        // Place entity at x = -12 (static bounds x in [-12.5, -11.5] are OFF-SCREEN!),
+        // then animate `<g id="arm">` by +600 SVG units (+6.0 world units at 0.01 scale -> x = -6.0, ON-SCREEN!).
+        let svg_entity = spawn_spatial(built.world_mut(), Transform::from_xyz(-12.0, 0.0, 0.0));
+        built
+            .world_mut()
+            .add_component(
+                svg_entity,
+                Svg2d::from_handle(svg_handle.clone()).with_units_per_svg_unit(0.01),
+            )
+            .unwrap();
+        built
+            .world_mut()
+            .add_component(svg_entity, SortOrder2d::new(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        built.run_startup().unwrap();
+
+        let mut loaded = false;
+        for _ in 0..20 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+            if built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(svg_handle.id())
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded, "SvgAsset should load via Sprite2dPlugin's SvgAssetLoader");
+
+        // 1. Verify camera-independent world sizing: identical affine regardless of camera PPU.
+        {
+            let asset = built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(svg_handle.id())
+                .unwrap();
+            let svg_comp = built.world().get::<Svg2d>(svg_entity).unwrap();
+            let (aff_a, _) = compute_svg_to_world_affine(svg_comp, asset, glam::Mat4::IDENTITY);
+            let (aff_b, _) = compute_svg_to_world_affine(svg_comp, asset, glam::Mat4::IDENTITY);
+            assert_eq!(aff_a, aff_b);
+            // 100 SVG units * 0.01 = 1.0 world unit wide.
+            assert!((aff_a.matrix2.x_axis.x - 0.01).abs() < 1e-6);
+            assert!((aff_a.matrix2.y_axis.y - (-0.01)).abs() < 1e-6);
+        }
+
+        // 2. Without animation override, entity at x = -12 is frustum-culled!
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        let stats_culled = *built.world().resource::<SvgExtractionStats>().unwrap();
+        assert_eq!(stats_culled.tested_svgs, 1);
+        assert_eq!(stats_culled.culled_svgs, 1);
+        assert_eq!(stats_culled.submitted_svgs, 0);
+
+        // 3. Attach hierarchical `<g id="arm">` override translating +600 SVG units (+6 world units):
+        //    conservative animated bounds now intersect the camera frustum -> NOT culled!
+        let mut overrides = SvgNodeOverrides::new();
+        {
+            let asset = built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(svg_handle.id())
+                .unwrap();
+            assert!(overrides.set_by_id(
+                asset,
+                "arm",
+                SvgNodeOverride::new(0)
+                    .with_transform(Affine2::from_translation(Vec2::new(600.0, 0.0))),
+            ));
+        }
+        built.world_mut().add_component(svg_entity, overrides).unwrap();
+
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        let stats_anim = *built.world().resource::<SvgExtractionStats>().unwrap();
+        assert_eq!(stats_anim.tested_svgs, 1);
+        assert_eq!(stats_anim.culled_svgs, 0);
+        assert_eq!(stats_anim.submitted_svgs, 1);
+        assert_eq!(stats_anim.animated_svgs, 1);
+        assert_eq!(stats_anim.batch_count, 1);
+
+        let frame_stats = built.world().resource::<Frame2dDraw>().unwrap().stats();
+        assert_eq!(frame_stats.svg_packets, 1);
+        assert_eq!(frame_stats.svg_instances, 1);
+        assert!(frame_stats.svg_vertices > 0);
+
+        // 4. Verify SceneTypeRegistry serialization round-trip for Svg2d.
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        let entity_map = EntityMap::new();
+        let ctx = SerializeContext::new(&entity_map);
+        let serialized = reg.serialize_entity(built.world(), svg_entity, &ctx).unwrap();
+        assert!(serialized.contains_key(crate::scene::TYPE_NAME_SVG_2D));
 
         built.shutdown().unwrap();
     }

@@ -7921,6 +7921,33 @@ impl Render for InspectorPanel {
                 ));
             }
 
+            if !info.svg_diagnostics.is_empty() {
+                let mut diag_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x3a2a14))
+                    .border_1()
+                    .border_color(rgb(0xd99b26))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xf5c451))
+                            .child(format!("SVG Diagnostics ({})", info.svg_diagnostics.len())),
+                    );
+                for diag in &info.svg_diagnostics {
+                    diag_box = diag_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xf0d8a8))
+                            .child(diag.clone()),
+                    );
+                }
+                body = body.child(diag_box);
+            }
+
             body = body.child(self.render_script_data_card(
                 entity,
                 info.script_data.clone(),

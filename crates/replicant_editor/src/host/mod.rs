@@ -237,6 +237,11 @@ pub struct InspectedEntity {
     /// Resolved world-space `(width, height)` of `sprite` (explicit `custom_size` or
     /// auto-sized texture/atlas dimensions divided by the active `sprite_ppu`).
     pub sprite_resolved_size: Option<Vec2>,
+    pub svg_2d: Option<replicant::scene::Svg2d>,
+    /// Relative VFS asset path of `svg_2d.asset` when assigned (e.g. `"icon.svg"`).
+    pub svg_asset_path: Option<String>,
+    /// Non-fatal SVG loader diagnostics (unsupported features, fallbacks, limits) for `svg_2d.asset`.
+    pub svg_diagnostics: Vec<String>,
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
@@ -3762,6 +3767,22 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let sprite_resolved_size = sprite.as_ref().map(|s| {
             resolve_sprite_world_size(s, world.resource::<AssetServer>(), sprite_ppu)
         });
+        let svg_2d = world.get::<replicant::scene::Svg2d>(entity).cloned();
+        let svg_asset_path = svg_2d
+            .as_ref()
+            .and_then(|s| s.asset.as_ref())
+            .and_then(|h| world.resource::<AssetServer>().and_then(|srv| srv.path(h.id())))
+            .map(|p| p.path().as_str().to_string());
+        let svg_diagnostics: Vec<String> = svg_2d
+            .as_ref()
+            .and_then(|s| s.asset.as_ref())
+            .and_then(|h| {
+                world
+                    .resource::<AssetServer>()
+                    .and_then(|srv| srv.get::<replicant::assets::SvgAsset>(h.id()))
+            })
+            .map(|asset| asset.diagnostics.iter().map(|d| format!("{d:?}")).collect())
+            .unwrap_or_default();
         let sort_order = world.get::<SortOrder2d>(entity).copied();
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
@@ -3862,6 +3883,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             sprite,
             sprite_texture_path,
             sprite_resolved_size,
+            svg_2d,
+            svg_asset_path,
+            svg_diagnostics,
             sort_order,
             camera_2d,
             point_light_2d,

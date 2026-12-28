@@ -98,4 +98,5 @@ replicant_platform.workspace = true
 replicant_rhi.workspace = true
 replicant_script_sdk.workspace = true
 replicant_scripting = { workspace = true, default-features = false }
+replicant_svg.workspace = true
 replicant_text.workspace = true

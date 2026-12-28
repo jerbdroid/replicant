@@ -11,7 +11,7 @@ use std::any::TypeId;
 
 use cerberus::ecs::{Entity, World};
 use glam::Vec2;
-use replicant_assets::{Asset, AssetServer, Handle, TextureAsset, UntypedHandle};
+use replicant_assets::{Asset, AssetServer, Handle, SvgAsset, TextureAsset, UntypedHandle};
 use replicant_gfx::{BlendMode2d, Color, DrawPhase, DrawPhaseMask, SpriteFilter, ViewId};
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +22,11 @@ use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegi
 use super::value::{SceneValue, from_scene_value, to_scene_value};
 use crate::scene::{
     AmbientLight2d, AtlasRegionId, Camera, Camera2d, DirectionalLight, GlobalTransform,
-    LightOccluder2d, Name, PackedTile, ParticleEffect2d, ParticleEffect2dFile,
-    ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight, PointLight2d, Projection,
-    ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite, SpriteShape,
-    SpriteSheetAnimation, SpriteSlice, TextureAtlas, TileChunk, Tilemap, Tileset, Transform,
-    TransformCache,
+    DEFAULT_UNITS_PER_SVG_UNIT, LightOccluder2d, Name, PackedTile, ParticleEffect2d,
+    ParticleEffect2dFile, ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight,
+    PointLight2d, Projection, ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight,
+    Sprite, SpriteShape, SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAspectMode, SvgBoundsMode,
+    TextureAtlas, TileChunk, Tilemap, Tileset, Transform, TransformCache,
 };
 
 pub const TYPE_NAME_NAME: &str = "replicant::Name";
@@ -35,6 +35,7 @@ pub const TYPE_NAME_TRANSFORM: &str = "replicant::Transform";
 pub const TYPE_NAME_CAMERA: &str = "replicant::Camera";
 pub const TYPE_NAME_CAMERA_2D: &str = "replicant::Camera2d";
 pub const TYPE_NAME_SPRITE: &str = "replicant::Sprite";
+pub const TYPE_NAME_SVG_2D: &str = "replicant::Svg2d";
 pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
 pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
 pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
@@ -98,6 +99,15 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         serialize: serialize_sprite,
         deserialize: deserialize_sprite,
         remove: remove_sprite,
+        remap_entities: None,
+    })?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_SVG_2D,
+        type_id: TypeId::of::<Svg2d>(),
+        is_tag: false,
+        serialize: serialize_svg_2d,
+        deserialize: deserialize_svg_2d,
+        remove: remove_svg_2d,
         remap_entities: None,
     })?;
     registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
@@ -816,6 +826,115 @@ fn deserialize_sprite(
 
 fn remove_sprite(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
     Ok(world.remove_component::<Sprite>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Svg2d proxy (serializes SVG asset path & visual/sizing fields)
+// ---------------------------------------------------------------------------
+
+const fn default_units_per_svg_unit() -> f32 {
+    DEFAULT_UNITS_PER_SVG_UNIT
+}
+
+const fn default_svg_blend() -> SerializedBlendMode2d {
+    SerializedBlendMode2d::Premultiplied
+}
+
+const fn default_aa_fringe_px() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Svg2dProxy {
+    #[serde(default)]
+    asset: Option<String>,
+    #[serde(default)]
+    size: Option<Vec2>,
+    #[serde(default = "default_units_per_svg_unit")]
+    units_per_svg_unit: f32,
+    #[serde(default)]
+    aspect_mode: SvgAspectMode,
+    #[serde(default)]
+    bounds_mode: SvgBoundsMode,
+    #[serde(default = "default_sprite_anchor")]
+    anchor: Vec2,
+    #[serde(default = "default_sprite_color")]
+    color: [u8; 4],
+    #[serde(default)]
+    flip_x: bool,
+    #[serde(default)]
+    flip_y: bool,
+    #[serde(default = "default_svg_blend")]
+    blend: SerializedBlendMode2d,
+    #[serde(default)]
+    hard_edges: bool,
+    #[serde(default = "default_aa_fringe_px")]
+    aa_fringe_px: f32,
+    #[serde(default = "default_light_layers")]
+    light_layers: u32,
+    #[serde(default)]
+    unlit: bool,
+    #[serde(default = "default_true")]
+    visible: bool,
+}
+
+fn serialize_svg_2d(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let svg = world.get::<Svg2d>(entity)?;
+    let proxy = Svg2dProxy {
+        asset: resolve_handle_path(world, svg.asset.as_ref()),
+        size: svg.size,
+        units_per_svg_unit: svg.units_per_svg_unit,
+        aspect_mode: svg.aspect_mode,
+        bounds_mode: svg.bounds_mode,
+        anchor: svg.anchor,
+        color: svg.color.to_rgba_u8(),
+        flip_x: svg.flip_x,
+        flip_y: svg.flip_y,
+        blend: svg.blend.into(),
+        hard_edges: svg.hard_edges,
+        aa_fringe_px: svg.aa_fringe_px,
+        light_layers: svg.light_layers,
+        unlit: svg.unlit,
+        visible: svg.visible,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_svg_2d(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: Svg2dProxy = from_scene_value(value)?;
+    let asset = load_optional_asset::<SvgAsset>(proxy.asset.as_deref(), ctx)?;
+    let svg = Svg2d {
+        asset,
+        size: proxy.size,
+        units_per_svg_unit: proxy.units_per_svg_unit,
+        aspect_mode: proxy.aspect_mode,
+        bounds_mode: proxy.bounds_mode,
+        anchor: proxy.anchor,
+        color: Color(proxy.color),
+        flip_x: proxy.flip_x,
+        flip_y: proxy.flip_y,
+        blend: proxy.blend.into(),
+        hard_edges: proxy.hard_edges,
+        aa_fringe_px: proxy.aa_fringe_px,
+        light_layers: proxy.light_layers,
+        unlit: proxy.unlit,
+        visible: proxy.visible,
+    };
+    world.add_component(entity, svg)?;
+    Ok(())
+}
+
+fn remove_svg_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<Svg2d>(entity)?.is_some())
 }
 
 // ---------------------------------------------------------------------------

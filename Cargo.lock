@@ -4218,6 +4218,7 @@ dependencies = [
  "replicant_rhi",
  "replicant_script_sdk",
  "replicant_scripting",
+ "replicant_svg",
  "replicant_text",
  "ron",
  "serde",
