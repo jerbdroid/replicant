@@ -31,6 +31,10 @@ struct Light2dBvhPushConstants {
     uint base_light;
     uint bvh_node_buf;
     uint bvh_node_count;
+    uint light_layers_tex;
+    uint _pad2;
+    uint _pad3;
+    uint _pad4;
 };
 
 [[vk::push_constant]]
@@ -44,7 +48,7 @@ struct VertexOutput {
     nointerpolation float4 cone_params          : TEXCOORD3;
     nointerpolation float3 height_softness_near : TEXCOORD4;
     nointerpolation uint   light_flags          : TEXCOORD5;
-    nointerpolation uint2  shadow_mask_group    : TEXCOORD6;
+    nointerpolation uint3  shadow_mask_group_light : TEXCOORD6;
 };
 
 // Tests whether the finite 2D ray segment `origin -> target` intersects an AABB expanded by
@@ -140,6 +144,14 @@ float ray_segment_visibility(float2 origin, float2 target, float2 a, float2 b, f
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
+    if (l2d_pc.light_layers_tex != BINDLESS_INVALID) {
+        uint pixel_layers = g_uint_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
+            .Load(int3(int2(input.clip_position.xy), 0));
+        if ((input.shadow_mask_group_light.z & pixel_layers) == 0u) {
+            discard;
+        }
+    }
+
     float2 light_pos = input.pos_radius_falloff.xy;
     float  radius    = max(input.pos_radius_falloff.z, 1e-4);
     float  falloff   = max(input.pos_radius_falloff.w, 0.1);
@@ -201,8 +213,8 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         ByteAddressBuffer occ_buf = g_buffers[NonUniformResourceIndex(l2d_pc.occluder_buf)];
         ByteAddressBuffer bvh_buf = g_buffers[NonUniformResourceIndex(l2d_pc.bvh_node_buf)];
         float softness = max(input.height_softness_near.y, 0.0);
-        uint light_shadow_mask = input.shadow_mask_group.x;
-        uint light_shadow_group = input.shadow_mask_group.y;
+        uint light_shadow_mask = input.shadow_mask_group_light.x;
+        uint light_shadow_group = input.shadow_mask_group_light.y;
 
         uint stack[32];
         uint sp = 1u;

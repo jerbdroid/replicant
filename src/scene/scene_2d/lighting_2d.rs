@@ -167,6 +167,9 @@ pub struct AmbientLight2d {
     pub exposure: f32,
     /// Forces the 2D lighting pass on even when zero [`PointLight2d`] entities exist.
     pub enabled: bool,
+    /// 32-bit light layer mask tested against `Sprite::light_layers` / `Tilemap::light_layers`.
+    #[serde(default = "default_light_mask")]
+    pub light_mask: u32,
     /// Selects between [`LightingMode2d::Analytical`] and [`LightingMode2d::RayTraced`].
     #[serde(default)]
     pub mode: LightingMode2d,
@@ -182,6 +185,7 @@ impl Default for AmbientLight2d {
             intensity: 1.0,
             exposure: 1.0,
             enabled: false,
+            light_mask: default_light_mask(),
             mode: LightingMode2d::Analytical,
             ray_traced: RayTracedLighting2dSettings::default(),
         }
@@ -196,6 +200,7 @@ impl AmbientLight2d {
             intensity,
             exposure: 1.0,
             enabled: true,
+            light_mask: default_light_mask(),
             mode: LightingMode2d::Analytical,
             ray_traced: RayTracedLighting2dSettings::default(),
         }
@@ -205,6 +210,13 @@ impl AmbientLight2d {
     #[must_use]
     pub const fn with_exposure(mut self, exposure: f32) -> Self {
         self.exposure = exposure;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_light_mask(mut self, light_mask: u32) -> Self {
+        self.light_mask = light_mask;
         self
     }
 
@@ -229,6 +241,10 @@ pub const FRUSTUM_MIN_OUTER_ANGLE_RAD: f32 = 0.5 * PI / 180.0;
 pub const FRUSTUM_MAX_OUTER_ANGLE_RAD: f32 = 85.0 * PI / 180.0;
 
 const fn default_shadow_mask() -> u32 {
+    u32::MAX
+}
+
+const fn default_light_mask() -> u32 {
     u32::MAX
 }
 
@@ -301,6 +317,9 @@ pub struct PointLight2d {
     /// Optional self-exclusion group ID (`0` = disabled; skips occluders with the same non-zero ID).
     #[serde(default)]
     pub shadow_group: u32,
+    /// 32-bit light layer mask tested against `Sprite::light_layers` / `Tilemap::light_layers`.
+    #[serde(default = "default_light_mask")]
+    pub light_mask: u32,
     pub enabled: bool,
 }
 
@@ -319,6 +338,7 @@ impl Default for PointLight2d {
             shadow_softness: 0.12,
             shadow_mask: default_shadow_mask(),
             shadow_group: 0,
+            light_mask: default_light_mask(),
             enabled: true,
         }
     }
@@ -392,6 +412,7 @@ impl PointLight2d {
             shadow_softness: 0.12,
             shadow_mask: default_shadow_mask(),
             shadow_group: 0,
+            light_mask: default_light_mask(),
             enabled: true,
         }
     }
@@ -412,6 +433,7 @@ impl PointLight2d {
             shadow_softness: 0.12,
             shadow_mask: default_shadow_mask(),
             shadow_group: 0,
+            light_mask: default_light_mask(),
             enabled: true,
         }
     }
@@ -474,6 +496,13 @@ impl PointLight2d {
     #[must_use]
     pub const fn with_shadow_group(mut self, shadow_group: u32) -> Self {
         self.shadow_group = shadow_group;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_light_mask(mut self, light_mask: u32) -> Self {
+        self.light_mask = light_mask;
         self
     }
 
@@ -963,6 +992,7 @@ pub struct FrameLight2dStaging {
     pub debug_view: LightingDebugView2d,
     pub scene_dims: (u32, u32),
     pub ambient_rgb: [f32; 3],
+    pub ambient_light_mask: u32,
     pub exposure: f32,
     pub lights: Vec<GpuLight2d>,
     pub occluders: Vec<GpuOccluderSegment2d>,
@@ -981,6 +1011,7 @@ impl FrameLight2dStaging {
         self.mode = LightingMode2d::Analytical;
         self.debug_view = LightingDebugView2d::Final;
         self.scene_dims = (1, 1);
+        self.ambient_light_mask = default_light_mask();
         self.lights.clear();
         self.occluders.clear();
         self.emitters.clear();
@@ -1213,7 +1244,8 @@ pub fn extract_lighting_2d_system(
                 near_dist,
                 shadow_mask: light.shadow_mask,
                 shadow_group: light.shadow_group,
-                _pad: [0; 2],
+                light_mask: light.light_mask,
+                _pad: 0,
             });
             stats.submitted_lights += 1;
         }
@@ -1320,6 +1352,7 @@ pub fn extract_lighting_2d_system(
     staging.ray_traced = ambient.ray_traced;
     staging.scene_dims = scene_dims;
     staging.ambient_rgb = ambient.effective_rgb();
+    staging.ambient_light_mask = ambient.light_mask;
     staging.exposure = ambient.exposure;
 
     let max_occluders = match ambient.mode {
@@ -1402,6 +1435,7 @@ mod tests {
         assert!((parsed.intensity - 0.75).abs() < 1e-6);
         assert!((parsed.exposure - 1.25).abs() < 1e-6);
         assert!(parsed.enabled);
+        assert_eq!(parsed.light_mask, u32::MAX);
         assert_eq!(parsed.mode, LightingMode2d::Analytical);
         assert_eq!(parsed.ray_traced, RayTracedLighting2dSettings::default());
     }

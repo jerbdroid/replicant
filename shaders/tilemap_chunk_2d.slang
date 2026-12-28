@@ -17,7 +17,7 @@
 //   float4 z_uv_offset   (offset 16: world_z, offset_uv.x, offset_uv.y, _pad0)
 //   float4 uv_step       (offset 32: tile_uv.x, tile_uv.y, stride_uv.x, stride_uv.y)
 //   uint4  grid_info     (offset 48: tiles_x, tiles_y, tile_data_offset_u32, tileset_cols)
-//   uint4  bindings      (offset 64: texture_idx, sampler_idx, color_rgba8, flags)
+//   uint4  bindings      (offset 64: texture_idx, sampler_idx, color_rgba8, light_layers)
 
 import bindless;
 
@@ -52,6 +52,7 @@ struct VertexOutput {
     nointerpolation float2 stride_uv     : TEXCOORD3;
     nointerpolation uint4  grid_info     : TEXCOORD4;
     nointerpolation uint2  tex_sampler   : TEXCOORD5;
+    nointerpolation uint   light_layers  : TEXCOORD6;
 };
 
 float srgb_channel_to_linear(float c) {
@@ -125,11 +126,11 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.stride_uv = uv_step.zw;
     out.grid_info = grid_info;
     out.tex_sampler = bindings.xy;
+    out.light_layers = bindings.w;
     return out;
 }
 
-[shader("fragment")]
-float4 fs_main(VertexOutput input) : SV_Target0 {
+float4 eval_tile_color(VertexOutput input) {
     uint tiles_x = max(input.grid_info.x, 1u);
     uint tiles_y = max(input.grid_info.y, 1u);
     uint data_offset = input.grid_info.z;
@@ -181,4 +182,26 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         float4(1.0, 1.0, 1.0, 1.0)
     );
     return input.color * texel;
+}
+
+[shader("fragment")]
+float4 fs_main(VertexOutput input) : SV_Target0 {
+    return eval_tile_color(input);
+}
+
+struct FragmentOutputMrt {
+    float4 color        : SV_Target0;
+    uint   light_layers : SV_Target1;
+};
+
+[shader("fragment")]
+FragmentOutputMrt fs_main_mrt(VertexOutput input) {
+    float4 out_color = eval_tile_color(input);
+    if (out_color.a <= 0.001) {
+        discard;
+    }
+    FragmentOutputMrt res;
+    res.color = out_color;
+    res.light_layers = input.light_layers;
+    return res;
 }

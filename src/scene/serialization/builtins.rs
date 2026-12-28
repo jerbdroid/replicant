@@ -736,6 +736,12 @@ struct SpriteProxy {
     reflectivity: f32,
     #[serde(default)]
     ior: f32,
+    #[serde(default = "default_light_layers")]
+    light_layers: u32,
+}
+
+const fn default_light_layers() -> u32 {
+    1
 }
 
 fn serialize_sprite(
@@ -764,6 +770,7 @@ fn serialize_sprite(
         emissive_intensity: sprite.emissive_intensity,
         reflectivity: sprite.reflectivity,
         ior: sprite.ior,
+        light_layers: sprite.light_layers,
     };
     Some(to_scene_value(&proxy))
 }
@@ -801,6 +808,7 @@ fn deserialize_sprite(
         emissive_intensity: proxy.emissive_intensity,
         reflectivity: proxy.reflectivity,
         ior: proxy.ior,
+        light_layers: proxy.light_layers,
     };
     world.add_component(entity, sprite)?;
     Ok(())
@@ -852,6 +860,8 @@ struct TilemapProxy {
     y_sort_offset: f32,
     #[serde(default = "default_true")]
     visible: bool,
+    #[serde(default = "default_light_layers")]
+    light_layers: u32,
     #[serde(default)]
     chunks: Vec<TileChunkProxy>,
 }
@@ -892,6 +902,7 @@ fn serialize_tilemap(
         y_sort_tiles: map.y_sort_tiles,
         y_sort_offset: map.y_sort_offset,
         visible: map.visible,
+        light_layers: map.light_layers,
         chunks,
     };
     Some(to_scene_value(&proxy))
@@ -930,6 +941,7 @@ fn deserialize_tilemap(
         .with_y_sort_tiles(proxy.y_sort_tiles);
     tilemap.y_sort_offset = proxy.y_sort_offset;
     tilemap.visible = proxy.visible;
+    tilemap.light_layers = proxy.light_layers;
 
     for chunk_proxy in proxy.chunks {
         let chunk = TileChunk::from_tiles(chunk_proxy.size.0, chunk_proxy.size.1, chunk_proxy.tiles);

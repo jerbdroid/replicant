@@ -13,6 +13,7 @@ module bindless;
 public static const uint BINDLESS_INVALID = 0xFFFFFFFFu;
 
 [[vk::binding(0, 0)]] public Texture2D                g_textures[];
+[[vk::binding(0, 0)]] public Texture2D<uint>          g_uint_textures[];
 [[vk::binding(1, 0)]] public SamplerState             g_samplers[];
 [[vk::binding(2, 0)]] public ByteAddressBuffer        g_buffers[];
 [[vk::binding(3, 0)]] public RWTexture2D<float4>      g_rw_textures[];

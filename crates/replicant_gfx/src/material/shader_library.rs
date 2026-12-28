@@ -125,10 +125,10 @@ pub mod builtin_shaders {
     pub const PIXEL_UPSCALE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
     /// Size in bytes of `Light2dPushConstants` in `shaders/light_2d.slang`.
-    pub const LIGHT_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+    pub const LIGHT_2D_PUSH_CONSTANT_BYTES: u32 = 48;
 
     /// Size in bytes of `Composite2dPushConstants` in `shaders/composite_2d.slang`.
-    pub const COMPOSITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+    pub const COMPOSITE_2D_PUSH_CONSTANT_BYTES: u32 = 48;
 
     /// Size in bytes of push constants used by the 2D GI compute/apply shaders.
     pub const GI_2D_PUSH_CONSTANT_BYTES: u32 = 32;
@@ -164,10 +164,14 @@ pub mod builtin_shaders {
     const DEBUG_LINE_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_DEBUG_LINE_FS"));
     const SPRITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_VS"));
     const SPRITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS"));
+    const SPRITE_2D_FS_MRT_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS_MRT"));
     const TILEMAP_CHUNK_2D_VS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_VS"));
     const TILEMAP_CHUNK_2D_FS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS"));
+    const TILEMAP_CHUNK_2D_FS_MRT_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS_MRT"));
     const PIXEL_UPSCALE_2D_VS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_VS"));
     const PIXEL_UPSCALE_2D_FS_SPIRV: &[u8] =
@@ -530,6 +534,22 @@ pub mod builtin_shaders {
         )
     }
 
+    /// Built-in 2D bindless sprite MRT fragment shader (`shaders/sprite_2d.slang::fs_main_mrt`)
+    /// writing albedo (`SV_Target0`) and 32-bit light layers (`SV_Target1`, `R32Uint`).
+    #[must_use]
+    pub fn sprite_2d_fs_mrt() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "sprite_2d_fs_mrt",
+            "fs_main_mrt",
+            ShaderStage::Fragment,
+            SPRITE_2D_FS_MRT_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SPRITE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
     /// Built-in 2D chunked tilemap vertex shader (`shaders/tilemap_chunk_2d.slang::vs_main`).
     #[must_use]
     pub fn tilemap_chunk_2d_vs() -> ShaderAsset {
@@ -553,6 +573,22 @@ pub mod builtin_shaders {
             "fs_main",
             ShaderStage::Fragment,
             TILEMAP_CHUNK_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D chunked tilemap MRT fragment shader (`shaders/tilemap_chunk_2d.slang::fs_main_mrt`)
+    /// writing albedo (`SV_Target0`) and 32-bit light layers (`SV_Target1`, `R32Uint`).
+    #[must_use]
+    pub fn tilemap_chunk_2d_fs_mrt() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "tilemap_chunk_2d_fs_mrt",
+            "fs_main_mrt",
+            ShaderStage::Fragment,
+            TILEMAP_CHUNK_2D_FS_MRT_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,

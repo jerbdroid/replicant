@@ -1,11 +1,11 @@
 // World-space 2D bindless mega-batched sprite shader for Replicant.
 //
 // Reads a 64-byte `ViewHeader2d` (`float4x4 view_proj`) at `pc.header_byte_offset`
-// and 64-byte `GpuSpriteInstance` records starting at `pc.instance_base_byte_offset`
+// and 80-byte `GpuSpriteInstance` records starting at `pc.instance_base_byte_offset`
 // from the global bindless `g_buffers[]` heap with zero vertex buffers
 // (`draw(6, instance_count, 0, 0)`).
 //
-// `GpuSpriteInstance` layout (64 bytes, 16-byte aligned):
+// `GpuSpriteInstance` layout (80 bytes, 16-byte aligned):
 //   float4 basis_xy    (offset  0: col0.x, col0.y, col1.x, col1.y; scaled by world size)
 //   float4 origin_z    (offset 16: origin.x, origin.y, world_z, shape_param0)
 //   uint   uv_min_pack (offset 32: u16x2 unorm16, top-left texel UV)
@@ -17,6 +17,8 @@
 //   uint   sampler_idx (offset 52: BindlessSamplerIndex)
 //   uint   normal_idx  (offset 56: optional 2D lighting normal map)
 //   uint   custom_data (offset 60: packed shape_param1, e.g. sides | (unorm16 << 16))
+//   uint   light_layers(offset 64: 32-bit 2D light layer mask; 0 = unlit)
+//   uint3  _pad        (offset 68..80)
 //
 // Push constants (32 bytes):
 //   uint  sprite_buf                (offset  0, BindlessStorageBufferIndex)
@@ -79,6 +81,7 @@ struct VertexOutput {
     nointerpolation float shape_p0    : TEXCOORD6;
     nointerpolation uint  shape_p1    : TEXCOORD7;
     nointerpolation float4 uv_bounds  : TEXCOORD8;
+    nointerpolation uint light_layers : TEXCOORD9;
 };
 
 struct SdfSample {
@@ -369,12 +372,13 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     float4x4 view_proj = load_mat4(buf, sp_pc.header_byte_offset);
 
     uint idx = sp_pc.base_instance + instance_id;
-    uint byte_offset = sp_pc.instance_base_byte_offset + idx * 64u;
+    uint byte_offset = sp_pc.instance_base_byte_offset + idx * 80u;
 
     uint4 raw0 = buf.Load4(byte_offset +  0u);
     uint4 raw1 = buf.Load4(byte_offset + 16u);
     uint4 raw2 = buf.Load4(byte_offset + 32u);
     uint4 raw3 = buf.Load4(byte_offset + 48u);
+    uint4 raw4 = buf.Load4(byte_offset + 64u);
 
     float4 basis = asfloat(raw0);
     float4 origin_z = asfloat(raw1);
@@ -444,11 +448,11 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.shape_p0 = origin_z.w;
     out.shape_p1 = raw3.w;
     out.uv_bounds = float4(min(uv_min, uv_max), max(uv_min, uv_max));
+    out.light_layers = raw4.x;
     return out;
 }
 
-[shader("fragment")]
-float4 fs_main(VertexOutput input) : SV_Target0 {
+float4 eval_sprite_color(VertexOutput input) {
     float4 out_color;
     if ((input.sprite_flags & SPRITE_FLAG_SOLID) != 0u || input.texture_idx == BINDLESS_INVALID) {
         out_color = input.color;
@@ -517,4 +521,26 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     }
 
     return out_color;
+}
+
+[shader("fragment")]
+float4 fs_main(VertexOutput input) : SV_Target0 {
+    return eval_sprite_color(input);
+}
+
+struct FragmentOutputMrt {
+    float4 color        : SV_Target0;
+    uint   light_layers : SV_Target1;
+};
+
+[shader("fragment")]
+FragmentOutputMrt fs_main_mrt(VertexOutput input) {
+    float4 out_color = eval_sprite_color(input);
+    if (out_color.a <= 0.001) {
+        discard;
+    }
+    FragmentOutputMrt res;
+    res.color = out_color;
+    res.light_layers = input.light_layers;
+    return res;
 }

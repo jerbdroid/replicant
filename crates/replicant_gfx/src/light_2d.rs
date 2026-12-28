@@ -33,6 +33,9 @@ pub const OCCLUDER_2D_CULL_MASK: u32 = 0x3;
 /// Default `Rgba16Float` HDR lightmap format.
 pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+/// Per-pixel 32-bit light-layer mask G-buffer format (`R32Uint`).
+pub const LIGHT_LAYERS_2D_FORMAT: TextureFormat = TextureFormat::R32Uint;
+
 /// Maximum occluder segments evaluated per light in [`Light2dTraceMode::Analytical`] mode.
 pub const ANALYTICAL_MAX_OCCLUDERS_2D: u32 = 512;
 
@@ -72,7 +75,9 @@ pub struct GpuLight2d {
     pub shadow_mask: u32,
     /// Optional self-exclusion group ID (`0` = disabled; skips occluders with the same non-zero ID).
     pub shadow_group: u32,
-    pub _pad: [u32; 2],
+    /// 32-bit light layer mask tested against per-pixel `light_layers` (`R32Uint` G-buffer).
+    pub light_mask: u32,
+    pub _pad: u32,
 }
 
 impl GpuLight2d {
@@ -97,8 +102,8 @@ impl GpuLight2d {
         dst.extend_from_slice(&self.near_dist.to_le_bytes());
         dst.extend_from_slice(&self.shadow_mask.to_le_bytes());
         dst.extend_from_slice(&self.shadow_group.to_le_bytes());
-        dst.extend_from_slice(&self._pad[0].to_le_bytes());
-        dst.extend_from_slice(&self._pad[1].to_le_bytes());
+        dst.extend_from_slice(&self.light_mask.to_le_bytes());
+        dst.extend_from_slice(&self._pad.to_le_bytes());
     }
 }
 
@@ -137,10 +142,12 @@ impl GpuOccluderSegment2d {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameLight2dData {
     pub ambient_clear: [f32; 4],
+    pub ambient_light_mask: u32,
+    pub use_light_layers: bool,
     pub exposure: f32,
     pub debug_view: LightingDebugView2d,
     pub light_pipeline: PipelineId,
-    pub light_push_constants: [u8; 32],
+    pub light_push_constants: [u8; 48],
     pub light_count: u32,
     pub occluder_buf: u32,
     pub occluder_count: u32,
@@ -291,7 +298,8 @@ impl Light2dRenderer {
         occluders: &[GpuOccluderSegment2d],
         mode: Light2dTraceMode,
     ) -> RhiResult<FrameLight2dData> {
-        let mut light_pc = [0u8; 32];
+        let mut light_pc = [0u8; 48];
+        light_pc[32..36].copy_from_slice(&BindlessTextureIndex::INVALID.raw().to_le_bytes());
         let light_count = lights.len() as u32;
         let use_bvh = mode == Light2dTraceMode::RayTracedBvh && !occluders.is_empty();
 
@@ -375,6 +383,8 @@ impl Light2dRenderer {
 
         Ok(FrameLight2dData {
             ambient_clear: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
+            ambient_light_mask: u32::MAX,
+            use_light_layers: false,
             exposure: exposure.max(0.0),
             debug_view: LightingDebugView2d::Final,
             light_pipeline: if use_bvh {
@@ -418,24 +428,45 @@ pub fn record_light_2d_pass(
     dimensions: (u32, u32),
     light_data: FrameLight2dData,
 ) {
+    record_light_2d_pass_with_layers(graph, lightmap_target, None, dimensions, light_data);
+}
+
+/// Appends the additive 2D lightmap accumulation pass onto `lightmap_target` (`Rgba16Float`),
+/// optionally reading a per-pixel `R32Uint` `light_layers_tex` G-buffer for early-out layer culling.
+pub fn record_light_2d_pass_with_layers(
+    graph: &mut RenderGraph,
+    lightmap_target: GraphTexture,
+    light_layers_tex: Option<GraphTexture>,
+    dimensions: (u32, u32),
+    light_data: FrameLight2dData,
+) {
     let width = dimensions.0.max(1);
     let height = dimensions.1.max(1);
+    let clear_color = if light_layers_tex.is_some() {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        light_data.ambient_clear
+    };
 
     graph.add_render_pass("light_2d", |pass| {
         pass.weight((light_data.light_count * 2).max(15));
-        pass.write_color(
-            lightmap_target,
-            LoadOp::Clear(light_data.ambient_clear),
-            StoreOp::Store,
-        );
-        move |encoder, _resources| {
+        if let Some(layers_tex) = light_layers_tex {
+            pass.read_texture(layers_tex);
+        }
+        pass.write_color(lightmap_target, LoadOp::Clear(clear_color), StoreOp::Store);
+        move |encoder, resources| {
             let vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
             let sc = ScissorRect::new(0, 0, width, height);
             encoder.set_viewport(vp);
             encoder.set_scissor(sc);
             if light_data.light_count > 0 {
+                let layers_idx = light_layers_tex
+                    .and_then(|t| resources.texture_sampled_index(t))
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let mut pc = light_data.light_push_constants;
+                pc[32..36].copy_from_slice(&layers_idx.raw().to_le_bytes());
                 encoder.set_pipeline(light_data.light_pipeline);
-                encoder.set_push_constants(&light_data.light_push_constants);
+                encoder.set_push_constants(&pc);
                 encoder.draw(6, light_data.light_count, 0, 0);
             }
         }
@@ -451,6 +482,29 @@ pub fn record_composite_2d_pass(
     dimensions: (u32, u32),
     light_data: FrameLight2dData,
 ) {
+    record_composite_2d_pass_with_layers(
+        graph,
+        albedo_tex,
+        lightmap_tex,
+        None,
+        dst_target,
+        dimensions,
+        light_data,
+    );
+}
+
+/// Appends the fullscreen composite pass multiplying `albedo_tex` by `lightmap_tex` into `dst_target`,
+/// optionally reading a per-pixel `R32Uint` `light_layers_tex` G-buffer for unlit passthrough
+/// (`pixel_layers == 0`) and masked ambient illumination (`ambient_light_mask`).
+pub fn record_composite_2d_pass_with_layers(
+    graph: &mut RenderGraph,
+    albedo_tex: GraphTexture,
+    lightmap_tex: GraphTexture,
+    light_layers_tex: Option<GraphTexture>,
+    dst_target: GraphTexture,
+    dimensions: (u32, u32),
+    light_data: FrameLight2dData,
+) {
     let width = dimensions.0.max(1);
     let height = dimensions.1.max(1);
 
@@ -458,6 +512,9 @@ pub fn record_composite_2d_pass(
         pass.weight(15);
         pass.read_texture(albedo_tex);
         pass.read_texture(lightmap_tex);
+        if let Some(layers_tex) = light_layers_tex {
+            pass.read_texture(layers_tex);
+        }
         pass.write_color(dst_target, LoadOp::DontCare, StoreOp::Store);
         move |encoder, resources| {
             let albedo_idx = resources
@@ -466,16 +523,24 @@ pub fn record_composite_2d_pass(
             let light_idx = resources
                 .texture_sampled_index(lightmap_tex)
                 .unwrap_or(BindlessTextureIndex::INVALID);
+            let layers_idx = light_layers_tex
+                .and_then(|t| resources.texture_sampled_index(t))
+                .unwrap_or(BindlessTextureIndex::INVALID);
             encoder.set_viewport(Viewport::new(0.0, 0.0, width as f32, height as f32));
             encoder.set_scissor(ScissorRect::new(0, 0, width, height));
             encoder.set_pipeline(light_data.composite_pipeline);
 
-            let mut pc = [0u8; 32];
+            let mut pc = [0u8; 48];
             pc[0..4].copy_from_slice(&albedo_idx.raw().to_le_bytes());
             pc[4..8].copy_from_slice(&light_idx.raw().to_le_bytes());
             pc[8..12].copy_from_slice(&light_data.composite_sampler.raw().to_le_bytes());
             pc[12..16].copy_from_slice(&light_data.exposure.to_le_bytes());
             pc[16..20].copy_from_slice(&(light_data.debug_view as u32).to_le_bytes());
+            pc[20..24].copy_from_slice(&layers_idx.raw().to_le_bytes());
+            pc[24..28].copy_from_slice(&light_data.ambient_light_mask.to_le_bytes());
+            pc[32..36].copy_from_slice(&light_data.ambient_clear[0].to_le_bytes());
+            pc[36..40].copy_from_slice(&light_data.ambient_clear[1].to_le_bytes());
+            pc[40..44].copy_from_slice(&light_data.ambient_clear[2].to_le_bytes());
             encoder.set_push_constants(&pc);
             encoder.draw(3, 1, 0, 0);
         }
@@ -515,7 +580,8 @@ mod tests {
                 near_dist: 0.0,
                 shadow_mask: u32::MAX,
                 shadow_group: 0,
-                _pad: [0; 2],
+                light_mask: u32::MAX,
+                _pad: 0,
             },
             GpuLight2d {
                 pos_radius_falloff: [-1.0, 0.5, 8.0, 1.8],
@@ -531,7 +597,8 @@ mod tests {
                 near_dist: 0.0,
                 shadow_mask: u32::MAX,
                 shadow_group: 0,
-                _pad: [0; 2],
+                light_mask: u32::MAX,
+                _pad: 0,
             },
             GpuLight2d {
                 pos_radius_falloff: [-2.0, -0.5, 9.5, 2.0],
@@ -547,7 +614,8 @@ mod tests {
                 near_dist: 1.5,
                 shadow_mask: u32::MAX,
                 shadow_group: 0,
-                _pad: [0; 2],
+                light_mask: u32::MAX,
+                _pad: 0,
             },
         ];
         let occluders = vec![GpuOccluderSegment2d {
@@ -645,6 +713,152 @@ mod tests {
         transient2.release(&mut engine.device).unwrap();
 
         renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn light_2d_mrt_light_layers_encodes_on_headless_gpu() {
+        use crate::color::Color;
+        use crate::sprite_2d::{
+            BlendMode2d, Frame2dDraw, GpuSpriteInstance, Sprite2dBatch, Sprite2dRenderer,
+            record_2d_lit_pass_mrt,
+        };
+        use glam::Vec2;
+
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "light_2d_layers_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut sprite_renderer =
+            Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let mut light_renderer =
+            Light2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+
+        let mut unlit_inst = GpuSpriteInstance::from_world_matrix(
+            Mat4::IDENTITY,
+            Vec2::new(2.0, 2.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::WHITE,
+            0,
+            None,
+            sprite_renderer.nearest_sampler_bindless(),
+        );
+        unlit_inst.light_layers = 0;
+
+        let mut layer1_inst = unlit_inst;
+        layer1_inst.light_layers = 1 << 1;
+
+        let instances = [unlit_inst, layer1_inst];
+        let batches = [Sprite2dBatch {
+            blend: BlendMode2d::Alpha,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 2,
+            sort_key: 0,
+        }];
+        let mut frame_2d = Frame2dDraw::new();
+        sprite_renderer
+            .upload_and_emit_split_with_mrt(
+                &mut engine,
+                Mat4::IDENTITY,
+                &instances,
+                &batches,
+                &[],
+                true,
+                &mut frame_2d,
+            )
+            .unwrap();
+
+        let lights = [GpuLight2d {
+            pos_radius_falloff: [0.0, 0.0, 5.0, 2.0],
+            color_intensity: [1.0, 0.5, 0.25, 2.0],
+            cone_params: [1.0, 0.0, -1.0, -2.0],
+            height_softness: [0.5, 0.1],
+            flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
+            near_dist: 0.0,
+            shadow_mask: u32::MAX,
+            shadow_group: 0,
+            light_mask: 1 << 1,
+            _pad: 0,
+        }];
+        let mut data = light_renderer
+            .upload_and_build(
+                &mut engine,
+                Mat4::IDENTITY,
+                [0.1, 0.1, 0.1],
+                1.0,
+                &lights,
+                &[],
+            )
+            .unwrap();
+        data.ambient_light_mask = 1 << 1;
+        data.use_light_layers = true;
+
+        let mut graph = RenderGraph::new();
+        let albedo = graph.create_transient_texture(TextureDesc {
+            label: Some("albedo".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let light_layers = graph.create_transient_texture(TextureDesc {
+            label: Some("light_layers".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHT_LAYERS_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let lightmap = graph.create_transient_texture(TextureDesc {
+            label: Some("lightmap".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHTMAP_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let output = graph.create_color_target("out", 64, 64, TextureFormat::Rgba8Unorm);
+
+        record_2d_lit_pass_mrt(
+            &mut graph,
+            albedo,
+            light_layers,
+            (64, 64),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+        record_light_2d_pass_with_layers(&mut graph, lightmap, Some(light_layers), (64, 64), data);
+        record_composite_2d_pass_with_layers(
+            &mut graph,
+            albedo,
+            lightmap,
+            Some(light_layers),
+            output,
+            (64, 64),
+            data,
+        );
+
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 3);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        light_renderer.retire(&mut engine).unwrap();
+        sprite_renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();
     }
 }

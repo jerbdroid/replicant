@@ -310,6 +310,9 @@ pub struct Tilemap {
     pub y_sort_tiles: bool,
     pub y_sort_offset: f32,
     pub visible: bool,
+    /// 32-bit 2D light layer bitmask tested against [`PointLight2d::light_mask`] and
+    /// [`AmbientLight2d::light_mask`] (`0` = unaffected by lighting / unlit; default `1`).
+    pub light_layers: u32,
     chunks: HashMap<(i32, i32), TileChunk>,
 }
 
@@ -327,6 +330,7 @@ impl Tilemap {
             y_sort_tiles: false,
             y_sort_offset: 0.0,
             visible: true,
+            light_layers: 1,
             chunks: HashMap::new(),
         }
     }
@@ -356,6 +360,14 @@ impl Tilemap {
     #[must_use]
     pub const fn with_y_sort_tiles(mut self, enabled: bool) -> Self {
         self.y_sort_tiles = enabled;
+        self
+    }
+
+    /// Sets the 32-bit 2D light layer membership mask (`0` = unlit; default `1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_light_layers(mut self, light_layers: u32) -> Self {
+        self.light_layers = light_layers;
         self
     }
 
@@ -606,7 +618,7 @@ pub fn extract_tilemaps_2d_system(
                                 tile_origin.y,
                                 world_z,
                             ));
-                            let inst = GpuSpriteInstance::from_world_matrix(
+                            let mut inst = GpuSpriteInstance::from_world_matrix(
                                 world_mat,
                                 map.tile_world_size,
                                 Vec2::ZERO,
@@ -617,6 +629,7 @@ pub fn extract_tilemaps_2d_system(
                                 Some(tex_bindless),
                                 BindlessSamplerIndex::INVALID,
                             );
+                            inst.light_layers = map.light_layers;
                             let tile_sort = SortOrder2d {
                                 layer: sort.layer,
                                 order_in_layer: sort.order_in_layer,
@@ -649,7 +662,7 @@ pub fn extract_tilemaps_2d_system(
                     .tile_data
                     .extend(chunk.tiles().iter().map(|t| t.0));
 
-                let desc = GpuTileChunkDesc::new(
+                let mut desc = GpuTileChunkDesc::new(
                     [chunk_origin.x, chunk_origin.y],
                     [chunk_world_w, chunk_world_h],
                     world_z,
@@ -663,6 +676,7 @@ pub fn extract_tilemaps_2d_system(
                     BindlessSamplerIndex::INVALID,
                     map.tint,
                 );
+                desc.bindings[3] = map.light_layers;
                 let sort_key = SpriteSortKey::build(
                     SortOrder2d::new(sort.layer, sort.order_in_layer),
                     chunk_origin.y,

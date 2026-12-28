@@ -189,7 +189,7 @@ impl BlendMode2d {
     }
 }
 
-/// 64-byte GPU-friendly 2D sprite instance (vertex-pulled via `g_buffers[]`).
+/// 80-byte GPU-friendly 2D sprite instance (vertex-pulled via `g_buffers[]`).
 ///
 /// Layout matches `shaders/sprite_2d.slang` verbatim.
 #[repr(C)]
@@ -216,10 +216,14 @@ pub struct GpuSpriteInstance {
     pub normal_idx: u32,
     /// Packed per-shape secondary payload (`shape_param1`, e.g., `sides | (unorm16 << 16)`).
     pub custom_data: u32,
+    /// 32-bit 2D light layer membership mask (`0` = unaffected by lighting / unlit; default `1`).
+    pub light_layers: u32,
+    /// Reserved 16-byte alignment padding.
+    pub _pad: [u32; 3],
 }
 
 impl GpuSpriteInstance {
-    pub const STRIDE: usize = 64;
+    pub const STRIDE: usize = 80;
 
     /// Encodes a `[0.0, 1.0]` UV coordinate as `u16`.
     #[inline]
@@ -418,10 +422,12 @@ impl GpuSpriteInstance {
             sampler_idx: sampler.raw(),
             normal_idx: BindlessTextureIndex::INVALID.raw(),
             custom_data: 0,
+            light_layers: 1,
+            _pad: [0; 3],
         }
     }
 
-    /// Serializes this sprite instance into 64 little-endian bytes.
+    /// Serializes this sprite instance into 80 little-endian bytes.
     #[inline]
     pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
         for v in self.basis_xy {
@@ -440,6 +446,10 @@ impl GpuSpriteInstance {
         dst.extend_from_slice(&self.sampler_idx.to_le_bytes());
         dst.extend_from_slice(&self.normal_idx.to_le_bytes());
         dst.extend_from_slice(&self.custom_data.to_le_bytes());
+        dst.extend_from_slice(&self.light_layers.to_le_bytes());
+        for p in self._pad {
+            dst.extend_from_slice(&p.to_le_bytes());
+        }
     }
 }
 
@@ -592,8 +602,10 @@ fn is_srgb_format(format: TextureFormat) -> bool {
 /// and a per-frame-in-flight [`RingStorageBuffer`].
 pub struct Sprite2dRenderer {
     pipelines: [PipelineId; BlendMode2d::COUNT],
+    pipelines_mrt: [PipelineId; BlendMode2d::COUNT],
     vs_module: ShaderModuleId,
     fs_module: ShaderModuleId,
+    fs_mrt_module: ShaderModuleId,
     upscale_pipeline: PipelineId,
     upscale_vs_module: ShaderModuleId,
     upscale_fs_module: ShaderModuleId,
@@ -612,8 +624,10 @@ impl Sprite2dRenderer {
     pub fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> RhiResult<Self> {
         let vs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_vs())?;
         let fs_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_fs())?;
+        let fs_mrt_module = engine.create_shader_asset(&builtin_shaders::sprite_2d_fs_mrt())?;
 
         let mut pipelines = [PipelineId::new(0, 0); BlendMode2d::COUNT];
+        let mut pipelines_mrt = [PipelineId::new(0, 0); BlendMode2d::COUNT];
         for (i, blend) in BlendMode2d::ALL.iter().enumerate() {
             let mut desc = GraphicsPipelineDesc::new(vs_module);
             desc.label = Some(format!("sprite_2d_{blend:?}"));
@@ -629,6 +643,18 @@ impl Sprite2dRenderer {
             }];
             desc.push_constant_bytes = builtin_shaders::SPRITE_2D_PUSH_CONSTANT_BYTES;
             pipelines[i] = engine.create_graphics_pipeline(&desc)?;
+
+            let mut mrt_desc = desc;
+            mrt_desc.label = Some(format!("sprite_2d_mrt_{blend:?}"));
+            mrt_desc.fragment_shader = Some(fs_mrt_module);
+            mrt_desc.color_targets = vec![
+                ColorTargetState {
+                    format: target_format,
+                    blend: Some(blend.blend_state()),
+                },
+                ColorTargetState::opaque(TextureFormat::R32Uint),
+            ];
+            pipelines_mrt[i] = engine.create_graphics_pipeline(&mrt_desc)?;
         }
 
         let upscale_vs_module =
@@ -661,8 +687,10 @@ impl Sprite2dRenderer {
 
         Ok(Self {
             pipelines,
+            pipelines_mrt,
             vs_module,
             fs_module,
+            fs_mrt_module,
             upscale_pipeline,
             upscale_vs_module,
             upscale_fs_module,
@@ -736,6 +764,31 @@ impl Sprite2dRenderer {
         unlit_batches: &[Sprite2dBatch],
         out: &mut Frame2dDraw,
     ) -> RhiResult<()> {
+        self.upload_and_emit_split_with_mrt(
+            engine,
+            view_proj,
+            instances,
+            lit_batches,
+            unlit_batches,
+            false,
+            out,
+        )
+    }
+
+    /// Uploads `view_proj` and `instances` once into the next ring slot and emits
+    /// `lit_batches` into `out.packets` (using the MRT light-layers pipeline when `use_mrt`
+    /// is `true`) and `unlit_batches` into `out.unlit_packets` (always single-RT).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_and_emit_split_with_mrt(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        instances: &[GpuSpriteInstance],
+        lit_batches: &[Sprite2dBatch],
+        unlit_batches: &[Sprite2dBatch],
+        use_mrt: bool,
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
         if instances.is_empty() || (lit_batches.is_empty() && unlit_batches.is_empty()) {
             return Ok(());
         }
@@ -765,7 +818,7 @@ impl Sprite2dRenderer {
         let header_byte_offset: u32 = 0;
         let instance_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
 
-        let build_packet = |batch: &Sprite2dBatch| {
+        let build_packet = |batch: &Sprite2dBatch, pipeline_table: &[PipelineId; BlendMode2d::COUNT]| {
             let mut batch_pc_flags = pc_flags;
             if matches!(batch.blend, BlendMode2d::Premultiplied | BlendMode2d::Multiply) {
                 batch_pc_flags |= PC_FLAG_PREMULTIPLY_COVERAGE;
@@ -778,7 +831,7 @@ impl Sprite2dRenderer {
             pc[16..20].copy_from_slice(&batch_pc_flags.to_le_bytes());
 
             Sprite2dDrawPacket {
-                pipeline: self.pipelines[batch.blend.as_index()],
+                pipeline: pipeline_table[batch.blend.as_index()],
                 push_constants: pc,
                 scissor: batch.scissor,
                 instance_count: batch.instance_count,
@@ -786,14 +839,19 @@ impl Sprite2dRenderer {
             }
         };
 
+        let lit_pipelines = if use_mrt {
+            &self.pipelines_mrt
+        } else {
+            &self.pipelines
+        };
         for batch in lit_batches {
             if batch.instance_count > 0 {
-                out.push(build_packet(batch));
+                out.push(build_packet(batch, lit_pipelines));
             }
         }
         for batch in unlit_batches {
             if batch.instance_count > 0 {
-                out.push_unlit(build_packet(batch));
+                out.push_unlit(build_packet(batch, &self.pipelines));
             }
         }
 
@@ -808,9 +866,13 @@ impl Sprite2dRenderer {
         for pipeline in self.pipelines {
             engine.retire_graphics_pipeline(pipeline)?;
         }
+        for pipeline in self.pipelines_mrt {
+            engine.retire_graphics_pipeline(pipeline)?;
+        }
         engine.retire_graphics_pipeline(self.upscale_pipeline)?;
         engine.retire_shader_module(self.vs_module)?;
         engine.retire_shader_module(self.fs_module)?;
+        engine.retire_shader_module(self.fs_mrt_module)?;
         engine.retire_shader_module(self.upscale_vs_module)?;
         engine.retire_shader_module(self.upscale_fs_module)?;
         Ok(())
@@ -821,6 +883,7 @@ fn record_2d_packets_pass(
     graph: &mut RenderGraph,
     pass_name: &'static str,
     target: GraphTexture,
+    light_layers_target: Option<GraphTexture>,
     dimensions: (u32, u32),
     mut packets: Vec<Sprite2dDrawPacket>,
     load_op: LoadOp<[f32; 4]>,
@@ -837,6 +900,11 @@ fn record_2d_packets_pass(
     graph.add_render_pass(pass_name, |pass| {
         pass.weight(pass_weight);
         pass.write_color(target, load_op, StoreOp::Store);
+        if let Some(layers_tex) = light_layers_target {
+            // Clear background pixels to layer 0 (`1u32`) so empty canvas matches the
+            // default lit fast path; sprites with `light_layers = 0` overwrite with `0u32`.
+            pass.write_color(layers_tex, LoadOp::Clear([1.0, 0.0, 0.0, 0.0]), StoreOp::Store);
+        }
         move |encoder, _resources| {
             let full_vp = Viewport::new(0.0, 0.0, width as f32, height as f32);
             let full_sc = ScissorRect::new(0, 0, width, height);
@@ -906,11 +974,11 @@ pub fn record_2d_pass(
     let mut packets = Vec::with_capacity(frame_2d.packets.len() + frame_2d.unlit_packets.len());
     packets.extend_from_slice(&frame_2d.packets);
     packets.extend_from_slice(&frame_2d.unlit_packets);
-    record_2d_packets_pass(graph, "sprite_2d", target, dimensions, packets, load_op);
+    record_2d_packets_pass(graph, "sprite_2d", target, None, dimensions, packets, load_op);
 }
 
 /// Appends the lit-only 2D albedo pass onto `target` (used before `light_2d` + `composite_2d`
-/// when 2D lighting is enabled).
+/// when 2D lighting is enabled without per-pixel light layers).
 pub fn record_2d_lit_pass(
     graph: &mut RenderGraph,
     target: GraphTexture,
@@ -922,6 +990,28 @@ pub fn record_2d_lit_pass(
         graph,
         "sprite_2d",
         target,
+        None,
+        dimensions,
+        frame_2d.packets.clone(),
+        load_op,
+    );
+}
+
+/// Appends the MRT 2D albedo + 32-bit light-layers pass onto `(target, light_layers_target)`
+/// (used when 2D lighting is enabled with non-default light layers).
+pub fn record_2d_lit_pass_mrt(
+    graph: &mut RenderGraph,
+    target: GraphTexture,
+    light_layers_target: GraphTexture,
+    dimensions: (u32, u32),
+    frame_2d: &Frame2dDraw,
+    load_op: LoadOp<[f32; 4]>,
+) {
+    record_2d_packets_pass(
+        graph,
+        "sprite_2d_mrt",
+        target,
+        Some(light_layers_target),
         dimensions,
         frame_2d.packets.clone(),
         load_op,
@@ -943,6 +1033,7 @@ pub fn record_2d_unlit_pass(
         graph,
         "sprite_2d_unlit",
         target,
+        None,
         dimensions,
         frame_2d.unlit_packets.clone(),
         LoadOp::Load,
@@ -1007,9 +1098,9 @@ mod tests {
     use crate::GraphicsConfig;
 
     #[test]
-    fn gpu_sprite_instance_is_64_bytes_and_serializes_correctly() {
-        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 64);
-        assert_eq!(GpuSpriteInstance::STRIDE, 64);
+    fn gpu_sprite_instance_is_80_bytes_and_serializes_correctly() {
+        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 80);
+        assert_eq!(GpuSpriteInstance::STRIDE, 80);
 
         let inst = GpuSpriteInstance::from_world_matrix(
             Mat4::from_translation(glam::Vec3::new(10.0, 20.0, 0.5)),
@@ -1027,15 +1118,16 @@ mod tests {
         assert_eq!(inst.basis_xy, [4.0, 0.0, 0.0, 6.0]);
         assert_eq!(inst.flags, SPRITE_FLAG_FLIP_X | SPRITE_FLAG_SOLID);
         assert_eq!(inst.sampler_idx, 3);
+        assert_eq!(inst.light_layers, 1);
 
         let mut bytes = Vec::new();
         inst.write_le_bytes(&mut bytes);
-        assert_eq!(bytes.len(), 64);
+        assert_eq!(bytes.len(), 80);
     }
 
     #[test]
     fn gpu_sprite_instance_shape_packing_preserves_flags_and_layout() {
-        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 64);
+        assert_eq!(std::mem::size_of::<GpuSpriteInstance>(), 80);
 
         let all_kinds = [
             SpriteShapeKind::Rect,
@@ -1083,7 +1175,7 @@ mod tests {
 
         let mut bytes = Vec::new();
         hex.write_le_bytes(&mut bytes);
-        assert_eq!(bytes.len(), 64);
+        assert_eq!(bytes.len(), 80);
         assert_eq!(
             f32::from_le_bytes(bytes[28..32].try_into().unwrap()),
             hex.shape_param0()

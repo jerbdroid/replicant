@@ -62,9 +62,11 @@ pub use hdr_pipeline::{
 pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
 pub use light_2d::{
     ANALYTICAL_MAX_OCCLUDERS_2D, FrameLight2dData, GpuLight2d, GpuOccluderSegment2d,
-    LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM, LIGHTMAP_2D_FORMAT, Light2dRenderer,
-    Light2dTraceMode, OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
-    OCCLUDER_2D_CULL_MASK, record_composite_2d_pass, record_light_2d_pass,
+    LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM, LIGHT_LAYERS_2D_FORMAT,
+    LIGHTMAP_2D_FORMAT, Light2dRenderer, Light2dTraceMode, OCCLUDER_2D_CULL_BACK,
+    OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT, OCCLUDER_2D_CULL_MASK,
+    record_composite_2d_pass, record_composite_2d_pass_with_layers, record_light_2d_pass,
+    record_light_2d_pass_with_layers,
 };
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,
@@ -96,7 +98,8 @@ pub use sprite_2d::{
     SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SHAPE_HARD_EDGE, SPRITE_FLAG_SHAPE_MASK,
     SPRITE_FLAG_SHAPE_SHIFT, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket,
     Sprite2dRenderer, SpriteFilter, SpriteShapeKind, UpscaleFilter, VirtualCanvasTarget,
-    record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass, record_pixel_upscale_pass,
+    record_2d_lit_pass, record_2d_lit_pass_mrt, record_2d_pass, record_2d_unlit_pass,
+    record_pixel_upscale_pass,
 };
 pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{

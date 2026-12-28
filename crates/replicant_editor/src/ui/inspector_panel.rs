@@ -261,7 +261,7 @@ pub struct InspectorPanel {
     transform_3d_override: Option<bool>,
     show_all_components: bool,
     collapsed_components: HashSet<String>,
-    expanded_shadow_masks: HashSet<&'static str>,
+    expanded_layer_masks: HashSet<&'static str>,
     scroll_handle: ScrollHandle,
     active_edit: Option<ActiveEdit>,
     cursor_blink: CursorBlink,
@@ -283,7 +283,7 @@ impl InspectorPanel {
             transform_3d_override: None,
             show_all_components: false,
             collapsed_components: HashSet::new(),
-            expanded_shadow_masks: HashSet::new(),
+            expanded_layer_masks: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             active_edit: None,
             cursor_blink: CursorBlink::new(),
@@ -3015,6 +3015,26 @@ impl InspectorPanel {
                         )),
                 );
         }
+        let s_light_layers = sprite.clone();
+        card = card.child(self.render_layer_mask_editor(
+            "spr-light-layers",
+            "Light Layers",
+            Some(entity),
+            sprite.light_layers,
+            Rc::new(move |this, next_layers, cx| {
+                let mut next = s_light_layers.clone();
+                next.light_layers = next_layers;
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(
+                        entity,
+                        Some(s_light_layers.clone()),
+                        Some(next),
+                    )),
+                    cx,
+                );
+            }),
+            cx,
+        ));
         card.into_any_element()
     }
 
@@ -3357,6 +3377,21 @@ impl InspectorPanel {
                         cx,
                     );
                 }),
+            ))
+            .child(self.render_layer_mask_editor(
+                "amb-light-mask",
+                "Light Mask",
+                None,
+                ambient.light_mask,
+                Rc::new(move |this, next_mask, cx| {
+                    let mut next = ambient;
+                    next.light_mask = next_mask;
+                    this.run_cmd(
+                        Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                        cx,
+                    );
+                }),
+                cx,
             ));
 
         if !is_ray_traced && light_stats.submitted_occluder_segments > ANALYTICAL_MAX_OCCLUDERS_2D {
@@ -4148,10 +4183,25 @@ impl InspectorPanel {
                 ));
         }
 
-        card = card.child(self.render_shadow_mask_editor(
+        card = card.child(self.render_layer_mask_editor(
+            "lgt-light-mask",
+            "Light Mask",
+            Some(entity),
+            light.light_mask,
+            Rc::new(move |this, next_mask, cx| {
+                let mut next = light;
+                next.light_mask = next_mask;
+                this.run_cmd(
+                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                    cx,
+                );
+            }),
+            cx,
+        ));
+        card = card.child(self.render_layer_mask_editor(
             "lgt-shadow-mask",
             "Shadow Mask",
-            entity,
+            Some(entity),
             light.shadow_mask,
             Rc::new(move |this, next_mask, cx| {
                 let mut next = light;
@@ -4198,16 +4248,16 @@ impl InspectorPanel {
         card.into_any_element()
     }
 
-    fn render_shadow_mask_editor(
+    fn render_layer_mask_editor(
         &self,
         id_prefix: &'static str,
         label: &'static str,
-        entity: Entity,
+        entity: Option<Entity>,
         mask: u32,
         on_change: Rc<dyn Fn(&mut InspectorPanel, u32, &mut Context<InspectorPanel>)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let show_all_32 = self.expanded_shadow_masks.contains(id_prefix);
+        let show_all_32 = self.expanded_layer_masks.contains(id_prefix);
         let bit_count = if show_all_32 { 32u32 } else { 16u32 };
 
         let on_all = on_change.clone();
@@ -4255,8 +4305,8 @@ impl InspectorPanel {
                         if show_all_32 { "0-15" } else { "All 32" },
                         show_all_32,
                         cx.listener(move |this, _, _, cx| {
-                            if !this.expanded_shadow_masks.remove(id_prefix) {
-                                this.expanded_shadow_masks.insert(id_prefix);
+                            if !this.expanded_layer_masks.remove(id_prefix) {
+                                this.expanded_layer_masks.insert(id_prefix);
                             }
                             cx.notify();
                         }),
@@ -4291,7 +4341,7 @@ impl InspectorPanel {
             grid = grid.child(row_div);
         }
 
-        let hex_box = self.render_value_box_with_mode(
+        let hex_box = self.render_value_box_for(
             (id_prefix, 103usize),
             92.0,
             entity,
@@ -5597,10 +5647,10 @@ impl InspectorPanel {
                     )),
             );
 
-        let layers_editor = self.render_shadow_mask_editor(
+        let layers_editor = self.render_layer_mask_editor(
             "occ-shadow-layers",
             "Shadow Layers",
-            entity,
+            Some(entity),
             occluder.shadow_layers,
             Rc::new(move |this, next_layers, cx| {
                 let mut next = o_layers.clone();

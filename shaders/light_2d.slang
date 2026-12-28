@@ -13,7 +13,7 @@
 //   float4 color_intensity     (offset 16: r, g, b, intensity)
 //   float4 cone_params         (offset 32: dir_x, dir_y, cos_inner, cos_outer)
 //   float4 extra               (offset 48: height_z, shadow_softness, asfloat(flags), near_dist)
-//   uint4  shadow_meta         (offset 64: shadow_mask, shadow_group, _pad0, _pad1)
+//   uint4  shadow_meta         (offset 64: shadow_mask, shadow_group, light_mask, _pad1)
 
 import bindless;
 
@@ -34,6 +34,10 @@ struct Light2dPushConstants {
     uint base_light;
     uint _pad0;
     uint _pad1;
+    uint light_layers_tex;
+    uint _pad2;
+    uint _pad3;
+    uint _pad4;
 };
 
 [[vk::push_constant]]
@@ -47,7 +51,7 @@ struct VertexOutput {
     nointerpolation float4 cone_params          : TEXCOORD3;
     nointerpolation float3 height_softness_near : TEXCOORD4;
     nointerpolation uint   light_flags          : TEXCOORD5;
-    nointerpolation uint2  shadow_mask_group    : TEXCOORD6;
+    nointerpolation uint3  shadow_mask_group_light : TEXCOORD6;
 };
 
 float4x4 load_mat4(ByteAddressBuffer buf, uint byte_offset) {
@@ -164,12 +168,20 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.cone_params = cone;
     out.height_softness_near = float3(asfloat(extra.x), asfloat(extra.y), near_dist);
     out.light_flags = flags;
-    out.shadow_mask_group = shadow_meta.xy;
+    out.shadow_mask_group_light = shadow_meta.xyz;
     return out;
 }
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
+    if (l2d_pc.light_layers_tex != BINDLESS_INVALID) {
+        uint pixel_layers = g_uint_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
+            .Load(int3(int2(input.clip_position.xy), 0));
+        if ((input.shadow_mask_group_light.z & pixel_layers) == 0u) {
+            discard;
+        }
+    }
+
     float2 light_pos = input.pos_radius_falloff.xy;
     float  radius    = max(input.pos_radius_falloff.z, 1e-4);
     float  falloff   = max(input.pos_radius_falloff.w, 0.1);
@@ -234,8 +246,8 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         }
         ByteAddressBuffer occ_buf = g_buffers[NonUniformResourceIndex(l2d_pc.occluder_buf)];
         float softness = input.height_softness_near.y;
-        uint light_shadow_mask = input.shadow_mask_group.x;
-        uint light_shadow_group = input.shadow_mask_group.y;
+        uint light_shadow_mask = input.shadow_mask_group_light.x;
+        uint light_shadow_group = input.shadow_mask_group_light.y;
         uint count = min(l2d_pc.occluder_count, 512u);
         for (uint i = 0u; i < count; i++) {
             uint occ_off = i * 32u;

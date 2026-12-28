@@ -1648,4 +1648,112 @@ mod tests {
         assert!((seg.a[0] - (-1.0)).abs() < 1e-5);
         assert!((seg.b[0] - 0.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn light_layers_defaults_builders_and_extraction() {
+        use crate::scene::{Transform, propagate_transforms_system, spawn_spatial};
+        use replicant_assets::AssetServer;
+
+        // Defaults match 32-bit shadow layer parity.
+        assert_eq!(Sprite::default().light_layers, 1);
+        assert_eq!(Sprite::default().unlit().light_layers, 0);
+        assert_eq!(Sprite::default().with_light_layers(1 << 5).light_layers, 1 << 5);
+        assert_eq!(PointLight2d::default().light_mask, u32::MAX);
+        assert_eq!(PointLight2d::default().with_light_mask(1 << 2).light_mask, 1 << 2);
+        assert_eq!(AmbientLight2d::default().light_mask, u32::MAX);
+        assert_eq!(AmbientLight2d::default().with_light_mask(0b101).light_mask, 0b101);
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(AssetServer::new());
+        runtime
+            .world_mut()
+            .insert_resource(AmbientLight2d::new([0.1, 0.2, 0.3], 1.0).with_light_mask(1 << 1));
+        runtime.world_mut().insert_resource(Frame2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(SpriteExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(FrameTilemap2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(TilemapExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(crate::scene::SceneManager::new());
+
+        let cam = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam,
+                Camera2d::fixed_height(10.0).with_viewport(1000, 500),
+            )
+            .unwrap();
+
+        let s_unlit = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(s_unlit, Sprite::solid(Vec2::ONE, Color::WHITE).unlit())
+            .unwrap();
+
+        let s_l3 = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                s_l3,
+                Sprite::solid(Vec2::ONE, Color::RED).with_light_layers(1 << 3),
+            )
+            .unwrap();
+
+        let mut tileset = Tileset::from_grid((64, 64), (16, 16), 4, 4);
+        tileset.bindless_texture = Some(BindlessTextureIndex::new(4));
+        let mut tilemap = Tilemap::new(tileset, Vec2::ONE).with_light_layers(1 << 7);
+        tilemap.set_tile(0, 0, PackedTile::new(0));
+        let tm_entity = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(tm_entity, tilemap)
+            .unwrap();
+
+        let light = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(light, PointLight2d::default().with_light_mask(1 << 3))
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("light_layers_extract_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext_tm = builder.add_system(extract_tilemaps_2d_system);
+        let ext_sp = builder.add_system(extract_sprites_2d_system);
+        let ext_lt = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext_tm);
+        builder.before(ext_tm, ext_sp);
+        builder.before(prop, ext_lt);
+        let mut schedule = builder.build().unwrap();
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let sp_staging = runtime.world().resource::<Frame2dStaging>().unwrap();
+        assert_eq!(sp_staging.instances.len(), 2);
+        let mut layers: Vec<u32> = sp_staging.instances.iter().map(|i| i.light_layers).collect();
+        layers.sort_unstable();
+        assert_eq!(layers, vec![0, 1 << 3]);
+
+        let tm_staging = runtime.world().resource::<FrameTilemap2dStaging>().unwrap();
+        assert_eq!(tm_staging.chunks.len(), 1);
+        assert_eq!(tm_staging.chunks[0].bindings[3], 1 << 7);
+
+        let lt_staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert_eq!(lt_staging.ambient_light_mask, 1 << 1);
+        assert_eq!(lt_staging.lights.len(), 1);
+        assert_eq!(lt_staging.lights[0].light_mask, 1 << 3);
+    }
 }

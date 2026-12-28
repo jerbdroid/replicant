@@ -324,6 +324,9 @@ pub struct Sprite {
     pub reflectivity: f32,
     /// Index of refraction (`0.0` = opaque/off, `1.33` = water, `1.50` = glass) for 2D optics pass.
     pub ior: f32,
+    /// 32-bit 2D light layer bitmask tested against [`PointLight2d::light_mask`] and
+    /// [`AmbientLight2d::light_mask`] (`0` = unaffected by lighting / unlit; default `1`).
+    pub light_layers: u32,
 }
 
 impl Default for Sprite {
@@ -350,6 +353,7 @@ impl Default for Sprite {
             emissive_intensity: 0.0,
             reflectivity: 0.0,
             ior: 0.0,
+            light_layers: 1,
         }
     }
 }
@@ -387,6 +391,22 @@ impl Sprite {
     #[must_use]
     pub fn with_ior(mut self, ior: f32) -> Self {
         self.ior = if ior <= 0.0 { 0.0 } else { ior.clamp(1.0, 2.5) };
+        self
+    }
+
+    /// Sets the 32-bit 2D light layer membership mask (`0` = unlit; default `1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_light_layers(mut self, light_layers: u32) -> Self {
+        self.light_layers = light_layers;
+        self
+    }
+
+    /// Marks this sprite as unaffected by 2D lighting (`light_layers = 0`).
+    #[inline]
+    #[must_use]
+    pub const fn unlit(mut self) -> Self {
+        self.light_layers = 0;
         self
     }
 

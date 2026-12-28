@@ -41,7 +41,7 @@ pub struct GpuTileChunkDesc {
     pub uv_step: [f32; 4],
     /// `[tiles_x, tiles_y, tile_data_offset_u32, tileset_cols]`
     pub grid_info: [u32; 4],
-    /// `[texture_idx, sampler_idx, color_rgba8, flags]`
+    /// `[texture_idx, sampler_idx, color_rgba8, light_layers]`
     pub bindings: [u32; 4],
 }
 
@@ -75,7 +75,7 @@ impl GpuTileChunkDesc {
                 tile_data_offset_u32,
                 tileset_cols.max(1),
             ],
-            bindings: [texture.raw(), sampler.raw(), color.pack_rgba8(), 0],
+            bindings: [texture.raw(), sampler.raw(), color.pack_rgba8(), 1],
         }
     }
 
@@ -119,8 +119,10 @@ fn is_srgb_format(format: TextureFormat) -> bool {
 /// Ring-buffered GPU chunked tilemap renderer.
 pub struct Tilemap2dRenderer {
     pipeline: PipelineId,
+    pipeline_mrt: PipelineId,
     vs_module: ShaderModuleId,
     fs_module: ShaderModuleId,
+    fs_mrt_module: ShaderModuleId,
     output_is_srgb: bool,
     chunk_ring: RingStorageBuffer,
     tile_data_ring: RingStorageBuffer,
@@ -133,6 +135,8 @@ impl Tilemap2dRenderer {
     pub fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> RhiResult<Self> {
         let vs_module = engine.create_shader_asset(&builtin_shaders::tilemap_chunk_2d_vs())?;
         let fs_module = engine.create_shader_asset(&builtin_shaders::tilemap_chunk_2d_fs())?;
+        let fs_mrt_module =
+            engine.create_shader_asset(&builtin_shaders::tilemap_chunk_2d_fs_mrt())?;
 
         let mut desc = GraphicsPipelineDesc::new(vs_module);
         desc.label = Some("tilemap_chunk_2d".to_string());
@@ -149,6 +153,18 @@ impl Tilemap2dRenderer {
         desc.push_constant_bytes = builtin_shaders::TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES;
         let pipeline = engine.create_graphics_pipeline(&desc)?;
 
+        let mut mrt_desc = desc;
+        mrt_desc.label = Some("tilemap_chunk_2d_mrt".to_string());
+        mrt_desc.fragment_shader = Some(fs_mrt_module);
+        mrt_desc.color_targets = vec![
+            ColorTargetState {
+                format: target_format,
+                blend: Some(BlendMode2d::Alpha.blend_state()),
+            },
+            ColorTargetState::opaque(TextureFormat::R32Uint),
+        ];
+        let pipeline_mrt = engine.create_graphics_pipeline(&mrt_desc)?;
+
         let chunk_bytes =
             SPRITE_2D_HEADER_BYTES + DEFAULT_INITIAL_CHUNK_CAPACITY * GpuTileChunkDesc::STRIDE;
         let chunk_ring = RingStorageBuffer::new(engine, chunk_bytes, "tilemap_chunk_desc_buf")?;
@@ -157,8 +173,10 @@ impl Tilemap2dRenderer {
 
         Ok(Self {
             pipeline,
+            pipeline_mrt,
             vs_module,
             fs_module,
+            fs_mrt_module,
             output_is_srgb: is_srgb_format(target_format),
             chunk_ring,
             tile_data_ring,
@@ -176,6 +194,23 @@ impl Tilemap2dRenderer {
         chunks: &[GpuTileChunkDesc],
         tile_data: &[u32],
         batches: &[Tilemap2dBatch],
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        self.upload_and_emit_with_mrt(engine, view_proj, chunks, tile_data, batches, false, out)
+    }
+
+    /// Uploads `view_proj`, `chunks`, and `tile_data` into the ring buffers and emits one
+    /// [`Sprite2dDrawPacket`] per non-empty batch into `out` (using the MRT light-layers
+    /// pipeline when `use_mrt` is `true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_and_emit_with_mrt(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        chunks: &[GpuTileChunkDesc],
+        tile_data: &[u32],
+        batches: &[Tilemap2dBatch],
+        use_mrt: bool,
         out: &mut Frame2dDraw,
     ) -> RhiResult<()> {
         if chunks.is_empty() || tile_data.is_empty() || batches.is_empty() {
@@ -211,6 +246,11 @@ impl Tilemap2dRenderer {
 
         let header_byte_offset: u32 = 0;
         let chunk_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
+        let active_pipeline = if use_mrt {
+            self.pipeline_mrt
+        } else {
+            self.pipeline
+        };
 
         for batch in batches {
             if batch.chunk_count == 0 {
@@ -225,7 +265,7 @@ impl Tilemap2dRenderer {
             pc[20..24].copy_from_slice(&pc_flags.to_le_bytes());
 
             out.push(Sprite2dDrawPacket {
-                pipeline: self.pipeline,
+                pipeline: active_pipeline,
                 push_constants: pc,
                 scissor: batch.scissor,
                 instance_count: batch.chunk_count,
@@ -241,8 +281,10 @@ impl Tilemap2dRenderer {
         self.chunk_ring.retire(engine)?;
         self.tile_data_ring.retire(engine)?;
         engine.retire_graphics_pipeline(self.pipeline)?;
+        engine.retire_graphics_pipeline(self.pipeline_mrt)?;
         engine.retire_shader_module(self.vs_module)?;
         engine.retire_shader_module(self.fs_module)?;
+        engine.retire_shader_module(self.fs_mrt_module)?;
         Ok(())
     }
 }

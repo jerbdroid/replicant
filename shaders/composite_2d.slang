@@ -11,9 +11,13 @@ struct Composite2dPushConstants {
     uint  sampler_idx;
     float exposure;
     uint  debug_view;
+    uint  light_layers_tex;
+    uint  ambient_light_mask;
+    uint  _pad0;
+    float ambient_r;
+    float ambient_g;
+    float ambient_b;
     uint  _pad1;
-    uint  _pad2;
-    uint  _pad3;
 };
 
 [[vk::push_constant]]
@@ -51,10 +55,26 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         float4(1.0, 1.0, 1.0, 1.0)
     ).rgb;
 
+    bool has_light_layers = (c2d_pc.light_layers_tex != BINDLESS_INVALID);
+    uint pixel_layers = 0xFFFFFFFFu;
+    if (has_light_layers) {
+        pixel_layers = g_uint_textures[NonUniformResourceIndex(c2d_pc.light_layers_tex)]
+            .Load(int3(int2(input.clip_position.xy), 0));
+        if ((c2d_pc.ambient_light_mask & pixel_layers) != 0u) {
+            light += float3(c2d_pc.ambient_r, c2d_pc.ambient_g, c2d_pc.ambient_b);
+        }
+    }
+
     if (c2d_pc.debug_view != 0u) {
-        float3 dbg = light * c2d_pc.exposure;
+        float3 dbg = (has_light_layers && pixel_layers == 0u)
+            ? float3(0.0, 0.0, 0.0)
+            : (light * c2d_pc.exposure);
         float3 dbg_mapped = dbg / (1.0 + max(dbg - 1.0, 0.0) * 0.5);
         return float4(dbg_mapped, 1.0);
+    }
+
+    if (has_light_layers && pixel_layers == 0u) {
+        return albedo;
     }
 
     // Subtle additive air-scatter preserves colored light/GI hue over dark backgrounds.

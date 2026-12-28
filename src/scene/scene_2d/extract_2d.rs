@@ -276,6 +276,7 @@ fn extract_sprite_slice(
                     if let Some(n) = norm_idx_raw {
                         instance.normal_idx = n;
                     }
+                    instance.light_layers = sprite.light_layers;
                     out.sprites.push(ExtractedSprite {
                         sort_key,
                         blend: sprite.blend,
@@ -303,6 +304,7 @@ fn extract_sprite_slice(
             if let Some(n) = norm_idx_raw {
                 instance.normal_idx = n;
             }
+            instance.light_layers = sprite.light_layers;
             out.sprites.push(ExtractedSprite {
                 sort_key,
                 blend: sprite.blend,

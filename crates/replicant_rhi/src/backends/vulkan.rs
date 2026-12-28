@@ -3874,12 +3874,18 @@ impl VulkanDevice {
                                         (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default())
                                     }
                                     LoadOp::Clear(rgba) => {
-                                        fallback_clears.push((tex.image(), rgba));
+                                        let is_uint = tex.format().is_some_and(TextureFormat::is_uint);
+                                        let color = if is_uint {
+                                            vk::ClearColorValue {
+                                                uint32: rgba.map(|v| v.max(0.0) as u32),
+                                            }
+                                        } else {
+                                            vk::ClearColorValue { float32: rgba }
+                                        };
+                                        fallback_clears.push((tex.image(), color));
                                         (
                                             vk::AttachmentLoadOp::CLEAR,
-                                            vk::ClearValue {
-                                                color: vk::ClearColorValue { float32: rgba },
-                                            },
+                                            vk::ClearValue { color },
                                         )
                                     }
                                 };
@@ -3962,7 +3968,7 @@ impl VulkanDevice {
                                 }
                                 active_dynamic_rendering = true;
                             } else {
-                                for (image, rgba) in fallback_clears {
+                                for (image, clear_color) in fallback_clears {
                                     let subrange = vk::ImageSubresourceRange {
                                         aspect_mask: vk::ImageAspectFlags::COLOR,
                                         base_mip_level: 0,
@@ -4007,7 +4013,7 @@ impl VulkanDevice {
                                             self.primary_cmd_buffer,
                                             image,
                                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                            &vk::ClearColorValue { float32: rgba },
+                                            &clear_color,
                                             &[subrange],
                                         );
                                         self.device.cmd_pipeline_barrier(
@@ -5170,6 +5176,7 @@ fn map_texture_format(format: TextureFormat) -> vk::Format {
         TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
         TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         TextureFormat::R32Float => vk::Format::R32_SFLOAT,
+        TextureFormat::R32Uint => vk::Format::R32_UINT,
         TextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
         TextureFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
         TextureFormat::Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,

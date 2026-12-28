@@ -12,12 +12,14 @@ use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, Rend
 use replicant_assets::{AssetServer, TextureAssetLoader};
 use replicant_gfx::{
     Frame2dDraw, FrameDebugDraw, FrameOverlay, Gi2dRenderer, Gi2dUploadParams, GraphTexture,
-    GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer, LightingDebugView2d, LoadOp, RenderGraph,
-    RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat,
-    TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass,
-    record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass, record_debug_draw_pass,
-    record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass, record_optics_2d_pass,
-    record_overlay_pass, record_pixel_upscale_pass,
+    GraphicsEngine, LIGHT_LAYERS_2D_FORMAT, LIGHTMAP_2D_FORMAT, Light2dRenderer,
+    LightingDebugView2d, LoadOp, RenderGraph, RhiError, Sprite2dRenderer, SurfaceFrameStatus,
+    TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer,
+    ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass, record_2d_lit_pass_mrt,
+    record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass_with_layers,
+    record_debug_draw_pass, record_gi_2d_history_pass, record_gi_2d_passes,
+    record_light_2d_pass_with_layers, record_optics_2d_pass, record_overlay_pass,
+    record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -113,6 +115,12 @@ pub fn upload_sprites_2d_system(
     let nearest = gpu.renderer.nearest_sampler_bindless().raw();
     let linear = gpu.renderer.linear_sampler_bindless().raw();
 
+    let use_light_layers = light_staging.active
+        && ((light_staging.ambient_light_mask & 1) == 0
+            || light_staging.lights.iter().any(|l| (l.light_mask & 1) == 0)
+            || staging.instances.iter().any(|inst| inst.light_layers != 1)
+            || tilemap_staging.chunks.iter().any(|c| c.bindings[3] != 1));
+
     if !staging.instances.is_empty()
         && (!staging.batches.is_empty() || !staging.unlit_batches.is_empty())
     {
@@ -128,12 +136,13 @@ pub fn upload_sprites_2d_system(
             };
         }
 
-        gpu.renderer.upload_and_emit_split(
+        gpu.renderer.upload_and_emit_split_with_mrt(
             &mut engine,
             staging_ref.view_proj,
             &staging_ref.instances,
             &staging_ref.batches,
             &staging_ref.unlit_batches,
+            use_light_layers,
             &mut frame_2d,
         )?;
     }
@@ -147,12 +156,13 @@ pub fn upload_sprites_2d_system(
             };
         }
 
-        gpu.tilemap_renderer.upload_and_emit(
+        gpu.tilemap_renderer.upload_and_emit_with_mrt(
             &mut engine,
             staging.view_proj,
             &tm_ref.chunks,
             &tm_ref.tile_data,
             &tm_ref.batches,
+            use_light_layers,
             &mut frame_2d,
         )?;
     }
@@ -169,6 +179,8 @@ pub fn upload_sprites_2d_system(
             light_staging.mode.to_gpu_trace_mode(),
         )?;
         light_data.debug_view = debug_view;
+        light_data.ambient_light_mask = light_staging.ambient_light_mask;
+        light_data.use_light_layers = use_light_layers;
         light_stats.bvh_node_count = light_data.bvh_node_count;
 
         let gi_active = light_staging.mode == LightingMode2d::RayTraced
@@ -293,8 +305,31 @@ pub fn record_2d_viewport_graph(
             usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
             dimension: TextureDimension::D2,
         });
-        record_2d_lit_pass(graph, albedo, scene_dims, frame_2d, LoadOp::Clear(clear_color));
-        record_light_2d_pass(graph, lightmap, scene_dims, light_data);
+        let light_layers_tex = if light_data.use_light_layers {
+            let layers = graph.create_transient_texture(TextureDesc {
+                label: Some("scene_2d_light_layers".to_string()),
+                width: scene_dims.0.max(1),
+                height: scene_dims.1.max(1),
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: LIGHT_LAYERS_2D_FORMAT,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            record_2d_lit_pass_mrt(
+                graph,
+                albedo,
+                layers,
+                scene_dims,
+                frame_2d,
+                LoadOp::Clear(clear_color),
+            );
+            Some(layers)
+        } else {
+            record_2d_lit_pass(graph, albedo, scene_dims, frame_2d, LoadOp::Clear(clear_color));
+            None
+        };
+        record_light_2d_pass_with_layers(graph, lightmap, light_layers_tex, scene_dims, light_data);
         let sdf_tex = if let Some(gi_data) = frame_2d.gi_2d {
             let sdf = record_gi_2d_passes(graph, lightmap, scene_dims, gi_data);
             record_gi_2d_history_pass(graph, albedo, lightmap, gi_data);
@@ -313,10 +348,11 @@ pub fn record_2d_viewport_graph(
                 usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
                 dimension: TextureDimension::D2,
             });
-            record_composite_2d_pass(
+            record_composite_2d_pass_with_layers(
                 graph,
                 albedo,
                 lightmap,
+                light_layers_tex,
                 lit_scene,
                 scene_dims,
                 light_data,
@@ -330,10 +366,11 @@ pub fn record_2d_viewport_graph(
                 optics_data,
             );
         } else {
-            record_composite_2d_pass(
+            record_composite_2d_pass_with_layers(
                 graph,
                 albedo,
                 lightmap,
+                light_layers_tex,
                 final_2d_target,
                 scene_dims,
                 light_data,

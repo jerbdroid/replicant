@@ -174,6 +174,13 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         env_var: "REPLICANT_SHADER_SPRITE_2D_FS",
     },
     ShaderEntry {
+        source_rel: "shaders/sprite_2d.slang",
+        entry_point: "fs_main_mrt",
+        stage: "fragment",
+        out_file: "sprite_2d.fs_main_mrt.spv",
+        env_var: "REPLICANT_SHADER_SPRITE_2D_FS_MRT",
+    },
+    ShaderEntry {
         source_rel: "shaders/tilemap_chunk_2d.slang",
         entry_point: "vs_main",
         stage: "vertex",
@@ -186,6 +193,13 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         stage: "fragment",
         out_file: "tilemap_chunk_2d.fs_main.spv",
         env_var: "REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/tilemap_chunk_2d.slang",
+        entry_point: "fs_main_mrt",
+        stage: "fragment",
+        out_file: "tilemap_chunk_2d.fs_main_mrt.spv",
+        env_var: "REPLICANT_SHADER_TILEMAP_CHUNK_2D_FS_MRT",
     },
     ShaderEntry {
         source_rel: "shaders/pixel_upscale_2d.slang",
