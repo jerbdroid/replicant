@@ -47,7 +47,7 @@ pub use draw_list::{
 };
 pub use gi_2d::{
     FrameGi2dData, GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams, GpuEmissive2d,
-    LightingDebugView2d, record_gi_2d_passes,
+    LightingDebugView2d, record_gi_2d_history_pass, record_gi_2d_passes,
 };
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphResources,

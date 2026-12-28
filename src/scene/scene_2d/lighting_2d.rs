@@ -864,10 +864,20 @@ pub struct Light2dExtractionStats {
     pub submitted_emissive_sprites: u32,
 }
 
-/// Non-serialized runtime/editor debug visualization selector for 2D lighting & GI.
+/// Non-serialized runtime/editor debug visualization & history state for 2D lighting & GI.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Lighting2dDebugState {
     pub view: LightingDebugView2d,
+    /// Monotonic counter bumped whenever persistent GI radiance history should be invalidated
+    /// (e.g. scene switch, Play/Stop transition, or lighting reset).
+    pub history_epoch: u64,
+}
+
+impl Lighting2dDebugState {
+    #[inline]
+    pub fn invalidate_history(&mut self) {
+        self.history_epoch = self.history_epoch.wrapping_add(1);
+    }
 }
 
 /// Per-frame CPU staging buffer populated by [`extract_lighting_2d_system`].

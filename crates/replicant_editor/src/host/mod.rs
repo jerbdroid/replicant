@@ -2889,6 +2889,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.gamepad_poller.request_rescan();
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.invalidate_lighting_2d_history();
         self.last_status = Some("Entered Play mode (isolated PIE layer)".to_string());
         Ok(())
     }
@@ -2998,6 +2999,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.pie_selected = None;
         if let Some(mode) = app.world_mut().resource_mut::<EditorMode>() {
             *mode = EditorMode::Edit;
+        }
+        if let Some(dbg) = app.world_mut().resource_mut::<Lighting2dDebugState>() {
+            dbg.invalidate_history();
         }
         if let Some(input) = app.world_mut().resource_mut::<InputState>() {
             input.release_all_held();
@@ -3705,8 +3709,27 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     /// Sets the active 2D lighting/GI debug visualization mode on the live ECS world.
     pub fn set_lighting_2d_debug_view(&mut self, view: LightingDebugView2d) {
         if let Some(app) = self.app.as_mut() {
-            app.world_mut()
-                .insert_resource(Lighting2dDebugState { view });
+            if let Some(dbg) = app.world_mut().resource_mut::<Lighting2dDebugState>() {
+                dbg.view = view;
+            } else {
+                app.world_mut()
+                    .insert_resource(Lighting2dDebugState { view, history_epoch: 0 });
+            }
+        }
+    }
+
+    /// Invalidates persistent 2D GI radiance history (called on scene switches, PIE transitions,
+    /// and lighting resets so stale bounce radiance never carries across contexts).
+    pub fn invalidate_lighting_2d_history(&mut self) {
+        if let Some(app) = self.app.as_mut() {
+            if let Some(dbg) = app.world_mut().resource_mut::<Lighting2dDebugState>() {
+                dbg.invalidate_history();
+            } else {
+                app.world_mut().insert_resource(Lighting2dDebugState {
+                    view: LightingDebugView2d::Final,
+                    history_epoch: 1,
+                });
+            }
         }
     }
 

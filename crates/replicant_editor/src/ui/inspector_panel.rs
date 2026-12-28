@@ -2794,6 +2794,7 @@ impl InspectorPanel {
                     false,
                     cx.listener(move |this, _, _, cx| {
                         let next = AmbientLight2d::default();
+                        this.host.borrow_mut().invalidate_lighting_2d_history();
                         if next != ambient {
                             this.run_cmd(
                                 Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
@@ -3111,6 +3112,31 @@ impl InspectorPanel {
                 cx,
             );
 
+            let bounce_box = self.render_value_box_for(
+                ("amb-gi-bounce", 2usize),
+                58.0,
+                None,
+                FieldKey::Static("amb-gi-bounce"),
+                format!("{:.2}", ambient.ray_traced.bounce_intensity),
+                format_float_edit(f64::from(ambient.ray_traced.bounce_intensity)),
+                EditMode::Float,
+                Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<f32>()
+                        && parsed.is_finite()
+                    {
+                        let mut next = ambient;
+                        next.ray_traced.bounce_intensity = parsed.clamp(0.0, 1.0);
+                        if next != ambient {
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }
+                }),
+                cx,
+            );
+
             let mut debug_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
             for view in LightingDebugView2d::ALL {
                 debug_chips = debug_chips.child(small_chip(
@@ -3150,8 +3176,52 @@ impl InspectorPanel {
                                     cx,
                                 );
                             }),
+                        ))
+                        .child(small_chip(
+                            "amb-gi-multi-bounce",
+                            if ambient.ray_traced.enable_multi_bounce {
+                                "Bounce: On"
+                            } else {
+                                "Bounce: Off"
+                            },
+                            ambient.ray_traced.enable_multi_bounce,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = ambient;
+                                next.ray_traced.enable_multi_bounce =
+                                    !next.ray_traced.enable_multi_bounce;
+                                this.host.borrow_mut().invalidate_lighting_2d_history();
+                                this.run_cmd(
+                                    Box::new(SetAmbientLight2dCommand::new(
+                                        scene_id, ambient, next,
+                                    )),
+                                    cx,
+                                );
+                            }),
                         )),
                 )
+                .child(stepper_row_shell(
+                    "amb-gi-bounce",
+                    "Bounce",
+                    bounce_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.bounce_intensity =
+                            (next.ray_traced.bounce_intensity - 0.1).clamp(0.0, 1.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.bounce_intensity =
+                            (next.ray_traced.bounce_intensity + 0.1).clamp(0.0, 1.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                ))
                 .child(stepper_row_shell(
                     "amb-gi-scale",
                     "GI Scale",

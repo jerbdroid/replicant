@@ -2,13 +2,15 @@
 // into `emissive_mask` (`Rgba16Float`: RGB = HDR radiance, A = opacity) and seeds the initial
 // Jump Flood Algorithm buffer (`Rgba16Float`: RG = seed pixel coords or -1, B = valid, A = 1).
 //
-// `Gi2dSeedHeader` layout at byte offset 0 of `gi_buf` (112 bytes):
-//   offset  0..64:  float4x4 inv_view_proj
-//   offset 64..80:  uint4(width, height, emitter_count, occluder_count)
-//   offset 80..96:  float4(pad_uv_x, pad_uv_y, pixel_world_size, _pad)
-//   offset 96..112: uint4(occluder_buf, bvh_node_buf, bvh_node_count, _pad)
+// `Gi2dSeedHeader` layout at byte offset 0 of `gi_buf` (192 bytes):
+//   offset   0..64:  float4x4 inv_view_proj
+//   offset  64..128: float4x4 prev_view_proj
+//   offset 128..144: uint4(width, height, emitter_count, occluder_count)
+//   offset 144..160: float4(pad_uv_x, pad_uv_y, pixel_world_size, prev_pad_uv_x)
+//   offset 160..176: uint4(occluder_buf, bvh_node_buf, bvh_node_count, asuint(prev_pad_uv_y))
+//   offset 176..192: uint4(prev_radiance_tex, linear_sampler, asuint(bounce_intensity), history_valid)
 //
-// `GpuEmissive2d` records start at byte offset 112 (48 bytes each):
+// `GpuEmissive2d` records start at byte offset 192 (48 bytes each):
 //   offset  0: float4(pos_x, pos_y, cos_rot, sin_rot)
 //   offset 16: float4(half_w, half_h, param0, asfloat(shape_kind))
 //   offset 32: float4(r, g, b, opacity)
@@ -169,15 +171,18 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     }
 
     ByteAddressBuffer gi_buf = g_buffers[NonUniformResourceIndex(seed_pc.gi_buf)];
-    float4x4 inv_view_proj = load_mat4(gi_buf, 0u);
-    uint4 dims_counts = gi_buf.Load4(64u);
-    float4 pad_world  = asfloat(gi_buf.Load4(80u));
-    uint4 bvh_meta    = gi_buf.Load4(96u);
+    float4x4 inv_view_proj  = load_mat4(gi_buf, 0u);
+    float4x4 prev_view_proj = load_mat4(gi_buf, 64u);
+    uint4 dims_counts = gi_buf.Load4(128u);
+    float4 pad_world  = asfloat(gi_buf.Load4(144u));
+    uint4 bvh_meta    = gi_buf.Load4(160u);
+    uint4 bounce_meta = gi_buf.Load4(176u);
 
     uint emitter_count = dims_counts.z;
     uint occluder_count = dims_counts.w;
     float2 pad_uv = pad_world.xy;
     float pixel_world_size = max(pad_world.z, 1e-4);
+    float2 prev_pad_uv = float2(pad_world.w, asfloat(bvh_meta.w));
 
     float2 gi_uv = (float2(gid.xy) + 0.5) / float2(float(seed_pc.width), float(seed_pc.height));
     float2 screen_uv = (gi_uv - pad_uv) / max(float2(1.0, 1.0) - 2.0 * pad_uv, float2(1e-4, 1e-4));
@@ -190,7 +195,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
 
     uint max_emitters = min(emitter_count, 1024u);
     for (uint i = 0u; i < max_emitters; i++) {
-        uint off = 112u + i * 48u;
+        uint off = 192u + i * 48u;
         float4 pos_rot = asfloat(gi_buf.Load4(off));
         float4 size_shape = asfloat(gi_buf.Load4(off + 16u));
         if (point_in_emitter(world_xy, pos_rot, size_shape)) {
@@ -210,6 +215,28 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
             bvh_meta.z
         )) {
             opacity = 1.0;
+        }
+    }
+
+    // Multi-bounce feedback: reproject opaque surfaces into previous frame's lit radiance.
+    uint prev_rad_tex = bounce_meta.x;
+    uint linear_smp   = bounce_meta.y;
+    float bounce_int  = asfloat(bounce_meta.z);
+    uint hist_valid   = bounce_meta.w;
+    if (opacity > 0.5 && hist_valid != 0u && bounce_int > 1e-4 && prev_rad_tex != BINDLESS_INVALID) {
+        float4 prev_clip = mul(prev_view_proj, float4(world_xy.x, world_xy.y, 0.0, 1.0));
+        float2 prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-6);
+        float2 prev_screen_uv = prev_ndc * 0.5 + 0.5;
+        float2 prev_gi_uv = prev_pad_uv + prev_screen_uv * (float2(1.0, 1.0) - 2.0 * prev_pad_uv);
+        if (prev_gi_uv.x >= 0.0 && prev_gi_uv.x <= 1.0 && prev_gi_uv.y >= 0.0 && prev_gi_uv.y <= 1.0) {
+            float3 prev_rad = sample_texture_2d(
+                prev_rad_tex,
+                linear_smp,
+                prev_gi_uv,
+                float4(0.0, 0.0, 0.0, 0.0)
+            ).rgb;
+            float3 bounce = min(prev_rad * bounce_int, float3(4.0, 4.0, 4.0));
+            emissive_rgb += bounce;
         }
     }
 

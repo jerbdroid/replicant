@@ -16,7 +16,8 @@ use replicant_gfx::{
     RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat,
     TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass,
     record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass, record_debug_draw_pass,
-    record_gi_2d_passes, record_light_2d_pass, record_overlay_pass, record_pixel_upscale_pass,
+    record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass, record_overlay_pass,
+    record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -170,6 +171,10 @@ pub fn upload_sprites_2d_system(
         let gi_active = light_staging.mode == LightingMode2d::RayTraced
             && light_staging.ray_traced.enable_gi
             && (!light_staging.emitters.is_empty()
+                || (light_staging.ray_traced.enable_multi_bounce
+                    && light_staging.ray_traced.bounce_intensity > 1e-4
+                    && !light_staging.lights.is_empty()
+                    && !light_staging.occluders.is_empty())
                 || matches!(
                     debug_view,
                     LightingDebugView2d::EmissiveMask
@@ -183,6 +188,9 @@ pub fn upload_sprites_2d_system(
                 resolution_scale: light_staging.ray_traced.gi_resolution_scale,
                 cascade_count: light_staging.ray_traced.cascade_count,
                 viewport_padding_px: light_staging.ray_traced.viewport_padding_px,
+                enable_multi_bounce: light_staging.ray_traced.enable_multi_bounce,
+                bounce_intensity: light_staging.ray_traced.bounce_intensity,
+                history_epoch: debug_state.history_epoch,
                 occluder_buf: light_data.occluder_buf,
                 occluder_count: light_data.occluder_count,
                 bvh_node_buf: light_data.bvh_node_buf,
@@ -258,6 +266,7 @@ pub fn record_2d_viewport_graph(
         record_light_2d_pass(graph, lightmap, scene_dims, light_data);
         if let Some(gi_data) = frame_2d.gi_2d {
             record_gi_2d_passes(graph, lightmap, scene_dims, gi_data);
+            record_gi_2d_history_pass(graph, albedo, lightmap, gi_data);
         }
         record_composite_2d_pass(
             graph,

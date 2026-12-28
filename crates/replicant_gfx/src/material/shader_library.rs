@@ -182,6 +182,7 @@ pub mod builtin_shaders {
     const GI_2D_SDF_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_SDF_CS"));
     const GI_2D_CASCADES_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_CASCADES_CS"));
     const GI_2D_APPLY_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_APPLY_FS"));
+    const GI_2D_HISTORY_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_HISTORY_CS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -732,6 +733,21 @@ pub mod builtin_shaders {
             "fs_main",
             ShaderStage::Fragment,
             GI_2D_APPLY_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI radiance history capture compute shader (`shaders/gi_2d_history.slang::cs_main`).
+    #[must_use]
+    pub fn gi_2d_history_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_history_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            GI_2D_HISTORY_CS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,

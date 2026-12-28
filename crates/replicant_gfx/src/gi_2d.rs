@@ -6,11 +6,11 @@
 use glam::Mat4;
 use replicant_rhi::{
     BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
-    BindlessTextureIndex, BlendFactor, BlendOp,
-    ColorBlendState, ColorTargetState, ComputePipelineDesc, CullMode, FrontFace,
-    GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode, PrimitiveTopology, RhiResult,
-    SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, StoreOp, TextureDesc, TextureDimension,
-    TextureFormat, TextureUsage, Viewport,
+    BindlessTextureIndex, BlendFactor, BlendOp, ColorBlendState, ColorTargetState,
+    ComputePipelineDesc, CullMode, FrontFace, GraphicsPipelineDesc, LoadOp, PipelineId,
+    PolygonMode, PrimitiveTopology, ResourceState, RhiResult, SamplerDesc, SamplerId, ScissorRect,
+    ShaderModuleId, StoreOp, TextureDesc, TextureDimension, TextureFormat, TextureId, TextureUsage,
+    Viewport,
 };
 
 use crate::GraphicsEngine;
@@ -20,7 +20,7 @@ use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
 
 /// Byte size of `Gi2dSeedHeader` prepended before `GpuEmissive2d` records in `gi_2d_seed.slang`.
-pub const GI_2D_SEED_HEADER_BYTES: usize = 112;
+pub const GI_2D_SEED_HEADER_BYTES: usize = 192;
 
 /// Default initial emitter capacity per ring-buffered frame slot.
 const DEFAULT_INITIAL_EMITTER_CAPACITY: usize = 128;
@@ -119,6 +119,9 @@ pub struct Gi2dUploadParams {
     pub resolution_scale: f32,
     pub cascade_count: u32,
     pub viewport_padding_px: f32,
+    pub enable_multi_bounce: bool,
+    pub bounce_intensity: f32,
+    pub history_epoch: u64,
     pub occluder_buf: u32,
     pub occluder_count: u32,
     pub bvh_node_buf: u32,
@@ -136,33 +139,45 @@ pub struct FrameGi2dData {
     pub pad_uv_x: f32,
     pub pad_uv_y: f32,
     pub debug_view: LightingDebugView2d,
+    pub prev_history_tex: Option<TextureId>,
+    pub curr_history_tex: Option<TextureId>,
     pub seed_pipeline: PipelineId,
     pub jfa_pipeline: PipelineId,
     pub sdf_pipeline: PipelineId,
     pub cascades_pipeline: PipelineId,
+    pub history_pipeline: PipelineId,
     pub apply_additive_pipeline: PipelineId,
     pub apply_opaque_pipeline: PipelineId,
     pub linear_sampler: BindlessSamplerIndex,
 }
 
-/// Ring-buffered 2D GI renderer (JFA → 2D SDF → Radiance Cascades).
+/// Ring-buffered 2D GI renderer (JFA → 2D SDF → Radiance Cascades + multi-bounce history).
 pub struct Gi2dRenderer {
     seed_pipeline: PipelineId,
     jfa_pipeline: PipelineId,
     sdf_pipeline: PipelineId,
     cascades_pipeline: PipelineId,
+    history_pipeline: PipelineId,
     apply_additive_pipeline: PipelineId,
     apply_opaque_pipeline: PipelineId,
     seed_cs: ShaderModuleId,
     jfa_cs: ShaderModuleId,
     sdf_cs: ShaderModuleId,
     cascades_cs: ShaderModuleId,
+    history_cs: ShaderModuleId,
     apply_vs: ShaderModuleId,
     apply_fs: ShaderModuleId,
     linear_sampler: SamplerId,
     linear_sampler_bindless: BindlessSamplerIndex,
     gi_ring: RingStorageBuffer,
     gi_staging: Vec<u8>,
+    history_textures: Option<[TextureId; 2]>,
+    history_dims: (u32, u32),
+    history_valid: [bool; 2],
+    history_write_idx: usize,
+    prev_view_proj: Option<Mat4>,
+    prev_pad_uv: [f32; 2],
+    last_history_epoch: u64,
 }
 
 impl Gi2dRenderer {
@@ -173,6 +188,7 @@ impl Gi2dRenderer {
         let jfa_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_jfa_cs())?;
         let sdf_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_sdf_cs())?;
         let cascades_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_cascades_cs())?;
+        let history_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_history_cs())?;
         let apply_vs = engine.create_shader_asset(&builtin_shaders::composite_2d_vs())?;
         let apply_fs = engine.create_shader_asset(&builtin_shaders::gi_2d_apply_fs())?;
 
@@ -187,6 +203,7 @@ impl Gi2dRenderer {
         let jfa_pipeline = make_compute(engine, "gi_2d_jfa", jfa_cs)?;
         let sdf_pipeline = make_compute(engine, "gi_2d_sdf", sdf_cs)?;
         let cascades_pipeline = make_compute(engine, "gi_2d_cascades", cascades_cs)?;
+        let history_pipeline = make_compute(engine, "gi_2d_history", history_cs)?;
 
         let additive_blend = ColorBlendState {
             src_color: BlendFactor::One,
@@ -230,23 +247,68 @@ impl Gi2dRenderer {
             jfa_pipeline,
             sdf_pipeline,
             cascades_pipeline,
+            history_pipeline,
             apply_additive_pipeline,
             apply_opaque_pipeline,
             seed_cs,
             jfa_cs,
             sdf_cs,
             cascades_cs,
+            history_cs,
             apply_vs,
             apply_fs,
             linear_sampler,
             linear_sampler_bindless,
             gi_ring,
             gi_staging: Vec::with_capacity(initial_bytes),
+            history_textures: None,
+            history_dims: (0, 0),
+            history_valid: [false, false],
+            history_write_idx: 0,
+            prev_view_proj: None,
+            prev_pad_uv: [0.0, 0.0],
+            last_history_epoch: 0,
         })
     }
 
+    fn ensure_history_textures(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        gi_width: u32,
+        gi_height: u32,
+    ) -> RhiResult<[TextureId; 2]> {
+        if let Some(pair) = self.history_textures
+            && self.history_dims == (gi_width, gi_height)
+        {
+            return Ok(pair);
+        }
+        if let Some([old_a, old_b]) = self.history_textures.take() {
+            engine.retire_texture(old_a)?;
+            engine.retire_texture(old_b)?;
+        }
+        let desc = |label: &str| TextureDesc {
+            label: Some(label.to_string()),
+            width: gi_width,
+            height: gi_height,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage::STORAGE | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        };
+        let tex_a = engine.create_texture(desc("gi_2d_history_a"))?;
+        let tex_b = engine.create_texture(desc("gi_2d_history_b"))?;
+        let pair = [tex_a, tex_b];
+        self.history_textures = Some(pair);
+        self.history_dims = (gi_width, gi_height);
+        self.history_valid = [false, false];
+        self.history_write_idx = 0;
+        self.prev_view_proj = None;
+        Ok(pair)
+    }
+
     /// Uploads the frame's GI seed header + emissive records and builds a [`FrameGi2dData`]
-    /// packet for [`record_gi_2d_passes`].
+    /// packet for [`record_gi_2d_passes`] and [`record_gi_2d_history_pass`].
     pub fn upload_and_build(
         &mut self,
         engine: &mut GraphicsEngine,
@@ -278,36 +340,112 @@ impl Gi2dRenderer {
         let world_view_w = (world_p1.x - world_p0.x).abs().max(1e-4);
         let pixel_world_size = (world_view_w * (total_w / scene_w)) / (gi_width as f32);
 
+        // Manage persistent double-buffered radiance history for multi-bounce GI.
+        let (prev_history_tex, curr_history_tex, prev_vp_for_shader, prev_pad_uv, prev_tex_bindless) =
+            if params.enable_multi_bounce && params.bounce_intensity > 1e-4 {
+                let pair = self.ensure_history_textures(engine, gi_width, gi_height)?;
+                if params.history_epoch != self.last_history_epoch {
+                    self.history_valid = [false, false];
+                    self.prev_view_proj = None;
+                    self.last_history_epoch = params.history_epoch;
+                }
+
+                // Detect camera teleport (> 2x view width jump) and invalidate history cleanly.
+                let camera_teleported = self.prev_view_proj.is_some_and(|pvp| {
+                    let prev_center = pvp.inverse().project_point3(glam::Vec3::ZERO);
+                    let curr_center = inv_vp.project_point3(glam::Vec3::ZERO);
+                    prev_center.truncate().distance(curr_center.truncate()) > world_view_w * 2.0
+                });
+                if camera_teleported {
+                    self.history_valid = [false, false];
+                }
+
+                let read_idx = 1 - self.history_write_idx;
+                let write_idx = self.history_write_idx;
+                let prev_tex = if self.history_valid[read_idx] && self.prev_view_proj.is_some() {
+                    Some(pair[read_idx])
+                } else {
+                    None
+                };
+                let prev_bindless = prev_tex
+                    .and_then(|t| engine.texture_bindless_index(t).ok().flatten())
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let prev_vp = self.prev_view_proj.unwrap_or(params.view_proj);
+                let prev_pad = self.prev_pad_uv;
+
+                let curr_tex = if params.debug_view == LightingDebugView2d::Final {
+                    self.history_valid[write_idx] = true;
+                    self.history_write_idx = read_idx;
+                    self.prev_view_proj = Some(params.view_proj);
+                    self.prev_pad_uv = [pad_uv_x, pad_uv_y];
+                    Some(pair[write_idx])
+                } else {
+                    None
+                };
+                (prev_tex, curr_tex, prev_vp, prev_pad, prev_bindless)
+            } else {
+                self.history_valid = [false, false];
+                self.prev_view_proj = None;
+                (
+                    None,
+                    None,
+                    params.view_proj,
+                    [pad_uv_x, pad_uv_y],
+                    BindlessTextureIndex::INVALID,
+                )
+            };
+
+        let history_valid_u32: u32 = if prev_history_tex.is_some() { 1 } else { 0 };
+        let bounce_intensity = params.bounce_intensity.clamp(0.0, 1.0);
+
         let total_bytes = GI_2D_SEED_HEADER_BYTES + emitters.len() * GpuEmissive2d::STRIDE;
         self.gi_staging.clear();
         self.gi_staging.reserve(total_bytes);
 
+        // offset 0..64: inv_view_proj
         for col in inv_vp.to_cols_array_2d() {
             for v in col {
                 self.gi_staging.extend_from_slice(&v.to_le_bytes());
             }
         }
-        // offset 64: uint4(width, height, emitter_count, occluder_count)
+        // offset 64..128: prev_view_proj
+        for col in prev_vp_for_shader.to_cols_array_2d() {
+            for v in col {
+                self.gi_staging.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // offset 128: uint4(width, height, emitter_count, occluder_count)
         self.gi_staging.extend_from_slice(&gi_width.to_le_bytes());
         self.gi_staging.extend_from_slice(&gi_height.to_le_bytes());
         self.gi_staging
             .extend_from_slice(&(emitters.len() as u32).to_le_bytes());
         self.gi_staging
             .extend_from_slice(&params.occluder_count.to_le_bytes());
-        // offset 80: float4(pad_uv_x, pad_uv_y, pixel_world_size, 0.0)
+        // offset 144: float4(pad_uv_x, pad_uv_y, pixel_world_size, prev_pad_uv_x)
         self.gi_staging.extend_from_slice(&pad_uv_x.to_le_bytes());
         self.gi_staging.extend_from_slice(&pad_uv_y.to_le_bytes());
         self.gi_staging
             .extend_from_slice(&pixel_world_size.to_le_bytes());
-        self.gi_staging.extend_from_slice(&0.0_f32.to_le_bytes());
-        // offset 96: uint4(occluder_buf, bvh_node_buf, bvh_node_count, 0)
+        self.gi_staging
+            .extend_from_slice(&prev_pad_uv[0].to_le_bytes());
+        // offset 160: uint4(occluder_buf, bvh_node_buf, bvh_node_count, asuint(prev_pad_uv_y))
         self.gi_staging
             .extend_from_slice(&params.occluder_buf.to_le_bytes());
         self.gi_staging
             .extend_from_slice(&params.bvh_node_buf.to_le_bytes());
         self.gi_staging
             .extend_from_slice(&params.bvh_node_count.to_le_bytes());
-        self.gi_staging.extend_from_slice(&0u32.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&prev_pad_uv[1].to_le_bytes());
+        // offset 176: uint4(prev_radiance_tex, linear_sampler, asuint(bounce_intensity), history_valid)
+        self.gi_staging
+            .extend_from_slice(&prev_tex_bindless.raw().to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&self.linear_sampler_bindless.raw().to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&bounce_intensity.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&history_valid_u32.to_le_bytes());
 
         for em in emitters {
             em.write_le_bytes(&mut self.gi_staging);
@@ -323,10 +461,13 @@ impl Gi2dRenderer {
             pad_uv_x,
             pad_uv_y,
             debug_view: params.debug_view,
+            prev_history_tex,
+            curr_history_tex,
             seed_pipeline: self.seed_pipeline,
             jfa_pipeline: self.jfa_pipeline,
             sdf_pipeline: self.sdf_pipeline,
             cascades_pipeline: self.cascades_pipeline,
+            history_pipeline: self.history_pipeline,
             apply_additive_pipeline: self.apply_additive_pipeline,
             apply_opaque_pipeline: self.apply_opaque_pipeline,
             linear_sampler: self.linear_sampler_bindless,
@@ -335,18 +476,24 @@ impl Gi2dRenderer {
 
     /// Retires all GPU resources owned by this renderer.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        if let Some([tex_a, tex_b]) = self.history_textures {
+            engine.retire_texture(tex_a)?;
+            engine.retire_texture(tex_b)?;
+        }
         self.gi_ring.retire(engine)?;
         engine.retire_sampler(self.linear_sampler)?;
         engine.retire_compute_pipeline(self.seed_pipeline)?;
         engine.retire_compute_pipeline(self.jfa_pipeline)?;
         engine.retire_compute_pipeline(self.sdf_pipeline)?;
         engine.retire_compute_pipeline(self.cascades_pipeline)?;
+        engine.retire_compute_pipeline(self.history_pipeline)?;
         engine.retire_graphics_pipeline(self.apply_additive_pipeline)?;
         engine.retire_graphics_pipeline(self.apply_opaque_pipeline)?;
         engine.retire_shader_module(self.seed_cs)?;
         engine.retire_shader_module(self.jfa_cs)?;
         engine.retire_shader_module(self.sdf_cs)?;
         engine.retire_shader_module(self.cascades_cs)?;
+        engine.retire_shader_module(self.history_cs)?;
         engine.retire_shader_module(self.apply_vs)?;
         engine.retire_shader_module(self.apply_fs)?;
         Ok(())
@@ -386,10 +533,16 @@ pub fn record_gi_2d_passes(
     let jfa_a = graph.create_transient_texture(make_tex_desc("gi_2d_jfa_a", gi_w, gi_h));
     let jfa_b = graph.create_transient_texture(make_tex_desc("gi_2d_jfa_b", gi_w, gi_h));
     let sdf_tex = graph.create_transient_texture(make_tex_desc("gi_2d_sdf", gi_w, gi_h));
+    let prev_hist_handle = gi
+        .prev_history_tex
+        .map(|id| graph.import_texture(id, ResourceState::ShaderRead));
 
-    // 1. Seed emissive + occluder mask & initial JFA coords.
+    // 1. Seed emissive + occluder mask & initial JFA coords (with optional multi-bounce history).
     graph.add_compute_pass("gi_2d_seed", |pass| {
         pass.weight(12);
+        if let Some(prev_h) = prev_hist_handle {
+            pass.read_texture(prev_h);
+        }
         pass.write_storage_texture(emissive_tex);
         pass.write_storage_texture(jfa_a);
         move |encoder, resources| {
@@ -581,6 +734,63 @@ pub fn record_gi_2d_passes(
     });
 }
 
+/// Captures the current frame's lit diffuse radiance (`albedo * lightmap`) into the persistent
+/// GI history texture so the next frame's `gi_2d_seed` pass can evaluate multi-bounce GI.
+pub fn record_gi_2d_history_pass(
+    graph: &mut RenderGraph,
+    albedo_tex: GraphTexture,
+    lightmap_tex: GraphTexture,
+    gi: FrameGi2dData,
+) {
+    let Some(curr_hist_id) = gi.curr_history_tex else {
+        return;
+    };
+    if gi.debug_view != LightingDebugView2d::Final {
+        return;
+    }
+
+    let gi_w = gi.gi_width.max(1);
+    let gi_h = gi.gi_height.max(1);
+    let groups_x = gi_w.div_ceil(8);
+    let groups_y = gi_h.div_ceil(8);
+
+    let curr_hist = graph.import_texture_with_final_state(
+        curr_hist_id,
+        ResourceState::Undefined,
+        ResourceState::ShaderRead,
+    );
+
+    graph.add_compute_pass("gi_2d_history", |pass| {
+        pass.weight(6);
+        pass.read_texture(albedo_tex);
+        pass.read_texture(lightmap_tex);
+        pass.write_storage_texture(curr_hist);
+        move |encoder, resources| {
+            let albedo_idx = resources
+                .texture_sampled_index(albedo_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let lm_idx = resources
+                .texture_sampled_index(lightmap_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let dst_rw = resources
+                .texture_storage_index(curr_hist)
+                .unwrap_or(BindlessStorageTextureIndex::INVALID);
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&albedo_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&lm_idx.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&dst_rw.raw().to_le_bytes());
+            pc[12..16].copy_from_slice(&gi.linear_sampler.raw().to_le_bytes());
+            pc[16..20].copy_from_slice(&gi_w.to_le_bytes());
+            pc[20..24].copy_from_slice(&gi_h.to_le_bytes());
+            pc[24..28].copy_from_slice(&gi.pad_uv_x.to_le_bytes());
+            pc[28..32].copy_from_slice(&gi.pad_uv_y.to_le_bytes());
+            encoder.set_pipeline(gi.history_pipeline);
+            encoder.set_push_constants(&pc);
+            encoder.dispatch(groups_x, groups_y, 1);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,39 +827,81 @@ mod tests {
             resolution_scale: 0.5,
             cascade_count: 4,
             viewport_padding_px: 16.0,
+            enable_multi_bounce: true,
+            bounce_intensity: 0.6,
+            history_epoch: 0,
             occluder_buf: BindlessStorageBufferIndex::INVALID.raw(),
             occluder_count: 0,
             bvh_node_buf: BindlessStorageBufferIndex::INVALID.raw(),
             bvh_node_count: 0,
             debug_view: LightingDebugView2d::Final,
         };
-        let gi_data = gi_renderer
+        // Frame 1: no previous history yet, writes history slot 0.
+        let gi_frame1 = gi_renderer
             .upload_and_build(&mut engine, &params, &emitters)
             .unwrap();
-        assert!(gi_data.gi_width >= 64);
-        assert!(gi_data.gi_height >= 64);
+        assert!(gi_frame1.gi_width >= 64);
+        assert!(gi_frame1.gi_height >= 64);
+        assert!(gi_frame1.prev_history_tex.is_none());
+        assert!(gi_frame1.curr_history_tex.is_some());
 
-        let mut graph = RenderGraph::new();
-        let lightmap = graph.create_transient_texture(TextureDesc {
-            label: Some("lightmap".to_string()),
-            width: 128,
-            height: 128,
-            depth_or_array_layers: 1,
-            mip_levels: 1,
-            format: LIGHTMAP_2D_FORMAT,
-            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
-            dimension: TextureDimension::D2,
-        });
-        graph.add_render_pass("clear_lm", |pass| {
-            pass.write_color(lightmap, LoadOp::Clear([0.05, 0.05, 0.08, 1.0]), StoreOp::Store);
-            move |_enc, _res| {}
-        });
-        record_gi_2d_passes(&mut graph, lightmap, (128, 128), gi_data);
+        let encode_frame = |engine: &mut GraphicsEngine, gi_data: FrameGi2dData| {
+            let mut graph = RenderGraph::new();
+            let albedo = graph.create_transient_texture(TextureDesc {
+                label: Some("albedo".to_string()),
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            let lightmap = graph.create_transient_texture(TextureDesc {
+                label: Some("lightmap".to_string()),
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: LIGHTMAP_2D_FORMAT,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            graph.add_render_pass("clear_albedo", |pass| {
+                pass.write_color(albedo, LoadOp::Clear([0.5, 0.5, 0.5, 1.0]), StoreOp::Store);
+                move |_enc, _res| {}
+            });
+            graph.add_render_pass("clear_lm", |pass| {
+                pass.write_color(lightmap, LoadOp::Clear([0.05, 0.05, 0.08, 1.0]), StoreOp::Store);
+                move |_enc, _res| {}
+            });
+            record_gi_2d_passes(&mut graph, lightmap, (128, 128), gi_data);
+            record_gi_2d_history_pass(&mut graph, albedo, lightmap, gi_data);
 
-        let compiled = graph.compile();
-        assert!(compiled.pass_count() >= 10);
-        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
-        transient.release(&mut engine.device).unwrap();
+            let compiled = graph.compile();
+            assert!(compiled.pass_count() >= 11);
+            let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+            transient.release(&mut engine.device).unwrap();
+        };
+
+        encode_frame(&mut engine, gi_frame1);
+
+        // Frame 2: reads slot 0 as previous history, writes slot 1.
+        let gi_frame2 = gi_renderer
+            .upload_and_build(&mut engine, &params, &emitters)
+            .unwrap();
+        assert_eq!(gi_frame2.prev_history_tex, gi_frame1.curr_history_tex);
+        assert!(gi_frame2.curr_history_tex.is_some());
+        assert_ne!(gi_frame2.curr_history_tex, gi_frame2.prev_history_tex);
+        encode_frame(&mut engine, gi_frame2);
+
+        // Epoch bump invalidates history cleanly.
+        let mut reset_params = params;
+        reset_params.history_epoch = 1;
+        let gi_frame3 = gi_renderer
+            .upload_and_build(&mut engine, &reset_params, &emitters)
+            .unwrap();
+        assert!(gi_frame3.prev_history_tex.is_none());
 
         gi_renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();

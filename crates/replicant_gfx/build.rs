@@ -271,6 +271,13 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "gi_2d_apply.fs_main.spv",
         env_var: "REPLICANT_SHADER_GI_2D_APPLY_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_history.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "gi_2d_history.cs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_HISTORY_CS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

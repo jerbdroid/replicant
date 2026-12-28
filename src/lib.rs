@@ -85,8 +85,8 @@ pub use gfx::{
     VertexStepMode, ViewId, ViewportDrawConfig, ViewportSurface, VirtualCanvasTarget,
     enumerate_adapters, pack_indices, pack_instances, pack_vertices, primitives, probe_backends,
     record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass,
-    record_debug_draw_pass, record_gi_2d_passes, record_light_2d_pass, record_overlay_pass,
-    record_pixel_upscale_pass,
+    record_debug_draw_pass, record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass,
+    record_overlay_pass, record_pixel_upscale_pass,
     record_viewport_draw_lists_pass, record_viewport_draw_lists_pass_with_depth,
 };
 pub use gltf::{
