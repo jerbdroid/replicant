@@ -171,6 +171,7 @@ pub mod builtin_shaders {
         include_bytes!(env!("REPLICANT_SHADER_PIXEL_UPSCALE_2D_FS"));
     const LIGHT_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_VS"));
     const LIGHT_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_FS"));
+    const LIGHT_2D_BVH_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_BVH_FS"));
     const COMPOSITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_VS"));
     const COMPOSITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_FS"));
 
@@ -602,6 +603,22 @@ pub mod builtin_shaders {
             "fs_main",
             ShaderStage::Fragment,
             LIGHT_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: LIGHT_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D BVH-accelerated additive light + soft-shadow fragment shader
+    /// (`shaders/light_2d_bvh.slang::fs_main`).
+    #[must_use]
+    pub fn light_2d_bvh_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "light_2d_bvh_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            LIGHT_2D_BVH_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: LIGHT_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,

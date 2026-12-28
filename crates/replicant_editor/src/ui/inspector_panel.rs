@@ -21,9 +21,9 @@ use replicant::collision_core::{
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
-    AmbientLight2d, Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, Name, PointLight2d,
-    ScalingMode2d, ShadowCullMode2d, SceneValue, ScriptData, SortOrder2d, SortingLayer, Sprite,
-    SpriteShape, SpriteShapeKind, Transform,
+    ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
+    LightOccluder2d, LightingMode2d, Name, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
+    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
@@ -2794,77 +2794,215 @@ impl InspectorPanel {
             cx,
         );
 
-        card.child(
-            div().flex().flex_wrap().gap(px(4.0)).child(small_chip(
-                "amb-enabled",
-                if ambient.enabled {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                },
-                ambient.enabled,
+        let light_stats = self.host.borrow().light_2d_extraction_stats();
+        let is_ray_traced = ambient.mode == LightingMode2d::RayTraced;
+        let max_bvh_box = self.render_value_box_for(
+            ("amb-max-bvh", 2usize),
+            64.0,
+            None,
+            FieldKey::Static("amb-max-bvh"),
+            format!("{}", ambient.ray_traced.max_bvh_occluders),
+            format!("{}", ambient.ray_traced.max_bvh_occluders),
+            EditMode::Integer,
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<u32>() {
+                    let mut next = ambient;
+                    next.ray_traced.max_bvh_occluders = parsed.clamp(64, 131_072);
+                    if next != ambient {
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }
+                }
+            }),
+            cx,
+        );
+
+        let mut card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(small_chip(
+                        "amb-enabled",
+                        if ambient.enabled {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        },
+                        ambient.enabled,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = ambient;
+                            next.enabled = !next.enabled;
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "amb-mode-analytical",
+                        "Analytical",
+                        ambient.mode == LightingMode2d::Analytical,
+                        cx.listener(move |this, _, _, cx| {
+                            if ambient.mode != LightingMode2d::Analytical {
+                                let mut next = ambient;
+                                next.mode = LightingMode2d::Analytical;
+                                this.run_cmd(
+                                    Box::new(SetAmbientLight2dCommand::new(
+                                        scene_id, ambient, next,
+                                    )),
+                                    cx,
+                                );
+                            }
+                        }),
+                    ))
+                    .child(small_chip(
+                        "amb-mode-raytraced",
+                        "RayTraced",
+                        is_ray_traced,
+                        cx.listener(move |this, _, _, cx| {
+                            if ambient.mode != LightingMode2d::RayTraced {
+                                let mut next = ambient;
+                                next.mode = LightingMode2d::RayTraced;
+                                this.run_cmd(
+                                    Box::new(SetAmbientLight2dCommand::new(
+                                        scene_id, ambient, next,
+                                    )),
+                                    cx,
+                                );
+                            }
+                        }),
+                    )),
+            )
+            .child(self.render_color_editor(
+                "amb-color",
+                None,
+                ColorTarget::AmbientLight2d,
+                linear_rgb_to_srgb(ambient.color),
+                None,
+                &ambient_presets,
+                cx,
+            ))
+            .child(stepper_row_shell(
+                "amb-intensity",
+                "Intensity",
+                intensity_box,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = ambient;
-                    next.enabled = !next.enabled;
+                    next.intensity = (next.intensity - 0.1).max(0.0);
                     this.run_cmd(
                         Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
                         cx,
                     );
                 }),
-            )),
-        )
-        .child(self.render_color_editor(
-            "amb-color",
-            None,
-            ColorTarget::AmbientLight2d,
-            linear_rgb_to_srgb(ambient.color),
-            None,
-            &ambient_presets,
-            cx,
-        ))
-        .child(stepper_row_shell(
-            "amb-intensity",
-            "Intensity",
-            intensity_box,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = ambient;
-                next.intensity = (next.intensity - 0.1).max(0.0);
-                this.run_cmd(
-                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
-                    cx,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ambient;
+                    next.intensity += 0.1;
+                    this.run_cmd(
+                        Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                        cx,
+                    );
+                }),
+            ))
+            .child(stepper_row_shell(
+                "amb-exposure",
+                "Exposure",
+                exposure_box,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ambient;
+                    next.exposure = (next.exposure - 0.1).max(0.0);
+                    this.run_cmd(
+                        Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ambient;
+                    next.exposure += 0.1;
+                    this.run_cmd(
+                        Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                        cx,
+                    );
+                }),
+            ));
+
+        if !is_ray_traced && light_stats.submitted_occluder_segments > ANALYTICAL_MAX_OCCLUDERS_2D {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x3a2a14))
+                    .text_xs()
+                    .text_color(rgb(0xf5c06b))
+                    .child(format!(
+                        "{} occluders exceeds Analytical limit ({ANALYTICAL_MAX_OCCLUDERS_2D})",
+                        light_stats.submitted_occluder_segments
+                    ))
+                    .child(small_chip(
+                        "amb-switch-rt",
+                        "Switch to RayTraced",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = ambient;
+                            next.mode = LightingMode2d::RayTraced;
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }),
+                    )),
+            );
+        } else if is_ray_traced {
+            card = card
+                .child(stepper_row_shell(
+                    "amb-max-bvh",
+                    "Max BVH Segs",
+                    max_bvh_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.max_bvh_occluders =
+                            next.ray_traced.max_bvh_occluders.saturating_sub(1024).max(64);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.max_bvh_occluders = next
+                            .ray_traced
+                            .max_bvh_occluders
+                            .saturating_add(1024)
+                            .min(131_072);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8c92a4))
+                        .child(format!(
+                            "BVH occluders: {} / {}",
+                            light_stats.submitted_occluder_segments,
+                            ambient.ray_traced.max_bvh_occluders
+                        )),
                 );
-            }),
-            cx.listener(move |this, _, _, cx| {
-                let mut next = ambient;
-                next.intensity += 0.1;
-                this.run_cmd(
-                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
-                    cx,
-                );
-            }),
-        ))
-        .child(stepper_row_shell(
-            "amb-exposure",
-            "Exposure",
-            exposure_box,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = ambient;
-                next.exposure = (next.exposure - 0.1).max(0.0);
-                this.run_cmd(
-                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
-                    cx,
-                );
-            }),
-            cx.listener(move |this, _, _, cx| {
-                let mut next = ambient;
-                next.exposure += 0.1;
-                this.run_cmd(
-                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
-                    cx,
-                );
-            }),
-        ))
-        .into_any_element()
+        }
+
+        card.into_any_element()
     }
 
     fn render_light_2d_card(

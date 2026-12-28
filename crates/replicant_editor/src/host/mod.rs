@@ -39,7 +39,8 @@ use replicant::{
     TYPE_NAME_COLLIDER_3D,
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
     InputState,
-    IntoSystemConfigs, IsolationPolicy, LayerMask, LightOccluder2d, MountId, Name, NativeFsBackend,
+    IntoSystemConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats, LightOccluder2d,
+    MountId, Name, NativeFsBackend,
     Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
     SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
     SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
@@ -3680,6 +3681,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .and_then(|mgr| mgr.context(scene_id))
             .map(|ctx| ctx.ambient_2d)
             .or_else(|| world.resource::<AmbientLight2d>().copied())
+            .unwrap_or_default()
+    }
+
+    /// Returns the most recent per-frame 2D lighting extraction stats, if available.
+    #[must_use]
+    pub fn light_2d_extraction_stats(&self) -> Light2dExtractionStats {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().resource::<Light2dExtractionStats>().copied())
             .unwrap_or_default()
     }
 

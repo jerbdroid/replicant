@@ -4,6 +4,7 @@
 //! swapchain viewport lifecycle, frame timeline pacing, and Slang `ShaderAsset`s) from the
 //! low-level `replicant_rhi` Device API and OS windowing crates.
 
+pub mod bvh_2d;
 pub mod color;
 pub mod debug_draw;
 pub mod draw_list;
@@ -21,6 +22,9 @@ pub mod texture;
 pub mod tilemap_2d;
 pub mod transient_pool;
 
+pub use bvh_2d::{
+    BVH2D_LEAF_FLAG, BVH2D_MAX_LEAF_SEGMENTS, Bvh2dBuildScratch, GpuBvh2dNode,
+};
 pub use color::Color;
 pub use debug_draw::{
     DEBUG_CLIP_W_EPS, DEBUG_LINE_HEADER_BYTES, DEFAULT_DEBUG_DEPTH_BIAS,
@@ -51,10 +55,10 @@ pub use hdr_pipeline::{
 };
 pub use ibl::{IblBakeConfig, IblBaker, IblEnvironment, ProceduralSkyDesc};
 pub use light_2d::{
-    FrameLight2dData, GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
-    LIGHT_2D_FLAG_FRUSTUM, LIGHTMAP_2D_FORMAT, Light2dRenderer, OCCLUDER_2D_CULL_BACK,
-    OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT, OCCLUDER_2D_CULL_MASK,
-    record_composite_2d_pass, record_light_2d_pass,
+    ANALYTICAL_MAX_OCCLUDERS_2D, FrameLight2dData, GpuLight2d, GpuOccluderSegment2d,
+    LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM, LIGHTMAP_2D_FORMAT, Light2dRenderer,
+    Light2dTraceMode, OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
+    OCCLUDER_2D_CULL_MASK, record_composite_2d_pass, record_light_2d_pass,
 };
 pub use material::{
     BloomExtractPushConstants, BuiltinMeshPbrShaders, BuiltinMeshUnlitShaders, CachedPipeline,

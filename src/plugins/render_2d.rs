@@ -143,13 +143,14 @@ pub fn upload_sprites_2d_system(
     }
 
     if light_staging.active {
-        let light_data = gpu.light_renderer.upload_and_build(
+        let light_data = gpu.light_renderer.upload_and_build_with_mode(
             &mut engine,
             staging.view_proj,
             light_staging.ambient_rgb,
             light_staging.exposure,
             &light_staging.lights,
             &light_staging.occluders,
+            light_staging.mode.to_gpu_trace_mode(),
         )?;
         frame_2d.lighting_2d = Some(light_data);
     }

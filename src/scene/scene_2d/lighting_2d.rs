@@ -8,7 +8,7 @@ use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant_gfx::{
     GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM,
-    OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
+    Light2dTraceMode, OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,67 @@ use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
 use crate::scene::transform::GlobalTransform;
+
+/// Selects the 2D lighting evaluation backend for a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LightingMode2d {
+    /// Existing linear analytical 2D lightmap & soft-shadow pass (up to 512 occluder segments).
+    #[default]
+    Analytical,
+    /// Ray-traced 2D lighting pipeline (2D BVH direct shadows at scale, with future GI/optics).
+    RayTraced,
+}
+
+impl LightingMode2d {
+    #[inline]
+    #[must_use]
+    pub const fn to_gpu_trace_mode(self) -> Light2dTraceMode {
+        match self {
+            Self::Analytical => Light2dTraceMode::Analytical,
+            Self::RayTraced => Light2dTraceMode::RayTracedBvh,
+        }
+    }
+}
+
+/// Configuration for [`LightingMode2d::RayTraced`] stored on [`AmbientLight2d`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RayTracedLighting2dSettings {
+    /// Maximum number of occluder segments submitted to the GPU 2D BVH per frame.
+    pub max_bvh_occluders: u32,
+    /// Enables emissive 2D global illumination (Phase 2).
+    pub enable_gi: bool,
+    /// Enables multi-bounce radiance feedback (Phase 3).
+    pub enable_multi_bounce: bool,
+    /// Indirect bounce strength multiplier (`0.0..=1.0`).
+    pub bounce_intensity: f32,
+    /// Resolution scale for the 2D GI cascade pass (`0.25..=1.0`).
+    pub gi_resolution_scale: f32,
+    /// Number of Radiance Cascade levels (`2..=6`).
+    pub cascade_count: u32,
+    /// Base ray count for cascade level 0.
+    pub ray_count_base: u32,
+    /// Extra viewport border in pixels for off-screen emitters/occluders.
+    pub viewport_padding_px: f32,
+    /// Enables 2D reflection/refraction optics pass (Phase 4).
+    pub enable_optics: bool,
+}
+
+impl Default for RayTracedLighting2dSettings {
+    fn default() -> Self {
+        Self {
+            max_bvh_occluders: 16_384,
+            enable_gi: true,
+            enable_multi_bounce: true,
+            bounce_intensity: 0.6,
+            gi_resolution_scale: 0.5,
+            cascade_count: 4,
+            ray_count_base: 4,
+            viewport_padding_px: 128.0,
+            enable_optics: false,
+        }
+    }
+}
 
 /// Scene-wide 2D ambient light and lighting toggle stored as a resource in [`cerberus::ecs::World`].
 ///
@@ -33,6 +94,12 @@ pub struct AmbientLight2d {
     pub exposure: f32,
     /// Forces the 2D lighting pass on even when zero [`PointLight2d`] entities exist.
     pub enabled: bool,
+    /// Selects between [`LightingMode2d::Analytical`] and [`LightingMode2d::RayTraced`].
+    #[serde(default)]
+    pub mode: LightingMode2d,
+    /// Settings used when [`Self::mode`] is [`LightingMode2d::RayTraced`].
+    #[serde(default)]
+    pub ray_traced: RayTracedLighting2dSettings,
 }
 
 impl Default for AmbientLight2d {
@@ -42,18 +109,22 @@ impl Default for AmbientLight2d {
             intensity: 1.0,
             exposure: 1.0,
             enabled: false,
+            mode: LightingMode2d::Analytical,
+            ray_traced: RayTracedLighting2dSettings::default(),
         }
     }
 }
 
 impl AmbientLight2d {
     #[must_use]
-    pub const fn new(color: [f32; 3], intensity: f32) -> Self {
+    pub fn new(color: [f32; 3], intensity: f32) -> Self {
         Self {
             color,
             intensity,
             exposure: 1.0,
             enabled: true,
+            mode: LightingMode2d::Analytical,
+            ray_traced: RayTracedLighting2dSettings::default(),
         }
     }
 
@@ -61,6 +132,13 @@ impl AmbientLight2d {
     #[must_use]
     pub const fn with_exposure(mut self, exposure: f32) -> Self {
         self.exposure = exposure;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_mode(mut self, mode: LightingMode2d) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -788,6 +866,8 @@ pub struct Light2dExtractionStats {
 #[derive(Debug, Default)]
 pub struct FrameLight2dStaging {
     pub active: bool,
+    pub mode: LightingMode2d,
+    pub ray_traced: RayTracedLighting2dSettings,
     pub ambient_rgb: [f32; 3],
     pub exposure: f32,
     pub lights: Vec<GpuLight2d>,
@@ -802,6 +882,7 @@ impl FrameLight2dStaging {
 
     pub fn clear(&mut self) {
         self.active = false;
+        self.mode = LightingMode2d::Analytical;
         self.lights.clear();
         self.occluders.clear();
     }
@@ -1040,8 +1121,15 @@ pub fn extract_lighting_2d_system(
     }
 
     staging.active = true;
+    staging.mode = ambient.mode;
+    staging.ray_traced = ambient.ray_traced;
     staging.ambient_rgb = ambient.effective_rgb();
     staging.exposure = ambient.exposure;
+
+    let max_occluders = match ambient.mode {
+        LightingMode2d::Analytical => usize::MAX,
+        LightingMode2d::RayTraced => ambient.ray_traced.max_bvh_occluders.max(1) as usize,
+    };
 
     if any_shadow_caster && active_shadow_mask_or != 0 {
         // Expand culling rect by max_light_radius so off-screen occluders can still cast
@@ -1053,6 +1141,9 @@ pub fn extract_lighting_2d_system(
         let mut resolved_segments = Vec::new();
         occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
             for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
+                if staging.occluders.len() >= max_occluders {
+                    break;
+                }
                 let member = members.map(|m| &m[idx]);
                 if !occ.enabled
                     || (occ.shadow_layers & active_shadow_mask_or) == 0
@@ -1071,6 +1162,9 @@ pub fn extract_lighting_2d_system(
                     (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
                 let occ_flags = occ.cull_mode.to_gpu_flags();
                 for &[la, lb] in &resolved_segments {
+                    if staging.occluders.len() >= max_occluders {
+                        break;
+                    }
                     let mut wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
                     let mut wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
                     if flipped {
@@ -1092,5 +1186,32 @@ pub fn extract_lighting_2d_system(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_light_2d_deserializes_legacy_ron_without_mode_or_ray_traced() {
+        let legacy = "(color: (0.2, 0.3, 0.4), intensity: 0.75, exposure: 1.25, enabled: true)";
+        let parsed: AmbientLight2d = ron::from_str(legacy).expect("deserialize legacy AmbientLight2d");
+        assert_eq!(parsed.color, [0.2, 0.3, 0.4]);
+        assert!((parsed.intensity - 0.75).abs() < 1e-6);
+        assert!((parsed.exposure - 1.25).abs() < 1e-6);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.mode, LightingMode2d::Analytical);
+        assert_eq!(parsed.ray_traced, RayTracedLighting2dSettings::default());
+    }
+
+    #[test]
+    fn ambient_light_2d_roundtrips_ray_traced_mode() {
+        let mut amb = AmbientLight2d::new([0.1, 0.1, 0.15], 0.5).with_mode(LightingMode2d::RayTraced);
+        amb.ray_traced.max_bvh_occluders = 4096;
+        let encoded = ron::to_string(&amb).expect("serialize AmbientLight2d");
+        let decoded: AmbientLight2d = ron::from_str(&encoded).expect("deserialize AmbientLight2d");
+        assert_eq!(decoded, amb);
+        assert_eq!(decoded.mode.to_gpu_trace_mode(), Light2dTraceMode::RayTracedBvh);
     }
 }

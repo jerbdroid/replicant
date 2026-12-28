@@ -24,8 +24,9 @@ pub use extract_2d::{
 pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_system};
 pub use lighting_2d::{
     AmbientLight2d, FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD, FrameLight2dStaging,
-    Light2dExtractionStats, LightOccluder2d, PointLight2d, ShadowCullMode2d, cone_bounds_2d,
-    extract_lighting_2d_system, frustum_bounds_2d,
+    Light2dExtractionStats, LightOccluder2d, LightingMode2d, PointLight2d,
+    RayTracedLighting2dSettings, ShadowCullMode2d, cone_bounds_2d, extract_lighting_2d_system,
+    frustum_bounds_2d,
 };
 pub use particles_2d::{
     ColorGradient, ColorStop, Curve1d, EmitterShape2d, PARALLEL_PARTICLE_SIM_THRESHOLD,

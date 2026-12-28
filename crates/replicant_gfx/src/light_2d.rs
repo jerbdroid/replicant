@@ -9,6 +9,7 @@ use replicant_rhi::{
 };
 
 use crate::GraphicsEngine;
+use crate::bvh_2d::{Bvh2dBuildScratch, GpuBvh2dNode};
 use crate::graph::{GraphTexture, RenderGraph};
 use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
@@ -31,8 +32,23 @@ pub const OCCLUDER_2D_CULL_MASK: u32 = 0x3;
 /// Default `Rgba16Float` HDR lightmap format.
 pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+/// Maximum occluder segments evaluated per light in [`Light2dTraceMode::Analytical`] mode.
+pub const ANALYTICAL_MAX_OCCLUDERS_2D: u32 = 512;
+
+/// GPU shadow-evaluation strategy for [`Light2dRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Light2dTraceMode {
+    /// Linear per-fragment loop over up to 512 occluder segments (`shaders/light_2d.slang`).
+    #[default]
+    Analytical,
+    /// 2D BVH-accelerated ray-segment traversal (`shaders/light_2d_bvh.slang`) supporting
+    /// thousands of occluder segments with exact soft-shadow penumbras.
+    RayTracedBvh,
+}
+
 const DEFAULT_INITIAL_LIGHT_CAPACITY: usize = 64;
 const DEFAULT_INITIAL_OCCLUDER_CAPACITY: usize = 256;
+const DEFAULT_INITIAL_BVH_NODE_CAPACITY: usize = 512;
 
 /// 80-byte GPU 2D light record matching `shaders/light_2d.slang`.
 #[repr(C)]
@@ -131,8 +147,10 @@ pub struct FrameLight2dData {
 /// Ring-buffered 2D lightmap & composite renderer.
 pub struct Light2dRenderer {
     light_pipeline: PipelineId,
+    light_bvh_pipeline: PipelineId,
     light_vs: ShaderModuleId,
     light_fs: ShaderModuleId,
+    light_bvh_fs: ShaderModuleId,
     composite_pipeline: PipelineId,
     composite_vs: ShaderModuleId,
     composite_fs: ShaderModuleId,
@@ -140,16 +158,20 @@ pub struct Light2dRenderer {
     linear_sampler_bindless: BindlessSamplerIndex,
     light_ring: RingStorageBuffer,
     occluder_ring: RingStorageBuffer,
+    bvh_ring: RingStorageBuffer,
     light_staging: Vec<u8>,
     occluder_staging: Vec<u8>,
+    bvh_staging: Vec<u8>,
+    bvh_scratch: Bvh2dBuildScratch,
 }
 
 impl Light2dRenderer {
-    /// Creates the additive `Rgba16Float` 2D light pipeline, fullscreen composite pipeline
-    /// targeting `output_format`, and ring storage buffers.
+    /// Creates the additive `Rgba16Float` 2D light pipelines (analytical + BVH ray-traced),
+    /// fullscreen composite pipeline targeting `output_format`, and ring storage buffers.
     pub fn new(engine: &mut GraphicsEngine, output_format: TextureFormat) -> RhiResult<Self> {
         let light_vs = engine.create_shader_asset(&builtin_shaders::light_2d_vs())?;
         let light_fs = engine.create_shader_asset(&builtin_shaders::light_2d_fs())?;
+        let light_bvh_fs = engine.create_shader_asset(&builtin_shaders::light_2d_bvh_fs())?;
         let composite_vs = engine.create_shader_asset(&builtin_shaders::composite_2d_vs())?;
         let composite_fs = engine.create_shader_asset(&builtin_shaders::composite_2d_fs())?;
 
@@ -178,6 +200,11 @@ impl Light2dRenderer {
         light_desc.push_constant_bytes = builtin_shaders::LIGHT_2D_PUSH_CONSTANT_BYTES;
         let light_pipeline = engine.create_graphics_pipeline(&light_desc)?;
 
+        let mut light_bvh_desc = light_desc;
+        light_bvh_desc.label = Some("light_2d_bvh_additive".to_string());
+        light_bvh_desc.fragment_shader = Some(light_bvh_fs);
+        let light_bvh_pipeline = engine.create_graphics_pipeline(&light_bvh_desc)?;
+
         let mut comp_desc = GraphicsPipelineDesc::new(composite_vs);
         comp_desc.label = Some("composite_2d".to_string());
         comp_desc.fragment_shader = Some(composite_fs);
@@ -199,11 +226,15 @@ impl Light2dRenderer {
         let light_ring = RingStorageBuffer::new(engine, light_bytes, "light_2d_buf")?;
         let occ_bytes = DEFAULT_INITIAL_OCCLUDER_CAPACITY * GpuOccluderSegment2d::STRIDE;
         let occluder_ring = RingStorageBuffer::new(engine, occ_bytes, "occluder_2d_buf")?;
+        let bvh_bytes = DEFAULT_INITIAL_BVH_NODE_CAPACITY * GpuBvh2dNode::STRIDE;
+        let bvh_ring = RingStorageBuffer::new(engine, bvh_bytes, "bvh_2d_buf")?;
 
         Ok(Self {
             light_pipeline,
+            light_bvh_pipeline,
             light_vs,
             light_fs,
+            light_bvh_fs,
             composite_pipeline,
             composite_vs,
             composite_fs,
@@ -211,13 +242,17 @@ impl Light2dRenderer {
             linear_sampler_bindless,
             light_ring,
             occluder_ring,
+            bvh_ring,
             light_staging: Vec::with_capacity(light_bytes),
             occluder_staging: Vec::with_capacity(occ_bytes),
+            bvh_staging: Vec::with_capacity(bvh_bytes),
+            bvh_scratch: Bvh2dBuildScratch::new(),
         })
     }
 
-    /// Uploads the frame's 2D lights and occluder segments and returns a [`FrameLight2dData`]
-    /// packet ready for [`record_light_2d_pass`] and [`record_composite_2d_pass`].
+    /// Uploads the frame's 2D lights and occluder segments using [`Light2dTraceMode::Analytical`]
+    /// and returns a [`FrameLight2dData`] packet ready for [`record_light_2d_pass`] and
+    /// [`record_composite_2d_pass`].
     pub fn upload_and_build(
         &mut self,
         engine: &mut GraphicsEngine,
@@ -227,8 +262,32 @@ impl Light2dRenderer {
         lights: &[GpuLight2d],
         occluders: &[GpuOccluderSegment2d],
     ) -> RhiResult<FrameLight2dData> {
+        self.upload_and_build_with_mode(
+            engine,
+            view_proj,
+            ambient_rgb,
+            exposure,
+            lights,
+            occluders,
+            Light2dTraceMode::Analytical,
+        )
+    }
+
+    /// Uploads the frame's 2D lights and occluder segments using the requested [`Light2dTraceMode`],
+    /// building and uploading a flat 2D BVH when [`Light2dTraceMode::RayTracedBvh`] is active.
+    pub fn upload_and_build_with_mode(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        ambient_rgb: [f32; 3],
+        exposure: f32,
+        lights: &[GpuLight2d],
+        occluders: &[GpuOccluderSegment2d],
+        mode: Light2dTraceMode,
+    ) -> RhiResult<FrameLight2dData> {
         let mut light_pc = [0u8; 32];
         let light_count = lights.len() as u32;
+        let use_bvh = mode == Light2dTraceMode::RayTracedBvh && !occluders.is_empty();
 
         if light_count > 0 {
             let total_light_bytes =
@@ -245,16 +304,50 @@ impl Light2dRenderer {
             }
             let light_buf_idx = self.light_ring.write_next(engine, &self.light_staging)?;
 
-            let occ_buf_idx = if !occluders.is_empty() {
+            let (occ_buf_idx, occ_count, bvh_buf_idx, bvh_node_count) = if use_bvh {
+                self.bvh_scratch.build(occluders);
+                self.occluder_staging.clear();
+                self.occluder_staging
+                    .reserve(self.bvh_scratch.ordered_occluders.len() * GpuOccluderSegment2d::STRIDE);
+                for seg in &self.bvh_scratch.ordered_occluders {
+                    seg.write_le_bytes(&mut self.occluder_staging);
+                }
+                let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
+
+                self.bvh_staging.clear();
+                self.bvh_staging
+                    .reserve(self.bvh_scratch.nodes.len() * GpuBvh2dNode::STRIDE);
+                for node in &self.bvh_scratch.nodes {
+                    node.write_le_bytes(&mut self.bvh_staging);
+                }
+                let bvh_idx = self.bvh_ring.write_next(engine, &self.bvh_staging)?;
+                (
+                    occ_idx,
+                    self.bvh_scratch.ordered_occluders.len() as u32,
+                    bvh_idx,
+                    self.bvh_scratch.nodes.len() as u32,
+                )
+            } else if !occluders.is_empty() {
                 self.occluder_staging.clear();
                 self.occluder_staging
                     .reserve(occluders.len() * GpuOccluderSegment2d::STRIDE);
                 for seg in occluders {
                     seg.write_le_bytes(&mut self.occluder_staging);
                 }
-                self.occluder_ring.write_next(engine, &self.occluder_staging)?
+                let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
+                (
+                    occ_idx,
+                    occluders.len() as u32,
+                    BindlessStorageBufferIndex::INVALID,
+                    0u32,
+                )
             } else {
-                BindlessStorageBufferIndex::INVALID
+                (
+                    BindlessStorageBufferIndex::INVALID,
+                    0u32,
+                    BindlessStorageBufferIndex::INVALID,
+                    0u32,
+                )
             };
 
             let header_offset: u32 = 0;
@@ -263,16 +356,22 @@ impl Light2dRenderer {
 
             light_pc[0..4].copy_from_slice(&light_buf_idx.raw().to_le_bytes());
             light_pc[4..8].copy_from_slice(&occ_buf_idx.raw().to_le_bytes());
-            light_pc[8..12].copy_from_slice(&(occluders.len() as u32).to_le_bytes());
+            light_pc[8..12].copy_from_slice(&occ_count.to_le_bytes());
             light_pc[12..16].copy_from_slice(&header_offset.to_le_bytes());
             light_pc[16..20].copy_from_slice(&light_base_offset.to_le_bytes());
             light_pc[20..24].copy_from_slice(&base_light.to_le_bytes());
+            light_pc[24..28].copy_from_slice(&bvh_buf_idx.raw().to_le_bytes());
+            light_pc[28..32].copy_from_slice(&bvh_node_count.to_le_bytes());
         }
 
         Ok(FrameLight2dData {
             ambient_clear: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
             exposure: exposure.max(0.0),
-            light_pipeline: self.light_pipeline,
+            light_pipeline: if use_bvh {
+                self.light_bvh_pipeline
+            } else {
+                self.light_pipeline
+            },
             light_push_constants: light_pc,
             light_count,
             composite_pipeline: self.composite_pipeline,
@@ -284,11 +383,14 @@ impl Light2dRenderer {
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
         self.light_ring.retire(engine)?;
         self.occluder_ring.retire(engine)?;
+        self.bvh_ring.retire(engine)?;
         engine.retire_sampler(self.linear_sampler)?;
         engine.retire_graphics_pipeline(self.light_pipeline)?;
+        engine.retire_graphics_pipeline(self.light_bvh_pipeline)?;
         engine.retire_graphics_pipeline(self.composite_pipeline)?;
         engine.retire_shader_module(self.light_vs)?;
         engine.retire_shader_module(self.light_fs)?;
+        engine.retire_shader_module(self.light_bvh_fs)?;
         engine.retire_shader_module(self.composite_vs)?;
         engine.retire_shader_module(self.composite_fs)?;
         Ok(())
@@ -482,6 +584,50 @@ mod tests {
         assert_eq!(compiled.pass_count(), 3);
         let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
         transient.release(&mut engine.device).unwrap();
+
+        // Also exercise RayTracedBvh mode with > 512 occluder segments.
+        let many_occluders: Vec<GpuOccluderSegment2d> = (0..600)
+            .map(|i| {
+                let x = (i as f32) * 0.05 - 15.0;
+                GpuOccluderSegment2d {
+                    a: [x, 1.0],
+                    b: [x + 0.04, 1.2],
+                    shadow_layers: 1,
+                    flags: OCCLUDER_2D_CULL_FRONT,
+                    shadow_group: 0,
+                    _pad: 0,
+                }
+            })
+            .collect();
+        let bvh_data = renderer
+            .upload_and_build_with_mode(
+                &mut engine,
+                Mat4::IDENTITY,
+                [0.1, 0.12, 0.18],
+                1.0,
+                &lights,
+                &many_occluders,
+                Light2dTraceMode::RayTracedBvh,
+            )
+            .unwrap();
+        assert_eq!(bvh_data.light_count, 3);
+        assert_ne!(bvh_data.light_pipeline, data.light_pipeline);
+
+        let mut bvh_graph = RenderGraph::new();
+        let bvh_lightmap = bvh_graph.create_transient_texture(TextureDesc {
+            label: Some("bvh_lightmap".to_string()),
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHTMAP_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        record_light_2d_pass(&mut bvh_graph, bvh_lightmap, (64, 64), bvh_data);
+        let compiled_bvh = bvh_graph.compile();
+        let (_cmd2, transient2) = compiled_bvh.encode(&mut engine.device).unwrap();
+        transient2.release(&mut engine.device).unwrap();
 
         renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();
