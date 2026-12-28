@@ -465,6 +465,42 @@ fn clip_path_exact_planar_intersection_and_occluder_extraction() {
 }
 
 #[test]
+fn inkscape_rotated_foot_path_and_viewbox_clip_render_accurately() {
+    // 1. Exact rotated Inkscape foot path (`path37-6`) whose `Z` closing vertex had f32-ULP jitter.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="58.185223mm" height="102.25277mm" viewBox="0 0 58.185223 102.25277">
+      <g transform="translate(-79.049021,-96.049912)">
+        <path
+           style="fill:#e9c6af;fill-opacity:1;fill-rule:nonzero;stroke:none"
+           d="m 100.30102,174.73933 c -1.790593,1.31394 -4.236436,4.27156 -5.756176,8.17995 -1.51974,3.9084 -2.113261,8.7672 -0.495257,10.12422 1.618004,1.35702 5.447404,-0.78795 8.380163,-3.76923 2.93276,-2.98129 4.96871,-6.79869 5.14132,-9.46964 0.17261,-2.67094 -1.51806,-4.19525 -2.9311,-5.12235 -1.41305,-0.9271 -2.54835,-1.25689 -4.33895,0.0571 z"
+           id="path37-6"
+           transform="matrix(-0.18144172,-0.48496971,0.43015305,-0.16093317,38.830861,273.57724)" />
+      </g>
+    </svg>"##;
+    let geom = decode_svg(svg);
+    assert!(
+        geom.stats.interior_triangles >= 10,
+        "path37-6 must triangulate as a single closed loop, got {:?}",
+        geom.stats
+    );
+    let center = (geom.content_bounds.min + geom.content_bounds.max) * 0.5;
+    assert_eq!(
+        cpu_loop_blinn_hit_count(&geom, center),
+        1,
+        "center of path37-6 must be solidly filled"
+    );
+
+    // 2. Root `<svg>` default `overflow: hidden` clips geometry extending outside `viewBox`.
+    let overflow_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+        <rect x="-40" y="-40" width="180" height="180" fill="#112233"/>
+    </svg>"##;
+    let clipped = decode_svg(overflow_svg);
+    assert!(clipped.content_bounds.min.x >= -0.05 && clipped.content_bounds.min.y >= -0.05);
+    assert!(clipped.content_bounds.max.x <= 100.05 && clipped.content_bounds.max.y <= 100.05);
+    assert_eq!(cpu_loop_blinn_hit_count(&clipped, Vec2::new(50.13, 50.17)), 1);
+    assert_eq!(cpu_loop_blinn_hit_count(&clipped, Vec2::new(-10.0, 50.0)), 0);
+}
+
+#[test]
 fn group_isolation_ranges_recorded_for_translucent_multi_child_groups() {
     let svg = r##"
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">

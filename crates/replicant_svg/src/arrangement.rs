@@ -896,7 +896,16 @@ pub fn build_planar_arrangement(
         bounds.max = bounds.max.max(b.max);
     }
     let extent = (bounds.max - bounds.min).max_element().max(1.0);
-    let weld_eps = (extent * 1e-6).max(1e-7);
+    let coord_scale = bounds
+        .min
+        .abs()
+        .max(bounds.max.abs())
+        .max_element()
+        .max(extent)
+        .max(1.0);
+    // Must stay above `f32` ULP jitter at `coord_scale` so Inkscape/SVG `Z` closing
+    // vertices weld cleanly instead of spawning microscopic inverted closing stubs.
+    let weld_eps = (extent * 1e-5).max(coord_scale * 2e-6).max(1e-6);
 
     // Stage 1 & 2: Explicit curve intersection detection & splitting at actual parameters.
     let split_segs = split_at_intersections(&raw_segs, weld_eps);
@@ -1124,7 +1133,16 @@ pub fn build_clipped_planar_arrangement(
         bounds.max = bounds.max.max(b.max);
     }
     let extent = (bounds.max - bounds.min).max_element().max(1.0);
-    let weld_eps = (extent * 1e-6).max(1e-7);
+    let coord_scale = bounds
+        .min
+        .abs()
+        .max(bounds.max.abs())
+        .max_element()
+        .max(extent)
+        .max(1.0);
+    // Must stay above `f32` ULP jitter at `coord_scale` so Inkscape/SVG `Z` closing
+    // vertices weld cleanly instead of spawning microscopic inverted closing stubs.
+    let weld_eps = (extent * 1e-5).max(coord_scale * 2e-6).max(1e-6);
 
     let split_all = split_at_intersections(&combined, weld_eps);
 
@@ -1309,18 +1327,32 @@ fn assemble_boundary_loops(segs: &[PlanarSeg], weld_eps: f64) -> Vec<Vec<usize>>
     let mut welder = VertexWelder::new(weld_eps * 2.0);
     let mut edge_verts: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
     let mut outgoing: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut in_degree: HashMap<usize, usize> = HashMap::new();
 
     for (i, seg) in segs.iter().enumerate() {
         let v0 = welder.insert(seg.start());
         let v1 = welder.insert(seg.end());
         edge_verts.push((v0, v1));
         outgoing.entry(v0).or_default().push(i);
+        *in_degree.entry(v1).or_insert(0) += 1;
     }
 
     let mut used = vec![false; segs.len()];
     let mut loops = Vec::new();
 
-    for start_edge in 0..segs.len() {
+    // Visit open-chain roots (in_degree == 0) before cycle edges so a single unclosed
+    // chain can never cascade into 1-edge stubs.
+    let mut start_order: Vec<usize> = (0..segs.len()).collect();
+    start_order.sort_by_key(|&e| {
+        let v0 = edge_verts[e].0;
+        if in_degree.get(&v0).copied().unwrap_or(0) == 0 {
+            0u8
+        } else {
+            1u8
+        }
+    });
+
+    for start_edge in start_order {
         if used[start_edge] {
             continue;
         }

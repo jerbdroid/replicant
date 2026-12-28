@@ -1289,7 +1289,7 @@ mod tests {
 
         let svg_v1 = r##"
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-                <rect x="-10" y="-10" width="20" height="20" fill="#ffff00"/>
+                <rect x="40" y="40" width="20" height="20" fill="#ffff00"/>
             </svg>
         "##;
         let gen1 = build_svg_gpu(&mut engine, svg_v1, 1);
@@ -1301,9 +1301,11 @@ mod tests {
         let sy = 0.3;
         let col0 = Vec2::new(c * sx, s * sx);
         let col1 = Vec2::new(-s * sy, c * sy);
+        // Map SVG center (50, 50) to viewport center (50, 50) under the rotated/flipped basis.
+        let origin = Vec2::splat(50.0) - (col0 * 50.0 + col1 * 50.0);
         let inst = [GpuSvgInstance {
             basis_xy: [col0.x, col0.y, col1.x, col1.y],
-            origin_z_aa: [50.0, 50.0, 0.0, 1.0],
+            origin_z_aa: [origin.x, origin.y, 0.0, 1.0],
             tint_rgba8: 0xFFFF_FFFF,
             flags: 0,
             light_layers: 1,

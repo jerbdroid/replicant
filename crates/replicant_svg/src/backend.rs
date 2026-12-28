@@ -775,6 +775,40 @@ fn extract_occluder_contours(
     }
 }
 
+fn rect_to_clip_contour(rect: SvgRect) -> SvgContour {
+    let p0 = Vec2::new(rect.min.x, rect.min.y);
+    let p1 = Vec2::new(rect.max.x, rect.min.y);
+    let p2 = Vec2::new(rect.max.x, rect.max.y);
+    let p3 = Vec2::new(rect.min.x, rect.max.y);
+    SvgContour {
+        segments: vec![
+            SvgSegment::Line { p0, p1 },
+            SvgSegment::Line { p0: p1, p1: p2 },
+            SvgSegment::Line { p0: p2, p1: p3 },
+            SvgSegment::Line { p0: p3, p1: p0 },
+        ],
+        closed: true,
+    }
+}
+
+fn contours_overflow_rect(contours: &[SvgContour], rect: SvgRect) -> bool {
+    const EPS: f32 = 1e-3;
+    let min_x = rect.min.x - EPS;
+    let min_y = rect.min.y - EPS;
+    let max_x = rect.max.x + EPS;
+    let max_y = rect.max.y + EPS;
+    let outside = |p: Vec2| p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y;
+    contours.iter().any(|c| {
+        c.segments.iter().any(|seg| match *seg {
+            SvgSegment::Line { p0, p1 } => outside(p0) || outside(p1),
+            SvgSegment::Quadratic { p0, p1, p2 } => outside(p0) || outside(p1) || outside(p2),
+            SvgSegment::Cubic { p0, p1, p2, p3 } => {
+                outside(p0) || outside(p1) || outside(p2) || outside(p3)
+            }
+        })
+    })
+}
+
 fn collect_ancestor_clips<'a>(doc: &'a SvgDocument, node_idx: usize) -> Vec<(&'a [SvgContour], SvgFillRule)> {
     let mut clips: Vec<(&'a [SvgContour], SvgFillRule)> = Vec::new();
     let mut cur = doc.nodes[node_idx].parent;
@@ -801,6 +835,16 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
     ) -> Result<DecodedSvgGeometry, SvgError> {
         let scale = doc.view_box.max_extent().max(1.0);
         let cubic_tol = self.cubic_tolerance.unwrap_or(scale * 1e-4);
+        // Per SVG 1.1/2 default `overflow: hidden` on the root `<svg>`, clip any geometry
+        // that extends outside `view_box` to the viewport rectangle.
+        let view_box_clip_contour: Option<[SvgContour; 1]> = if !doc.view_box.is_empty()
+            && doc.view_box.width() > 0.0
+            && doc.view_box.height() > 0.0
+        {
+            Some([rect_to_clip_contour(doc.view_box)])
+        } else {
+            None
+        };
 
         let mut emitter = GeometryEmitter {
             limits,
@@ -914,10 +958,16 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                 {
                     let pid = emitter.push_paint(gpu_paint)?;
                     let world_contours = transform_contours(&path.contours, world_tf);
+                    let mut effective_clips = ancestor_clips.clone();
+                    if let Some(ref vb_clip) = view_box_clip_contour
+                        && contours_overflow_rect(&world_contours, doc.view_box)
+                    {
+                        effective_clips.push((vb_clip.as_slice(), SvgFillRule::NonZero));
+                    }
                     emitter.emit_arrangement(
                         &world_contours,
                         path.fill_rule,
-                        &ancestor_clips,
+                        &effective_clips,
                         cubic_tol,
                         node_u16,
                         pid,
@@ -946,11 +996,17 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                     if !local_stroke_contours.is_empty() {
                         let world_stroke_contours =
                             transform_contours(&local_stroke_contours, world_tf);
+                        let mut effective_clips = ancestor_clips.clone();
+                        if let Some(ref vb_clip) = view_box_clip_contour
+                            && contours_overflow_rect(&world_stroke_contours, doc.view_box)
+                        {
+                            effective_clips.push((vb_clip.as_slice(), SvgFillRule::NonZero));
+                        }
                         let pid = emitter.push_paint(gpu_paint)?;
                         emitter.emit_arrangement(
                             &world_stroke_contours,
                             SvgFillRule::NonZero,
-                            &ancestor_clips,
+                            &effective_clips,
                             cubic_tol,
                             node_u16,
                             pid,
@@ -981,9 +1037,15 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
         }
         isolation_groups.retain(|g| g.index_count > 0);
 
+        let content_bounds = if !emitter.geometry_bounds.is_empty() {
+            emitter.geometry_bounds
+        } else {
+            doc.content_bounds
+        };
+
         Ok(DecodedSvgGeometry {
             view_box: doc.view_box,
-            content_bounds: doc.content_bounds,
+            content_bounds,
             geometry_bounds: emitter.geometry_bounds,
             vertices: emitter.vertices,
             indices: emitter.indices,
