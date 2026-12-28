@@ -76,9 +76,12 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     float angle = (float(ray_idx) + 0.5) * (TAU / float(ray_count));
     float2 ray_dir = float2(cos(angle), sin(angle));
 
-    // Geometric interval growth matching 4x angular branching per cascade.
-    float interval_base = 2.0;
-    float t_start = (c == 0u) ? 0.0 : interval_base * float(1u << (2u * (c - 1u)));
+    // Scale cascade intervals to a consistent fraction of the viewport regardless of
+    // `gi_resolution_scale` or `cascade_count`, with slight overlap to prevent ringing.
+    float max_range = max(float(max(rc_pc.gi_width, rc_pc.gi_height)) * 0.65, 16.0);
+    float top_scale = float(1u << (2u * max(rc_pc.cascade_count, 1u) - 2u));
+    float interval_base = max_range / max(top_scale, 1.0);
+    float t_start = (c == 0u) ? 0.0 : interval_base * float(1u << (2u * (c - 1u))) * 0.92;
     float t_end   = interval_base * float(1u << (2u * c));
 
     Texture2D emissive_tex = g_textures[NonUniformResourceIndex(rc_pc.emissive_tex)];
@@ -89,7 +92,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     float visibility = 1.0;
 
     float t = t_start;
-    for (uint step = 0u; step < 32u; step++) {
+    for (uint step = 0u; step < 48u; step++) {
         if (t > t_end) {
             break;
         }
@@ -104,7 +107,10 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
         if (dist < 0.75) {
             float4 em = emissive_tex.Load(int3(ip, 0));
             if (em.a > 0.5) {
-                radiance = em.rgb;
+                // Smooth radial attenuation fading to zero at `max_range` (no hard box cutoff).
+                float u = saturate(t / max_range);
+                float atten = pow(saturate(1.0 - u), 1.6) / (1.0 + u * 2.5);
+                radiance = em.rgb * atten;
                 visibility = 0.0;
                 break;
             }

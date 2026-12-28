@@ -57,7 +57,9 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         return float4(dbg_mapped, 1.0);
     }
 
-    float3 lit = albedo.rgb * light * c2d_pc.exposure;
+    // Subtle additive air-scatter preserves colored light/GI hue over dark backgrounds.
+    float3 air_scatter = max(light, float3(0.0, 0.0, 0.0)) * 0.08;
+    float3 lit = (albedo.rgb * light + air_scatter) * c2d_pc.exposure;
     // Soft Reinhard-style roll-off only above 1.0 so midtones stay crisp & exact.
     float3 mapped = lit / (1.0 + max(lit - 1.0, 0.0) * 0.5);
     return float4(mapped, albedo.a);

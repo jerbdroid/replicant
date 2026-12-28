@@ -54,7 +54,7 @@ float point_segment_dist_sq(float2 p, float2 a, float2 b) {
     return dot(d, d);
 }
 
-bool point_in_emitter(float2 world_xy, float4 pos_rot, float4 size_shape) {
+float emitter_sdf_world(float2 world_xy, float4 pos_rot, float4 size_shape) {
     float2 d = world_xy - pos_rot.xy;
     float c = pos_rot.z;
     float s = pos_rot.w;
@@ -66,32 +66,35 @@ bool point_in_emitter(float2 world_xy, float4 pos_rot, float4 size_shape) {
     if (shape_kind == 1u) {
         // Circle
         float r = min(half_ext.x, half_ext.y);
-        return dot(local, local) <= r * r;
+        return length(local) - r;
     } else if (shape_kind == 2u) {
-        // Ellipse
+        // Ellipse (approximate Euclidean SDF)
         float2 q = local / half_ext;
-        return dot(q, q) <= 1.0;
+        float k0 = length(q);
+        float k1 = length(local / (half_ext * half_ext));
+        return (k0 < 1e-5) ? -min(half_ext.x, half_ext.y) : (k0 * (k0 - 1.0) / max(k1, 1e-5));
     } else if (shape_kind == 3u) {
         // RoundedRect
         float r = clamp(size_shape.z, 0.0, min(half_ext.x, half_ext.y));
         float2 q = abs(local) - (half_ext - float2(r, r));
-        return length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r <= 0.0;
+        return length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
     } else if (shape_kind == 5u) {
         // Capsule
         if (half_ext.x >= half_ext.y) {
             float r = half_ext.y;
             float seg = max(half_ext.x - r, 0.0);
             float2 q = float2(max(abs(local.x) - seg, 0.0), abs(local.y));
-            return dot(q, q) <= r * r;
+            return length(q) - r;
         } else {
             float r = half_ext.x;
             float seg = max(half_ext.y - r, 0.0);
             float2 q = float2(abs(local.x), max(abs(local.y) - seg, 0.0));
-            return dot(q, q) <= r * r;
+            return length(q) - r;
         }
     }
     // Rect / default fallback
-    return abs(local.x) <= half_ext.x && abs(local.y) <= half_ext.y;
+    float2 q = abs(local) - half_ext;
+    return length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0);
 }
 
 bool point_near_bvh_occluder(
@@ -192,16 +195,24 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
 
     float3 emissive_rgb = float3(0.0, 0.0, 0.0);
     float opacity = 0.0;
+    float3 border_emissive_rgb = float3(0.0, 0.0, 0.0);
+    bool near_emitter_border = false;
+    float border_tol = pixel_world_size * 1.15;
 
     uint max_emitters = min(emitter_count, 1024u);
     for (uint i = 0u; i < max_emitters; i++) {
         uint off = 192u + i * 48u;
         float4 pos_rot = asfloat(gi_buf.Load4(off));
         float4 size_shape = asfloat(gi_buf.Load4(off + 16u));
-        if (point_in_emitter(world_xy, pos_rot, size_shape)) {
+        float sd = emitter_sdf_world(world_xy, pos_rot, size_shape);
+        if (sd <= 0.0) {
             float4 em_rgba = asfloat(gi_buf.Load4(off + 32u));
             emissive_rgb += em_rgba.rgb;
             opacity = max(opacity, em_rgba.a);
+        } else if (sd <= border_tol) {
+            float4 em_rgba = asfloat(gi_buf.Load4(off + 32u));
+            border_emissive_rgb += em_rgba.rgb;
+            near_emitter_border = true;
         }
     }
 
@@ -215,6 +226,11 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
             bvh_meta.z
         )) {
             opacity = 1.0;
+            // Prevent an occluder segment on an emissive sprite's own border from
+            // rasterizing as a 1-texel black wall that blocks the emitter's radiation.
+            if (near_emitter_border) {
+                emissive_rgb += border_emissive_rgb;
+            }
         }
     }
 

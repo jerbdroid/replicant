@@ -100,7 +100,7 @@ float3 trace_reflection_2d(float2 screen_uv, float2 normal_uv, float2 pad_uv) {
         int2 gi_max = int2(int(opt_pc.gi_width) - 1, int(opt_pc.gi_height) - 1);
 
         float2 gi_uv = pad_uv + screen_uv * (float2(1.0, 1.0) - 2.0 * pad_uv);
-        float2 p = gi_uv * gi_dims + ray_dir_uv * 2.5;
+        float2 p = gi_uv * gi_dims + ray_dir_uv * 4.0;
         float2 inv_inner = 1.0 / max(float2(1.0, 1.0) - 2.0 * pad_uv, float2(1e-4, 1e-4));
 
         for (uint step = 0u; step < 24u; step++) {
@@ -163,6 +163,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     float best_ior = 0.0;
     float2 best_normal = float2(0.0, 1.0);
     float best_edge_factor = 0.0;
+    float best_interior_aa = 0.0;
 
     uint count = min(opt_pc.optics_count, 256u);
     for (uint i = 0u; i < count; i++) {
@@ -185,8 +186,9 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
             best_ior = mat_props.y;
             best_normal = eval_shape_normal_world(local_p, half_ext, size_shape.z, shape_kind, c, s);
             float min_ext = max(min(half_ext.x, half_ext.y), 1e-4);
-            // 1.0 near boundary, 0.0 deep inside — gives curved lens / Fresnel edge response.
-            best_edge_factor = saturate(1.0 + sd / min_ext);
+            // Smoothly taper optics near the outermost border pixels to avoid dark inset seams.
+            best_interior_aa = smoothstep(0.0, min_ext * 0.14, -sd);
+            best_edge_factor = saturate(1.0 + sd / min_ext) * best_interior_aa;
         }
     }
 
@@ -208,7 +210,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
     // Refraction (dielectric bending + subtle tint absorption).
     if (best_ior > 1.001) {
-        float bend = (1.0 - 1.0 / best_ior) * (0.025 + 0.045 * best_edge_factor);
+        float bend = (1.0 - 1.0 / best_ior) * (0.02 + 0.03 * best_edge_factor) * best_interior_aa;
         float2 refract_uv = saturate(input.uv - normal_uv * bend);
         float3 refracted = sample_texture_2d(
             opt_pc.scene_tex,
@@ -218,7 +220,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         ).rgb;
         // Tint refracted background gently by the sprite's lit color.
         float3 tint = lerp(float3(1.0, 1.0, 1.0), saturate(base_color.rgb + 0.25), 0.35);
-        result = refracted * tint;
+        result = lerp(base_color.rgb, refracted * tint, best_interior_aa);
     }
 
     // Reflection (Schlick Fresnel + SDF-traced 2D reflection).
@@ -227,7 +229,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
             ? pow((best_ior - 1.0) / (best_ior + 1.0), 2.0)
             : 0.04;
         float fresnel = f0 + (1.0 - f0) * pow(best_edge_factor, 3.0);
-        float refl_weight = saturate(max(best_refl * 0.65, best_refl * fresnel));
+        float refl_weight = saturate(max(best_refl * 0.65, best_refl * fresnel)) * best_interior_aa;
         float3 reflected = trace_reflection_2d(input.uv, normal_uv, pad_uv);
         result = lerp(result, reflected, refl_weight);
     }
