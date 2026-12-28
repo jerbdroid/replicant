@@ -6,11 +6,11 @@ use cerberus::ecs::{Entity, World};
 use glam::{Mat4, Vec2};
 use replicant::scene::{Camera, DirectionalLight, PointLight, SpotLight};
 use replicant::{
-    AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, Name, Parent,
-    PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager, SceneMember,
-    SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite, Transform,
-    UnknownTypePolicy, compute_world_mat4, remove_parent, save_world, set_parent, spawn_scene,
-    spawn_scene_with_assets, spawn_spatial,
+    AmbientLight2d, AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, Name,
+    Parent, PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager,
+    SceneMember, SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
+    Transform, UnknownTypePolicy, compute_world_mat4, remove_parent, save_world, set_parent,
+    spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
 use super::EditorCommand;
@@ -654,6 +654,63 @@ pub type SetPointLight2dCommand = SetComponentCommand<PointLight2d>;
 /// Updates an entity's [`Camera2d`] component.
 pub type SetCamera2dCommand = SetComponentCommand<Camera2d>;
 
+/// Updates a scene's [`AmbientLight2d`] resource stored on [`SceneManager`].
+pub struct SetAmbientLight2dCommand {
+    scene: SceneId,
+    before: AmbientLight2d,
+    after: AmbientLight2d,
+}
+
+impl SetAmbientLight2dCommand {
+    #[must_use]
+    pub const fn new(scene: SceneId, before: AmbientLight2d, after: AmbientLight2d) -> Self {
+        Self {
+            scene,
+            before,
+            after,
+        }
+    }
+
+    fn apply_state(world: &mut World, scene: SceneId, value: AmbientLight2d) -> Result<(), String> {
+        let mgr = world
+            .resource_mut::<SceneManager>()
+            .ok_or_else(|| "SceneManager missing".to_string())?;
+        let ctx = mgr
+            .context_mut(scene)
+            .ok_or_else(|| format!("Scene {scene:?} not found"))?;
+        ctx.ambient_2d = value;
+        Ok(())
+    }
+}
+
+impl EditorCommand for SetAmbientLight2dCommand {
+    fn description(&self) -> &str {
+        "Edit AmbientLight2d"
+    }
+
+    fn apply(&mut self, world: &mut World) -> Result<(), String> {
+        Self::apply_state(world, self.scene, self.after)
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        Self::apply_state(world, self.scene, self.before)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn try_merge(&mut self, newer: &mut dyn EditorCommand) -> bool {
+        if let Some(other) = newer.as_any_mut().downcast_mut::<Self>()
+            && other.scene == self.scene
+        {
+            self.after = other.after;
+            return true;
+        }
+        false
+    }
+}
+
 /// Generic [`SceneValue`]-backed component mutation using [`SceneTypeRegistry`].
 ///
 /// Supports editing, adding (`before = None`), or removing (`after = None`) any component
@@ -806,5 +863,55 @@ mod tests {
 
         cmd.undo(&mut world).unwrap();
         assert!(!world.is_alive(entity));
+    }
+
+    #[test]
+    fn set_ambient_light_2d_command_applies_undoes_and_merges() {
+        let mut world = World::new();
+        let mut mgr = SceneManager::new();
+        let scene_id = mgr
+            .create_empty("Main", replicant::IsolationPolicy::Dedicated)
+            .unwrap();
+        world.insert_resource(mgr);
+
+        let before = AmbientLight2d::default();
+        let mid = AmbientLight2d::new([0.2, 0.3, 0.4], 0.5).with_exposure(1.2);
+        let after = AmbientLight2d::new([0.6, 0.7, 0.8], 0.9).with_exposure(1.5);
+
+        let mut cmd1 = SetAmbientLight2dCommand::new(scene_id, before, mid);
+        cmd1.apply(&mut world).unwrap();
+        assert_eq!(
+            world
+                .resource::<SceneManager>()
+                .unwrap()
+                .context(scene_id)
+                .unwrap()
+                .ambient_2d,
+            mid
+        );
+
+        let mut cmd2 = SetAmbientLight2dCommand::new(scene_id, mid, after);
+        assert!(cmd1.try_merge(&mut cmd2));
+        cmd1.apply(&mut world).unwrap();
+        assert_eq!(
+            world
+                .resource::<SceneManager>()
+                .unwrap()
+                .context(scene_id)
+                .unwrap()
+                .ambient_2d,
+            after
+        );
+
+        cmd1.undo(&mut world).unwrap();
+        assert_eq!(
+            world
+                .resource::<SceneManager>()
+                .unwrap()
+                .context(scene_id)
+                .unwrap()
+                .ambient_2d,
+            before
+        );
     }
 }

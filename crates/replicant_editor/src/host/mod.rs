@@ -25,12 +25,14 @@ use replicant::console::{
     CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line, set_cvar_in_world,
 };
 use replicant::scene::{
-    TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME, TYPE_NAME_POINT_LIGHT_2D,
-    TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE, TYPE_NAME_TRANSFORM,
+    TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME,
+    TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE,
+    TYPE_NAME_TRANSFORM,
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
-    ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, App, AppError, AssetPath,
+    ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
+    AppError, AssetPath,
     AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
@@ -44,9 +46,9 @@ use replicant::{
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
     SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
     Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
-    is_descendant_or_self, load_wasm_script_asset, parent_world_mat4, record_2d_viewport_graph,
-    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
-    spawn_spatial,
+    from_scene_value, is_descendant_or_self, load_wasm_script_asset, parent_world_mat4,
+    record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
+    spawn_scene_with_assets, spawn_spatial,
 };
 
 use replicant_publish::{
@@ -3516,6 +3518,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         {
             ctx.roots = spawned.roots.clone();
             ctx.entity_map = spawned.entity_map.clone();
+            if let Some(val) = doc.resources.get(TYPE_NAME_AMBIENT_LIGHT_2D)
+                && let Ok(amb) = from_scene_value::<AmbientLight2d>(val)
+            {
+                ctx.ambient_2d = amb;
+            }
         }
 
         {
@@ -3659,6 +3666,23 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
 
     /// Snapshots all dedicated 2D components and generic [`SceneValue`] components for the
     /// currently selected entity.
+    /// Returns the [`AmbientLight2d`] configuration for the currently viewed scene,
+    /// falling back to the global world resource or [`AmbientLight2d::default`].
+    #[must_use]
+    pub fn ambient_light_2d(&self) -> AmbientLight2d {
+        let Some(app) = self.app.as_ref() else {
+            return AmbientLight2d::default();
+        };
+        let world = app.world();
+        let scene_id = self.viewed_scene_id();
+        world
+            .resource::<SceneManager>()
+            .and_then(|mgr| mgr.context(scene_id))
+            .map(|ctx| ctx.ambient_2d)
+            .or_else(|| world.resource::<AmbientLight2d>().copied())
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn inspect_selected(&self) -> Option<InspectedEntity> {
         let entity = self.selected_entity()?;

@@ -21,16 +21,15 @@ use replicant::collision_core::{
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
-    Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d,
-    ShadowCullMode2d,
-    SceneValue, ScriptData, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind,
-    Transform,
+    AmbientLight2d, Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, Name, PointLight2d,
+    ScalingMode2d, ShadowCullMode2d, SceneValue, ScriptData, SortOrder2d, SortingLayer, Sprite,
+    SpriteShape, SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
-    EditorCommand, SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand,
-    SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
-    SetTransformCommand,
+    EditorCommand, SetAmbientLight2dCommand, SetCamera2dCommand, SetComponentCommand,
+    SetComponentValueCommand, SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
+    SetSpriteCommand, SetTransformCommand,
 };
 use crate::host::EngineHost;
 use crate::ui::EditorChanged;
@@ -101,6 +100,7 @@ enum EditMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ColorTarget {
     PointLight2d,
+    AmbientLight2d,
     Sprite,
 }
 
@@ -129,7 +129,7 @@ struct ColorSliderKey {
 
 #[derive(Debug, Clone, Copy)]
 struct ActiveColorDrag {
-    entity: Entity,
+    entity: Option<Entity>,
     target: ColorTarget,
     channel: ColorChannel,
     track_left: f32,
@@ -137,7 +137,7 @@ struct ActiveColorDrag {
 }
 
 struct ActiveEdit {
-    entity: Entity,
+    entity: Option<Entity>,
     field: FieldKey,
     buffer: String,
     cursor: usize,
@@ -148,6 +148,10 @@ struct ActiveEdit {
 
 impl ActiveEdit {
     fn is_for(&self, entity: Entity, field: &FieldKey) -> bool {
+        self.entity == Some(entity) && &self.field == field
+    }
+
+    fn is_for_opt(&self, entity: Option<Entity>, field: &FieldKey) -> bool {
         self.entity == entity && &self.field == field
     }
 
@@ -261,7 +265,7 @@ pub struct InspectorPanel {
     cursor_blink: CursorBlink,
     expanded_color_pickers: HashSet<ColorTarget>,
     color_slider_modes: HashMap<ColorTarget, ColorSliderMode>,
-    hsv_cache: HashMap<(Entity, ColorTarget), [f32; 3]>,
+    hsv_cache: HashMap<(Option<Entity>, ColorTarget), [f32; 3]>,
     color_slider_bounds: Rc<RefCell<HashMap<ColorSliderKey, Bounds<Pixels>>>>,
     active_color_drag: Option<ActiveColorDrag>,
 }
@@ -321,8 +325,22 @@ impl InspectorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_edit_opt(Some(entity), field, initial_text, mode, commit, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_edit_opt(
+        &mut self,
+        entity: Option<Entity>,
+        field: FieldKey,
+        initial_text: String,
+        mode: EditMode,
+        commit: CommitFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(existing) = &self.active_edit
-            && existing.is_for(entity, &field)
+            && existing.is_for_opt(entity, &field)
         {
             self.focus_handle.focus(window, cx);
             return;
@@ -607,10 +625,36 @@ impl InspectorPanel {
         commit: CommitFn,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_value_box_for(
+            id,
+            width,
+            Some(entity),
+            field,
+            display_text,
+            edit_text,
+            mode,
+            commit,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_value_box_for(
+        &self,
+        id: impl Into<ElementId>,
+        width: f32,
+        entity: Option<Entity>,
+        field: FieldKey,
+        display_text: String,
+        edit_text: String,
+        mode: EditMode,
+        commit: CommitFn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let is_editing = self
             .active_edit
             .as_ref()
-            .is_some_and(|e| e.is_for(entity, &field));
+            .is_some_and(|e| e.is_for_opt(entity, &field));
 
         if is_editing {
             let edit = self.active_edit.as_ref().expect("checked above");
@@ -687,7 +731,7 @@ impl InspectorPanel {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.begin_edit(
+                        this.begin_edit_opt(
                             entity,
                             field.clone(),
                             edit_text.clone(),
@@ -841,7 +885,7 @@ impl InspectorPanel {
             .into_any_element()
     }
 
-    fn resolve_hsv(&self, entity: Entity, target: ColorTarget, srgb: [f32; 3]) -> [f32; 3] {
+    fn resolve_hsv(&self, entity: Option<Entity>, target: ColorTarget, srgb: [f32; 3]) -> [f32; 3] {
         if let Some(&cached) = self.hsv_cache.get(&(entity, target)) {
             let back = hsv_to_srgb(cached);
             let max_diff = (back[0] - srgb[0])
@@ -857,9 +901,14 @@ impl InspectorPanel {
 
     fn current_color_for_target(
         &self,
-        entity: Entity,
+        entity: Option<Entity>,
         target: ColorTarget,
     ) -> Option<([f32; 3], f32)> {
+        if target == ColorTarget::AmbientLight2d {
+            let ambient = self.host.borrow().ambient_light_2d();
+            return Some((linear_rgb_to_srgb(ambient.color), 1.0));
+        }
+        let entity = entity?;
         let info = self.host.borrow().inspect_selected()?;
         if info.entity != entity {
             return None;
@@ -869,6 +918,7 @@ impl InspectorPanel {
                 let light = info.point_light_2d?;
                 Some((linear_rgb_to_srgb(light.color), 1.0))
             }
+            ColorTarget::AmbientLight2d => unreachable!(),
             ColorTarget::Sprite => {
                 let sprite = info.sprite?;
                 let [r, g, b, a] = sprite.color.0;
@@ -879,12 +929,30 @@ impl InspectorPanel {
 
     fn apply_color_change(
         &mut self,
-        entity: Entity,
+        entity: Option<Entity>,
         target: ColorTarget,
         srgb: [f32; 3],
         alpha: f32,
         cx: &mut Context<Self>,
     ) {
+        if target == ColorTarget::AmbientLight2d {
+            let (scene, before) = {
+                let host = self.host.borrow();
+                (host.viewed_scene_id(), host.ambient_light_2d())
+            };
+            let mut next = before;
+            next.color = srgb_to_linear_rgb(srgb);
+            if next != before {
+                self.run_cmd(
+                    Box::new(SetAmbientLight2dCommand::new(scene, before, next)),
+                    cx,
+                );
+            }
+            return;
+        }
+        let Some(entity) = entity else {
+            return;
+        };
         let inspected = self.host.borrow().inspect_selected();
         let Some(info) = inspected else {
             return;
@@ -906,6 +974,7 @@ impl InspectorPanel {
                     );
                 }
             }
+            ColorTarget::AmbientLight2d => unreachable!(),
             ColorTarget::Sprite => {
                 let Some(sprite) = info.sprite else {
                     return;
@@ -926,7 +995,7 @@ impl InspectorPanel {
 
     fn apply_color_channel_t(
         &mut self,
-        entity: Entity,
+        entity: Option<Entity>,
         target: ColorTarget,
         channel: ColorChannel,
         t: f32,
@@ -999,7 +1068,7 @@ impl InspectorPanel {
     fn render_color_slider(
         &self,
         id_prefix: &'static str,
-        entity: Entity,
+        entity: Option<Entity>,
         target: ColorTarget,
         channel: ColorChannel,
         label: &'static str,
@@ -1139,7 +1208,7 @@ impl InspectorPanel {
     fn render_color_editor(
         &self,
         id_prefix: &'static str,
-        entity: Entity,
+        entity: Option<Entity>,
         target: ColorTarget,
         srgb: [f32; 3],
         alpha: Option<f32>,
@@ -1162,7 +1231,7 @@ impl InspectorPanel {
                 this.apply_color_change(entity, target, parsed, alpha_val, cx);
             }
         });
-        let hex_box = self.render_value_box_with_mode(
+        let hex_box = self.render_value_box_for(
             (id_prefix, 100usize),
             66.0,
             entity,
@@ -2374,7 +2443,7 @@ impl InspectorPanel {
 
         let swatch_row = self.render_color_editor(
             "spr-color",
-            entity,
+            Some(entity),
             ColorTarget::Sprite,
             srgb_u8_to_f32([sprite.color.0[0], sprite.color.0[1], sprite.color.0[2]]),
             Some(f32::from(sprite.color.0[3]) / 255.0),
@@ -2631,6 +2700,173 @@ impl InspectorPanel {
         .into_any_element()
     }
 
+    fn render_ambient_light_2d_section(
+        &self,
+        scene_id: replicant::SceneId,
+        ambient: AmbientLight2d,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("AmbientLight2d");
+        let card = section_card(
+            "amb-toggle",
+            "AmbientLight2d",
+            collapsed,
+            Some(
+                small_chip(
+                    "amb-reset",
+                    "Reset",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let next = AmbientLight2d::default();
+                        if next != ambient {
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("AmbientLight2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let ambient_presets: [(&'static str, [f32; 3]); 6] = [
+            ("amb-sw-night", linear_rgb_to_srgb([0.18, 0.22, 0.32])),
+            ("amb-sw-dusk", linear_rgb_to_srgb([0.38, 0.24, 0.34])),
+            ("amb-sw-dawn", linear_rgb_to_srgb([0.62, 0.48, 0.42])),
+            ("amb-sw-overcast", linear_rgb_to_srgb([0.65, 0.70, 0.78])),
+            ("amb-sw-warm", linear_rgb_to_srgb([1.0, 0.92, 0.78])),
+            ("amb-sw-white", [1.0, 1.0, 1.0]),
+        ];
+
+        let intensity_box = self.render_value_box_for(
+            ("amb-intensity", 2usize),
+            58.0,
+            None,
+            FieldKey::Static("amb-intensity"),
+            format!("{:.2}", ambient.intensity),
+            format_float_edit(f64::from(ambient.intensity)),
+            EditMode::Float,
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let mut next = ambient;
+                    next.intensity = parsed.max(0.0);
+                    if next != ambient {
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }
+                }
+            }),
+            cx,
+        );
+        let exposure_box = self.render_value_box_for(
+            ("amb-exposure", 2usize),
+            58.0,
+            None,
+            FieldKey::Static("amb-exposure"),
+            format!("{:.2}", ambient.exposure),
+            format_float_edit(f64::from(ambient.exposure)),
+            EditMode::Float,
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let mut next = ambient;
+                    next.exposure = parsed.max(0.0);
+                    if next != ambient {
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }
+                }
+            }),
+            cx,
+        );
+
+        card.child(
+            div().flex().flex_wrap().gap(px(4.0)).child(small_chip(
+                "amb-enabled",
+                if ambient.enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                },
+                ambient.enabled,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = ambient;
+                    next.enabled = !next.enabled;
+                    this.run_cmd(
+                        Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                        cx,
+                    );
+                }),
+            )),
+        )
+        .child(self.render_color_editor(
+            "amb-color",
+            None,
+            ColorTarget::AmbientLight2d,
+            linear_rgb_to_srgb(ambient.color),
+            None,
+            &ambient_presets,
+            cx,
+        ))
+        .child(stepper_row_shell(
+            "amb-intensity",
+            "Intensity",
+            intensity_box,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = ambient;
+                next.intensity = (next.intensity - 0.1).max(0.0);
+                this.run_cmd(
+                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = ambient;
+                next.intensity += 0.1;
+                this.run_cmd(
+                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                    cx,
+                );
+            }),
+        ))
+        .child(stepper_row_shell(
+            "amb-exposure",
+            "Exposure",
+            exposure_box,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = ambient;
+                next.exposure = (next.exposure - 0.1).max(0.0);
+                this.run_cmd(
+                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = ambient;
+                next.exposure += 0.1;
+                this.run_cmd(
+                    Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                    cx,
+                );
+            }),
+        ))
+        .into_any_element()
+    }
+
     fn render_light_2d_card(
         &self,
         entity: Entity,
@@ -2787,7 +3023,7 @@ impl InspectorPanel {
             )
             .child(self.render_color_editor(
                 "lgt-color",
-                entity,
+                Some(entity),
                 ColorTarget::PointLight2d,
                 linear_rgb_to_srgb(light.color),
                 None,
@@ -6618,7 +6854,7 @@ impl Render for InspectorPanel {
         let inspected = self.host.borrow().inspect_selected();
         if let Some(ref edit) = self.active_edit {
             let selected = inspected.as_ref().map(|i| i.entity);
-            if selected != Some(edit.entity) {
+            if selected != edit.entity {
                 self.active_edit = None;
                 self.cursor_blink.stop();
             }
@@ -6629,7 +6865,7 @@ impl Render for InspectorPanel {
             .sync_active(cursor_active, cx, |this| &mut this.cursor_blink);
         if let Some(drag) = self.active_color_drag {
             let selected = inspected.as_ref().map(|i| i.entity);
-            if selected != Some(drag.entity) {
+            if selected != drag.entity {
                 self.active_color_drag = None;
             }
         }
@@ -6840,13 +7076,19 @@ impl Render for InspectorPanel {
                     .child(add_row),
             );
         } else {
-            body = body.child(
-                div()
-                    .pt(px(12.0))
-                    .text_xs()
-                    .text_color(rgb(0x64748b))
-                    .child("Select an entity in the Hierarchy to inspect and edit its components."),
-            );
+            let (scene_id, ambient) = {
+                let host = self.host.borrow();
+                (host.viewed_scene_id(), host.ambient_light_2d())
+            };
+            body = body
+                .child(self.render_ambient_light_2d_section(scene_id, ambient, cx))
+                .child(
+                    div()
+                        .pt(px(8.0))
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("Select an entity in the Hierarchy to inspect its components."),
+                );
         }
 
         panel.child(body)
@@ -7107,7 +7349,7 @@ mod tests {
     fn make_edit(text: &str, mode: EditMode) -> ActiveEdit {
         let len = text.len();
         ActiveEdit {
-            entity: Entity::new(0, 0),
+            entity: Some(Entity::new(0, 0)),
             field: FieldKey::Static("test"),
             buffer: text.to_string(),
             cursor: len,

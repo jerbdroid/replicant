@@ -8,9 +8,9 @@ use cerberus::ecs::World;
 
 pub use scene_ops::{
     DeleteEntityCommand, EntityPreset, ReparentEntityCommand, ResizeSpriteCommand,
-    SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand, SetNameCommand,
-    SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand, SetTransformCommand,
-    SpawnEntityCommand,
+    SetAmbientLight2dCommand, SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand,
+    SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand, SetSpriteCommand,
+    SetTransformCommand, SpawnEntityCommand,
 };
 
 /// Reversible mutation applied to the editor's ECS [`World`].
