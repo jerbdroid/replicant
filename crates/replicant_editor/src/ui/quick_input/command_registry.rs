@@ -85,7 +85,7 @@ const COMMANDS: &[PaletteCommand] = &[
         id: "project.publish",
         category: "Project",
         label: "Publish Game...",
-        shortcut: None,
+        shortcut: Some("Ctrl+Alt+P"),
         when: CommandWhen::HasProject,
     },
     PaletteCommand {

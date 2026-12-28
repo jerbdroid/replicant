@@ -1,11 +1,12 @@
 //! Split-thread 2D sprite extraction, 2D AABB culling, sorting, and batch coalescing.
 
 use std::cell::UnsafeCell;
+use std::collections::HashSet;
 
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut, TaskPool};
 use glam::{Mat4, Vec2};
-use replicant_assets::AssetServer;
+use replicant_assets::{AssetId, AssetServer, LoadState, TextureAsset};
 use replicant_gfx::{
     BindlessSamplerIndex, BindlessTextureIndex, BlendMode2d, Frame2dDraw, GpuSpriteInstance,
     SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, Sprite2dBatch, SpriteFilter, UpscaleFilter,
@@ -67,6 +68,8 @@ pub struct Frame2dStaging {
     pub instances: Vec<GpuSpriteInstance>,
     pub batches: Vec<Sprite2dBatch>,
     pub unlit_batches: Vec<Sprite2dBatch>,
+    warned_missing_texture_storage: bool,
+    warned_failed_textures: HashSet<AssetId<TextureAsset>>,
 }
 
 impl Frame2dStaging {
@@ -111,6 +114,8 @@ struct SpriteExtractShard {
     sprites: Vec<ExtractedSprite>,
     tested: u32,
     culled: u32,
+    missing_texture_storage: bool,
+    failed_textures: Vec<AssetId<TextureAsset>>,
 }
 
 struct SyncSpriteShardSlot(UnsafeCell<SpriteExtractShard>);
@@ -169,7 +174,14 @@ fn extract_sprite_slice(
                         Some(Vec2::new(asset.width as f32, asset.height as f32)),
                     )
                 } else {
-                    // Texture still loading; skip until ready so we don't flash a solid white box.
+                    if let Some(server) = assets {
+                        if server.assets::<TextureAsset>().is_none() {
+                            out.missing_texture_storage = true;
+                        } else if matches!(server.state(handle.id()), Some(LoadState::Failed(_))) {
+                            out.failed_textures.push(handle.id());
+                        }
+                    }
+                    // Texture still loading or failed; skip until ready so we don't flash a solid white box.
                     continue;
                 }
             } else if let Some(bindless) = sprite.bindless_texture {
@@ -399,6 +411,23 @@ pub fn extract_sprites_2d_system(
                     let mut shard = slot.0.into_inner();
                     stats.tested_sprites += shard.tested;
                     stats.culled_sprites += shard.culled;
+                    if shard.missing_texture_storage && !staging.warned_missing_texture_storage {
+                        staging.warned_missing_texture_storage = true;
+                        log::warn!(
+                            "Sprite references a TextureAsset, but TextureAssetLoader is not registered with AssetServer"
+                        );
+                    }
+                    for failed_id in shard.failed_textures {
+                        if staging.warned_failed_textures.insert(failed_id)
+                            && let Some(LoadState::Failed(err)) = assets.state(failed_id)
+                        {
+                            let path_str = assets
+                                .path(failed_id)
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| format!("{failed_id:?}"));
+                            log::warn!("Failed to load sprite texture '{path_str}': {err}");
+                        }
+                    }
                     staging.extracted.append(&mut shard.sprites);
                 }
             } else {
@@ -418,6 +447,23 @@ pub fn extract_sprites_2d_system(
                 );
                 stats.tested_sprites += shard.tested;
                 stats.culled_sprites += shard.culled;
+                if shard.missing_texture_storage && !staging.warned_missing_texture_storage {
+                    staging.warned_missing_texture_storage = true;
+                    log::warn!(
+                        "Sprite references a TextureAsset, but TextureAssetLoader is not registered with AssetServer"
+                    );
+                }
+                for failed_id in shard.failed_textures {
+                    if staging.warned_failed_textures.insert(failed_id)
+                        && let Some(LoadState::Failed(err)) = assets.state(failed_id)
+                    {
+                        let path_str = assets
+                            .path(failed_id)
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| format!("{failed_id:?}"));
+                        log::warn!("Failed to load sprite texture '{path_str}': {err}");
+                    }
+                }
                 staging.extracted.append(&mut shard.sprites);
             }
         },

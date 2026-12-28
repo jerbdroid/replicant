@@ -8,11 +8,11 @@ use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
-    Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d, ScalingMode2d,
-    ShadowCullMode2d, Sprite, Transform, ViewportScale,
+    AssetServer, Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d,
+    ScalingMode2d, ShadowCullMode2d, Sprite, Transform, ViewportScale,
 };
 
-use super::{EditorCamera2d, ViewportMode};
+use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
 use crate::host::mode::EditorMode;
 use crate::ui::color_util::light_gizmo_color;
 
@@ -455,12 +455,13 @@ pub fn apply_gizmo_drag_2d(
 /// and interactive TRS gizmos via [`DebugDraw`].
 #[allow(clippy::type_complexity)]
 pub fn draw_editor_2d_gizmos_system(
-    (mode, editor_mode, editor_cam, gizmo, scale): (
+    (mode, editor_mode, editor_cam, gizmo, scale, assets): (
         Res<ViewportMode>,
         Res<EditorMode>,
         Res<EditorCamera2d>,
         Res<EditorGizmoState>,
         Res<ViewportScale>,
+        Res<AssetServer>,
     ),
     mut debug_draw: ResMut<DebugDraw>,
     (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
@@ -588,7 +589,7 @@ pub fn draw_editor_2d_gizmos_system(
 
     let sel_color = Color::rgba(255, 196, 61, 240);
     if let Some((_, sprite)) = sprite_query.get(selected) {
-        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+        let size = resolve_sprite_world_size(sprite, Some(&assets), editor_cam.sprite_ppu());
         let min = Vec2::new(-sprite.anchor.x * size.x, -sprite.anchor.y * size.y);
         let max = Vec2::new((1.0 - sprite.anchor.x) * size.x, (1.0 - sprite.anchor.y) * size.y);
         let mat = sel_gtf.to_mat4();

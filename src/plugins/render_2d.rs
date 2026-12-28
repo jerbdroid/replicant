@@ -1,5 +1,5 @@
 //! 2D rendering plugins:
-//! - [`Sprite2dPlugin`]: registers [`TextureAtlasLoader`], `Frame2dDraw`, `Frame2dStaging`,
+//! - [`Sprite2dPlugin`]: registers [`TextureAssetLoader`], [`TextureAtlasLoader`], `Frame2dDraw`, `Frame2dStaging`,
 //!   `SpriteExtractionStats`, viewport sync, parallel sprite extraction, and GPU upload.
 //! - [`Render2dPlugin`]: lightweight standalone 2D `RenderGraph` viewport submitter that
 //!   replaces [`ViewportRenderPlugin`](crate::plugins::ViewportRenderPlugin) for 2D games
@@ -9,7 +9,7 @@
 use cerberus::ecs::World;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
-use replicant_assets::AssetServer;
+use replicant_assets::{AssetServer, TextureAssetLoader};
 use replicant_gfx::{
     Frame2dDraw, FrameDebugDraw, FrameOverlay, Gi2dRenderer, Gi2dUploadParams, GraphTexture,
     GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer, LightingDebugView2d, LoadOp, RenderGraph,
@@ -449,6 +449,7 @@ impl Plugin for Sprite2dPlugin {
             app.init_resource::<Particle2dStats>();
         }
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
+            server.register_loader(TextureAssetLoader::default());
             server.register_loader(TextureAtlasLoader);
             server.register_loader(ParticleEffect2dLoader);
         }
@@ -660,6 +661,114 @@ mod tests {
         assert_eq!(stats.batch_count, 1);
 
         built.update_with_delta(Duration::from_millis(16)).unwrap();
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn sprite_2d_plugin_registers_texture_asset_loader_and_renders_png_sprite() {
+        use std::sync::Arc;
+        use replicant_assets::TextureAsset;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use crate::plugins::AssetPlugin;
+
+        if GraphicsEngine::new(GraphicsConfig {
+            application_name: "probe".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        })
+        .is_err()
+        {
+            return;
+        }
+
+        // Valid 1x1 red RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline())
+                .set(WindowPlugin::disabled())
+                .set(GraphicsPlugin::headless(GraphicsConfig {
+                    application_name: "replicant_sprite_2d_texture_loader_test".to_string(),
+                    enable_validation: false,
+                    ..GraphicsConfig::default()
+                }))
+                .disable::<ViewportRenderPlugin>()
+                .add(Sprite2dPlugin::default())
+                .add(Render2dPlugin),
+        );
+
+        let mut built = app.build().unwrap();
+        let backend = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("knight.png", PNG_1X1.to_vec())
+                .unwrap(),
+        );
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend);
+
+        let tex_handle = built
+            .world()
+            .resource::<AssetServer>()
+            .unwrap()
+            .load_str::<TextureAsset>("knight.png")
+            .unwrap();
+
+        let cam = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(cam, Camera2d::pixel_perfect(16.0, 2.0))
+            .unwrap();
+
+        let sprite_entity = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(sprite_entity, Sprite::from_texture(tex_handle.clone()))
+            .unwrap();
+        built
+            .world_mut()
+            .add_component(sprite_entity, SortOrder2d::y_sorted(SortingLayer::ENTITIES, 0))
+            .unwrap();
+
+        built.run_startup().unwrap();
+
+        let mut loaded = false;
+        for _ in 0..20 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+            if built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(tex_handle.id())
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded, "TextureAsset should load via Sprite2dPlugin's TextureAssetLoader");
+
+        // One more frame after upload so extraction observes the loaded texture.
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+
+        let frame_2d = built.world().resource::<Frame2dDraw>().unwrap();
+        assert_eq!(frame_2d.len(), 1);
+        let stats = *built.world().resource::<SpriteExtractionStats>().unwrap();
+        assert_eq!(stats.submitted_sprites, 1);
+        assert_eq!(stats.batch_count, 1);
+
         built.shutdown().unwrap();
     }
 }

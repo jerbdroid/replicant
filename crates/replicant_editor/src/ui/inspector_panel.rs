@@ -270,6 +270,7 @@ pub struct InspectorPanel {
     hsv_cache: HashMap<(Option<Entity>, ColorTarget), [f32; 3]>,
     color_slider_bounds: Rc<RefCell<HashMap<ColorSliderKey, Bounds<Pixels>>>>,
     active_color_drag: Option<ActiveColorDrag>,
+    sprite_texture_picker_entity: Option<Entity>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -291,6 +292,7 @@ impl InspectorPanel {
             hsv_cache: HashMap::new(),
             color_slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_color_drag: None,
+            sprite_texture_picker_entity: None,
         }
     }
 
@@ -1834,6 +1836,8 @@ impl InspectorPanel {
         &self,
         entity: Entity,
         sprite: Sprite,
+        sprite_texture_path: Option<String>,
+        sprite_resolved_size: Option<Vec2>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("Sprite");
@@ -1866,7 +1870,7 @@ impl InspectorPanel {
             return card.into_any_element();
         }
 
-        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+        let size = sprite_resolved_size.unwrap_or_else(|| sprite.custom_size.unwrap_or(Vec2::ONE));
         let s_vis = sprite.clone();
         let s_fx = sprite.clone();
         let s_fy = sprite.clone();
@@ -1877,6 +1881,189 @@ impl InspectorPanel {
         let s_h_dec = sprite.clone();
         let s_h_inc = sprite.clone();
         let s_h_set = sprite.clone();
+
+        let texture_picker_open = self.sprite_texture_picker_entity == Some(entity);
+        let has_texture = sprite.texture.is_some();
+        let texture_display = sprite_texture_path
+            .clone()
+            .unwrap_or_else(|| {
+                if has_texture {
+                    "<texture>".to_string()
+                } else {
+                    "None (Solid Color)".to_string()
+                }
+            });
+
+        let mut texture_header = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Texture"),
+            )
+            .child(
+                div()
+                    .id("spr-tex-picker-toggle")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if texture_picker_open {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x1e293b)
+                    })
+                    .border_1()
+                    .border_color(if texture_picker_open {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x334155)
+                    })
+                    .text_xs()
+                    .text_color(if has_texture {
+                        rgb(0xe2e8f0)
+                    } else {
+                        rgb(0x94a3b8)
+                    })
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x334155)))
+                    .child(texture_display)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sprite_texture_picker_entity == Some(entity) {
+                            this.sprite_texture_picker_entity = None;
+                        } else {
+                            this.sprite_texture_picker_entity = Some(entity);
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        if has_texture {
+            texture_header = texture_header.child(small_chip(
+                "spr-tex-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.sprite_texture_picker_entity = None;
+                    if let Err(err) = this.host.borrow_mut().set_sprite_texture(entity, None) {
+                        log::error!("Failed to clear sprite texture: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        let mut texture_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pt(px(2.0))
+            .child(texture_header);
+
+        if texture_picker_open {
+            let available_textures = self.host.borrow().list_texture_assets();
+            let mut list = div()
+                .id("spr-tex-picker-list")
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x0f172a))
+                .border_1()
+                .border_color(rgb(0x334155))
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .id("spr-tex-opt-none")
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(if !has_texture {
+                            rgb(0x1d4ed8)
+                        } else {
+                            rgb(0x0f172a)
+                        })
+                        .text_xs()
+                        .text_color(if !has_texture {
+                            rgb(0xf8fafc)
+                        } else {
+                            rgb(0x94a3b8)
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x1e293b)))
+                        .child("None (Solid Color)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sprite_texture_picker_entity = None;
+                            if let Err(err) =
+                                this.host.borrow_mut().set_sprite_texture(entity, None)
+                            {
+                                log::error!("Failed to clear sprite texture: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        })),
+                );
+
+            if available_textures.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No texture assets found in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in available_textures.into_iter().enumerate() {
+                    let is_selected = sprite_texture_path.as_deref() == Some(rel_path.as_str());
+                    let chosen = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("spr-tex-opt", idx))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(if is_selected {
+                                rgb(0x1d4ed8)
+                            } else {
+                                rgb(0x0f172a)
+                            })
+                            .text_xs()
+                            .text_color(if is_selected {
+                                rgb(0xf8fafc)
+                            } else {
+                                rgb(0xe2e8f0)
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x1e293b)))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sprite_texture_picker_entity = None;
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .set_sprite_texture(entity, Some(&chosen))
+                                {
+                                    log::error!("Failed to assign sprite texture '{chosen}': {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+
+            texture_section = texture_section.child(list);
+        }
 
         let current_kind = sprite.shape.kind();
         let shape_presets: [(&'static str, &'static str, SpriteShapeKind, SpriteShape); 9] = [
@@ -2567,6 +2754,7 @@ impl InspectorPanel {
                     }),
                 )),
         )
+        .child(texture_section)
         .child(shape_section)
         .child(shape_params)
         .child(self.float_stepper_row(
@@ -2576,7 +2764,7 @@ impl InspectorPanel {
             size.x,
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_w_dec.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new((cur.x - 0.25).max(0.1), cur.y));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_w_dec.clone()), Some(next))),
@@ -2585,7 +2773,7 @@ impl InspectorPanel {
             }),
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_w_inc.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new(cur.x + 0.25, cur.y));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_w_inc.clone()), Some(next))),
@@ -2594,7 +2782,7 @@ impl InspectorPanel {
             }),
             move |this, val, cx| {
                 let mut next = s_w_set.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new(val.max(0.1), cur.y));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_w_set.clone()), Some(next))),
@@ -2610,7 +2798,7 @@ impl InspectorPanel {
             size.y,
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_h_dec.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new(cur.x, (cur.y - 0.25).max(0.1)));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_h_dec.clone()), Some(next))),
@@ -2619,7 +2807,7 @@ impl InspectorPanel {
             }),
             cx.listener(move |this, _, _, cx| {
                 let mut next = s_h_inc.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new(cur.x, cur.y + 0.25));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_h_inc.clone()), Some(next))),
@@ -2628,7 +2816,7 @@ impl InspectorPanel {
             }),
             move |this, val, cx| {
                 let mut next = s_h_set.clone();
-                let cur = next.custom_size.unwrap_or(Vec2::ONE);
+                let cur = next.custom_size.unwrap_or(size);
                 next.custom_size = Some(Vec2::new(cur.x, val.max(0.1)));
                 this.run_cmd(
                     Box::new(SetSpriteCommand::new(entity, Some(s_h_set.clone()), Some(next))),
@@ -7619,7 +7807,13 @@ impl Render for InspectorPanel {
                 body = body.child(self.render_transform_card(entity, tf, info.viewport_mode, cx));
             }
             if let Some(sprite) = info.sprite.clone() {
-                body = body.child(self.render_sprite_card(entity, sprite, cx));
+                body = body.child(self.render_sprite_card(
+                    entity,
+                    sprite,
+                    info.sprite_texture_path.clone(),
+                    info.sprite_resolved_size,
+                    cx,
+                ));
             }
             if let Some(sort) = info.sort_order {
                 body = body.child(self.render_sort_order_card(entity, sort, cx));

@@ -67,7 +67,8 @@ use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
     GizmoTool, ViewportMode, apply_gizmo_drag_2d, apply_sprite_size_drag_2d,
     draw_editor_2d_gizmos_system, draw_editor_2d_grid_system, hit_test_gizmo_2d,
-    is_primitive_sprite, pick_entity_2d_in_layers, sync_editor_camera_2d_system,
+    is_primitive_sprite, pick_entity_2d_in_layers, resolve_sprite_world_size,
+    sync_editor_camera_2d_system,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -231,6 +232,11 @@ pub struct InspectedEntity {
     pub parent: Option<Entity>,
     pub transform: Option<Transform>,
     pub sprite: Option<Sprite>,
+    /// Relative VFS asset path of `sprite.texture` when assigned (e.g. `"knight.png"`).
+    pub sprite_texture_path: Option<String>,
+    /// Resolved world-space `(width, height)` of `sprite` (explicit `custom_size` or
+    /// auto-sized texture/atlas dimensions divided by the active `sprite_ppu`).
+    pub sprite_resolved_size: Option<Vec2>,
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
@@ -3745,6 +3751,17 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let parent = world.get::<Parent>(entity).map(|p| p.entity());
         let transform = world.get::<Transform>(entity).copied();
         let sprite = world.get::<Sprite>(entity).cloned();
+        let sprite_texture_path = sprite
+            .as_ref()
+            .and_then(|s| s.texture.as_ref())
+            .and_then(|h| world.resource::<AssetServer>().and_then(|srv| srv.path(h.id())))
+            .map(|p| p.path().as_str().to_string());
+        let sprite_ppu = world
+            .resource::<EditorCamera2d>()
+            .map_or(32.0, EditorCamera2d::sprite_ppu);
+        let sprite_resolved_size = sprite.as_ref().map(|s| {
+            resolve_sprite_world_size(s, world.resource::<AssetServer>(), sprite_ppu)
+        });
         let sort_order = world.get::<SortOrder2d>(entity).copied();
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
@@ -3843,6 +3860,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             parent,
             transform,
             sprite,
+            sprite_texture_path,
+            sprite_resolved_size,
             sort_order,
             camera_2d,
             point_light_2d,
@@ -4087,6 +4106,67 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(Some(entity))
     }
 
+    /// Lists all texture assets (`.png`, `.jpg`, `.jpeg`, `.ktx2`) under the active `assets_root`
+    /// as sorted VFS-relative paths using forward slashes (e.g. `"sprites/knight.png"`).
+    #[must_use]
+    pub fn list_texture_assets(&self) -> Vec<String> {
+        let Some(root) = self.assets_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_texture_files(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Assigns or clears the [`TextureAsset`] on an existing 2D [`Sprite`] entity via an undoable
+    /// command. Passing `None` reverts the sprite to a solid-color quad/shape.
+    pub fn set_sprite_texture(
+        &mut self,
+        entity: Entity,
+        rel_path: Option<&str>,
+    ) -> Result<(), String> {
+        let (old_sprite, next_sprite, status) = {
+            let Some(app) = self.app.as_mut() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            let old_sprite = app
+                .world()
+                .get::<Sprite>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have a Sprite component".to_string())?;
+            let mut next_sprite = old_sprite.clone();
+            let status = if let Some(raw_path) = rel_path {
+                let vfs_str = raw_path.replace('\\', "/");
+                let handle = app
+                    .world_mut()
+                    .resource_mut::<AssetServer>()
+                    .ok_or_else(|| "AssetServer missing".to_string())?
+                    .load_str::<TextureAsset>(&vfs_str)
+                    .map_err(|e| e.to_string())?;
+                next_sprite.texture = Some(handle);
+                next_sprite.bindless_texture = None;
+                next_sprite.atlas = None;
+                next_sprite.region = None;
+                next_sprite.uv_rect = None;
+                format!("Assigned texture {vfs_str}")
+            } else {
+                next_sprite.texture = None;
+                next_sprite.bindless_texture = None;
+                "Cleared sprite texture".to_string()
+            };
+            (old_sprite, next_sprite, status)
+        };
+
+        self.execute_command(Box::new(SetComponentCommand::<Sprite>::new(
+            entity,
+            Some(old_sprite),
+            Some(next_sprite),
+        )))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
     /// Returns the most recent `limit` console scrollback lines.
     #[must_use]
     pub fn console_lines(&self, limit: usize) -> Vec<ConsoleLine> {
@@ -4218,6 +4298,26 @@ fn collect_scene_files(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_scene_files(&path, out);
         } else if AssetKind::from_path(&path, false) == AssetKind::Scene {
             out.push(path);
+        }
+    }
+}
+
+fn collect_texture_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_texture_files(&path, root, out);
+        } else if AssetKind::from_path(&path, false) == AssetKind::Texture
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
@@ -5929,5 +6029,269 @@ mod tests {
         assert!(debug_enabled(&host));
 
         host.shutdown();
+    }
+
+    #[test]
+    fn spawn_sprite_from_asset_loads_texture_and_renders_sprite() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_editor_sprite_tex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp assets dir");
+        std::fs::write(tmp_dir.join("knight.png"), PNG_1X1).expect("write knight.png");
+
+        let mut host = EngineHost::new(EditorConfig {
+            assets_root: Some(tmp_dir.clone()),
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        let entity = host
+            .spawn_sprite_from_asset(Path::new("knight.png"))
+            .expect("spawn_sprite_from_asset")
+            .expect("spawned entity");
+
+        let tex_id = host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .get::<Sprite>(entity)
+            .and_then(|s| s.texture.as_ref().map(|h| h.id()))
+            .expect("spawned Sprite should hold a TextureAsset handle");
+
+        let mut loaded = false;
+        for _ in 0..40 {
+            host.step_frame().expect("step_frame");
+            let server = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<AssetServer>()
+                .unwrap();
+            if server.get(tex_id).is_some() {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(loaded, "knight.png TextureAsset should load in EngineHost");
+
+        // Step one more frame so extract_sprites_2d_system submits the loaded sprite.
+        host.step_frame().expect("step_frame after load");
+        let stats = *host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .resource::<replicant::SpriteExtractionStats>()
+            .unwrap();
+        assert_eq!(stats.submitted_sprites, 1);
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn set_sprite_texture_swaps_clears_and_undoes_cleanly() {
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_editor_swap_tex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("sprites")).expect("create sprites subdir");
+        std::fs::write(tmp_dir.join("knight.png"), PNG_1X1).expect("write knight.png");
+        std::fs::write(tmp_dir.join("sprites/orc.png"), PNG_1X1).expect("write orc.png");
+        std::fs::write(tmp_dir.join("notes.txt"), b"ignore").expect("write notes.txt");
+
+        let mut host = EngineHost::new(EditorConfig {
+            assets_root: Some(tmp_dir.clone()),
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        assert_eq!(
+            host.list_texture_assets(),
+            vec!["knight.png".to_string(), "sprites/orc.png".to_string()]
+        );
+
+        let entity = host
+            .spawn_sprite_from_asset(Path::new("knight.png"))
+            .expect("spawn_sprite_from_asset")
+            .expect("spawned entity");
+        assert_eq!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite_texture_path)
+                .as_deref(),
+            Some("knight.png")
+        );
+
+        // Swap to a different image asset and verify undo/redo.
+        host.set_sprite_texture(entity, Some("sprites/orc.png"))
+            .expect("swap texture");
+        assert_eq!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite_texture_path)
+                .as_deref(),
+            Some("sprites/orc.png")
+        );
+        host.undo().expect("undo swap");
+        assert_eq!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite_texture_path)
+                .as_deref(),
+            Some("knight.png")
+        );
+        host.redo().expect("redo swap");
+        assert_eq!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite_texture_path)
+                .as_deref(),
+            Some("sprites/orc.png")
+        );
+
+        // Clear back to a solid-color sprite and verify undo restores a textured sprite.
+        host.set_sprite_texture(entity, None)
+            .expect("clear texture");
+        assert_eq!(
+            host.inspect_selected().and_then(|i| i.sprite_texture_path),
+            None
+        );
+        assert!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite)
+                .is_some_and(|s| s.texture.is_none())
+        );
+
+        host.undo().expect("undo clear");
+        assert!(
+            host.inspect_selected()
+                .and_then(|i| i.sprite)
+                .is_some_and(|s| s.texture.is_some())
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn editor_sprite_size_and_picking_match_texture_and_game_camera_ppu() {
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(64, 96, image::Rgba([255, 0, 0, 255]));
+            img.write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 64x96 png");
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_editor_sprite_size_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp assets dir");
+        std::fs::write(tmp_dir.join("knight.png"), &png_bytes).expect("write knight.png");
+
+        let mut host = EngineHost::new(EditorConfig {
+            assets_root: Some(tmp_dir.clone()),
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        let entity = host
+            .spawn_sprite_from_asset(Path::new("knight.png"))
+            .expect("spawn_sprite_from_asset")
+            .expect("spawned entity");
+
+        let tex_id = host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .get::<Sprite>(entity)
+            .and_then(|s| s.texture.as_ref().map(|h| h.id()))
+            .expect("sprite texture handle");
+
+        let mut loaded = false;
+        for _ in 0..40 {
+            host.step_frame().expect("step_frame");
+            if host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(tex_id)
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(loaded, "64x96 knight.png should load");
+
+        // With no game camera, EditorCamera2d defaults to 32 PPU -> 64x96 px = 2.0 x 3.0 world units.
+        let resolved_32 = host
+            .inspect_selected()
+            .and_then(|i| i.sprite_resolved_size)
+            .expect("resolved size");
+        assert!((resolved_32 - Vec2::new(2.0, 3.0)).length() < 1e-4, "got {resolved_32:?}");
+
+        // Picking outside the old 1x1 fallback (at y=1.2) must still hit the 2x3 sprite.
+        let world = host.app.as_ref().unwrap().world();
+        let layer = world.resource::<EditorCamera2d>().unwrap().render_layers;
+        assert_eq!(
+            pick_entity_2d_in_layers(world, Vec2::new(0.8, 1.2), 0.2, layer),
+            Some(entity)
+        );
+
+        // Adding a game Camera2d with 64 PPU makes Edit mode match Play mode: 64x96 px = 1.0 x 1.5 units.
+        let edit_scene = host.edit_scene_id();
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            let cam_e = spawn_spatial(world, Transform::IDENTITY);
+            world
+                .add_component(cam_e, Camera2d::pixels_per_unit(64.0, 1.0))
+                .unwrap();
+            if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+                let _ = mgr.register_entity(world, cam_e, edit_scene);
+                world.insert_resource(mgr);
+            }
+        }
+        host.step_frame().expect("step_frame with game camera");
+
+        let resolved_64 = host
+            .inspect_selected()
+            .and_then(|i| i.sprite_resolved_size)
+            .expect("resolved size with 64 PPU camera");
+        assert!((resolved_64 - Vec2::new(1.0, 1.5)).length() < 1e-4, "got {resolved_64:?}");
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

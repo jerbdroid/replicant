@@ -2,6 +2,9 @@ pub mod camera;
 pub mod gizmos;
 pub mod picking;
 
+use glam::Vec2;
+use replicant::{AssetServer, Sprite, TextureAtlas};
+
 pub use camera::{
     EditorCamera2d, EditorCamera2dTag, draw_editor_2d_grid_system, sync_editor_camera_2d_system,
 };
@@ -11,6 +14,36 @@ pub use gizmos::{
     hit_test_gizmo_2d, is_primitive_sprite,
 };
 pub use picking::{pick_entity_2d, pick_entity_2d_in_layers};
+
+/// Resolves the rendered world-space `(width, height)` of a 2D [`Sprite`] using the exact same
+/// precedence as `extract_sprites_2d_system`:
+/// 1. Explicit `sprite.custom_size`
+/// 2. Atlas region pixel size divided by `sprite_ppu`
+/// 3. Loaded `TextureAsset` pixel size divided by `sprite_ppu`
+/// 4. Fallback `Vec2::ONE`
+#[must_use]
+pub fn resolve_sprite_world_size(
+    sprite: &Sprite,
+    assets: Option<&AssetServer>,
+    sprite_ppu: f32,
+) -> Vec2 {
+    if let Some(size) = sprite.custom_size {
+        return size;
+    }
+    let ppu = sprite_ppu.max(1e-4);
+    if let (Some(atlas_handle), Some(region_id)) = (&sprite.atlas, sprite.region)
+        && let Some(atlas) = assets.and_then(|s| s.get::<TextureAtlas>(atlas_handle.id()))
+        && let Some(px) = atlas.pixel_size(region_id)
+    {
+        return px / ppu;
+    }
+    if let Some(tex_handle) = &sprite.texture
+        && let Some(asset) = assets.and_then(|s| s.get(tex_handle.id()))
+    {
+        return Vec2::new(asset.width as f32, asset.height as f32) / ppu;
+    }
+    Vec2::ONE
+}
 
 /// Active rendering and interaction mode for the editor viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

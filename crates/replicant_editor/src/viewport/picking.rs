@@ -3,9 +3,11 @@
 use cerberus::ecs::{Entity, World};
 use glam::{Vec2, Vec3};
 use replicant::{
-    Camera2d, GlobalTransform, LayerMask, PointLight2d, SceneMember, SortOrder2d, Sprite,
-    Transient, entity_visible_to_layers,
+    AssetServer, Camera2d, GlobalTransform, LayerMask, PointLight2d, SceneMember, SortOrder2d,
+    Sprite, Transient, entity_visible_to_layers,
 };
+
+use super::{EditorCamera2d, resolve_sprite_world_size};
 
 /// Picks the topmost non-[`Transient`] 2D entity at `world_pos` across all visible layers.
 ///
@@ -25,6 +27,10 @@ pub fn pick_entity_2d_in_layers(
     icon_pick_radius: f32,
     layers: LayerMask,
 ) -> Option<Entity> {
+    let assets = world.resource::<AssetServer>();
+    let sprite_ppu = world
+        .resource::<EditorCamera2d>()
+        .map_or(32.0, EditorCamera2d::sprite_ppu);
     let mut best: Option<((u8, i16, i32, u32), Entity)> = None;
 
     for (idx, rec) in world.entity_records().iter().enumerate() {
@@ -46,7 +52,8 @@ pub fn pick_entity_2d_in_layers(
             if !sprite.visible {
                 false
             } else {
-                hit_test_sprite(world_pos, gtf, sprite)
+                let size = resolve_sprite_world_size(sprite, assets, sprite_ppu);
+                hit_test_sprite(world_pos, gtf, sprite, size)
             }
         } else if world.has::<PointLight2d>(entity) || world.has::<Camera2d>(entity) {
             let center = gtf.translation().truncate();
@@ -72,12 +79,11 @@ pub fn pick_entity_2d_in_layers(
     best.map(|(_, e)| e)
 }
 
-fn hit_test_sprite(world_pos: Vec2, gtf: &GlobalTransform, sprite: &Sprite) -> bool {
+fn hit_test_sprite(world_pos: Vec2, gtf: &GlobalTransform, sprite: &Sprite, size: Vec2) -> bool {
     let mat = gtf.to_mat4();
     let inv = mat.inverse();
     let local = inv.transform_point3(Vec3::new(world_pos.x, world_pos.y, gtf.translation().z));
 
-    let size = sprite.custom_size.unwrap_or(Vec2::ONE);
     let min_x = -sprite.anchor.x * size.x;
     let max_x = (1.0 - sprite.anchor.x) * size.x;
     let min_y = -sprite.anchor.y * size.y;

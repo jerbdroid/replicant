@@ -2134,6 +2134,9 @@ impl EditorWorkspace {
                 let _ = self.host.borrow_mut().build_scripts();
                 cx.notify();
             }
+            "p" if ctrl_or_cmd && ks.modifiers.alt && !ks.modifiers.shift => {
+                self.open_publish_modal(cx);
+            }
             "t" if ctrl_or_cmd => {
                 let is_edit = self.host.borrow().editor_mode().is_edit();
                 if is_edit {
@@ -3810,7 +3813,7 @@ impl EditorWorkspace {
             .child(menu_item(
                 "menu-publish-game",
                 "Publish Game...",
-                None,
+                Some("Ctrl+Alt+P"),
                 has_project,
                 cx.listener(|this, _, _, cx| {
                     this.open_publish_modal(cx);

@@ -1,11 +1,11 @@
 //! Transient 2D editor camera (pan/zoom) and 2D world grid overlay.
 
-use cerberus::ecs::QueryView;
+use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant::{
     Camera2d, Color, DebugDraw, LayerMask, ScalingMode2d, SceneMember, Transform, ViewportScale,
-    camera_is_visible,
+    camera_is_visible, entity_visible_to_layers,
 };
 
 use super::ViewportMode;
@@ -34,6 +34,9 @@ pub struct EditorCamera2d {
     pub grid_spacing: f32,
     /// Active isolation layer mask rendered by the editor's 2D viewport camera.
     pub render_layers: LayerMask,
+    /// `Camera2d::sprite_ppu()` mirrored from the active scene's primary game camera so
+    /// auto-sized sprites (`custom_size: None`) match Play mode world dimensions in Edit mode.
+    pub scene_sprite_ppu: Option<f32>,
 }
 
 impl Default for EditorCamera2d {
@@ -47,6 +50,7 @@ impl Default for EditorCamera2d {
             show_grid: true,
             grid_spacing: 1.0,
             render_layers: LayerMask::DEFAULT,
+            scene_sprite_ppu: None,
         }
     }
 }
@@ -63,6 +67,14 @@ impl EditorCamera2d {
     #[must_use]
     pub fn pixels_per_unit(&self) -> f32 {
         (self.ppu * self.zoom).max(0.001)
+    }
+
+    /// Base pixels-per-world-unit used to auto-size sprites without `custom_size`.
+    /// Matches the active scene's primary game `Camera2d::sprite_ppu()` when present.
+    #[inline]
+    #[must_use]
+    pub fn sprite_ppu(&self) -> f32 {
+        self.scene_sprite_ppu.unwrap_or(self.ppu).max(1e-4)
     }
 
     /// Pans the camera by a delta in logical viewport pixels (screen +Y is down, world +Y is up).
@@ -113,23 +125,45 @@ impl EditorCamera2d {
 ///
 /// In `EditorMode::Play` / `Paused`, yields control to any active game [`Camera2d`] if one exists.
 pub fn sync_editor_camera_2d_system(
-    editor_cam: Res<EditorCamera2d>,
+    mut editor_cam: ResMut<EditorCamera2d>,
     mode: Res<ViewportMode>,
     editor_mode: Res<EditorMode>,
     mut cams: QueryView<(
+        Entity,
         &mut Camera2d,
         Option<&EditorCamera2dTag>,
         Option<&mut Transform>,
         Option<&SceneMember>,
     )>,
 ) {
-    let has_game_cam = editor_mode.is_playing_or_paused()
-        && cams.iter_mut().any(|(cam, tag, _, member)| {
-            tag.is_none() && cam.active && camera_is_visible(member)
-        });
-    let editor_cam_active = *mode == ViewportMode::Mode2D && !has_game_cam;
+    let mut active_game_cam: Option<(Entity, i32, f32)> = None;
+    let mut has_game_cam_for_play = false;
+    for (entity, cam, tag, _, member) in cams.iter_mut() {
+        if tag.is_some() || !cam.active || !camera_is_visible(member) {
+            continue;
+        }
+        has_game_cam_for_play = true;
+        if cam.view_id.0 == 0 && entity_visible_to_layers(member, editor_cam.render_layers) {
+            let replace = match active_game_cam {
+                None => true,
+                Some((prev_entity, prev_prio, _)) => {
+                    cam.priority > prev_prio
+                        || (cam.priority == prev_prio && entity.index() < prev_entity.index())
+                }
+            };
+            if replace {
+                active_game_cam = Some((entity, cam.priority, cam.sprite_ppu()));
+            }
+        }
+    }
 
-    for (cam, tag, tf, _) in cams.iter_mut() {
+    editor_cam.scene_sprite_ppu = active_game_cam.map(|(_, _, ppu)| ppu);
+    let has_game_cam = editor_mode.is_playing_or_paused() && has_game_cam_for_play;
+    let editor_cam_active = *mode == ViewportMode::Mode2D && !has_game_cam;
+    let sprite_ppu = editor_cam.sprite_ppu();
+    let effective_zoom = (editor_cam.ppu * editor_cam.zoom) / sprite_ppu;
+
+    for (_, cam, tag, tf, _) in cams.iter_mut() {
         if tag.is_none() {
             continue;
         }
@@ -140,8 +174,8 @@ pub fn sync_editor_camera_2d_system(
         cam.priority = i32::MAX;
         cam.render_layers = editor_cam.render_layers;
         cam.scaling = ScalingMode2d::PixelsPerUnit {
-            ppu: editor_cam.ppu,
-            zoom: editor_cam.zoom,
+            ppu: sprite_ppu,
+            zoom: effective_zoom,
             use_dpi_scale: true,
         };
     }
