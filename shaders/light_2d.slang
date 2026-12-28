@@ -247,19 +247,27 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
                 continue;
             }
             float4 seg = asfloat(occ_buf.Load4(occ_off));
+            float seg_softness = softness;
             uint cull_mode = meta.y & OCCLUDER_2D_CULL_MASK;
             if (cull_mode != OCCLUDER_2D_CULL_BOTH) {
                 float2 s = seg.zw - seg.xy;
                 float2 outward_n = float2(s.y, -s.x);
                 float facing = dot(seg.xy - shadow_origin, outward_n);
-                if (cull_mode == OCCLUDER_2D_CULL_FRONT && facing <= 0.0) {
+                float target_side = dot(seg.xy - input.world_xy, outward_n);
+                if (cull_mode == OCCLUDER_2D_CULL_FRONT && (facing <= 0.0 || target_side >= 0.0)) {
                     continue;
                 }
-                if (cull_mode == OCCLUDER_2D_CULL_BACK && facing >= 0.0) {
+                if (cull_mode == OCCLUDER_2D_CULL_BACK && (facing >= 0.0 || target_side <= 0.0)) {
                     continue;
+                }
+                // Taper penumbra softness to zero at grazing angles (`facing -> 0`) so shadows
+                // never bleed or pop when the light approaches the plane of a culled edge.
+                float s_len = length(s);
+                if (s_len > 1e-4) {
+                    seg_softness = min(seg_softness, abs(facing) / s_len);
                 }
             }
-            visibility *= ray_segment_visibility(shadow_origin, input.world_xy, seg.xy, seg.zw, softness);
+            visibility *= ray_segment_visibility(shadow_origin, input.world_xy, seg.xy, seg.zw, seg_softness);
             if (visibility <= 0.002) {
                 visibility = 0.0;
                 break;
