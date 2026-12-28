@@ -10,7 +10,7 @@ struct Composite2dPushConstants {
     uint  lightmap_tex;
     uint  sampler_idx;
     float exposure;
-    uint  _pad0;
+    uint  debug_view;
     uint  _pad1;
     uint  _pad2;
     uint  _pad3;
@@ -50,6 +50,12 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         input.uv,
         float4(1.0, 1.0, 1.0, 1.0)
     ).rgb;
+
+    if (c2d_pc.debug_view != 0u) {
+        float3 dbg = light * c2d_pc.exposure;
+        float3 dbg_mapped = dbg / (1.0 + max(dbg - 1.0, 0.0) * 0.5);
+        return float4(dbg_mapped, 1.0);
+    }
 
     float3 lit = albedo.rgb * light * c2d_pc.exposure;
     // Soft Reinhard-style roll-off only above 1.0 so midtones stay crisp & exact.

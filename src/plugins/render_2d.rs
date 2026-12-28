@@ -11,12 +11,12 @@ use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
 use replicant_assets::AssetServer;
 use replicant_gfx::{
-    Frame2dDraw, FrameDebugDraw, FrameOverlay, GraphTexture, GraphicsEngine, LIGHTMAP_2D_FORMAT,
-    Light2dRenderer, LoadOp, RenderGraph, RhiError, Sprite2dRenderer, SurfaceFrameStatus,
-    TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer, ViewportSurface,
-    VirtualCanvasTarget, record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass,
-    record_composite_2d_pass, record_debug_draw_pass, record_light_2d_pass, record_overlay_pass,
-    record_pixel_upscale_pass,
+    Frame2dDraw, FrameDebugDraw, FrameOverlay, Gi2dRenderer, Gi2dUploadParams, GraphTexture,
+    GraphicsEngine, LIGHTMAP_2D_FORMAT, Light2dRenderer, LightingDebugView2d, LoadOp, RenderGraph,
+    RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat,
+    TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass,
+    record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass, record_debug_draw_pass,
+    record_gi_2d_passes, record_light_2d_pass, record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -24,11 +24,11 @@ use crate::plugins::render::{RenderCorePlugin, ViewportScale, track_viewport_sca
 use crate::runtime::FrameControl;
 use crate::scene::{
     AmbientLight2d, Frame2dStaging, FrameLight2dStaging, FrameTilemap2dStaging,
-    Light2dExtractionStats, Particle2dStats, ParticleEffect2dLoader, SpriteExtractionStats,
-    TextureAtlasLoader, TilemapExtractionStats, advance_sprite_animations_system,
-    clear_frame_2d_system, extract_lighting_2d_system, extract_particles_2d_system,
-    extract_sprites_2d_system, extract_tilemaps_2d_system, simulate_particles_2d_system,
-    sync_camera_2d_viewport_system,
+    Light2dExtractionStats, Lighting2dDebugState, LightingMode2d, Particle2dStats,
+    ParticleEffect2dLoader, SpriteExtractionStats, TextureAtlasLoader, TilemapExtractionStats,
+    advance_sprite_animations_system, clear_frame_2d_system, extract_lighting_2d_system,
+    extract_particles_2d_system, extract_sprites_2d_system, extract_tilemaps_2d_system,
+    simulate_particles_2d_system, sync_camera_2d_viewport_system,
 };
 
 /// Main-thread GPU state owned by [`Sprite2dPlugin`] when a [`GraphicsEngine`] is present.
@@ -36,6 +36,7 @@ pub struct Sprite2dGpuState {
     renderer: Sprite2dRenderer,
     tilemap_renderer: Tilemap2dRenderer,
     light_renderer: Light2dRenderer,
+    gi_renderer: Gi2dRenderer,
 }
 
 impl Sprite2dGpuState {
@@ -56,14 +57,25 @@ impl Sprite2dGpuState {
                 return Err(err);
             }
         };
+        let gi_renderer = match Gi2dRenderer::new(engine) {
+            Ok(gr) => gr,
+            Err(err) => {
+                let _ = light_renderer.retire(engine);
+                let _ = tilemap_renderer.retire(engine);
+                let _ = renderer.retire(engine);
+                return Err(err);
+            }
+        };
         Ok(Self {
             renderer,
             tilemap_renderer,
             light_renderer,
+            gi_renderer,
         })
     }
 
     fn retire(self, engine: &mut GraphicsEngine) -> Result<(), RhiError> {
+        self.gi_renderer.retire(engine)?;
         self.light_renderer.retire(engine)?;
         self.tilemap_renderer.retire(engine)?;
         self.renderer.retire(engine)
@@ -78,7 +90,7 @@ pub fn upload_sprites_2d_system(
     mut gpu: NonSendMut<Sprite2dGpuState>,
     mut staging: ResMut<Frame2dStaging>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
-    light_staging: Res<FrameLight2dStaging>,
+    (light_staging, debug_state): (Res<FrameLight2dStaging>, Res<Lighting2dDebugState>),
     mut frame_2d: ResMut<Frame2dDraw>,
 ) -> Result<(), RhiError> {
     if !staging.has_active_camera {
@@ -143,7 +155,8 @@ pub fn upload_sprites_2d_system(
     }
 
     if light_staging.active {
-        let light_data = gpu.light_renderer.upload_and_build_with_mode(
+        let debug_view = debug_state.view;
+        let mut light_data = gpu.light_renderer.upload_and_build_with_mode(
             &mut engine,
             staging.view_proj,
             light_staging.ambient_rgb,
@@ -152,6 +165,38 @@ pub fn upload_sprites_2d_system(
             &light_staging.occluders,
             light_staging.mode.to_gpu_trace_mode(),
         )?;
+        light_data.debug_view = debug_view;
+
+        let gi_active = light_staging.mode == LightingMode2d::RayTraced
+            && light_staging.ray_traced.enable_gi
+            && (!light_staging.emitters.is_empty()
+                || matches!(
+                    debug_view,
+                    LightingDebugView2d::EmissiveMask
+                        | LightingDebugView2d::Sdf2d
+                        | LightingDebugView2d::GiIrradiance
+                ));
+        if gi_active {
+            let gi_params = Gi2dUploadParams {
+                view_proj: staging.view_proj,
+                scene_dims: light_staging.scene_dims,
+                resolution_scale: light_staging.ray_traced.gi_resolution_scale,
+                cascade_count: light_staging.ray_traced.cascade_count,
+                viewport_padding_px: light_staging.ray_traced.viewport_padding_px,
+                occluder_buf: light_data.occluder_buf,
+                occluder_count: light_data.occluder_count,
+                bvh_node_buf: light_data.bvh_node_buf,
+                bvh_node_count: light_data.bvh_node_count,
+                debug_view,
+            };
+            let gi_data = gpu.gi_renderer.upload_and_build(
+                &mut engine,
+                &gi_params,
+                &light_staging.emitters,
+            )?;
+            frame_2d.gi_2d = Some(gi_data);
+        }
+
         frame_2d.lighting_2d = Some(light_data);
     }
 
@@ -211,6 +256,9 @@ pub fn record_2d_viewport_graph(
         });
         record_2d_lit_pass(graph, albedo, scene_dims, frame_2d, LoadOp::Clear(clear_color));
         record_light_2d_pass(graph, lightmap, scene_dims, light_data);
+        if let Some(gi_data) = frame_2d.gi_2d {
+            record_gi_2d_passes(graph, lightmap, scene_dims, gi_data);
+        }
         record_composite_2d_pass(
             graph,
             albedo,
@@ -321,6 +369,9 @@ impl Plugin for Sprite2dPlugin {
         }
         if !app.world().contains_resource::<Light2dExtractionStats>() {
             app.init_resource::<Light2dExtractionStats>();
+        }
+        if !app.world().contains_resource::<Lighting2dDebugState>() {
+            app.init_resource::<Lighting2dDebugState>();
         }
         if !app.world().contains_resource::<Particle2dStats>() {
             app.init_resource::<Particle2dStats>();

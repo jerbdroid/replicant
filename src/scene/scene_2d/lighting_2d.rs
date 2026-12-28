@@ -7,8 +7,9 @@ use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant_gfx::{
-    GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM,
-    Light2dTraceMode, OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
+    GpuEmissive2d, GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
+    LIGHT_2D_FLAG_FRUSTUM, Light2dTraceMode, LightingDebugView2d, OCCLUDER_2D_CULL_BACK,
+    OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -860,6 +861,13 @@ pub struct Light2dExtractionStats {
     pub culled_lights: u32,
     pub submitted_lights: u32,
     pub submitted_occluder_segments: u32,
+    pub submitted_emissive_sprites: u32,
+}
+
+/// Non-serialized runtime/editor debug visualization selector for 2D lighting & GI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Lighting2dDebugState {
+    pub view: LightingDebugView2d,
 }
 
 /// Per-frame CPU staging buffer populated by [`extract_lighting_2d_system`].
@@ -868,10 +876,13 @@ pub struct FrameLight2dStaging {
     pub active: bool,
     pub mode: LightingMode2d,
     pub ray_traced: RayTracedLighting2dSettings,
+    pub debug_view: LightingDebugView2d,
+    pub scene_dims: (u32, u32),
     pub ambient_rgb: [f32; 3],
     pub exposure: f32,
     pub lights: Vec<GpuLight2d>,
     pub occluders: Vec<GpuOccluderSegment2d>,
+    pub emitters: Vec<GpuEmissive2d>,
 }
 
 impl FrameLight2dStaging {
@@ -883,8 +894,11 @@ impl FrameLight2dStaging {
     pub fn clear(&mut self) {
         self.active = false;
         self.mode = LightingMode2d::Analytical;
+        self.debug_view = LightingDebugView2d::Final;
+        self.scene_dims = (1, 1);
         self.lights.clear();
         self.occluders.clear();
+        self.emitters.clear();
     }
 }
 
@@ -991,17 +1005,20 @@ pub fn frustum_bounds_2d(
     Rect2d::new(min, max)
 }
 
-/// Worker-eligible system that extracts visible [`PointLight2d`]s and [`LightOccluder2d`]
-/// segments for the active primary [`Camera2d`].
+/// Worker-eligible system that extracts visible [`PointLight2d`]s, [`LightOccluder2d`]
+/// segments, and emissive [`Sprite`]s (for 2D GI) for the active primary [`Camera2d`].
 pub fn extract_lighting_2d_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
     mut lights: QueryView<(&GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
-    mut occluders: QueryView<(
-        &GlobalTransform,
-        &LightOccluder2d,
-        Option<&Sprite>,
-        Option<&SceneMember>,
-    )>,
+    (mut occluders, mut emissive_sprites): (
+        QueryView<(
+            &GlobalTransform,
+            &LightOccluder2d,
+            Option<&Sprite>,
+            Option<&SceneMember>,
+        )>,
+        QueryView<(&GlobalTransform, &Sprite, Option<&SceneMember>)>,
+    ),
     (global_ambient, scene_manager): (Res<AmbientLight2d>, Res<SceneManager>),
     mut staging: ResMut<FrameLight2dStaging>,
     mut stats: ResMut<Light2dExtractionStats>,
@@ -1116,13 +1133,80 @@ pub fn extract_lighting_2d_system(
         }
     });
 
-    if !ambient.enabled && staging.lights.is_empty() {
+    let gi_enabled = ambient.mode == LightingMode2d::RayTraced && ambient.ray_traced.enable_gi;
+    let scene_dims = cam.render_target_dimensions();
+    let pad_world = if gi_enabled {
+        let half = cam.half_extents();
+        let px_w = (half.x * 2.0) / (scene_dims.0.max(1) as f32);
+        let px_h = (half.y * 2.0) / (scene_dims.1.max(1) as f32);
+        Vec2::new(px_w, px_h) * ambient.ray_traced.viewport_padding_px.clamp(0.0, 512.0)
+    } else {
+        Vec2::ZERO
+    };
+
+    if gi_enabled {
+        let gi_cull_rect = Rect2d::new(view_rect.min - pad_world, view_rect.max + pad_world);
+        emissive_sprites.for_each_slices(|_, (tfs, sprite_slice, members)| {
+            for (idx, (tf, sprite)) in tfs.iter().zip(sprite_slice.iter()).enumerate() {
+                if !sprite.visible || sprite.emissive_intensity <= 0.0 {
+                    continue;
+                }
+                let member = members.map(|m| &m[idx]);
+                if !entity_visible_to_layers(member, cam.render_layers) {
+                    continue;
+                }
+                let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+                let mat = tf.to_mat4();
+                let sx = Vec2::new(mat.x_axis.x, mat.x_axis.y).length();
+                let sy = Vec2::new(mat.y_axis.x, mat.y_axis.y).length();
+                let half_w = 0.5 * size.x * sx;
+                let half_h = 0.5 * size.y * sy;
+                if half_w <= 1e-4 || half_h <= 1e-4 {
+                    continue;
+                }
+                let local_offset = size * (Vec2::splat(0.5) - sprite.anchor);
+                let center = mat
+                    .transform_point3(Vec3::new(local_offset.x, local_offset.y, 0.0))
+                    .truncate();
+                let bound_r = (half_w * half_w + half_h * half_h).sqrt();
+                let em_rect = Rect2d::from_center_half_extents(center, Vec2::splat(bound_r));
+                if cam.culling && !gi_cull_rect.intersects(em_rect) {
+                    continue;
+                }
+                let dir_x = Vec2::new(mat.x_axis.x, mat.x_axis.y).normalize_or(Vec2::X);
+                let param0 = match sprite.shape {
+                    SpriteShape::RoundedRect { corner_radius } => corner_radius.max(0.0),
+                    SpriteShape::Ring { thickness } => thickness.max(0.0),
+                    SpriteShape::Triangle { apex_offset } => apex_offset,
+                    _ => 0.0,
+                };
+                let intensity = sprite.emissive_intensity.max(0.0);
+                staging.emitters.push(GpuEmissive2d {
+                    pos_rot: [center.x, center.y, dir_x.x, dir_x.y],
+                    half_w,
+                    half_h,
+                    param0,
+                    shape_kind: sprite.shape.kind() as u32,
+                    emissive_rgba: [
+                        sprite.emissive_color[0] * intensity,
+                        sprite.emissive_color[1] * intensity,
+                        sprite.emissive_color[2] * intensity,
+                        1.0,
+                    ],
+                });
+                stats.submitted_emissive_sprites += 1;
+            }
+        });
+    }
+
+    if !ambient.enabled && staging.lights.is_empty() && staging.emitters.is_empty() {
         return;
     }
 
     staging.active = true;
     staging.mode = ambient.mode;
     staging.ray_traced = ambient.ray_traced;
+    staging.scene_dims = scene_dims;
     staging.ambient_rgb = ambient.effective_rgb();
     staging.exposure = ambient.exposure;
 
@@ -1131,13 +1215,18 @@ pub fn extract_lighting_2d_system(
         LightingMode2d::RayTraced => ambient.ray_traced.max_bvh_occluders.max(1) as usize,
     };
 
-    if any_shadow_caster && active_shadow_mask_or != 0 {
-        // Expand culling rect by max_light_radius so off-screen occluders can still cast
-        // shadows onto the visible viewport.
-        let occ_cull_rect = Rect2d::new(
-            view_rect.min - Vec2::splat(max_light_radius),
-            view_rect.max + Vec2::splat(max_light_radius),
-        );
+    let need_occluders = (any_shadow_caster && active_shadow_mask_or != 0) || gi_enabled;
+    let effective_layer_mask = if gi_enabled {
+        u32::MAX
+    } else {
+        active_shadow_mask_or
+    };
+
+    if need_occluders {
+        // Expand culling rect by max_light_radius (and GI padding) so off-screen occluders
+        // can still cast shadows or block GI rays.
+        let margin = Vec2::splat(max_light_radius).max(pad_world);
+        let occ_cull_rect = Rect2d::new(view_rect.min - margin, view_rect.max + margin);
         let mut resolved_segments = Vec::new();
         occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
             for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
@@ -1146,7 +1235,7 @@ pub fn extract_lighting_2d_system(
                 }
                 let member = members.map(|m| &m[idx]);
                 if !occ.enabled
-                    || (occ.shadow_layers & active_shadow_mask_or) == 0
+                    || (occ.shadow_layers & effective_layer_mask) == 0
                     || !entity_visible_to_layers(member, cam.render_layers)
                 {
                     continue;

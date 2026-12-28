@@ -10,6 +10,7 @@ use replicant_rhi::{
 
 use crate::GraphicsEngine;
 use crate::bvh_2d::{Bvh2dBuildScratch, GpuBvh2dNode};
+use crate::gi_2d::LightingDebugView2d;
 use crate::graph::{GraphTexture, RenderGraph};
 use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
@@ -137,9 +138,14 @@ impl GpuOccluderSegment2d {
 pub struct FrameLight2dData {
     pub ambient_clear: [f32; 4],
     pub exposure: f32,
+    pub debug_view: LightingDebugView2d,
     pub light_pipeline: PipelineId,
     pub light_push_constants: [u8; 32],
     pub light_count: u32,
+    pub occluder_buf: u32,
+    pub occluder_count: u32,
+    pub bvh_node_buf: u32,
+    pub bvh_node_count: u32,
     pub composite_pipeline: PipelineId,
     pub composite_sampler: BindlessSamplerIndex,
 }
@@ -289,6 +295,55 @@ impl Light2dRenderer {
         let light_count = lights.len() as u32;
         let use_bvh = mode == Light2dTraceMode::RayTracedBvh && !occluders.is_empty();
 
+        // Always build/upload the 2D BVH when RayTracedBvh is active and occluders exist,
+        // even if `light_count == 0`, so 2D GI can reuse the same BVH for wall rasterization.
+        let (occ_buf_idx, occ_count, bvh_buf_idx, bvh_node_count) = if use_bvh {
+            self.bvh_scratch.build(occluders);
+            self.occluder_staging.clear();
+            self.occluder_staging.reserve(
+                self.bvh_scratch.ordered_occluders.len() * GpuOccluderSegment2d::STRIDE,
+            );
+            for seg in &self.bvh_scratch.ordered_occluders {
+                seg.write_le_bytes(&mut self.occluder_staging);
+            }
+            let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
+
+            self.bvh_staging.clear();
+            self.bvh_staging
+                .reserve(self.bvh_scratch.nodes.len() * GpuBvh2dNode::STRIDE);
+            for node in &self.bvh_scratch.nodes {
+                node.write_le_bytes(&mut self.bvh_staging);
+            }
+            let bvh_idx = self.bvh_ring.write_next(engine, &self.bvh_staging)?;
+            (
+                occ_idx,
+                self.bvh_scratch.ordered_occluders.len() as u32,
+                bvh_idx,
+                self.bvh_scratch.nodes.len() as u32,
+            )
+        } else if light_count > 0 && !occluders.is_empty() {
+            self.occluder_staging.clear();
+            self.occluder_staging
+                .reserve(occluders.len() * GpuOccluderSegment2d::STRIDE);
+            for seg in occluders {
+                seg.write_le_bytes(&mut self.occluder_staging);
+            }
+            let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
+            (
+                occ_idx,
+                occluders.len() as u32,
+                BindlessStorageBufferIndex::INVALID,
+                0u32,
+            )
+        } else {
+            (
+                BindlessStorageBufferIndex::INVALID,
+                0u32,
+                BindlessStorageBufferIndex::INVALID,
+                0u32,
+            )
+        };
+
         if light_count > 0 {
             let total_light_bytes =
                 SPRITE_2D_HEADER_BYTES + lights.len() * GpuLight2d::STRIDE;
@@ -303,52 +358,6 @@ impl Light2dRenderer {
                 light.write_le_bytes(&mut self.light_staging);
             }
             let light_buf_idx = self.light_ring.write_next(engine, &self.light_staging)?;
-
-            let (occ_buf_idx, occ_count, bvh_buf_idx, bvh_node_count) = if use_bvh {
-                self.bvh_scratch.build(occluders);
-                self.occluder_staging.clear();
-                self.occluder_staging
-                    .reserve(self.bvh_scratch.ordered_occluders.len() * GpuOccluderSegment2d::STRIDE);
-                for seg in &self.bvh_scratch.ordered_occluders {
-                    seg.write_le_bytes(&mut self.occluder_staging);
-                }
-                let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
-
-                self.bvh_staging.clear();
-                self.bvh_staging
-                    .reserve(self.bvh_scratch.nodes.len() * GpuBvh2dNode::STRIDE);
-                for node in &self.bvh_scratch.nodes {
-                    node.write_le_bytes(&mut self.bvh_staging);
-                }
-                let bvh_idx = self.bvh_ring.write_next(engine, &self.bvh_staging)?;
-                (
-                    occ_idx,
-                    self.bvh_scratch.ordered_occluders.len() as u32,
-                    bvh_idx,
-                    self.bvh_scratch.nodes.len() as u32,
-                )
-            } else if !occluders.is_empty() {
-                self.occluder_staging.clear();
-                self.occluder_staging
-                    .reserve(occluders.len() * GpuOccluderSegment2d::STRIDE);
-                for seg in occluders {
-                    seg.write_le_bytes(&mut self.occluder_staging);
-                }
-                let occ_idx = self.occluder_ring.write_next(engine, &self.occluder_staging)?;
-                (
-                    occ_idx,
-                    occluders.len() as u32,
-                    BindlessStorageBufferIndex::INVALID,
-                    0u32,
-                )
-            } else {
-                (
-                    BindlessStorageBufferIndex::INVALID,
-                    0u32,
-                    BindlessStorageBufferIndex::INVALID,
-                    0u32,
-                )
-            };
 
             let header_offset: u32 = 0;
             let light_base_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
@@ -367,6 +376,7 @@ impl Light2dRenderer {
         Ok(FrameLight2dData {
             ambient_clear: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
             exposure: exposure.max(0.0),
+            debug_view: LightingDebugView2d::Final,
             light_pipeline: if use_bvh {
                 self.light_bvh_pipeline
             } else {
@@ -374,6 +384,10 @@ impl Light2dRenderer {
             },
             light_push_constants: light_pc,
             light_count,
+            occluder_buf: occ_buf_idx.raw(),
+            occluder_count: occ_count,
+            bvh_node_buf: bvh_buf_idx.raw(),
+            bvh_node_count,
             composite_pipeline: self.composite_pipeline,
             composite_sampler: self.linear_sampler_bindless,
         })
@@ -461,6 +475,7 @@ pub fn record_composite_2d_pass(
             pc[4..8].copy_from_slice(&light_idx.raw().to_le_bytes());
             pc[8..12].copy_from_slice(&light_data.composite_sampler.raw().to_le_bytes());
             pc[12..16].copy_from_slice(&light_data.exposure.to_le_bytes());
+            pc[16..20].copy_from_slice(&(light_data.debug_view as u32).to_le_bytes());
             encoder.set_push_constants(&pc);
             encoder.draw(3, 1, 0, 0);
         }

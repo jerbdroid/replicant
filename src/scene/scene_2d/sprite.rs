@@ -316,6 +316,10 @@ pub struct Sprite {
     pub filter: SpriteFilter,
     pub blend: BlendMode2d,
     pub visible: bool,
+    /// Linear RGB emissive tint for 2D GI (`LightingMode2d::RayTraced`).
+    pub emissive_color: [f32; 3],
+    /// Emissive radiance multiplier (`0.0` = non-emissive; `> 0.0` emits into 2D GI).
+    pub emissive_intensity: f32,
 }
 
 impl Default for Sprite {
@@ -338,6 +342,8 @@ impl Default for Sprite {
             filter: SpriteFilter::Nearest,
             blend: BlendMode2d::Alpha,
             visible: true,
+            emissive_color: [1.0, 1.0, 1.0],
+            emissive_intensity: 0.0,
         }
     }
 }
@@ -351,6 +357,15 @@ impl Sprite {
             color: color.into(),
             ..Self::default()
         }
+    }
+
+    /// Sets linear RGB emissive radiance for 2D GI (`LightingMode2d::RayTraced`).
+    #[inline]
+    #[must_use]
+    pub const fn with_emissive(mut self, color: [f32; 3], intensity: f32) -> Self {
+        self.emissive_color = color;
+        self.emissive_intensity = intensity;
+        self
     }
 
     /// Creates a solid-color 2D rectangle primitive (alias for [`Self::solid`]).

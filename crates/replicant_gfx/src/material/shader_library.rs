@@ -130,6 +130,9 @@ pub mod builtin_shaders {
     /// Size in bytes of `Composite2dPushConstants` in `shaders/composite_2d.slang`.
     pub const COMPOSITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of push constants used by the 2D GI compute/apply shaders.
+    pub const GI_2D_PUSH_CONSTANT_BYTES: u32 = 32;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -174,6 +177,11 @@ pub mod builtin_shaders {
     const LIGHT_2D_BVH_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_LIGHT_2D_BVH_FS"));
     const COMPOSITE_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_VS"));
     const COMPOSITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_COMPOSITE_2D_FS"));
+    const GI_2D_SEED_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_SEED_CS"));
+    const GI_2D_JFA_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_JFA_CS"));
+    const GI_2D_SDF_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_SDF_CS"));
+    const GI_2D_CASCADES_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_CASCADES_CS"));
+    const GI_2D_APPLY_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_APPLY_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -651,6 +659,81 @@ pub mod builtin_shaders {
             COMPOSITE_2D_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: COMPOSITE_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI seed compute shader (`shaders/gi_2d_seed.slang::cs_main`).
+    #[must_use]
+    pub fn gi_2d_seed_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_seed_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            GI_2D_SEED_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI Jump Flood Algorithm compute shader (`shaders/gi_2d_jfa.slang::cs_main`).
+    #[must_use]
+    pub fn gi_2d_jfa_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_jfa_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            GI_2D_JFA_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI SDF build compute shader (`shaders/gi_2d_sdf.slang::cs_main`).
+    #[must_use]
+    pub fn gi_2d_sdf_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_sdf_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            GI_2D_SDF_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI Radiance Cascades compute shader (`shaders/gi_2d_cascades.slang::cs_main`).
+    #[must_use]
+    pub fn gi_2d_cascades_cs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_cascades_cs",
+            "cs_main",
+            ShaderStage::Compute,
+            GI_2D_CASCADES_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D GI resolve/apply fragment shader (`shaders/gi_2d_apply.slang::fs_main`).
+    #[must_use]
+    pub fn gi_2d_apply_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "gi_2d_apply_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            GI_2D_APPLY_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

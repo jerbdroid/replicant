@@ -236,6 +236,41 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "composite_2d.fs_main.spv",
         env_var: "REPLICANT_SHADER_COMPOSITE_2D_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_seed.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "gi_2d_seed.cs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_SEED_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_jfa.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "gi_2d_jfa.cs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_JFA_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_sdf.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "gi_2d_sdf.cs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_SDF_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_cascades.slang",
+        entry_point: "cs_main",
+        stage: "compute",
+        out_file: "gi_2d_cascades.cs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_CASCADES_CS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/gi_2d_apply.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "gi_2d_apply.fs_main.spv",
+        env_var: "REPLICANT_SHADER_GI_2D_APPLY_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

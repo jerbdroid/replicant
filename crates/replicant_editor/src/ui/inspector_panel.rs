@@ -22,8 +22,9 @@ use replicant::collision_core::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
-    LightOccluder2d, LightingMode2d, Name, PointLight2d, ScalingMode2d, SceneValue, ScriptData,
-    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
+    LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d, ScalingMode2d,
+    SceneValue, ScriptData, ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape,
+    SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
@@ -102,6 +103,7 @@ enum ColorTarget {
     PointLight2d,
     AmbientLight2d,
     Sprite,
+    SpriteEmissive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,6 +926,10 @@ impl InspectorPanel {
                 let [r, g, b, a] = sprite.color.0;
                 Some((srgb_u8_to_f32([r, g, b]), f32::from(a) / 255.0))
             }
+            ColorTarget::SpriteEmissive => {
+                let sprite = info.sprite?;
+                Some((linear_rgb_to_srgb(sprite.emissive_color), 1.0))
+            }
         }
     }
 
@@ -984,6 +990,19 @@ impl InspectorPanel {
                 let mut next = sprite.clone();
                 next.color = Color::rgba(r, g, b, a);
                 if next.color != sprite.color {
+                    self.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(sprite), Some(next))),
+                        cx,
+                    );
+                }
+            }
+            ColorTarget::SpriteEmissive => {
+                let Some(sprite) = info.sprite else {
+                    return;
+                };
+                let mut next = sprite.clone();
+                next.emissive_color = srgb_to_linear_rgb(srgb);
+                if next.emissive_color != sprite.emissive_color {
                     self.run_cmd(
                         Box::new(SetSpriteCommand::new(entity, Some(sprite), Some(next))),
                         cx,
@@ -2441,6 +2460,28 @@ impl InspectorPanel {
             _ => {}
         }
 
+        let s_em_dec = sprite.clone();
+        let s_em_inc = sprite.clone();
+        let s_em_set = sprite.clone();
+        let emissive_color_row = (sprite.emissive_intensity > 0.0).then(|| {
+            self.render_color_editor(
+                "spr-emissive-color",
+                Some(entity),
+                ColorTarget::SpriteEmissive,
+                linear_rgb_to_srgb(sprite.emissive_color),
+                None,
+                &[
+                    ("em-sw-warm", linear_rgb_to_srgb([1.0, 0.72, 0.35])),
+                    ("em-sw-cyan", linear_rgb_to_srgb([0.25, 0.85, 1.0])),
+                    ("em-sw-magenta", linear_rgb_to_srgb([1.0, 0.25, 0.75])),
+                    ("em-sw-lime", linear_rgb_to_srgb([0.45, 1.0, 0.35])),
+                    ("em-sw-red", linear_rgb_to_srgb([1.0, 0.25, 0.2])),
+                    ("em-sw-white", [1.0, 1.0, 1.0]),
+                ],
+                cx,
+            )
+        });
+
         let swatch_row = self.render_color_editor(
             "spr-color",
             Some(entity),
@@ -2458,11 +2499,12 @@ impl InspectorPanel {
             cx,
         );
 
-        card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
+        let mut card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                 .child(small_chip(
                     "spr-vis",
                     if sprite.visible { "Visible" } else { "Hidden" },
@@ -2587,7 +2629,41 @@ impl InspectorPanel {
             cx,
         ))
         .child(swatch_row)
-        .into_any_element()
+        .child(self.float_stepper_row(
+            "spr-emissive-int",
+            "Emissive",
+            entity,
+            sprite.emissive_intensity,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = s_em_dec.clone();
+                next.emissive_intensity = (next.emissive_intensity - 0.25).max(0.0);
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(entity, Some(s_em_dec.clone()), Some(next))),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = s_em_inc.clone();
+                next.emissive_intensity += 0.25;
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(entity, Some(s_em_inc.clone()), Some(next))),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = s_em_set.clone();
+                next.emissive_intensity = val.max(0.0);
+                this.run_cmd(
+                    Box::new(SetSpriteCommand::new(entity, Some(s_em_set.clone()), Some(next))),
+                    cx,
+                );
+            },
+            cx,
+        ));
+        if let Some(em_row) = emissive_color_row {
+            card = card.child(em_row);
+        }
+        card.into_any_element()
     }
 
     fn render_sort_order_card(
@@ -2963,7 +3039,188 @@ impl InspectorPanel {
                     )),
             );
         } else if is_ray_traced {
+            let debug_view = self.host.borrow().lighting_2d_debug_view();
+            let gi_scale_box = self.render_value_box_for(
+                ("amb-gi-scale", 2usize),
+                58.0,
+                None,
+                FieldKey::Static("amb-gi-scale"),
+                format!("{:.2}", ambient.ray_traced.gi_resolution_scale),
+                format_float_edit(f64::from(ambient.ray_traced.gi_resolution_scale)),
+                EditMode::Float,
+                Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<f32>()
+                        && parsed.is_finite()
+                    {
+                        let mut next = ambient;
+                        next.ray_traced.gi_resolution_scale = parsed.clamp(0.25, 1.0);
+                        if next != ambient {
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }
+                }),
+                cx,
+            );
+            let cascades_box = self.render_value_box_for(
+                ("amb-gi-cascades", 2usize),
+                48.0,
+                None,
+                FieldKey::Static("amb-gi-cascades"),
+                format!("{}", ambient.ray_traced.cascade_count),
+                format!("{}", ambient.ray_traced.cascade_count),
+                EditMode::Integer,
+                Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<u32>() {
+                        let mut next = ambient;
+                        next.ray_traced.cascade_count = parsed.clamp(2, 6);
+                        if next != ambient {
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }
+                }),
+                cx,
+            );
+            let pad_box = self.render_value_box_for(
+                ("amb-gi-pad", 2usize),
+                58.0,
+                None,
+                FieldKey::Static("amb-gi-pad"),
+                format!("{:.0}", ambient.ray_traced.viewport_padding_px),
+                format!("{:.0}", ambient.ray_traced.viewport_padding_px),
+                EditMode::Float,
+                Rc::new(move |this, text, cx| {
+                    if let Ok(parsed) = text.parse::<f32>()
+                        && parsed.is_finite()
+                    {
+                        let mut next = ambient;
+                        next.ray_traced.viewport_padding_px = parsed.clamp(0.0, 512.0);
+                        if next != ambient {
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }
+                }),
+                cx,
+            );
+
+            let mut debug_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for view in LightingDebugView2d::ALL {
+                debug_chips = debug_chips.child(small_chip(
+                    ("amb-dbg-view", view as usize),
+                    view.label(),
+                    debug_view == view,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host.borrow_mut().set_lighting_2d_debug_view(view);
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }),
+                ));
+            }
+
             card = card
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(small_chip(
+                            "amb-gi-enabled",
+                            if ambient.ray_traced.enable_gi {
+                                "GI: On"
+                            } else {
+                                "GI: Off"
+                            },
+                            ambient.ray_traced.enable_gi,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = ambient;
+                                next.ray_traced.enable_gi = !next.ray_traced.enable_gi;
+                                this.run_cmd(
+                                    Box::new(SetAmbientLight2dCommand::new(
+                                        scene_id, ambient, next,
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .child(stepper_row_shell(
+                    "amb-gi-scale",
+                    "GI Scale",
+                    gi_scale_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.gi_resolution_scale =
+                            (next.ray_traced.gi_resolution_scale - 0.25).clamp(0.25, 1.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.gi_resolution_scale =
+                            (next.ray_traced.gi_resolution_scale + 0.25).clamp(0.25, 1.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(stepper_row_shell(
+                    "amb-gi-cascades",
+                    "Cascades",
+                    cascades_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.cascade_count =
+                            next.ray_traced.cascade_count.saturating_sub(1).max(2);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.cascade_count =
+                            next.ray_traced.cascade_count.saturating_add(1).min(6);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(stepper_row_shell(
+                    "amb-gi-pad",
+                    "Pad (px)",
+                    pad_box,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.viewport_padding_px =
+                            (next.ray_traced.viewport_padding_px - 32.0).clamp(0.0, 512.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced.viewport_padding_px =
+                            (next.ray_traced.viewport_padding_px + 32.0).clamp(0.0, 512.0);
+                        this.run_cmd(
+                            Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                            cx,
+                        );
+                    }),
+                ))
                 .child(stepper_row_shell(
                     "amb-max-bvh",
                     "Max BVH Segs",
@@ -2990,14 +3247,16 @@ impl InspectorPanel {
                         );
                     }),
                 ))
+                .child(debug_chips)
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(0x8c92a4))
                         .child(format!(
-                            "BVH occluders: {} / {}",
+                            "BVH segs: {} / {}  |  Emissives: {}",
                             light_stats.submitted_occluder_segments,
-                            ambient.ray_traced.max_bvh_occluders
+                            ambient.ray_traced.max_bvh_occluders,
+                            light_stats.submitted_emissive_sprites,
                         )),
                 );
         }

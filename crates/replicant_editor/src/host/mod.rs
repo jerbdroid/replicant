@@ -40,7 +40,7 @@ use replicant::{
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
     InputState,
     IntoSystemConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats, LightOccluder2d,
-    MountId, Name, NativeFsBackend,
+    Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
     Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
     SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
     SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
@@ -3691,6 +3691,23 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .as_ref()
             .and_then(|app| app.world().resource::<Light2dExtractionStats>().copied())
             .unwrap_or_default()
+    }
+
+    /// Returns the active 2D lighting/GI debug visualization mode.
+    #[must_use]
+    pub fn lighting_2d_debug_view(&self) -> LightingDebugView2d {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().resource::<Lighting2dDebugState>())
+            .map_or(LightingDebugView2d::Final, |s| s.view)
+    }
+
+    /// Sets the active 2D lighting/GI debug visualization mode on the live ECS world.
+    pub fn set_lighting_2d_debug_view(&mut self, view: LightingDebugView2d) {
+        if let Some(app) = self.app.as_mut() {
+            app.world_mut()
+                .insert_resource(Lighting2dDebugState { view });
+        }
     }
 
     #[must_use]

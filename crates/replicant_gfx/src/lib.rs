@@ -8,6 +8,7 @@ pub mod bvh_2d;
 pub mod color;
 pub mod debug_draw;
 pub mod draw_list;
+pub mod gi_2d;
 pub mod graph;
 pub mod hdr_pipeline;
 pub mod ibl;
@@ -43,6 +44,10 @@ pub use draw_list::{
     MaterialId, MaterialResolver, MaterialTag, MeshId, MeshResolver, MeshTag, NoOpPacketCache,
     PacketCache, ReplayStats, ResolvedMaterial, ResolvedMesh, SortKey, SortPolicy,
     VertexStreamBinding, ViewId,
+};
+pub use gi_2d::{
+    FrameGi2dData, GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams, GpuEmissive2d,
+    LightingDebugView2d, record_gi_2d_passes,
 };
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphResources,

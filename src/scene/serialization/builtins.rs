@@ -692,6 +692,10 @@ impl From<SerializedBlendMode2d> for BlendMode2d {
     }
 }
 
+fn default_emissive_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SpriteProxy {
     #[serde(default)]
@@ -724,6 +728,10 @@ struct SpriteProxy {
     blend: SerializedBlendMode2d,
     #[serde(default = "default_true")]
     visible: bool,
+    #[serde(default = "default_emissive_color")]
+    emissive_color: [f32; 3],
+    #[serde(default)]
+    emissive_intensity: f32,
 }
 
 fn serialize_sprite(
@@ -748,6 +756,8 @@ fn serialize_sprite(
         filter: sprite.filter.into(),
         blend: sprite.blend.into(),
         visible: sprite.visible,
+        emissive_color: sprite.emissive_color,
+        emissive_intensity: sprite.emissive_intensity,
     };
     Some(to_scene_value(&proxy))
 }
@@ -781,6 +791,8 @@ fn deserialize_sprite(
         filter: proxy.filter.into(),
         blend: proxy.blend.into(),
         visible: proxy.visible,
+        emissive_color: proxy.emissive_color,
+        emissive_intensity: proxy.emissive_intensity,
     };
     world.add_component(entity, sprite)?;
     Ok(())

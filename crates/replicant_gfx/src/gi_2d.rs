@@ -1,0 +1,657 @@
+//! 2D Global Illumination renderer (JFA → 2D SDF → Radiance Cascades) for Replicant.
+//!
+//! Runs as a sequence of `RenderGraph` compute passes followed by a fullscreen resolve/apply
+//! pass that adds HDR indirect irradiance onto the `Rgba16Float` 2D lightmap.
+
+use glam::Mat4;
+use replicant_rhi::{
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessStorageTextureIndex,
+    BindlessTextureIndex, BlendFactor, BlendOp,
+    ColorBlendState, ColorTargetState, ComputePipelineDesc, CullMode, FrontFace,
+    GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode, PrimitiveTopology, RhiResult,
+    SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, StoreOp, TextureDesc, TextureDimension,
+    TextureFormat, TextureUsage, Viewport,
+};
+
+use crate::GraphicsEngine;
+use crate::graph::{GraphTexture, RenderGraph};
+use crate::light_2d::LIGHTMAP_2D_FORMAT;
+use crate::material::builtin_shaders;
+use crate::ring_buffer::RingStorageBuffer;
+
+/// Byte size of `Gi2dSeedHeader` prepended before `GpuEmissive2d` records in `gi_2d_seed.slang`.
+pub const GI_2D_SEED_HEADER_BYTES: usize = 112;
+
+/// Default initial emitter capacity per ring-buffered frame slot.
+const DEFAULT_INITIAL_EMITTER_CAPACITY: usize = 128;
+
+/// Debug visualization modes for the 2D lighting / GI pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum LightingDebugView2d {
+    /// Normal composited 2D scene (`albedo * (direct + GI) * exposure`).
+    #[default]
+    Final = 0,
+    /// Direct 2D lightmap only (without albedo multiply or GI).
+    DirectLightmap = 1,
+    /// Padded emissive + occluder mask (`emissive_mask` buffer).
+    EmissiveMask = 2,
+    /// 2D Euclidean distance field built from JFA (`sdf_2d` buffer).
+    Sdf2d = 3,
+    /// Resolved 2D Radiance Cascades GI irradiance only.
+    GiIrradiance = 4,
+}
+
+impl LightingDebugView2d {
+    pub const ALL: [Self; 5] = [
+        Self::Final,
+        Self::DirectLightmap,
+        Self::EmissiveMask,
+        Self::Sdf2d,
+        Self::GiIrradiance,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Final => "Final",
+            Self::DirectLightmap => "Direct Light",
+            Self::EmissiveMask => "Emissive Mask",
+            Self::Sdf2d => "2D SDF",
+            Self::GiIrradiance => "GI Irradiance",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Final => Self::DirectLightmap,
+            Self::DirectLightmap => Self::EmissiveMask,
+            Self::EmissiveMask => Self::Sdf2d,
+            Self::Sdf2d => Self::GiIrradiance,
+            Self::GiIrradiance => Self::Final,
+        }
+    }
+}
+
+/// 48-byte GPU emissive 2D shape record matching `shaders/gi_2d_seed.slang`.
+///
+/// Layout:
+/// - `offset  0`: `float4(pos_x, pos_y, cos_rot, sin_rot)`
+/// - `offset 16`: `float4(half_w, half_h, param0, asfloat(shape_kind))`
+/// - `offset 32`: `float4(r, g, b, opacity)`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuEmissive2d {
+    pub pos_rot: [f32; 4],
+    pub half_w: f32,
+    pub half_h: f32,
+    pub param0: f32,
+    pub shape_kind: u32,
+    pub emissive_rgba: [f32; 4],
+}
+
+impl GpuEmissive2d {
+    pub const STRIDE: usize = 48;
+
+    #[inline]
+    pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
+        for v in self.pos_rot {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        dst.extend_from_slice(&self.half_w.to_le_bytes());
+        dst.extend_from_slice(&self.half_h.to_le_bytes());
+        dst.extend_from_slice(&self.param0.to_le_bytes());
+        dst.extend_from_slice(&self.shape_kind.to_le_bytes());
+        for v in self.emissive_rgba {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Parameters controlling a single frame's 2D GI compute pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gi2dUploadParams {
+    pub view_proj: Mat4,
+    pub scene_dims: (u32, u32),
+    pub resolution_scale: f32,
+    pub cascade_count: u32,
+    pub viewport_padding_px: f32,
+    pub occluder_buf: u32,
+    pub occluder_count: u32,
+    pub bvh_node_buf: u32,
+    pub bvh_node_count: u32,
+    pub debug_view: LightingDebugView2d,
+}
+
+/// Per-frame 2D GI pass payload attached to [`crate::Frame2dDraw`] when RayTraced GI is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameGi2dData {
+    pub gi_buf: BindlessStorageBufferIndex,
+    pub gi_width: u32,
+    pub gi_height: u32,
+    pub cascade_count: u32,
+    pub pad_uv_x: f32,
+    pub pad_uv_y: f32,
+    pub debug_view: LightingDebugView2d,
+    pub seed_pipeline: PipelineId,
+    pub jfa_pipeline: PipelineId,
+    pub sdf_pipeline: PipelineId,
+    pub cascades_pipeline: PipelineId,
+    pub apply_additive_pipeline: PipelineId,
+    pub apply_opaque_pipeline: PipelineId,
+    pub linear_sampler: BindlessSamplerIndex,
+}
+
+/// Ring-buffered 2D GI renderer (JFA → 2D SDF → Radiance Cascades).
+pub struct Gi2dRenderer {
+    seed_pipeline: PipelineId,
+    jfa_pipeline: PipelineId,
+    sdf_pipeline: PipelineId,
+    cascades_pipeline: PipelineId,
+    apply_additive_pipeline: PipelineId,
+    apply_opaque_pipeline: PipelineId,
+    seed_cs: ShaderModuleId,
+    jfa_cs: ShaderModuleId,
+    sdf_cs: ShaderModuleId,
+    cascades_cs: ShaderModuleId,
+    apply_vs: ShaderModuleId,
+    apply_fs: ShaderModuleId,
+    linear_sampler: SamplerId,
+    linear_sampler_bindless: BindlessSamplerIndex,
+    gi_ring: RingStorageBuffer,
+    gi_staging: Vec<u8>,
+}
+
+impl Gi2dRenderer {
+    /// Creates the 2D GI compute pipelines (seed, JFA, SDF, Radiance Cascades), fullscreen
+    /// apply pipelines targeting `LIGHTMAP_2D_FORMAT`, and ring storage buffer.
+    pub fn new(engine: &mut GraphicsEngine) -> RhiResult<Self> {
+        let seed_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_seed_cs())?;
+        let jfa_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_jfa_cs())?;
+        let sdf_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_sdf_cs())?;
+        let cascades_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_cascades_cs())?;
+        let apply_vs = engine.create_shader_asset(&builtin_shaders::composite_2d_vs())?;
+        let apply_fs = engine.create_shader_asset(&builtin_shaders::gi_2d_apply_fs())?;
+
+        let make_compute = |engine: &mut GraphicsEngine, label: &str, shader: ShaderModuleId| {
+            let mut desc = ComputePipelineDesc::new(shader);
+            desc.label = Some(label.to_string());
+            desc.push_constant_bytes = builtin_shaders::GI_2D_PUSH_CONSTANT_BYTES;
+            engine.create_compute_pipeline(&desc)
+        };
+
+        let seed_pipeline = make_compute(engine, "gi_2d_seed", seed_cs)?;
+        let jfa_pipeline = make_compute(engine, "gi_2d_jfa", jfa_cs)?;
+        let sdf_pipeline = make_compute(engine, "gi_2d_sdf", sdf_cs)?;
+        let cascades_pipeline = make_compute(engine, "gi_2d_cascades", cascades_cs)?;
+
+        let additive_blend = ColorBlendState {
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::One,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            alpha_op: BlendOp::Add,
+        };
+
+        let mut apply_desc = GraphicsPipelineDesc::new(apply_vs);
+        apply_desc.label = Some("gi_2d_apply_additive".to_string());
+        apply_desc.fragment_shader = Some(apply_fs);
+        apply_desc.topology = PrimitiveTopology::TriangleList;
+        apply_desc.cull_mode = CullMode::None;
+        apply_desc.front_face = FrontFace::CounterClockwise;
+        apply_desc.polygon_mode = PolygonMode::Fill;
+        apply_desc.depth_stencil = None;
+        apply_desc.color_targets = vec![ColorTargetState {
+            format: LIGHTMAP_2D_FORMAT,
+            blend: Some(additive_blend),
+        }];
+        apply_desc.push_constant_bytes = builtin_shaders::GI_2D_PUSH_CONSTANT_BYTES;
+        let apply_additive_pipeline = engine.create_graphics_pipeline(&apply_desc)?;
+
+        let mut apply_opaque_desc = apply_desc;
+        apply_opaque_desc.label = Some("gi_2d_apply_opaque".to_string());
+        apply_opaque_desc.color_targets = vec![ColorTargetState::opaque(LIGHTMAP_2D_FORMAT)];
+        let apply_opaque_pipeline = engine.create_graphics_pipeline(&apply_opaque_desc)?;
+
+        let linear_sampler =
+            engine.create_sampler(&SamplerDesc::linear_clamp().with_label("gi_2d_linear"))?;
+        let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
+
+        let initial_bytes =
+            GI_2D_SEED_HEADER_BYTES + DEFAULT_INITIAL_EMITTER_CAPACITY * GpuEmissive2d::STRIDE;
+        let gi_ring = RingStorageBuffer::new(engine, initial_bytes, "gi_2d_buf")?;
+
+        Ok(Self {
+            seed_pipeline,
+            jfa_pipeline,
+            sdf_pipeline,
+            cascades_pipeline,
+            apply_additive_pipeline,
+            apply_opaque_pipeline,
+            seed_cs,
+            jfa_cs,
+            sdf_cs,
+            cascades_cs,
+            apply_vs,
+            apply_fs,
+            linear_sampler,
+            linear_sampler_bindless,
+            gi_ring,
+            gi_staging: Vec::with_capacity(initial_bytes),
+        })
+    }
+
+    /// Uploads the frame's GI seed header + emissive records and builds a [`FrameGi2dData`]
+    /// packet for [`record_gi_2d_passes`].
+    pub fn upload_and_build(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        params: &Gi2dUploadParams,
+        emitters: &[GpuEmissive2d],
+    ) -> RhiResult<FrameGi2dData> {
+        let cascade_count = params.cascade_count.clamp(2, 6);
+        let align = 1u32 << (cascade_count - 1);
+        let scale = params.resolution_scale.clamp(0.25, 1.0);
+        let pad_px = params.viewport_padding_px.clamp(0.0, 512.0);
+
+        let scene_w = params.scene_dims.0.max(1) as f32;
+        let scene_h = params.scene_dims.1.max(1) as f32;
+        let total_w = scene_w + 2.0 * pad_px;
+        let total_h = scene_h + 2.0 * pad_px;
+
+        let raw_w = (total_w * scale).round().max(align as f32) as u32;
+        let raw_h = (total_h * scale).round().max(align as f32) as u32;
+        let gi_width = raw_w.div_ceil(align) * align;
+        let gi_height = raw_h.div_ceil(align) * align;
+
+        let pad_uv_x = (pad_px / total_w).clamp(0.0, 0.45);
+        let pad_uv_y = (pad_px / total_h).clamp(0.0, 0.45);
+
+        let inv_vp = params.view_proj.inverse();
+        // Estimate world-space width of 1 GI pixel for occluder rasterization thickness.
+        let world_p0 = inv_vp.project_point3(glam::Vec3::new(-1.0, 0.0, 0.0));
+        let world_p1 = inv_vp.project_point3(glam::Vec3::new(1.0, 0.0, 0.0));
+        let world_view_w = (world_p1.x - world_p0.x).abs().max(1e-4);
+        let pixel_world_size = (world_view_w * (total_w / scene_w)) / (gi_width as f32);
+
+        let total_bytes = GI_2D_SEED_HEADER_BYTES + emitters.len() * GpuEmissive2d::STRIDE;
+        self.gi_staging.clear();
+        self.gi_staging.reserve(total_bytes);
+
+        for col in inv_vp.to_cols_array_2d() {
+            for v in col {
+                self.gi_staging.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        // offset 64: uint4(width, height, emitter_count, occluder_count)
+        self.gi_staging.extend_from_slice(&gi_width.to_le_bytes());
+        self.gi_staging.extend_from_slice(&gi_height.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&(emitters.len() as u32).to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&params.occluder_count.to_le_bytes());
+        // offset 80: float4(pad_uv_x, pad_uv_y, pixel_world_size, 0.0)
+        self.gi_staging.extend_from_slice(&pad_uv_x.to_le_bytes());
+        self.gi_staging.extend_from_slice(&pad_uv_y.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&pixel_world_size.to_le_bytes());
+        self.gi_staging.extend_from_slice(&0.0_f32.to_le_bytes());
+        // offset 96: uint4(occluder_buf, bvh_node_buf, bvh_node_count, 0)
+        self.gi_staging
+            .extend_from_slice(&params.occluder_buf.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&params.bvh_node_buf.to_le_bytes());
+        self.gi_staging
+            .extend_from_slice(&params.bvh_node_count.to_le_bytes());
+        self.gi_staging.extend_from_slice(&0u32.to_le_bytes());
+
+        for em in emitters {
+            em.write_le_bytes(&mut self.gi_staging);
+        }
+
+        let gi_buf = self.gi_ring.write_next(engine, &self.gi_staging)?;
+
+        Ok(FrameGi2dData {
+            gi_buf,
+            gi_width,
+            gi_height,
+            cascade_count,
+            pad_uv_x,
+            pad_uv_y,
+            debug_view: params.debug_view,
+            seed_pipeline: self.seed_pipeline,
+            jfa_pipeline: self.jfa_pipeline,
+            sdf_pipeline: self.sdf_pipeline,
+            cascades_pipeline: self.cascades_pipeline,
+            apply_additive_pipeline: self.apply_additive_pipeline,
+            apply_opaque_pipeline: self.apply_opaque_pipeline,
+            linear_sampler: self.linear_sampler_bindless,
+        })
+    }
+
+    /// Retires all GPU resources owned by this renderer.
+    pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        self.gi_ring.retire(engine)?;
+        engine.retire_sampler(self.linear_sampler)?;
+        engine.retire_compute_pipeline(self.seed_pipeline)?;
+        engine.retire_compute_pipeline(self.jfa_pipeline)?;
+        engine.retire_compute_pipeline(self.sdf_pipeline)?;
+        engine.retire_compute_pipeline(self.cascades_pipeline)?;
+        engine.retire_graphics_pipeline(self.apply_additive_pipeline)?;
+        engine.retire_graphics_pipeline(self.apply_opaque_pipeline)?;
+        engine.retire_shader_module(self.seed_cs)?;
+        engine.retire_shader_module(self.jfa_cs)?;
+        engine.retire_shader_module(self.sdf_cs)?;
+        engine.retire_shader_module(self.cascades_cs)?;
+        engine.retire_shader_module(self.apply_vs)?;
+        engine.retire_shader_module(self.apply_fs)?;
+        Ok(())
+    }
+}
+
+/// Appends the 2D GI compute pipeline (Seed → JFA → SDF → Radiance Cascades) and resolves
+/// indirect irradiance onto `lightmap_target` (`Rgba16Float`).
+pub fn record_gi_2d_passes(
+    graph: &mut RenderGraph,
+    lightmap_target: GraphTexture,
+    scene_dims: (u32, u32),
+    gi: FrameGi2dData,
+) {
+    if gi.debug_view == LightingDebugView2d::DirectLightmap {
+        return;
+    }
+
+    let gi_w = gi.gi_width.max(1);
+    let gi_h = gi.gi_height.max(1);
+    let groups_x = gi_w.div_ceil(8);
+    let groups_y = gi_h.div_ceil(8);
+
+    let storage_sampled = TextureUsage::STORAGE | TextureUsage::SAMPLED;
+    let make_tex_desc = |label: &str, w: u32, h: u32| TextureDesc {
+        label: Some(label.to_string()),
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+        mip_levels: 1,
+        format: TextureFormat::Rgba16Float,
+        usage: storage_sampled,
+        dimension: TextureDimension::D2,
+    };
+
+    let emissive_tex = graph.create_transient_texture(make_tex_desc("gi_2d_emissive", gi_w, gi_h));
+    let jfa_a = graph.create_transient_texture(make_tex_desc("gi_2d_jfa_a", gi_w, gi_h));
+    let jfa_b = graph.create_transient_texture(make_tex_desc("gi_2d_jfa_b", gi_w, gi_h));
+    let sdf_tex = graph.create_transient_texture(make_tex_desc("gi_2d_sdf", gi_w, gi_h));
+
+    // 1. Seed emissive + occluder mask & initial JFA coords.
+    graph.add_compute_pass("gi_2d_seed", |pass| {
+        pass.weight(12);
+        pass.write_storage_texture(emissive_tex);
+        pass.write_storage_texture(jfa_a);
+        move |encoder, resources| {
+            let em_rw = resources
+                .texture_storage_index(emissive_tex)
+                .unwrap_or(BindlessStorageTextureIndex::INVALID);
+            let jfa_rw = resources
+                .texture_storage_index(jfa_a)
+                .unwrap_or(BindlessStorageTextureIndex::INVALID);
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&gi.gi_buf.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&em_rw.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&jfa_rw.raw().to_le_bytes());
+            pc[12..16].copy_from_slice(&gi_w.to_le_bytes());
+            pc[16..20].copy_from_slice(&gi_h.to_le_bytes());
+            encoder.set_pipeline(gi.seed_pipeline);
+            encoder.set_push_constants(&pc);
+            encoder.dispatch(groups_x, groups_y, 1);
+        }
+    });
+
+    // 2. Jump Flood Algorithm ping-pong passes.
+    let max_dim = gi_w.max(gi_h);
+    let mut step = (max_dim.next_power_of_two() >> 1).max(1);
+    let mut cur_src = jfa_a;
+    let mut cur_dst = jfa_b;
+    while step >= 1 {
+        let src_h = cur_src;
+        let dst_h = cur_dst;
+        let step_val = step;
+        graph.add_compute_pass(format!("gi_2d_jfa_{step_val}"), |pass| {
+            pass.weight(6);
+            pass.read_texture(src_h);
+            pass.write_storage_texture(dst_h);
+            move |encoder, resources| {
+                let src_idx = resources
+                    .texture_sampled_index(src_h)
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let dst_idx = resources
+                    .texture_storage_index(dst_h)
+                    .unwrap_or(BindlessStorageTextureIndex::INVALID);
+                let mut pc = [0u8; 32];
+                pc[0..4].copy_from_slice(&src_idx.raw().to_le_bytes());
+                pc[4..8].copy_from_slice(&dst_idx.raw().to_le_bytes());
+                pc[8..12].copy_from_slice(&gi_w.to_le_bytes());
+                pc[12..16].copy_from_slice(&gi_h.to_le_bytes());
+                pc[16..20].copy_from_slice(&step_val.to_le_bytes());
+                encoder.set_pipeline(gi.jfa_pipeline);
+                encoder.set_push_constants(&pc);
+                encoder.dispatch(groups_x, groups_y, 1);
+            }
+        });
+        std::mem::swap(&mut cur_src, &mut cur_dst);
+        if step == 1 {
+            break;
+        }
+        step >>= 1;
+    }
+    let final_jfa = cur_src;
+
+    // 3. Build 2D SDF from final JFA seeds.
+    graph.add_compute_pass("gi_2d_sdf", |pass| {
+        pass.weight(6);
+        pass.read_texture(final_jfa);
+        pass.write_storage_texture(sdf_tex);
+        move |encoder, resources| {
+            let jfa_idx = resources
+                .texture_sampled_index(final_jfa)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let sdf_rw = resources
+                .texture_storage_index(sdf_tex)
+                .unwrap_or(BindlessStorageTextureIndex::INVALID);
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&jfa_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&sdf_rw.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&gi_w.to_le_bytes());
+            pc[12..16].copy_from_slice(&gi_h.to_le_bytes());
+            encoder.set_pipeline(gi.sdf_pipeline);
+            encoder.set_push_constants(&pc);
+            encoder.dispatch(groups_x, groups_y, 1);
+        }
+    });
+
+    // 4. Radiance Cascades top-down trace & merge (atlas size = 2x GI grid).
+    let atlas_w = gi_w * 2;
+    let atlas_h = gi_h * 2;
+    let atlas_gx = atlas_w.div_ceil(8);
+    let atlas_gy = atlas_h.div_ceil(8);
+    let casc_a = graph.create_transient_texture(make_tex_desc("gi_2d_casc_a", atlas_w, atlas_h));
+    let casc_b = graph.create_transient_texture(make_tex_desc("gi_2d_casc_b", atlas_w, atlas_h));
+
+    let cascade_count = gi.cascade_count.clamp(2, 6);
+    let mut upper_tex: Option<GraphTexture> = None;
+    let mut dst_casc = casc_a;
+    let mut alt_casc = casc_b;
+
+    for c in (0..cascade_count).rev() {
+        let out_h = dst_casc;
+        let up_h = upper_tex;
+        graph.add_compute_pass(format!("gi_2d_cascade_{c}"), |pass| {
+            pass.weight(14);
+            pass.read_texture(emissive_tex);
+            pass.read_texture(sdf_tex);
+            if let Some(u) = up_h {
+                pass.read_texture(u);
+            }
+            pass.write_storage_texture(out_h);
+            move |encoder, resources| {
+                let em_idx = resources
+                    .texture_sampled_index(emissive_tex)
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let sdf_idx = resources
+                    .texture_sampled_index(sdf_tex)
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let up_idx = up_h
+                    .and_then(|u| resources.texture_sampled_index(u))
+                    .unwrap_or(BindlessTextureIndex::INVALID);
+                let dst_rw = resources
+                    .texture_storage_index(out_h)
+                    .unwrap_or(BindlessStorageTextureIndex::INVALID);
+                let mut pc = [0u8; 32];
+                pc[0..4].copy_from_slice(&em_idx.raw().to_le_bytes());
+                pc[4..8].copy_from_slice(&sdf_idx.raw().to_le_bytes());
+                pc[8..12].copy_from_slice(&up_idx.raw().to_le_bytes());
+                pc[12..16].copy_from_slice(&dst_rw.raw().to_le_bytes());
+                pc[16..20].copy_from_slice(&gi_w.to_le_bytes());
+                pc[20..24].copy_from_slice(&gi_h.to_le_bytes());
+                pc[24..28].copy_from_slice(&c.to_le_bytes());
+                pc[28..32].copy_from_slice(&cascade_count.to_le_bytes());
+                encoder.set_pipeline(gi.cascades_pipeline);
+                encoder.set_push_constants(&pc);
+                encoder.dispatch(atlas_gx, atlas_gy, 1);
+            }
+        });
+        upper_tex = Some(out_h);
+        std::mem::swap(&mut dst_casc, &mut alt_casc);
+    }
+
+    let cascade0_tex = upper_tex.expect("cascade_count >= 2");
+
+    // 5. Resolve Cascade 0 (or debug buffer) onto `lightmap_target`.
+    let out_w = scene_dims.0.max(1);
+    let out_h = scene_dims.1.max(1);
+    let is_debug_overwrite = gi.debug_view != LightingDebugView2d::Final;
+    let load_op = if is_debug_overwrite {
+        LoadOp::DontCare
+    } else {
+        LoadOp::Load
+    };
+    let pipeline = if is_debug_overwrite {
+        gi.apply_opaque_pipeline
+    } else {
+        gi.apply_additive_pipeline
+    };
+    let pad_y_u16 = ((gi.pad_uv_y.clamp(0.0, 1.0)) * 65535.0).round() as u32;
+    let pad_y_and_mode = (pad_y_u16 << 16) | ((gi.debug_view as u32) & 0xFFFF);
+
+    graph.add_render_pass("gi_2d_apply", |pass| {
+        pass.weight(10);
+        pass.read_texture(cascade0_tex);
+        pass.read_texture(emissive_tex);
+        pass.read_texture(sdf_tex);
+        pass.write_color(lightmap_target, load_op, StoreOp::Store);
+        move |encoder, resources| {
+            let c0_idx = resources
+                .texture_sampled_index(cascade0_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let em_idx = resources
+                .texture_sampled_index(emissive_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let sdf_idx = resources
+                .texture_sampled_index(sdf_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            encoder.set_viewport(Viewport::new(0.0, 0.0, out_w as f32, out_h as f32));
+            encoder.set_scissor(ScissorRect::new(0, 0, out_w, out_h));
+            encoder.set_pipeline(pipeline);
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&c0_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&em_idx.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&sdf_idx.raw().to_le_bytes());
+            pc[12..16].copy_from_slice(&gi.linear_sampler.raw().to_le_bytes());
+            pc[16..20].copy_from_slice(&gi_w.to_le_bytes());
+            pc[20..24].copy_from_slice(&gi_h.to_le_bytes());
+            pc[24..28].copy_from_slice(&gi.pad_uv_x.to_le_bytes());
+            pc[28..32].copy_from_slice(&pad_y_and_mode.to_le_bytes());
+            encoder.set_push_constants(&pc);
+            encoder.draw(3, 1, 0, 0);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GraphicsConfig;
+
+    #[test]
+    fn gpu_emissive_2d_size_matches_slang_layout() {
+        assert_eq!(std::mem::size_of::<GpuEmissive2d>(), 48);
+    }
+
+    #[test]
+    fn gi_2d_renderer_boots_uploads_and_encodes_passes_on_headless_gpu() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "gi_2d_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut gi_renderer = Gi2dRenderer::new(&mut engine).unwrap();
+        let emitters = vec![GpuEmissive2d {
+            pos_rot: [0.0, 0.0, 1.0, 0.0],
+            half_w: 1.0,
+            half_h: 1.0,
+            param0: 0.0,
+            shape_kind: 1, // Circle
+            emissive_rgba: [2.0, 1.2, 0.4, 1.0],
+        }];
+
+        let params = Gi2dUploadParams {
+            view_proj: Mat4::IDENTITY,
+            scene_dims: (128, 128),
+            resolution_scale: 0.5,
+            cascade_count: 4,
+            viewport_padding_px: 16.0,
+            occluder_buf: BindlessStorageBufferIndex::INVALID.raw(),
+            occluder_count: 0,
+            bvh_node_buf: BindlessStorageBufferIndex::INVALID.raw(),
+            bvh_node_count: 0,
+            debug_view: LightingDebugView2d::Final,
+        };
+        let gi_data = gi_renderer
+            .upload_and_build(&mut engine, &params, &emitters)
+            .unwrap();
+        assert!(gi_data.gi_width >= 64);
+        assert!(gi_data.gi_height >= 64);
+
+        let mut graph = RenderGraph::new();
+        let lightmap = graph.create_transient_texture(TextureDesc {
+            label: Some("lightmap".to_string()),
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: LIGHTMAP_2D_FORMAT,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        graph.add_render_pass("clear_lm", |pass| {
+            pass.write_color(lightmap, LoadOp::Clear([0.05, 0.05, 0.08, 1.0]), StoreOp::Store);
+            move |_enc, _res| {}
+        });
+        record_gi_2d_passes(&mut graph, lightmap, (128, 128), gi_data);
+
+        let compiled = graph.compile();
+        assert!(compiled.pass_count() >= 10);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        gi_renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+}
