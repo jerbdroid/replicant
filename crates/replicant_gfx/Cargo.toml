@@ -7,3 +7,4 @@ edition.workspace = true
 cerberus.workspace = true
 glam.workspace = true
 replicant_rhi.workspace = true
+replicant_svg.workspace = true

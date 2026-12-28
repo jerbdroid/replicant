@@ -439,6 +439,10 @@ impl<'a> GeometryEmitter<'a> {
             match *edge {
                 BoundaryEdge::CurveConvex { p0, p1, p2 } => {
                     let flags = PRIM_CURVE_CONVEX | stroke_flag;
+                    // Vector from chord midpoint M = 0.5*(p0+p2) to control point p1.
+                    // Used in `svg_2d.slang` to affinely expand sub-pixel curve triangles
+                    // strictly on the exterior side while keeping `u^2 - v = 0` exact.
+                    let apex_vec = p1 - 0.5 * (p0 + p2);
                     let i0 = self.push_vertex(GpuSvgVertex {
                         position: [p0.x, p0.y],
                         curve_uv: [0.0, 0.0],
@@ -451,7 +455,7 @@ impl<'a> GeometryEmitter<'a> {
                         curve_uv: [0.5, 0.0],
                         node_and_paint,
                         flags,
-                        edge_tangent: [0.0, 0.0],
+                        edge_tangent: [apex_vec.x, apex_vec.y],
                     })?;
                     let i2 = self.push_vertex(GpuSvgVertex {
                         position: [p2.x, p2.y],

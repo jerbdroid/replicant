@@ -17,6 +17,7 @@ pub mod server;
 #[cfg(feature = "hot-reload")]
 pub mod shader_hot_reload;
 pub mod storage;
+pub mod svg_asset;
 pub mod systems;
 pub mod texture_asset;
 
@@ -34,6 +35,7 @@ pub use shader_hot_reload::{
     parse_slang_dependencies,
 };
 pub use storage::{AssetEvent, Assets};
+pub use svg_asset::{DecodedSvgAsset, SvgAsset, SvgAssetLoader, SvgLoaderConfig};
 pub use systems::{
     asset_cpu_commit_system, asset_gpu_commit_system, asset_hot_reload_system,
     asset_server_update_system,

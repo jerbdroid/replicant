@@ -19,6 +19,7 @@ pub mod overlay;
 pub mod ring_buffer;
 pub mod screen_quad;
 pub mod sprite_2d;
+pub mod svg_2d;
 pub mod texture;
 pub mod tilemap_2d;
 pub mod transient_pool;
@@ -100,6 +101,10 @@ pub use sprite_2d::{
     Sprite2dRenderer, SpriteFilter, SpriteShapeKind, UpscaleFilter, VirtualCanvasTarget,
     record_2d_lit_pass, record_2d_lit_pass_mrt, record_2d_pass, record_2d_unlit_pass,
     record_pixel_upscale_pass,
+};
+pub use svg_2d::{
+    SVG_INST_FLAG_HARD_EDGE, Svg2dBatch, Svg2dPushConstants, Svg2dRenderer, Svg2dStandalonePacket,
+    SvgAssetGpu, record_standalone_svg_pass,
 };
 pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{

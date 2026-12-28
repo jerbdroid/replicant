@@ -4240,6 +4240,7 @@ dependencies = [
  "replicant_gfx",
  "replicant_io",
  "replicant_rhi",
+ "replicant_svg",
  "ruzstd",
 ]
 
@@ -4280,6 +4281,7 @@ dependencies = [
  "cerberus",
  "glam",
  "replicant_rhi",
+ "replicant_svg",
 ]
 
 [[package]]

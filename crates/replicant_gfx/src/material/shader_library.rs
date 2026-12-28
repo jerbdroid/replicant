@@ -133,6 +133,9 @@ pub mod builtin_shaders {
     /// Size in bytes of push constants used by the 2D GI compute/apply shaders.
     pub const GI_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `Svg2dPushConstants` in `shaders/svg_2d.slang`.
+    pub const SVG_2D_PUSH_CONSTANT_BYTES: u32 = 48;
+
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));
     const MESH_UNLIT_DEPTH_VS_SPIRV: &[u8] =
@@ -188,6 +191,10 @@ pub mod builtin_shaders {
     const GI_2D_APPLY_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_APPLY_FS"));
     const GI_2D_HISTORY_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_HISTORY_CS"));
     const OPTICS_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_OPTICS_2D_FS"));
+
+    const SVG_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_VS"));
+    const SVG_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_FS"));
+    const SVG_2D_FS_MRT_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_FS_MRT"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -802,6 +809,51 @@ pub mod builtin_shaders {
             OPTICS_2D_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D real-time SVG Loop-Blinn vertex shader (`shaders/svg_2d.slang::vs_main`).
+    #[must_use]
+    pub fn svg_2d_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "svg_2d_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            SVG_2D_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SVG_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D real-time SVG Loop-Blinn fragment shader (`shaders/svg_2d.slang::fs_main`).
+    #[must_use]
+    pub fn svg_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "svg_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            SVG_2D_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SVG_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D real-time SVG Loop-Blinn MRT fragment shader (`shaders/svg_2d.slang::fs_main_mrt`).
+    #[must_use]
+    pub fn svg_2d_fs_mrt() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "svg_2d_fs_mrt",
+            "fs_main_mrt",
+            ShaderStage::Fragment,
+            SVG_2D_FS_MRT_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SVG_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,
             },
         )

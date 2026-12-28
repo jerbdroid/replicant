@@ -299,6 +299,27 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "optics_2d.fs_main.spv",
         env_var: "REPLICANT_SHADER_OPTICS_2D_FS",
     },
+    ShaderEntry {
+        source_rel: "shaders/svg_2d.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "svg_2d.vs_main.spv",
+        env_var: "REPLICANT_SHADER_SVG_2D_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/svg_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "svg_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_SVG_2D_FS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/svg_2d.slang",
+        entry_point: "fs_main_mrt",
+        stage: "fragment",
+        out_file: "svg_2d.fs_main_mrt.spv",
+        env_var: "REPLICANT_SHADER_SVG_2D_FS_MRT",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

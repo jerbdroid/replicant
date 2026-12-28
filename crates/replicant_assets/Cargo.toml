@@ -15,4 +15,5 @@ ktx2.workspace = true
 replicant_gfx.workspace = true
 replicant_io.workspace = true
 replicant_rhi.workspace = true
+replicant_svg.workspace = true
 ruzstd.workspace = true
