@@ -413,3 +413,25 @@ fn diagnostics_limits_and_fallback_policies() {
         }
     ));
 }
+
+#[test]
+fn nested_group_translations_and_mirror_matrices_are_applied() {
+    // Mirrors the Inkscape pattern: outer translated layer + inner mirrored group `matrix(-1,0,0,1,200,0)`.
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <g transform="translate(-50, -50)">
+                <circle cx="75" cy="100" r="10" fill="#ff0000"/>
+                <g transform="matrix(-1, 0, 0, 1, 200, 0)">
+                    <circle cx="75" cy="100" r="10" fill="#0000ff"/>
+                </g>
+            </g>
+        </svg>
+    "##;
+    let geom = decode_svg(svg);
+    // Left circle: (75 - 50, 100 - 50) = (25, 50).
+    assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(25.13, 50.17)), 1);
+    // Right mirrored circle: (-75 + 200 - 50, 100 - 50) = (75, 50).
+    assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(75.13, 50.17)), 1);
+    // Center gap (50, 50) must be empty.
+    assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(50.13, 50.17)), 0);
+}

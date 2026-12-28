@@ -1,7 +1,7 @@
 //! GPU vertex/paint/instance layouts and the [`SvgGeometryBackend`] trait +
 //! [`LoopBlinnQuadraticBackend`] implementation.
 
-use glam::Vec2;
+use glam::{Affine2, Vec2};
 use lyon_tessellation::path::Path as LyonPath;
 use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
@@ -9,8 +9,8 @@ use lyon_tessellation::{
 
 use crate::arrangement::{BoundaryEdge, build_planar_arrangement};
 use crate::ir::{
-    SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule, SvgLoadLimits,
-    SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgRect,
+    SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule,
+    SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgRect, SvgSegment,
 };
 use crate::stroke::expand_stroke_to_contours;
 
@@ -553,6 +553,39 @@ impl<'a> GeometryEmitter<'a> {
     }
 }
 
+fn transform_contours(contours: &[SvgContour], affine: Affine2) -> Vec<SvgContour> {
+    if affine == Affine2::IDENTITY {
+        return contours.to_vec();
+    }
+    contours
+        .iter()
+        .map(|c| SvgContour {
+            closed: c.closed,
+            segments: c
+                .segments
+                .iter()
+                .map(|seg| match *seg {
+                    SvgSegment::Line { p0, p1 } => SvgSegment::Line {
+                        p0: affine.transform_point2(p0),
+                        p1: affine.transform_point2(p1),
+                    },
+                    SvgSegment::Quadratic { p0, p1, p2 } => SvgSegment::Quadratic {
+                        p0: affine.transform_point2(p0),
+                        p1: affine.transform_point2(p1),
+                        p2: affine.transform_point2(p2),
+                    },
+                    SvgSegment::Cubic { p0, p1, p2, p3 } => SvgSegment::Cubic {
+                        p0: affine.transform_point2(p0),
+                        p1: affine.transform_point2(p1),
+                        p2: affine.transform_point2(p2),
+                        p3: affine.transform_point2(p3),
+                    },
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
     fn build(
         &self,
@@ -573,7 +606,8 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             emit_aa_fringes: self.emit_aa_fringes,
         };
 
-        // Precompute accumulated rest opacity along pre-order node hierarchy.
+        // Precompute accumulated rest world transforms, opacities, and visibility in pre-order.
+        let rest_world = doc.compute_rest_world_transforms();
         let mut eff_opacities = Vec::with_capacity(doc.nodes.len());
         let mut eff_visible = Vec::with_capacity(doc.nodes.len());
         for node in &doc.nodes {
@@ -603,14 +637,24 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                 max: u16::MAX as u32,
             })?;
             let node_op = eff_opacities[node_idx];
+            let world_tf = rest_world[node_idx];
+            // Scale stroke-expansion tolerance into local space so strokes remain crisp under group scaling.
+            let tf_scale = world_tf
+                .matrix2
+                .x_axis
+                .length()
+                .max(world_tf.matrix2.y_axis.length())
+                .max(1e-4);
+            let local_stroke_tol = (cubic_tol / tf_scale).max(1e-6);
 
             let emit_fill = |emitter: &mut GeometryEmitter<'_>| -> Result<(), SvgError> {
                 if let Some(fill_ref) = path.fill
                     && let Some(gpu_paint) = resolve_gpu_paint(doc, fill_ref, node_op, fallback)
                 {
                     let pid = emitter.push_paint(gpu_paint)?;
+                    let world_contours = transform_contours(&path.contours, world_tf);
                     emitter.emit_arrangement(
-                        &path.contours,
+                        &world_contours,
                         path.fill_rule,
                         cubic_tol,
                         node_u16,
@@ -626,12 +670,16 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                     && let Some(gpu_paint) =
                         resolve_gpu_paint(doc, stroke_def.paint, node_op, fallback)
                 {
-                    let stroke_contours =
-                        expand_stroke_to_contours(&path.contours, stroke_def, cubic_tol);
-                    if !stroke_contours.is_empty() {
+                    // Expand stroke in local path space first (preserving stroke_width/caps/joins),
+                    // then transform the resulting closed Bézier outline into document space.
+                    let local_stroke_contours =
+                        expand_stroke_to_contours(&path.contours, stroke_def, local_stroke_tol);
+                    if !local_stroke_contours.is_empty() {
+                        let world_stroke_contours =
+                            transform_contours(&local_stroke_contours, world_tf);
                         let pid = emitter.push_paint(gpu_paint)?;
                         emitter.emit_arrangement(
-                            &stroke_contours,
+                            &world_stroke_contours,
                             SvgFillRule::NonZero,
                             cubic_tol,
                             node_u16,

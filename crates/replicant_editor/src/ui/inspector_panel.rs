@@ -7915,6 +7915,102 @@ impl Render for InspectorPanel {
                 }
             }
 
+            if info.svg_2d.is_some() {
+                let current_svg = info
+                    .svg_asset_path
+                    .clone()
+                    .unwrap_or_else(|| "<None>".to_string());
+                let available_svgs = self.host.borrow().list_svg_assets();
+                let mut svg_picker = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x1e2430))
+                    .border_1()
+                    .border_color(rgb(0x14b8a6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x5eead4))
+                                    .child(format!("SVG Asset: {current_svg}")),
+                            )
+                            .child(
+                                div()
+                                    .id("svg-asset-clear-btn")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(0x334155))
+                                    .hover(|s| s.bg(rgb(0x475569)))
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) =
+                                            this.host.borrow_mut().set_svg_asset(entity, None)
+                                        {
+                                            log::error!("Failed to clear SVG asset: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("Clear"),
+                            ),
+                    );
+
+                if available_svgs.is_empty() {
+                    svg_picker = svg_picker.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("No .svg files in assets/. Use Asset Browser → Import... to add one."),
+                    );
+                } else {
+                    let mut list = div().flex().flex_wrap().gap(px(4.0));
+                    for (idx, svg_path) in available_svgs.into_iter().enumerate() {
+                        let is_selected = info.svg_asset_path.as_deref() == Some(svg_path.as_str());
+                        let chosen = svg_path.clone();
+                        list = list.child(
+                            div()
+                                .id(("svg-asset-pick", idx))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    rgb(0x0f766e)
+                                } else {
+                                    rgb(0x2b303b)
+                                })
+                                .hover(|s| s.bg(rgb(0x14b8a6)))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = this
+                                        .host
+                                        .borrow_mut()
+                                        .set_svg_asset(entity, Some(&chosen))
+                                    {
+                                        log::error!("Failed to assign SVG asset: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }))
+                                .child(svg_path),
+                        );
+                    }
+                    svg_picker = svg_picker.child(list);
+                }
+                body = body.child(svg_picker);
+            }
+
             for (comp_idx, (type_name, val)) in info.generic_components.into_iter().enumerate() {
                 body = body.child(self.render_generic_component_card(
                     entity, comp_idx, type_name, val, cx,

@@ -84,6 +84,7 @@ pub enum AssetKind {
     Prefab,
     InputMap,
     Texture,
+    Svg,
     Gltf,
     Shader,
     Script,
@@ -99,6 +100,7 @@ impl AssetKind {
             Self::Prefab => "PFB",
             Self::InputMap => "INP",
             Self::Texture => "TEX",
+            Self::Svg => "SVG",
             Self::Gltf => "GLTF",
             Self::Shader => "SLG",
             Self::Script => "SCR",
@@ -128,6 +130,8 @@ impl AssetKind {
             || name.ends_with(".ktx2")
         {
             Self::Texture
+        } else if name.ends_with(".svg") {
+            Self::Svg
         } else if name.ends_with(".glb") || name.ends_with(".gltf") {
             Self::Gltf
         } else if name.ends_with(".slang") {
@@ -4130,6 +4134,144 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(Some(entity))
     }
 
+    /// Spawns a real-time 2D [`replicant::scene::Svg2d`] entity backed by
+    /// `AssetServer::load_str::<replicant::assets::SvgAsset>`.
+    pub fn spawn_svg_from_asset(&mut self, rel_path: &Path) -> Result<Option<Entity>, String> {
+        let edit_scene = self.edit_scene_id();
+        let Some(app) = self.app.as_mut() else {
+            return Err("EngineHost is shut down".to_string());
+        };
+        let vfs_str = rel_path.to_string_lossy().replace('\\', "/");
+        let handle = app
+            .world_mut()
+            .resource_mut::<AssetServer>()
+            .ok_or_else(|| "AssetServer missing".to_string())?
+            .load_str::<replicant::assets::SvgAsset>(&vfs_str)
+            .map_err(|e| e.to_string())?;
+
+        let label = rel_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "SvgSprite".to_string());
+
+        let world = app.world_mut();
+        let entity = spawn_spatial(world, Transform::IDENTITY);
+        let _ = world.add_component(entity, Name::new(label));
+        let _ = world.add_component(entity, replicant::scene::Svg2d::from_handle(handle));
+        let _ = world.add_component(entity, SortOrder2d::new(SortingLayer::default(), 0));
+        if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+            let _ = mgr.register_entity(world, entity, edit_scene);
+            world.insert_resource(mgr);
+        }
+
+        self.active_tab_mut().selected = Some(entity);
+        self.sync_gizmo_selection();
+        self.last_status = Some(format!("Spawned SVG from {vfs_str}"));
+        Ok(Some(entity))
+    }
+
+    /// Lists all SVG assets (`.svg`) under the active `assets_root` as sorted VFS-relative
+    /// paths using forward slashes (e.g. `"icons/hero.svg"`).
+    #[must_use]
+    pub fn list_svg_assets(&self) -> Vec<String> {
+        let Some(root) = self.assets_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_svg_files(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Assigns or clears the [`replicant::assets::SvgAsset`] on an existing 2D [`replicant::scene::Svg2d`]
+    /// entity via an undoable command.
+    pub fn set_svg_asset(
+        &mut self,
+        entity: Entity,
+        rel_path: Option<&str>,
+    ) -> Result<(), String> {
+        let (old_svg, next_svg, status) = {
+            let Some(app) = self.app.as_mut() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            let old_svg = app
+                .world()
+                .get::<replicant::scene::Svg2d>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an Svg2d component".to_string())?;
+            let mut next_svg = old_svg.clone();
+            let status = if let Some(raw_path) = rel_path {
+                let vfs_str = raw_path.replace('\\', "/");
+                let handle = app
+                    .world_mut()
+                    .resource_mut::<AssetServer>()
+                    .ok_or_else(|| "AssetServer missing".to_string())?
+                    .load_str::<replicant::assets::SvgAsset>(&vfs_str)
+                    .map_err(|e| e.to_string())?;
+                next_svg.asset = Some(handle);
+                format!("Assigned SVG {vfs_str}")
+            } else {
+                next_svg.asset = None;
+                "Cleared SVG asset".to_string()
+            };
+            (old_svg, next_svg, status)
+        };
+
+        self.execute_command(Box::new(
+            crate::commands::SetComponentCommand::new(entity, Some(old_svg), Some(next_svg))
+                .with_label("Set Svg2d Asset"),
+        ))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Copies external asset files (e.g., `.svg`, `.png`, `.jpg`) into the project's
+    /// `assets/<target_rel_dir>` directory and returns the list of imported VFS-relative paths.
+    pub fn import_asset_files(
+        &mut self,
+        src_paths: &[PathBuf],
+        target_rel_dir: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let assets_root = self
+            .assets_root
+            .as_ref()
+            .ok_or_else(|| "No project is open".to_string())?;
+        let dst_dir = if target_rel_dir.as_os_str().is_empty() {
+            assets_root.clone()
+        } else {
+            assets_root.join(target_rel_dir)
+        };
+        std::fs::create_dir_all(&dst_dir)
+            .map_err(|e| format!("failed to create destination dir: {e}"))?;
+
+        let mut imported = Vec::new();
+        for src in src_paths {
+            if !src.is_file() {
+                continue;
+            }
+            let Some(file_name) = src.file_name() else {
+                continue;
+            };
+            let dst = dst_dir.join(file_name);
+            if canonical_or_owned(src) != canonical_or_owned(&dst) {
+                std::fs::copy(src, &dst).map_err(|e| {
+                    format!("failed to import '{}' -> '{}': {e}", src.display(), dst.display())
+                })?;
+            }
+            let rel = if target_rel_dir.as_os_str().is_empty() {
+                PathBuf::from(file_name)
+            } else {
+                target_rel_dir.join(file_name)
+            };
+            imported.push(rel);
+        }
+
+        if !imported.is_empty() {
+            self.last_status = Some(format!("Imported {} asset file(s)", imported.len()));
+        }
+        Ok(imported)
+    }
+
     /// Lists all texture assets (`.png`, `.jpg`, `.jpeg`, `.ktx2`) under the active `assets_root`
     /// as sorted VFS-relative paths using forward slashes (e.g. `"sprites/knight.png"`).
     #[must_use]
@@ -4339,6 +4481,26 @@ fn collect_texture_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
         if path.is_dir() {
             collect_texture_files(&path, root, out);
         } else if AssetKind::from_path(&path, false) == AssetKind::Texture
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn collect_svg_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_svg_files(&path, root, out);
+        } else if AssetKind::from_path(&path, false) == AssetKind::Svg
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -6317,5 +6479,120 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn import_spawn_assign_and_pick_svg_sprite_in_editor() {
+        const SVG_CIRCLE: &str = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+                <circle cx="100" cy="100" r="80" fill="#14b8a6"/>
+            </svg>
+        "##;
+        const SVG_STAR: &str = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <rect x="10" y="10" width="80" height="80" fill="#f59e0b"/>
+            </svg>
+        "##;
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "replicant_editor_svg_import_test_{}",
+            std::process::id()
+        ));
+        let ext_dir = tmp_root.join("external");
+        let assets_dir = tmp_root.join("assets");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(ext_dir.join("badge.svg"), SVG_CIRCLE).unwrap();
+        std::fs::write(ext_dir.join("alt.svg"), SVG_STAR).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            assets_root: Some(assets_dir.clone()),
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        // 1. Import external .svg files into project assets/icons/.
+        let imported = host
+            .import_asset_files(
+                &[ext_dir.join("badge.svg"), ext_dir.join("alt.svg")],
+                Path::new("icons"),
+            )
+            .expect("import_asset_files");
+        assert_eq!(imported.len(), 2);
+        assert_eq!(
+            host.list_svg_assets(),
+            vec!["icons/alt.svg".to_string(), "icons/badge.svg".to_string()]
+        );
+
+        // Verify AssetBrowser recognizes .svg as AssetKind::Svg.
+        let entries = host.list_assets_dir(Path::new("icons"));
+        assert!(entries.iter().any(|e| e.name == "badge.svg" && e.kind == AssetKind::Svg));
+
+        // 2. Spawn SVG sprite from imported asset.
+        let entity = host
+            .spawn_svg_from_asset(Path::new("icons/badge.svg"))
+            .expect("spawn_svg_from_asset")
+            .expect("entity spawned");
+        assert_eq!(
+            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            Some("icons/badge.svg".to_string())
+        );
+
+        let svg_id = host
+            .app
+            .as_ref()
+            .unwrap()
+            .world()
+            .get::<replicant::scene::Svg2d>(entity)
+            .and_then(|s| s.asset.as_ref())
+            .map(|h| h.id())
+            .expect("Svg2d handle");
+
+        let mut loaded = false;
+        for _ in 0..30 {
+            host.step_frame().expect("step_frame");
+            if host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get::<replicant::assets::SvgAsset>(svg_id)
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(loaded, "imported badge.svg should load as SvgAsset");
+
+        // 3. 2D viewport picking hits the loaded 2x2 SVG entity.
+        let world = host.app.as_ref().unwrap().world();
+        let layer = world.resource::<EditorCamera2d>().unwrap().render_layers;
+        assert_eq!(
+            pick_entity_2d_in_layers(world, Vec2::new(0.5, 0.5), 0.1, layer),
+            Some(entity)
+        );
+
+        // 4. Swap SVG asset via Inspector API, undo, and clear.
+        host.set_svg_asset(entity, Some("icons/alt.svg")).unwrap();
+        assert_eq!(
+            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            Some("icons/alt.svg".to_string())
+        );
+        host.undo().unwrap();
+        assert_eq!(
+            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            Some("icons/badge.svg".to_string())
+        );
+        host.set_svg_asset(entity, None).unwrap();
+        assert_eq!(host.inspect_selected().and_then(|i| i.svg_asset_path), None);
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

@@ -5,10 +5,12 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    rgb,
 };
 
 use crate::host::{AssetKind, EngineHost};
@@ -315,13 +317,53 @@ impl Render for AssetBrowserPanel {
                             .text_xs()
                             .text_color(rgb(0x94a3b8))
                             .child(rel_display),
-                    ),
+                    )
+                    .when(has_root && !in_scripts_root, |row| {
+                        row.child(
+                            div()
+                                .id("assets-import-btn")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .text_xs()
+                                .bg(rgb(0x0f766e))
+                                .hover(|s| s.bg(rgb(0x14b8a6)))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let target_dir = this.current_dir.clone();
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: true,
+                                        prompt: Some("Import Asset Files (SVG, PNG, JPG, ...)".into()),
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(Ok(Some(paths))) = rx.await {
+                                            let _ = this.update(cx, |this, cx| {
+                                                if let Err(err) = this
+                                                    .host
+                                                    .borrow_mut()
+                                                    .import_asset_files(&paths, &target_dir)
+                                                {
+                                                    log::error!("Failed to import assets: {err}");
+                                                }
+                                                cx.emit(EditorChanged);
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }))
+                                .child("Import..."),
+                        )
+                    }),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | INP to edit | TEX to spawn | .rs to edit | .wasm to load"),
+                    .child("Click DIR to enter | SCN to open | INP to edit | TEX/SVG to spawn | .rs to edit | .wasm to load"),
             );
 
         let mut grid = div()
@@ -358,6 +400,7 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Prefab => rgb(0x7c3aed),
                     AssetKind::InputMap => rgb(0x0ea5e9),
                     AssetKind::Texture => rgb(0x059669),
+                    AssetKind::Svg => rgb(0x14b8a6),
                     AssetKind::Gltf => rgb(0xd97706),
                     AssetKind::Shader => rgb(0xdb2777),
                     AssetKind::Script => rgb(0x0891b2),
@@ -480,6 +523,15 @@ impl Render for AssetBrowserPanel {
                                     this.host.borrow_mut().spawn_sprite_from_asset(&rel_path)
                                 {
                                     log::error!("Failed to spawn sprite from asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
+                            AssetKind::Svg => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().spawn_svg_from_asset(&rel_path)
+                                {
+                                    log::error!("Failed to spawn SVG from asset: {err}");
                                 }
                                 cx.emit(EditorChanged);
                                 cx.notify();

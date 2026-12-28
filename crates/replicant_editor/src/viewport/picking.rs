@@ -6,6 +6,7 @@ use replicant::{
     AssetServer, Camera2d, GlobalTransform, LayerMask, PointLight2d, SceneMember, SortOrder2d,
     Sprite, Transient, entity_visible_to_layers,
 };
+use replicant::scene::{Svg2d, compute_svg_to_world_affine};
 
 use super::{EditorCamera2d, resolve_sprite_world_size};
 
@@ -54,6 +55,26 @@ pub fn pick_entity_2d_in_layers(
             } else {
                 let size = resolve_sprite_world_size(sprite, assets, sprite_ppu);
                 hit_test_sprite(world_pos, gtf, sprite, size)
+            }
+        } else if let Some(svg) = world.get::<Svg2d>(entity) {
+            if !svg.visible {
+                false
+            } else if let Some(asset) = svg
+                .asset
+                .as_ref()
+                .and_then(|h| assets.and_then(|s| s.get::<replicant::assets::SvgAsset>(h.id())))
+            {
+                let (svg_to_world, src_rect) = compute_svg_to_world_affine(svg, asset, gtf.to_mat4());
+                let bounds = if !asset.geometry_bounds.is_empty() {
+                    asset.geometry_bounds
+                } else {
+                    src_rect
+                };
+                let world_aabb = bounds.transform_aabb(svg_to_world);
+                world_aabb.contains_point(world_pos, 1e-3)
+            } else {
+                let center = gtf.translation().truncate();
+                (world_pos - center).length() <= icon_pick_radius
             }
         } else if world.has::<PointLight2d>(entity) || world.has::<Camera2d>(entity) {
             let center = gtf.translation().truncate();

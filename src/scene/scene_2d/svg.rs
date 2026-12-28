@@ -415,6 +415,7 @@ fn eval_node_hierarchy_and_bounds(
         return (0, 0, asset.geometry_bounds);
     }
 
+    let rest_world = asset.document.compute_rest_world_transforms();
     let base_byte_offset = (out_nodes.len() * GpuSvgNodeResolved::STRIDE) as u32;
 
     // Pre-order evaluation: parent index is always < child index.
@@ -439,8 +440,8 @@ fn eval_node_hierarchy_and_bounds(
             .unwrap_or(true);
 
         let local_delta = ov.map_or(Affine2::IDENTITY, |o| o.transform);
-        // Note: vertices in SvgAsset were baked in document space (with rest_transform already
-        // baked by usvg into path coordinates), so `local_delta` is the hierarchical override delta!
+        // Vertices in SvgAsset are baked in document space (with `rest_world` applied),
+        // so `tf` is the hierarchical override delta in document space.
         let tf = parent_tf * local_delta;
         let op = (parent_op * ov.map_or(1.0, |o| o.opacity)).clamp(0.0, 1.0);
         let vis = parent_vis && node.visible && ov.map_or(true, |o| o.visible);
@@ -451,7 +452,8 @@ fn eval_node_hierarchy_and_bounds(
         eff_vis.push(vis);
 
         if vis && matches!(node.kind, SvgNodeKind::Path(_)) && !node.local_bounds.is_empty() {
-            animated_bounds.include_rect(node.local_bounds.transform_aabb(tf));
+            let doc_bounds = node.local_bounds.transform_aabb(rest_world[i]);
+            animated_bounds.include_rect(doc_bounds.transform_aabb(tf));
         }
 
         let m = tf.matrix2;

@@ -13,7 +13,7 @@ use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
     TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
-    TYPE_NAME_SPRITE_SLICE,
+    TYPE_NAME_SPRITE_SLICE, TYPE_NAME_SVG_2D, Svg2d,
 };
 use replicant::{
     Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d,
@@ -128,6 +128,19 @@ impl EditorComponentRegistry {
                         Some(Sprite::solid(Vec2::ONE, Color::rgba(120, 190, 250, 255))),
                     )
                     .with_label("Add Sprite"),
+                )
+            },
+        });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_2D,
+            display_name: "Svg2d",
+            category: "2D",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<Svg2d>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(Svg2d::default()))
+                        .with_label("Add Svg2d"),
                 )
             },
         });

@@ -397,23 +397,32 @@ impl<'a> ParseBuilder<'a> {
             }
         }
 
+        let path_world = usvg_transform_to_affine2(path.abs_transform());
+        let rest_transform = if parent_world.matrix2.determinant().abs() > 1e-12 {
+            parent_world.inverse() * path_world
+        } else {
+            Affine2::IDENTITY
+        };
+
         let visible = path.is_visible();
         if visible && !local_bounds.is_empty() {
             self.content_bounds
-                .include_rect(local_bounds.transform_aabb(parent_world));
+                .include_rect(local_bounds.transform_aabb(path_world));
         }
+
+        let parent_local_bounds = local_bounds.transform_aabb(rest_transform);
 
         self.alloc_node(SvgNode {
             id: id_opt,
             parent,
-            rest_transform: Affine2::IDENTITY,
+            rest_transform,
             local_bounds,
             opacity: 1.0,
             visible,
             kind: SvgNodeKind::Path(geom),
         })?;
 
-        Ok(Some(local_bounds))
+        Ok(Some(parent_local_bounds))
     }
 
     fn extract_contours(
