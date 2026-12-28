@@ -1883,11 +1883,14 @@ impl InspectorPanel {
         let s_h_set = sprite.clone();
 
         let texture_picker_open = self.sprite_texture_picker_entity == Some(entity);
-        let has_texture = sprite.texture.is_some();
+        let is_svg = sprite.svg.is_some();
+        let has_texture = sprite.texture.is_some() || is_svg;
         let texture_display = sprite_texture_path
             .clone()
             .unwrap_or_else(|| {
-                if has_texture {
+                if is_svg {
+                    "<svg>".to_string()
+                } else if has_texture {
                     "<texture>".to_string()
                 } else {
                     "None (Solid Color)".to_string()
@@ -1903,7 +1906,7 @@ impl InspectorPanel {
                     .w(px(48.0))
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child("Texture"),
+                    .child("Asset"),
             )
             .child(
                 div()
@@ -1968,7 +1971,7 @@ impl InspectorPanel {
             .child(texture_header);
 
         if texture_picker_open {
-            let available_textures = self.host.borrow().list_texture_assets();
+            let available_textures = self.host.borrow().list_sprite_assets();
             let mut list = div()
                 .id("spr-tex-picker-list")
                 .flex()
@@ -2063,6 +2066,226 @@ impl InspectorPanel {
             }
 
             texture_section = texture_section.child(list);
+        }
+
+        if is_svg {
+            use replicant::scene::{SvgAspectMode, SvgBoundsMode};
+
+            let s_scale_dec = sprite.clone();
+            let s_scale_inc = sprite.clone();
+            let s_scale_set = sprite.clone();
+            let s_aa_dec = sprite.clone();
+            let s_aa_inc = sprite.clone();
+            let s_aa_set = sprite.clone();
+            let s_asp_pres = sprite.clone();
+            let s_asp_str = sprite.clone();
+            let s_bnd_vb = sprite.clone();
+            let s_bnd_cnt = sprite.clone();
+
+            let cur_scale = sprite.svg_units_per_svg_unit;
+            let cur_aa = sprite.svg_aa_fringe_px;
+
+            let svg_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .mt(px(3.0))
+                .p(px(5.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x132229))
+                .border_1()
+                .border_color(rgb(0x0f766e))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x5eead4))
+                        .child("SVG Vector Settings"),
+                )
+                .child(self.float_stepper_row(
+                    "spr-svg-scale",
+                    "Scale",
+                    entity,
+                    cur_scale,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_scale_dec.clone();
+                        next.svg_units_per_svg_unit = (cur_scale * 0.5).max(1e-4);
+                        next.custom_size = None;
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_scale_dec.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_scale_inc.clone();
+                        next.svg_units_per_svg_unit = (cur_scale * 2.0).min(10.0);
+                        next.custom_size = None;
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_scale_inc.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_scale_set.clone();
+                        next.svg_units_per_svg_unit = val.max(1e-5);
+                        next.custom_size = None;
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_scale_set.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
+                .child(self.float_stepper_row(
+                    "spr-svg-aa",
+                    "AA px",
+                    entity,
+                    cur_aa,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_aa_dec.clone();
+                        next.svg_aa_fringe_px = (cur_aa - 0.25).max(0.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_aa_dec.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_aa_inc.clone();
+                        next.svg_aa_fringe_px = (cur_aa + 0.25).min(4.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_aa_inc.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_aa_set.clone();
+                        next.svg_aa_fringe_px = val.clamp(0.0, 8.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_aa_set.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child("Aspect"),
+                        )
+                        .child(small_chip(
+                            "spr-svg-asp-pres",
+                            "Preserve",
+                            sprite.svg_aspect_mode == SvgAspectMode::Preserve,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_asp_pres.clone();
+                                next.svg_aspect_mode = SvgAspectMode::Preserve;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_asp_pres.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "spr-svg-asp-str",
+                            "Stretch",
+                            sprite.svg_aspect_mode == SvgAspectMode::Stretch,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_asp_str.clone();
+                                next.svg_aspect_mode = SvgAspectMode::Stretch;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_asp_str.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child("Bounds"),
+                        )
+                        .child(small_chip(
+                            "spr-svg-bnd-vb",
+                            "ViewBox",
+                            sprite.svg_bounds_mode == SvgBoundsMode::ViewBox,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_bnd_vb.clone();
+                                next.svg_bounds_mode = SvgBoundsMode::ViewBox;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_bnd_vb.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "spr-svg-bnd-cnt",
+                            "Content",
+                            sprite.svg_bounds_mode == SvgBoundsMode::Content,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_bnd_cnt.clone();
+                                next.svg_bounds_mode = SvgBoundsMode::Content;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_bnd_cnt.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        )),
+                );
+
+            texture_section = texture_section.child(svg_box);
         }
 
         let current_kind = sprite.shape.kind();
@@ -2755,7 +2978,7 @@ impl InspectorPanel {
                 )),
         )
         .child(texture_section)
-        .child(shape_section)
+        .when(!has_texture, |card| card.child(shape_section))
         .child(shape_params)
         .child(self.float_stepper_row(
             "spr-size-w",
@@ -7913,102 +8136,6 @@ impl Render for InspectorPanel {
                         cx,
                     ));
                 }
-            }
-
-            if info.svg_2d.is_some() {
-                let current_svg = info
-                    .svg_asset_path
-                    .clone()
-                    .unwrap_or_else(|| "<None>".to_string());
-                let available_svgs = self.host.borrow().list_svg_assets();
-                let mut svg_picker = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x1e2430))
-                    .border_1()
-                    .border_color(rgb(0x14b8a6))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x5eead4))
-                                    .child(format!("SVG Asset: {current_svg}")),
-                            )
-                            .child(
-                                div()
-                                    .id("svg-asset-clear-btn")
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .bg(rgb(0x334155))
-                                    .hover(|s| s.bg(rgb(0x475569)))
-                                    .text_xs()
-                                    .text_color(rgb(0xe2e8f0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) =
-                                            this.host.borrow_mut().set_svg_asset(entity, None)
-                                        {
-                                            log::error!("Failed to clear SVG asset: {err}");
-                                        }
-                                        cx.emit(EditorChanged);
-                                        cx.notify();
-                                    }))
-                                    .child("Clear"),
-                            ),
-                    );
-
-                if available_svgs.is_empty() {
-                    svg_picker = svg_picker.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .child("No .svg files in assets/. Use Asset Browser → Import... to add one."),
-                    );
-                } else {
-                    let mut list = div().flex().flex_wrap().gap(px(4.0));
-                    for (idx, svg_path) in available_svgs.into_iter().enumerate() {
-                        let is_selected = info.svg_asset_path.as_deref() == Some(svg_path.as_str());
-                        let chosen = svg_path.clone();
-                        list = list.child(
-                            div()
-                                .id(("svg-asset-pick", idx))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(3.0))
-                                .text_xs()
-                                .cursor_pointer()
-                                .bg(if is_selected {
-                                    rgb(0x0f766e)
-                                } else {
-                                    rgb(0x2b303b)
-                                })
-                                .hover(|s| s.bg(rgb(0x14b8a6)))
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this
-                                        .host
-                                        .borrow_mut()
-                                        .set_svg_asset(entity, Some(&chosen))
-                                    {
-                                        log::error!("Failed to assign SVG asset: {err}");
-                                    }
-                                    cx.emit(EditorChanged);
-                                    cx.notify();
-                                }))
-                                .child(svg_path),
-                        );
-                    }
-                    svg_picker = svg_picker.child(list);
-                }
-                body = body.child(svg_picker);
             }
 
             for (comp_idx, (type_name, val)) in info.generic_components.into_iter().enumerate() {

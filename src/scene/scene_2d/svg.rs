@@ -12,7 +12,7 @@ use replicant_svg::{GpuSvgInstance, GpuSvgNodeResolved, SvgNodeKind, SvgRect};
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
-use super::sprite::{SortOrder2d, SpriteSortKey};
+use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
 use crate::scene::manager::{
     LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -484,14 +484,135 @@ fn svg_world_aabb(svg_to_world: Affine2, svg_bounds: SvgRect) -> Rect2d {
     Rect2d::new(transformed.min, transformed.max)
 }
 
-/// Off-main-thread 2D SVG extraction system: frustum-culls by conservative world AABB
-/// (including animated hierarchical node bounds), evaluates `SvgNodeOverrides`, and
+#[allow(clippy::too_many_arguments)]
+fn extract_one_svg(
+    entity: Entity,
+    transform: &GlobalTransform,
+    svg: &Svg2d,
+    sort_order: Option<&SortOrder2d>,
+    overrides: Option<&SvgNodeOverrides>,
+    member: Option<&SceneMember>,
+    cam: &Camera2d,
+    view_rect: Rect2d,
+    assets: &AssetServer,
+    staging: &mut FrameSvg2dStaging,
+    stats: &mut SvgExtractionStats,
+) {
+    if !svg.visible {
+        return;
+    }
+    if !entity_visible_to_layers(member, cam.render_layers) {
+        return;
+    }
+    let Some(ref handle) = svg.asset else {
+        return;
+    };
+    let Some(asset) = assets.get::<SvgAsset>(handle.id()) else {
+        if matches!(assets.state(handle.id()), Some(LoadState::Failed(_)))
+            && staging.warned_failed_svgs.insert(handle.id())
+        {
+            log::warn!("Svg2d asset failed to load: {:?}", handle.id());
+        }
+        return;
+    };
+    if asset.gpu.index_count == 0 {
+        return;
+    }
+
+    let mut world = transform.to_mat4();
+    if matches!(
+        cam.pixel_snap,
+        PixelSnapMode::WorldGrid { .. } | PixelSnapMode::VirtualCanvas { .. }
+    ) {
+        let snapped = cam.snap_world_xy(world.w_axis.truncate().truncate());
+        world.w_axis.x = snapped.x;
+        world.w_axis.y = snapped.y;
+    }
+
+    let (svg_to_world, _) = compute_svg_to_world_affine(svg, asset, world);
+
+    // Evaluate optional rigid/hierarchical node overrides and conservative animated bounds.
+    let has_overrides = overrides.is_some_and(|o| !o.is_empty());
+    let saved_node_len = staging.node_overrides.len();
+    let (node_override_offset, node_override_count, local_cull_bounds) =
+        if let Some(ov) = overrides.filter(|o| !o.is_empty()) {
+            eval_node_hierarchy_and_bounds(asset, ov, &mut staging.node_overrides)
+        } else {
+            (0, 0, asset.geometry_bounds)
+        };
+
+    if cam.culling {
+        stats.tested_svgs += 1;
+        let world_bounds = svg_world_aabb(svg_to_world, local_cull_bounds);
+        if !view_rect.intersects(world_bounds) {
+            stats.culled_svgs += 1;
+            // Roll back any staged node overrides for this culled entity.
+            staging.node_overrides.truncate(saved_node_len);
+            return;
+        }
+    }
+
+    if has_overrides {
+        stats.animated_svgs += 1;
+    }
+
+    let sort = sort_order.copied().unwrap_or_default();
+    let sort_key = SpriteSortKey::build(
+        sort,
+        world.w_axis.y,
+        world.w_axis.z,
+        svg.blend,
+        entity.index(),
+    );
+
+    let mut flags = 0u32;
+    if svg.hard_edges {
+        flags |= replicant_gfx::SVG_INST_FLAG_HARD_EDGE;
+    }
+
+    let m = svg_to_world.matrix2;
+    let instance = GpuSvgInstance {
+        basis_xy: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
+        origin_z_aa: [
+            svg_to_world.translation.x,
+            svg_to_world.translation.y,
+            world.w_axis.z,
+            svg.aa_fringe_px.max(0.0),
+        ],
+        tint_rgba8: svg.color.pack_rgba8(),
+        flags,
+        light_layers: if svg.unlit { 0 } else { svg.light_layers },
+        node_override_offset,
+        node_override_count,
+        _pad: [0; 3],
+    };
+
+    staging.extracted.push(ExtractedSvg {
+        sort_key,
+        asset: asset.gpu,
+        blend: svg.blend,
+        scissor: None,
+        unlit: svg.unlit,
+        instance,
+    });
+}
+
+/// Off-main-thread 2D SVG extraction system: extracts both standalone [`Svg2d`] entities and
+/// [`Sprite`] entities backed by `Sprite::svg`, frustum-culls by conservative world AABB
+/// (including animated hierarchical node bounds), evaluates [`SvgNodeOverrides`], and
 /// stages sorted [`ExtractedSvg`]s into [`FrameSvg2dStaging`].
 pub fn extract_svgs_2d_system(
     cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
     svgs: QueryView<(
         &GlobalTransform,
         &Svg2d,
+        Option<&SortOrder2d>,
+        Option<&SvgNodeOverrides>,
+        Option<&SceneMember>,
+    )>,
+    sprite_svgs: QueryView<(
+        &GlobalTransform,
+        &Sprite,
         Option<&SortOrder2d>,
         Option<&SvgNodeOverrides>,
         Option<&SceneMember>,
@@ -523,7 +644,9 @@ pub fn extract_svgs_2d_system(
     };
 
     let view_rect = cam.world_rect(&cam_tf);
+    let staging_ref = &mut *staging;
 
+    // 1. Standalone Svg2d entities.
     for (entities, (transforms, svgs_slice, sort_orders, overrides_slice, members)) in
         svgs.iter_slices()
     {
@@ -531,115 +654,68 @@ pub fn extract_svgs_2d_system(
             continue;
         }
         for i in 0..entities.len() {
-            let entity = entities[i];
-            let transform = &transforms[i];
-            let svg = &svgs_slice[i];
-            let sort_order = sort_orders.map(|s| &s[i]);
-            let overrides = overrides_slice.map(|o| &o[i]);
-            let member = members.map(|m| &m[i]);
-            if !svg.visible {
-                continue;
-            }
-            if !entity_visible_to_layers(member, cam.render_layers) {
-                continue;
-            }
-
-            let Some(ref handle) = svg.asset else {
-                continue;
-            };
-            let Some(asset) = assets.get::<SvgAsset>(handle.id()) else {
-                if matches!(assets.state(handle.id()), Some(LoadState::Failed(_)))
-                    && staging.warned_failed_svgs.insert(handle.id())
-                {
-                    log::warn!("Svg2d asset failed to load: {:?}", handle.id());
-                }
-                continue;
-            };
-            if asset.gpu.index_count == 0 {
-                continue;
-            }
-
-            let mut world = transform.to_mat4();
-            if matches!(
-                cam.pixel_snap,
-                PixelSnapMode::WorldGrid { .. } | PixelSnapMode::VirtualCanvas { .. }
-            ) {
-                let snapped = cam.snap_world_xy(world.w_axis.truncate().truncate());
-                world.w_axis.x = snapped.x;
-                world.w_axis.y = snapped.y;
-            }
-
-            let (svg_to_world, _) = compute_svg_to_world_affine(svg, asset, world);
-
-            // Evaluate optional rigid/hierarchical node overrides and conservative animated bounds.
-            let has_overrides = overrides.is_some_and(|o| !o.is_empty());
-            let saved_node_len = staging.node_overrides.len();
-            let (node_override_offset, node_override_count, local_cull_bounds) =
-                if let Some(ov) = overrides.filter(|o| !o.is_empty()) {
-                    eval_node_hierarchy_and_bounds(asset, ov, &mut staging.node_overrides)
-                } else {
-                    (0, 0, asset.geometry_bounds)
-                };
-
-            if cam.culling {
-                stats.tested_svgs += 1;
-                let world_bounds = svg_world_aabb(svg_to_world, local_cull_bounds);
-                if !view_rect.intersects(world_bounds) {
-                    stats.culled_svgs += 1;
-                    // Roll back any staged node overrides for this culled entity.
-                    staging.node_overrides.truncate(saved_node_len);
-                    continue;
-                }
-            }
-
-            if has_overrides {
-                stats.animated_svgs += 1;
-            }
-
-            let sort = sort_order.copied().unwrap_or_default();
-            let sort_key = SpriteSortKey::build(
-                sort,
-                world.w_axis.y,
-                world.w_axis.z,
-                svg.blend,
-                entity.index(),
+            extract_one_svg(
+                entities[i],
+                &transforms[i],
+                &svgs_slice[i],
+                sort_orders.map(|s| &s[i]),
+                overrides_slice.map(|o| &o[i]),
+                members.map(|m| &m[i]),
+                &cam,
+                view_rect,
+                &assets,
+                staging_ref,
+                &mut stats,
             );
+        }
+    }
 
-            let mut flags = 0u32;
-            if svg.hard_edges {
-                flags |= replicant_gfx::SVG_INST_FLAG_HARD_EDGE;
+    // 2. Unified Sprite entities with `sprite.svg.is_some()`.
+    for (entities, (transforms, sprites_slice, sort_orders, overrides_slice, members)) in
+        sprite_svgs.iter_slices()
+    {
+        if members.is_none() && !cam.render_layers.intersects(LayerMask::DEFAULT) {
+            continue;
+        }
+        for i in 0..entities.len() {
+            let sprite = &sprites_slice[i];
+            if sprite.svg.is_none() {
+                continue;
             }
-
-            let m = svg_to_world.matrix2;
-            let instance = GpuSvgInstance {
-                basis_xy: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
-                origin_z_aa: [
-                    svg_to_world.translation.x,
-                    svg_to_world.translation.y,
-                    world.w_axis.z,
-                    svg.aa_fringe_px.max(0.0),
-                ],
-                tint_rgba8: svg.color.pack_rgba8(),
-                flags,
-                light_layers: if svg.unlit { 0 } else { svg.light_layers },
-                node_override_offset,
-                node_override_count,
-                _pad: [0; 3],
+            let svg_view = Svg2d {
+                asset: sprite.svg.clone(),
+                size: sprite.custom_size,
+                units_per_svg_unit: sprite.svg_units_per_svg_unit,
+                aspect_mode: sprite.svg_aspect_mode,
+                bounds_mode: sprite.svg_bounds_mode,
+                anchor: sprite.anchor,
+                color: sprite.color,
+                flip_x: sprite.flip_x,
+                flip_y: sprite.flip_y,
+                blend: sprite.blend,
+                hard_edges: sprite.hard_edges,
+                aa_fringe_px: sprite.svg_aa_fringe_px,
+                light_layers: sprite.light_layers,
+                unlit: sprite.light_layers == 0,
+                visible: sprite.visible,
             };
-
-            staging.extracted.push(ExtractedSvg {
-                sort_key,
-                asset: asset.gpu,
-                blend: svg.blend,
-                scissor: None,
-                unlit: svg.unlit,
-                instance,
-            });
+            extract_one_svg(
+                entities[i],
+                &transforms[i],
+                &svg_view,
+                sort_orders.map(|s| &s[i]),
+                overrides_slice.map(|o| &o[i]),
+                members.map(|m| &m[i]),
+                &cam,
+                view_rect,
+                &assets,
+                staging_ref,
+                &mut stats,
+            );
         }
     }
 
     // Global painter's-order sort before contiguous GPU batching in upload_sprites_2d_system.
-    let staging_ref = &mut *staging;
     staging_ref.extracted.sort_by_key(|e| e.sort_key);
     staging_ref.instances.reserve(staging_ref.extracted.len());
     for entry in &staging_ref.extracted {

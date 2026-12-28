@@ -47,6 +47,7 @@ struct VertexOutput {
     nointerpolation uint prim_kind   : TEXCOORD2;
     nointerpolation uint inst_flags  : TEXCOORD3;
     nointerpolation uint light_layers: TEXCOORD4;
+    nointerpolation float aa_fringe_px : TEXCOORD5;
 };
 
 float srgb_channel_to_linear(float c) {
@@ -253,6 +254,7 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.prim_kind       = prim_kind;
     out.inst_flags      = inst_flags;
     out.light_layers    = light_layers;
+    out.aa_fringe_px    = aa_px;
     return out;
 }
 
@@ -263,7 +265,7 @@ float4 eval_svg_color(VertexOutput input) {
     if (input.prim_kind == PRIM_CURVE_CONVEX || input.prim_kind == PRIM_CURVE_CONCAVE) {
         float f = input.curve_uv.x * input.curve_uv.x - input.curve_uv.y;
         float s = (input.prim_kind == PRIM_CURVE_CONVEX) ? 1.0 : -1.0;
-        if (hard_edge) {
+        if (hard_edge || input.aa_fringe_px <= 1e-4) {
             coverage = (s * f <= 0.0) ? 1.0 : 0.0;
         } else {
             // Exact analytic chain rule using linear UV derivatives (immune to 2x2 quad helper-lane error).
@@ -271,11 +273,11 @@ float4 eval_svg_color(VertexOutput input) {
             float2 dv = float2(ddx_fine(input.curve_uv.y), ddy_fine(input.curve_uv.y));
             float2 grad = 2.0 * input.curve_uv.x * du - dv;
             float grad_len = max(length(grad), 1e-6);
-            float signed_px = f / grad_len;
+            float signed_px = f / (grad_len * input.aa_fringe_px);
             coverage = saturate(0.5 - s * signed_px);
         }
     } else if (input.prim_kind == PRIM_AA_FRINGE) {
-        if (hard_edge) {
+        if (hard_edge || input.aa_fringe_px <= 1e-4) {
             coverage = 0.0;
         } else {
             coverage = saturate(input.fringe_coverage);

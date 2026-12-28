@@ -3,13 +3,14 @@
 use std::f32::consts::{FRAC_PI_6, PI};
 
 use glam::Vec2;
-use replicant_assets::{Handle, TextureAsset};
+use replicant_assets::{Handle, SvgAsset, TextureAsset};
 use replicant_gfx::{
     BindlessTextureIndex, BlendMode2d, Color, GpuSpriteInstance, SpriteFilter, SpriteShapeKind,
 };
 use serde::{Deserialize, Serialize};
 
 use super::atlas::{AtlasRegionId, TextureAtlas};
+use super::svg::{DEFAULT_UNITS_PER_SVG_UNIT, SvgAspectMode, SvgBoundsMode};
 
 /// Coarse 2D rendering layer (`0` renders furthest back, `255` renders furthest forward).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -288,6 +289,18 @@ impl SpriteShape {
 pub struct Sprite {
     /// Managed texture asset handle (preferred for file-backed spritesheets & textures).
     pub texture: Option<Handle<TextureAsset>>,
+    /// Managed real-time vector SVG asset handle. When `Some`, this sprite renders through
+    /// the resolution-independent Loop-Blinn vector pipeline (`Svg2dRenderer`) instead of a
+    /// raster quad.
+    pub svg: Option<Handle<SvgAsset>>,
+    /// Explicit world units per SVG coordinate unit when `svg` is `Some` and `custom_size` is `None`.
+    pub svg_units_per_svg_unit: f32,
+    /// Aspect-ratio fitting policy when `svg` is `Some` and `custom_size` is `Some`.
+    pub svg_aspect_mode: SvgAspectMode,
+    /// Source bounds (`ViewBox` or `Content`) used when `svg` is `Some`.
+    pub svg_bounds_mode: SvgBoundsMode,
+    /// Straight-edge AA fringe width in physical pixels when `svg` is `Some` (default `1.0`).
+    pub svg_aa_fringe_px: f32,
     /// Direct bindless texture override (used when `texture` is `None`).
     pub bindless_texture: Option<BindlessTextureIndex>,
     /// Optional managed 2D normal-map texture asset for lit sprites.
@@ -333,6 +346,11 @@ impl Default for Sprite {
     fn default() -> Self {
         Self {
             texture: None,
+            svg: None,
+            svg_units_per_svg_unit: DEFAULT_UNITS_PER_SVG_UNIT,
+            svg_aspect_mode: SvgAspectMode::Preserve,
+            svg_bounds_mode: SvgBoundsMode::ViewBox,
+            svg_aa_fringe_px: 1.0,
             bindless_texture: None,
             normal_map: None,
             bindless_normal_map: None,
@@ -365,6 +383,18 @@ impl Sprite {
         Self {
             custom_size: Some(size),
             color: color.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a real-time vector 2D sprite backed by a managed [`SvgAsset`].
+    ///
+    /// Defaults to [`BlendMode2d::Premultiplied`] for artifact-free analytic anti-aliasing.
+    #[must_use]
+    pub fn from_svg(svg: Handle<SvgAsset>) -> Self {
+        Self {
+            svg: Some(svg),
+            blend: BlendMode2d::Premultiplied,
             ..Self::default()
         }
     }

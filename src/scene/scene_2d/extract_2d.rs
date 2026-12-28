@@ -157,7 +157,7 @@ fn extract_sprite_slice(
         return;
     }
     for (idx, (&entity, sprite)) in entities.iter().zip(sprites.iter()).enumerate() {
-        if !sprite.visible {
+        if !sprite.visible || sprite.svg.is_some() {
             continue;
         }
         let member = members.map(|m| &m[idx]);

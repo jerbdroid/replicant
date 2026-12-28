@@ -711,6 +711,16 @@ struct SpriteProxy {
     #[serde(default)]
     texture: Option<String>,
     #[serde(default)]
+    svg: Option<String>,
+    #[serde(default = "default_units_per_svg_unit")]
+    svg_units_per_svg_unit: f32,
+    #[serde(default)]
+    svg_aspect_mode: SvgAspectMode,
+    #[serde(default)]
+    svg_bounds_mode: SvgBoundsMode,
+    #[serde(default = "default_aa_fringe_px")]
+    svg_aa_fringe_px: f32,
+    #[serde(default)]
     normal_map: Option<String>,
     #[serde(default)]
     atlas: Option<String>,
@@ -762,6 +772,11 @@ fn serialize_sprite(
     let sprite = world.get::<Sprite>(entity)?;
     let proxy = SpriteProxy {
         texture: resolve_handle_path(world, sprite.texture.as_ref()),
+        svg: resolve_handle_path(world, sprite.svg.as_ref()),
+        svg_units_per_svg_unit: sprite.svg_units_per_svg_unit,
+        svg_aspect_mode: sprite.svg_aspect_mode,
+        svg_bounds_mode: sprite.svg_bounds_mode,
+        svg_aa_fringe_px: sprite.svg_aa_fringe_px,
         normal_map: resolve_handle_path(world, sprite.normal_map.as_ref()),
         atlas: resolve_handle_path(world, sprite.atlas.as_ref()),
         region: sprite.region,
@@ -793,11 +808,17 @@ fn deserialize_sprite(
 ) -> Result<(), SceneError> {
     let proxy: SpriteProxy = from_scene_value(value)?;
     let texture = load_optional_asset::<TextureAsset>(proxy.texture.as_deref(), ctx)?;
+    let svg = load_optional_asset::<SvgAsset>(proxy.svg.as_deref(), ctx)?;
     let normal_map = load_optional_asset::<TextureAsset>(proxy.normal_map.as_deref(), ctx)?;
     let atlas = load_optional_asset::<TextureAtlas>(proxy.atlas.as_deref(), ctx)?;
 
     let sprite = Sprite {
         texture,
+        svg,
+        svg_units_per_svg_unit: proxy.svg_units_per_svg_unit,
+        svg_aspect_mode: proxy.svg_aspect_mode,
+        svg_bounds_mode: proxy.svg_bounds_mode,
+        svg_aa_fringe_px: proxy.svg_aa_fringe_px,
         bindless_texture: None,
         normal_map,
         bindless_normal_map: None,

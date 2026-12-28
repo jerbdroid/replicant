@@ -37,6 +37,30 @@ pub fn resolve_sprite_world_size(
     {
         return px / ppu;
     }
+    if let Some(svg_handle) = &sprite.svg
+        && let Some(asset) =
+            assets.and_then(|s| s.get::<replicant::assets::SvgAsset>(svg_handle.id()))
+    {
+        let src = match sprite.svg_bounds_mode {
+            replicant::scene::SvgBoundsMode::ViewBox => {
+                if !asset.view_box.is_empty() {
+                    asset.view_box
+                } else {
+                    asset.content_bounds
+                }
+            }
+            replicant::scene::SvgBoundsMode::Content => {
+                if !asset.content_bounds.is_empty() {
+                    asset.content_bounds
+                } else {
+                    asset.view_box
+                }
+            }
+        };
+        if !src.is_empty() {
+            return src.size() * sprite.svg_units_per_svg_unit.max(1e-6);
+        }
+    }
     if let Some(tex_handle) = &sprite.texture
         && let Some(asset) = assets.and_then(|s| s.get(tex_handle.id()))
     {

@@ -241,10 +241,7 @@ pub struct InspectedEntity {
     /// Resolved world-space `(width, height)` of `sprite` (explicit `custom_size` or
     /// auto-sized texture/atlas dimensions divided by the active `sprite_ppu`).
     pub sprite_resolved_size: Option<Vec2>,
-    pub svg_2d: Option<replicant::scene::Svg2d>,
-    /// Relative VFS asset path of `svg_2d.asset` when assigned (e.g. `"icon.svg"`).
-    pub svg_asset_path: Option<String>,
-    /// Non-fatal SVG loader diagnostics (unsupported features, fallbacks, limits) for `svg_2d.asset`.
+    /// Non-fatal SVG loader diagnostics (unsupported features, fallbacks, limits) when `sprite.svg` is set.
     pub svg_diagnostics: Vec<String>,
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
@@ -3762,8 +3759,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let sprite = world.get::<Sprite>(entity).cloned();
         let sprite_texture_path = sprite
             .as_ref()
-            .and_then(|s| s.texture.as_ref())
-            .and_then(|h| world.resource::<AssetServer>().and_then(|srv| srv.path(h.id())))
+            .and_then(|s| {
+                let srv = world.resource::<AssetServer>()?;
+                if let Some(ref h) = s.texture {
+                    srv.path(h.id())
+                } else if let Some(ref h) = s.svg {
+                    srv.path(h.id())
+                } else {
+                    None
+                }
+            })
             .map(|p| p.path().as_str().to_string());
         let sprite_ppu = world
             .resource::<EditorCamera2d>()
@@ -3771,15 +3776,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let sprite_resolved_size = sprite.as_ref().map(|s| {
             resolve_sprite_world_size(s, world.resource::<AssetServer>(), sprite_ppu)
         });
-        let svg_2d = world.get::<replicant::scene::Svg2d>(entity).cloned();
-        let svg_asset_path = svg_2d
+        let svg_diagnostics: Vec<String> = sprite
             .as_ref()
-            .and_then(|s| s.asset.as_ref())
-            .and_then(|h| world.resource::<AssetServer>().and_then(|srv| srv.path(h.id())))
-            .map(|p| p.path().as_str().to_string());
-        let svg_diagnostics: Vec<String> = svg_2d
-            .as_ref()
-            .and_then(|s| s.asset.as_ref())
+            .and_then(|s| s.svg.as_ref())
             .and_then(|h| {
                 world
                     .resource::<AssetServer>()
@@ -3887,8 +3886,6 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             sprite,
             sprite_texture_path,
             sprite_resolved_size,
-            svg_2d,
-            svg_asset_path,
             svg_diagnostics,
             sort_order,
             camera_2d,
@@ -4134,7 +4131,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(Some(entity))
     }
 
-    /// Spawns a real-time 2D [`replicant::scene::Svg2d`] entity backed by
+    /// Spawns a real-time vector 2D [`Sprite`] entity backed by
     /// `AssetServer::load_str::<replicant::assets::SvgAsset>`.
     pub fn spawn_svg_from_asset(&mut self, rel_path: &Path) -> Result<Option<Entity>, String> {
         let edit_scene = self.edit_scene_id();
@@ -4157,7 +4154,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let world = app.world_mut();
         let entity = spawn_spatial(world, Transform::IDENTITY);
         let _ = world.add_component(entity, Name::new(label));
-        let _ = world.add_component(entity, replicant::scene::Svg2d::from_handle(handle));
+        let _ = world.add_component(entity, Sprite::from_svg(handle));
         let _ = world.add_component(entity, SortOrder2d::new(SortingLayer::default(), 0));
         if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
             let _ = mgr.register_entity(world, entity, edit_scene);
@@ -4166,7 +4163,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
 
         self.active_tab_mut().selected = Some(entity);
         self.sync_gizmo_selection();
-        self.last_status = Some(format!("Spawned SVG from {vfs_str}"));
+        self.last_status = Some(format!("Spawned SVG sprite from {vfs_str}"));
         Ok(Some(entity))
     }
 
@@ -4181,48 +4178,6 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         collect_svg_files(root, root, &mut out);
         out.sort();
         out
-    }
-
-    /// Assigns or clears the [`replicant::assets::SvgAsset`] on an existing 2D [`replicant::scene::Svg2d`]
-    /// entity via an undoable command.
-    pub fn set_svg_asset(
-        &mut self,
-        entity: Entity,
-        rel_path: Option<&str>,
-    ) -> Result<(), String> {
-        let (old_svg, next_svg, status) = {
-            let Some(app) = self.app.as_mut() else {
-                return Err("EngineHost is shut down".to_string());
-            };
-            let old_svg = app
-                .world()
-                .get::<replicant::scene::Svg2d>(entity)
-                .cloned()
-                .ok_or_else(|| "Entity does not have an Svg2d component".to_string())?;
-            let mut next_svg = old_svg.clone();
-            let status = if let Some(raw_path) = rel_path {
-                let vfs_str = raw_path.replace('\\', "/");
-                let handle = app
-                    .world_mut()
-                    .resource_mut::<AssetServer>()
-                    .ok_or_else(|| "AssetServer missing".to_string())?
-                    .load_str::<replicant::assets::SvgAsset>(&vfs_str)
-                    .map_err(|e| e.to_string())?;
-                next_svg.asset = Some(handle);
-                format!("Assigned SVG {vfs_str}")
-            } else {
-                next_svg.asset = None;
-                "Cleared SVG asset".to_string()
-            };
-            (old_svg, next_svg, status)
-        };
-
-        self.execute_command(Box::new(
-            crate::commands::SetComponentCommand::new(entity, Some(old_svg), Some(next_svg))
-                .with_label("Set Svg2d Asset"),
-        ))?;
-        self.last_status = Some(status);
-        Ok(())
     }
 
     /// Copies external asset files (e.g., `.svg`, `.png`, `.jpg`) into the project's
@@ -4285,8 +4240,19 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         out
     }
 
-    /// Assigns or clears the [`TextureAsset`] on an existing 2D [`Sprite`] entity via an undoable
-    /// command. Passing `None` reverts the sprite to a solid-color quad/shape.
+    /// Lists all sprite-assignable assets (both raster textures and `.svg` vector files) under
+    /// the active `assets_root` as sorted VFS-relative paths.
+    #[must_use]
+    pub fn list_sprite_assets(&self) -> Vec<String> {
+        let mut out = self.list_texture_assets();
+        out.extend(self.list_svg_assets());
+        out.sort();
+        out
+    }
+
+    /// Assigns or clears the [`TextureAsset`] or [`replicant::assets::SvgAsset`] on an existing
+    /// 2D [`Sprite`] entity via an undoable command. Passing `None` reverts the sprite to a
+    /// solid-color quad/shape.
     pub fn set_sprite_texture(
         &mut self,
         entity: Entity,
@@ -4304,22 +4270,44 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             let mut next_sprite = old_sprite.clone();
             let status = if let Some(raw_path) = rel_path {
                 let vfs_str = raw_path.replace('\\', "/");
-                let handle = app
-                    .world_mut()
-                    .resource_mut::<AssetServer>()
-                    .ok_or_else(|| "AssetServer missing".to_string())?
-                    .load_str::<TextureAsset>(&vfs_str)
-                    .map_err(|e| e.to_string())?;
-                next_sprite.texture = Some(handle);
-                next_sprite.bindless_texture = None;
-                next_sprite.atlas = None;
-                next_sprite.region = None;
-                next_sprite.uv_rect = None;
-                format!("Assigned texture {vfs_str}")
+                if vfs_str.to_ascii_lowercase().ends_with(".svg") {
+                    let handle = app
+                        .world_mut()
+                        .resource_mut::<AssetServer>()
+                        .ok_or_else(|| "AssetServer missing".to_string())?
+                        .load_str::<replicant::assets::SvgAsset>(&vfs_str)
+                        .map_err(|e| e.to_string())?;
+                    next_sprite.svg = Some(handle);
+                    next_sprite.texture = None;
+                    next_sprite.bindless_texture = None;
+                    next_sprite.atlas = None;
+                    next_sprite.region = None;
+                    next_sprite.uv_rect = None;
+                    next_sprite.custom_size = None;
+                    if next_sprite.blend == replicant::BlendMode2d::Alpha {
+                        next_sprite.blend = replicant::BlendMode2d::Premultiplied;
+                    }
+                    format!("Assigned SVG {vfs_str}")
+                } else {
+                    let handle = app
+                        .world_mut()
+                        .resource_mut::<AssetServer>()
+                        .ok_or_else(|| "AssetServer missing".to_string())?
+                        .load_str::<TextureAsset>(&vfs_str)
+                        .map_err(|e| e.to_string())?;
+                    next_sprite.texture = Some(handle);
+                    next_sprite.svg = None;
+                    next_sprite.bindless_texture = None;
+                    next_sprite.atlas = None;
+                    next_sprite.region = None;
+                    next_sprite.uv_rect = None;
+                    format!("Assigned texture {vfs_str}")
+                }
             } else {
                 next_sprite.texture = None;
+                next_sprite.svg = None;
                 next_sprite.bindless_texture = None;
-                "Cleared sprite texture".to_string()
+                "Cleared sprite asset".to_string()
             };
             (old_sprite, next_sprite, status)
         };
@@ -6530,13 +6518,13 @@ mod tests {
         let entries = host.list_assets_dir(Path::new("icons"));
         assert!(entries.iter().any(|e| e.name == "badge.svg" && e.kind == AssetKind::Svg));
 
-        // 2. Spawn SVG sprite from imported asset.
+        // 2. Spawn unified 2D Sprite from imported SVG asset.
         let entity = host
             .spawn_svg_from_asset(Path::new("icons/badge.svg"))
             .expect("spawn_svg_from_asset")
             .expect("entity spawned");
         assert_eq!(
-            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            host.inspect_selected().and_then(|i| i.sprite_texture_path),
             Some("icons/badge.svg".to_string())
         );
 
@@ -6545,10 +6533,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .world()
-            .get::<replicant::scene::Svg2d>(entity)
-            .and_then(|s| s.asset.as_ref())
+            .get::<Sprite>(entity)
+            .and_then(|s| s.svg.as_ref())
             .map(|h| h.id())
-            .expect("Svg2d handle");
+            .expect("Sprite.svg handle");
 
         let mut loaded = false;
         for _ in 0..30 {
@@ -6570,7 +6558,7 @@ mod tests {
         }
         assert!(loaded, "imported badge.svg should load as SvgAsset");
 
-        // 3. 2D viewport picking hits the loaded 2x2 SVG entity.
+        // 3. 2D viewport picking hits the loaded 2x2 SVG Sprite entity.
         let world = host.app.as_ref().unwrap().world();
         let layer = world.resource::<EditorCamera2d>().unwrap().render_layers;
         assert_eq!(
@@ -6578,19 +6566,19 @@ mod tests {
             Some(entity)
         );
 
-        // 4. Swap SVG asset via Inspector API, undo, and clear.
-        host.set_svg_asset(entity, Some("icons/alt.svg")).unwrap();
+        // 4. Swap SVG asset via unified Sprite Inspector API (`set_sprite_texture`), undo, and clear.
+        host.set_sprite_texture(entity, Some("icons/alt.svg")).unwrap();
         assert_eq!(
-            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            host.inspect_selected().and_then(|i| i.sprite_texture_path),
             Some("icons/alt.svg".to_string())
         );
         host.undo().unwrap();
         assert_eq!(
-            host.inspect_selected().and_then(|i| i.svg_asset_path),
+            host.inspect_selected().and_then(|i| i.sprite_texture_path),
             Some("icons/badge.svg".to_string())
         );
-        host.set_svg_asset(entity, None).unwrap();
-        assert_eq!(host.inspect_selected().and_then(|i| i.svg_asset_path), None);
+        host.set_sprite_texture(entity, None).unwrap();
+        assert_eq!(host.inspect_selected().and_then(|i| i.sprite_texture_path), None);
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_root);
