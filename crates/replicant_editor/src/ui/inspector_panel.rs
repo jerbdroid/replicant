@@ -5707,10 +5707,17 @@ impl InspectorPanel {
         entity: Entity,
         occluder: LightOccluder2d,
         sprite_info: Option<(SpriteShape, Vec2, Vec2)>,
+        sprite_occluder_segments: Option<Vec<[Vec2; 2]>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("LightOccluder2d");
         let following_sprite = occluder.match_sprite && sprite_info.is_some();
+        let resolved_sprite_segments: Option<Vec<[Vec2; 2]>> =
+            sprite_occluder_segments.or_else(|| {
+                sprite_info.map(|(shape, size, anchor)| {
+                    LightOccluder2d::from_sprite_shape(shape, size, anchor).segments
+                })
+            });
         let o_remove = occluder.clone();
         let o_toggle = occluder.clone();
         let o_follow = occluder.clone();
@@ -5774,7 +5781,7 @@ impl InspectorPanel {
             }),
         ));
 
-        if let Some((shape, size, anchor)) = sprite_info {
+        if let Some(follow_segments) = resolved_sprite_segments.clone() {
             top_row = top_row.child(small_chip(
                 "occ-follow-sprite",
                 "Follow Sprite",
@@ -5782,8 +5789,7 @@ impl InspectorPanel {
                 cx.listener(move |this, _, _, cx| {
                     let mut next = o_follow.clone();
                     next.match_sprite = !next.match_sprite;
-                    next.segments =
-                        LightOccluder2d::from_sprite_shape(shape, size, anchor).segments;
+                    next.segments = follow_segments.clone();
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_follow.clone()), Some(next))
@@ -5933,20 +5939,21 @@ impl InspectorPanel {
         );
 
         if following_sprite {
-            let (shape, size, anchor) = sprite_info.unwrap();
-            let resolved_len =
-                LightOccluder2d::from_sprite_shape(shape, size, anchor).segments.len();
+            let bake_segments = resolved_sprite_segments.clone().unwrap_or_default();
+            let resolved_len = bake_segments.len();
             top_row = top_row.child(small_chip(
                 "occ-bake-custom",
                 "Bake to Custom",
                 false,
                 cx.listener(move |this, _, _, cx| {
-                    let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
-                    next.enabled = o_bake.enabled;
-                    next.match_sprite = false;
-                    next.shadow_layers = o_bake.shadow_layers;
-                    next.cull_mode = o_bake.cull_mode;
-                    next.shadow_group = o_bake.shadow_group;
+                    let next = LightOccluder2d {
+                        segments: bake_segments.clone(),
+                        enabled: o_bake.enabled,
+                        match_sprite: false,
+                        shadow_layers: o_bake.shadow_layers,
+                        cull_mode: o_bake.cull_mode,
+                        shadow_group: o_bake.shadow_group,
+                    };
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_bake.clone()), Some(next))
@@ -5994,18 +6001,20 @@ impl InspectorPanel {
                     );
                 }),
             ))
-            .when_some(sprite_info, |row, (shape, size, anchor)| {
+            .when_some(resolved_sprite_segments, |row, match_segments| {
                 row.child(small_chip(
                     "occ-preset-match-sprite",
                     "Match Sprite",
                     false,
                     cx.listener(move |this, _, _, cx| {
-                        let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
-                        next.enabled = o_match.enabled;
-                        next.match_sprite = false;
-                        next.shadow_layers = o_match.shadow_layers;
-                        next.cull_mode = o_match.cull_mode;
-                        next.shadow_group = o_match.shadow_group;
+                        let next = LightOccluder2d {
+                            segments: match_segments.clone(),
+                            enabled: o_match.enabled,
+                            match_sprite: false,
+                            shadow_layers: o_match.shadow_layers,
+                            cull_mode: o_match.cull_mode,
+                            shadow_group: o_match.shadow_group,
+                        };
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
@@ -8095,14 +8104,20 @@ impl Render for InspectorPanel {
                 body = body.child(self.render_light_2d_card(entity, light, cx));
             }
             if let Some(occluder) = info.light_occluder_2d.clone() {
-                let sprite_info = info
-                    .sprite
-                    .as_ref()
-                    .map(|s| (s.shape, s.custom_size.unwrap_or(Vec2::ONE), s.anchor));
+                let sprite_info = info.sprite.as_ref().map(|s| {
+                    (
+                        s.shape,
+                        info.sprite_resolved_size
+                            .or(s.custom_size)
+                            .unwrap_or(Vec2::ONE),
+                        s.anchor,
+                    )
+                });
                 body = body.child(self.render_light_occluder_2d_card(
                     entity,
                     occluder,
                     sprite_info,
+                    info.sprite_occluder_segments.clone(),
                     cx,
                 ));
             }

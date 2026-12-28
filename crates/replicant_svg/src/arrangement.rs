@@ -1081,6 +1081,230 @@ pub fn build_planar_arrangement(
     }
 }
 
+/// Computes the exact planar boolean **intersection** of `contours` (under `fill_rule`) with
+/// one or more nested clip paths `(clip_contours, clip_fill_rule)`, returning strictly oriented
+/// Loop-Blinn boundary edges and closed loops with zero stencil buffer required.
+pub fn build_clipped_planar_arrangement(
+    contours: &[SvgContour],
+    fill_rule: SvgFillRule,
+    clips: &[(&[SvgContour], SvgFillRule)],
+    cubic_tolerance: f32,
+) -> PlanarArrangementResult {
+    if clips.is_empty() {
+        return build_planar_arrangement(contours, fill_rule, cubic_tolerance);
+    }
+
+    let path_segs = normalize_contours_to_planar(contours, cubic_tolerance);
+    if path_segs.is_empty() {
+        return PlanarArrangementResult::default();
+    }
+
+    let mut clip_seg_sets: Vec<(Vec<PlanarSeg>, SvgFillRule)> = Vec::with_capacity(clips.len());
+    for &(c_contours, c_rule) in clips {
+        let cs = normalize_contours_to_planar(c_contours, cubic_tolerance);
+        if cs.is_empty() {
+            return PlanarArrangementResult::default();
+        }
+        clip_seg_sets.push((cs, c_rule));
+    }
+
+    // Build combined segment list so all path-vs-clip and clip-vs-clip intersections are split.
+    let mut combined = path_segs.clone();
+    for (cs, _) in &clip_seg_sets {
+        combined.extend_from_slice(cs);
+    }
+
+    let mut bounds = Aabb64 {
+        min: DVec2::splat(f64::INFINITY),
+        max: DVec2::splat(f64::NEG_INFINITY),
+    };
+    for s in &combined {
+        let b = s.control_aabb();
+        bounds.min = bounds.min.min(b.min);
+        bounds.max = bounds.max.max(b.max);
+    }
+    let extent = (bounds.max - bounds.min).max_element().max(1.0);
+    let weld_eps = (extent * 1e-6).max(1e-7);
+
+    let split_all = split_at_intersections(&combined, weld_eps);
+
+    // Deduplicate all candidate boundary edges.
+    let mut welder = VertexWelder::new(weld_eps);
+    let mut all_edges: Vec<ArrangementEdge> = Vec::new();
+    let mut pair_buckets: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for seg in split_all {
+        let v0 = welder.insert(seg.start());
+        let v1 = welder.insert(seg.end());
+        if v0 == v1 {
+            continue;
+        }
+        let p0 = welder.vertices[v0];
+        let p1 = welder.vertices[v1];
+        let snapped = match seg {
+            PlanarSeg::Line { .. } => PlanarSeg::Line { p0, p1 },
+            PlanarSeg::Quad { p1: ctrl, .. } => PlanarSeg::Quad { p0, p1: ctrl, p2: p1 },
+        };
+        let (key, canonical_seg) = if v0 < v1 {
+            ((v0, v1), snapped)
+        } else {
+            ((v1, v0), snapped.reversed())
+        };
+        let mid = canonical_seg.eval(0.5);
+        let exists = pair_buckets.get(&key).is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|&eid| all_edges[eid].seg.eval(0.5).distance(mid) <= weld_eps * 2.0)
+        });
+        if !exists {
+            let eid = all_edges.len();
+            all_edges.push(ArrangementEdge {
+                seg: canonical_seg,
+                weight: 1,
+            });
+            pair_buckets.entry(key).or_default().push(eid);
+        }
+    }
+
+    // Build exact winding evaluators for path and each clip region independently.
+    let path_eval: Vec<ArrangementEdge> = path_segs
+        .iter()
+        .map(|&seg| ArrangementEdge { seg, weight: 1 })
+        .collect();
+    let clip_evals: Vec<(Vec<ArrangementEdge>, SvgFillRule)> = clip_seg_sets
+        .iter()
+        .map(|(segs, rule)| {
+            (
+                segs.iter()
+                    .map(|&seg| ArrangementEdge { seg, weight: 1 })
+                    .collect(),
+                *rule,
+            )
+        })
+        .collect();
+
+    let eval_clipped_fill = |q: DVec2| -> bool {
+        if !is_filled(evaluate_winding(&path_eval, q), fill_rule) {
+            return false;
+        }
+        clip_evals
+            .iter()
+            .all(|(ce, cr)| is_filled(evaluate_winding(ce, q), *cr))
+    };
+
+    let mut oriented_segs: Vec<PlanarSeg> = Vec::new();
+    for (ei, e) in all_edges.iter().enumerate() {
+        let mid = e.seg.eval(0.5);
+        let tan = e.seg.tangent(0.5);
+        let tan_len = tan.length();
+        if tan_len <= 1e-12 {
+            continue;
+        }
+        let left_n = DVec2::new(-tan.y / tan_len, tan.x / tan_len);
+        let mut min_dist = extent * 1e-3;
+        for (oj, other) in all_edges.iter().enumerate() {
+            if oj == ei {
+                continue;
+            }
+            let d = other.seg.min_distance_to_point(mid);
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+        let probe_dist = (min_dist * 0.25).max(weld_eps * 0.25);
+
+        let left_filled = eval_clipped_fill(mid + left_n * probe_dist);
+        let right_filled = eval_clipped_fill(mid - left_n * probe_dist);
+
+        if left_filled && !right_filled {
+            oriented_segs.push(e.seg);
+        } else if !left_filled && right_filled {
+            oriented_segs.push(e.seg.reversed());
+        }
+    }
+
+    if oriented_segs.is_empty() {
+        return PlanarArrangementResult::default();
+    }
+
+    // Isolate surviving boundary curve control triangles.
+    const MAX_ISOLATION_PASSES: usize = 8;
+    for _ in 0..MAX_ISOLATION_PASSES {
+        let mut next = Vec::with_capacity(oriented_segs.len());
+        let mut any_split = false;
+        for (i, &seg) in oriented_segs.iter().enumerate() {
+            match seg {
+                PlanarSeg::Line { .. } => next.push(seg),
+                PlanarSeg::Quad { p0, p1, p2 } => {
+                    let overlaps = oriented_segs.iter().enumerate().any(|(j, &other)| {
+                        j != i && quad_control_triangle_overlaps_edge(p0, p1, p2, other, weld_eps)
+                    });
+                    if overlaps && p0.distance(p2) > weld_eps * 4.0 {
+                        let (l, r) = split_quad(p0, p1, p2, 0.5);
+                        next.push(PlanarSeg::Quad {
+                            p0: l.0,
+                            p1: l.1,
+                            p2: l.2,
+                        });
+                        next.push(PlanarSeg::Quad {
+                            p0: r.0,
+                            p1: r.1,
+                            p2: r.2,
+                        });
+                        any_split = true;
+                    } else {
+                        next.push(seg);
+                    }
+                }
+            }
+        }
+        oriented_segs = next;
+        if !any_split {
+            break;
+        }
+    }
+
+    let mut boundary_edges = Vec::with_capacity(oriented_segs.len());
+    for seg in &oriented_segs {
+        match *seg {
+            PlanarSeg::Line { p0, p1 } => {
+                boundary_edges.push(BoundaryEdge::Line {
+                    p0: p0.as_vec2(),
+                    p1: p1.as_vec2(),
+                });
+            }
+            PlanarSeg::Quad { p0, p1, p2 } => {
+                if is_quad_collinear(p0, p1, p2, weld_eps) {
+                    boundary_edges.push(BoundaryEdge::Line {
+                        p0: p0.as_vec2(),
+                        p1: p2.as_vec2(),
+                    });
+                } else {
+                    let cross = (p2 - p0).perp_dot(p1 - p0);
+                    if cross > 0.0 {
+                        boundary_edges.push(BoundaryEdge::CurveConcave {
+                            p0: p0.as_vec2(),
+                            p1: p1.as_vec2(),
+                            p2: p2.as_vec2(),
+                        });
+                    } else {
+                        boundary_edges.push(BoundaryEdge::CurveConvex {
+                            p0: p0.as_vec2(),
+                            p1: p1.as_vec2(),
+                            p2: p2.as_vec2(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let boundary_loops = assemble_boundary_loops(&oriented_segs, weld_eps);
+    PlanarArrangementResult {
+        boundary_edges,
+        boundary_loops,
+    }
+}
+
 fn assemble_boundary_loops(segs: &[PlanarSeg], weld_eps: f64) -> Vec<Vec<usize>> {
     let mut welder = VertexWelder::new(weld_eps * 2.0);
     let mut edge_verts: Vec<(usize, usize)> = Vec::with_capacity(segs.len());

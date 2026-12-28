@@ -31,8 +31,8 @@ use crate::scene::{
     ParticleEffect2dLoader, SpriteExtractionStats, SvgExtractionStats, TextureAtlasLoader,
     TilemapExtractionStats, advance_sprite_animations_system, clear_frame_2d_system,
     clear_frame_svg_2d_system, extract_lighting_2d_system, extract_particles_2d_system,
-    extract_sprites_2d_system, extract_svgs_2d_system, extract_tilemaps_2d_system,
-    simulate_particles_2d_system, sync_camera_2d_viewport_system,
+    extract_sprites_2d_system, extract_svg_occluders_2d_system, extract_svgs_2d_system,
+    extract_tilemaps_2d_system, simulate_particles_2d_system, sync_camera_2d_viewport_system,
 };
 
 /// Main-thread GPU state owned by [`Sprite2dPlugin`] when a [`GraphicsEngine`] is present.
@@ -603,7 +603,9 @@ impl Plugin for Sprite2dPlugin {
                     .chain()
                     .in_set(RenderSet::Extract),
                 extract_svgs_2d_system.in_set(RenderSet::Extract),
-                extract_lighting_2d_system.in_set(RenderSet::Extract),
+                (extract_lighting_2d_system, extract_svg_occluders_2d_system)
+                    .chain()
+                    .in_set(RenderSet::Extract),
             ),
         );
 
@@ -1036,6 +1038,122 @@ mod tests {
         let ctx = SerializeContext::new(&entity_map);
         let serialized = reg.serialize_entity(built.world(), svg_entity, &ctx).unwrap();
         assert!(serialized.contains_key(crate::scene::TYPE_NAME_SVG_2D));
+
+        built.shutdown().unwrap();
+    }
+
+    #[test]
+    fn svg_phase5_occluder_extraction_populates_light_staging() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use replicant_assets::{AssetServer, SvgAsset};
+        use replicant_gfx::GraphicsConfig;
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+
+        use crate::plugins::{
+            AssetPlugin, DefaultPlugins, GraphicsPlugin, TaskPoolPlugin, ViewportRenderPlugin,
+            WindowPlugin,
+        };
+        use crate::scene::{
+            AmbientLight2d, Camera2d, FrameLight2dStaging, LightOccluder2d, PointLight2d, Sprite,
+            Transform, spawn_spatial,
+        };
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline())
+                .set(WindowPlugin::disabled())
+                .set(GraphicsPlugin::headless(GraphicsConfig {
+                    application_name: "replicant_svg_2d_phase5_occluder_test".to_string(),
+                    enable_validation: false,
+                    ..GraphicsConfig::default()
+                }))
+                .disable::<ViewportRenderPlugin>()
+                .add(Sprite2dPlugin::default())
+                .add(Render2dPlugin),
+        );
+        let mut built = app.build().unwrap();
+
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <rect x="20" y="20" width="60" height="60" fill="#ffffff"/>
+        </svg>"##;
+        let backend = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("box.svg", svg_bytes.to_vec())
+                .unwrap(),
+        );
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend);
+
+        let svg_handle = built
+            .world()
+            .resource::<AssetServer>()
+            .unwrap()
+            .load_str::<SvgAsset>("box.svg")
+            .unwrap();
+
+        built
+            .world_mut()
+            .insert_resource(AmbientLight2d::new([0.1, 0.1, 0.1], 1.0));
+
+        let cam = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built
+            .world_mut()
+            .add_component(cam, Camera2d::fixed_height(10.0).with_viewport(800, 600))
+            .unwrap();
+
+        let light = spawn_spatial(built.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+        built
+            .world_mut()
+            .add_component(
+                light,
+                PointLight2d::new([1.0, 1.0, 1.0], 1.0, 8.0).with_shadows(true, 0.1),
+            )
+            .unwrap();
+
+        let occ_entity = spawn_spatial(built.world_mut(), Transform::from_xyz(1.0, 0.0, 0.0));
+        built
+            .world_mut()
+            .add_component(occ_entity, Sprite::from_svg(svg_handle.clone()))
+            .unwrap();
+        built
+            .world_mut()
+            .add_component(occ_entity, LightOccluder2d::default().with_match_sprite(true))
+            .unwrap();
+
+        built.run_startup().unwrap();
+
+        let mut loaded = false;
+        for _ in 0..20 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+            if built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(svg_handle.id())
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded, "box.svg should load");
+
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        let light_staging = built.world().resource::<FrameLight2dStaging>().unwrap();
+        assert!(light_staging.active);
+        assert_eq!(
+            light_staging.occluders.len(),
+            4,
+            "SVG rectangle with LightOccluder2d::matching_sprite() should emit 4 vector occluder segments"
+        );
 
         built.shutdown().unwrap();
     }

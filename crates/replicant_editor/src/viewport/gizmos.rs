@@ -533,7 +533,7 @@ pub fn draw_editor_2d_gizmos_system(
     let mut resolved_segments = Vec::new();
     for (entity, gtf, occluder) in occluder_query.iter() {
         let sprite = sprite_query.get(entity).map(|(_, s)| s);
-        occluder.resolve_segments(sprite, &mut resolved_segments);
+        occluder.resolve_segments_with_assets(sprite, Some(&assets), &mut resolved_segments);
         if resolved_segments.is_empty() {
             continue;
         }

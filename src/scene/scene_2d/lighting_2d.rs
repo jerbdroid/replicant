@@ -5,16 +5,19 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
-use glam::{Vec2, Vec3};
+use glam::{Affine2, Mat4, Vec2, Vec3};
+use replicant_assets::{AssetServer, SvgAsset};
 use replicant_gfx::{
     GpuEmissive2d, GpuLight2d, GpuOccluderSegment2d, GpuOptics2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
     LIGHT_2D_FLAG_FRUSTUM, Light2dTraceMode, LightingDebugView2d, OCCLUDER_2D_CULL_BACK,
     OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
+use replicant_svg::SvgOccluderData;
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::sprite::{Sprite, SpriteShape};
+use super::svg::{Svg2d, compute_svg_to_world_affine};
 use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -931,13 +934,84 @@ impl LightOccluder2d {
         occ
     }
 
+    /// Builds a [`LightOccluder2d`] from decoupled [`SvgOccluderData`] transformed by `svg_to_local`.
+    #[must_use]
+    pub fn from_svg_occluder_data(data: &SvgOccluderData, svg_to_local: Affine2) -> Self {
+        let mut segments = Vec::new();
+        let flipped = svg_to_local.matrix2.determinant() < 0.0;
+        for contour in &data.contours {
+            if contour.points.len() < 2 {
+                continue;
+            }
+            let n = contour.points.len();
+            let edge_count = if contour.closed { n } else { n - 1 };
+            for i in 0..edge_count {
+                let mut a = svg_to_local.transform_point2(contour.points[i]);
+                let mut b = svg_to_local.transform_point2(contour.points[(i + 1) % n]);
+                if flipped {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if a.distance_squared(b) > 1e-10 {
+                    segments.push([a, b]);
+                }
+            }
+        }
+        Self {
+            segments,
+            enabled: true,
+            match_sprite: false,
+            shadow_layers: default_shadow_layers(),
+            cull_mode: ShadowCullMode2d::default(),
+            shadow_group: 0,
+        }
+    }
+
     /// Resolves the effective local-space segments for this occluder into `out`,
-    /// deriving them from `sprite` when [`Self::match_sprite`] is `true` and `sprite` is `Some`.
+    /// deriving them from `sprite` (including `Sprite::svg` via `SvgAsset::occluder_data`)
+    /// when [`Self::match_sprite`] is `true` and `sprite` is `Some`.
     pub fn resolve_segments(&self, sprite: Option<&Sprite>, out: &mut Vec<[Vec2; 2]>) {
+        self.resolve_segments_with_assets(sprite, None, out);
+    }
+
+    /// Resolves effective local-space segments using `assets` when `sprite.svg` is set.
+    pub fn resolve_segments_with_assets(
+        &self,
+        sprite: Option<&Sprite>,
+        assets: Option<&AssetServer>,
+        out: &mut Vec<[Vec2; 2]>,
+    ) {
         out.clear();
         if self.match_sprite
             && let Some(sprite) = sprite
         {
+            if let Some(ref svg_handle) = sprite.svg
+                && let Some(asset) = assets.and_then(|s| s.get::<SvgAsset>(svg_handle.id()))
+            {
+                let svg_view = Svg2d {
+                    asset: sprite.svg.clone(),
+                    size: sprite.custom_size,
+                    units_per_svg_unit: sprite.svg_units_per_svg_unit,
+                    aspect_mode: sprite.svg_aspect_mode,
+                    bounds_mode: sprite.svg_bounds_mode,
+                    anchor: sprite.anchor,
+                    color: sprite.color,
+                    flip_x: sprite.flip_x,
+                    flip_y: sprite.flip_y,
+                    blend: sprite.blend,
+                    hard_edges: sprite.hard_edges,
+                    aa_fringe_px: sprite.svg_aa_fringe_px,
+                    light_layers: sprite.light_layers,
+                    unlit: sprite.light_layers == 0,
+                    visible: sprite.visible,
+                };
+                let (svg_to_local, _) = compute_svg_to_world_affine(&svg_view, asset, Mat4::IDENTITY);
+                let derived = Self::from_svg_occluder_data(&asset.occluder_data, svg_to_local);
+                out.extend_from_slice(&derived.segments);
+                return;
+            }
+            if sprite.svg.is_some() {
+                return;
+            }
             let derived = Self::from_sprite(sprite);
             out.extend_from_slice(&derived.segments);
         } else {
@@ -1421,6 +1495,138 @@ pub fn extract_lighting_2d_system(
             }
         });
     }
+}
+
+/// Worker-eligible companion system to [`extract_lighting_2d_system`] that extracts vector
+/// shadow-occluder segments for [`Sprite`] entities backed by an [`SvgAsset`](replicant_assets::SvgAsset)
+/// when [`LightOccluder2d::match_sprite`] is enabled.
+///
+/// Chained immediately after [`extract_lighting_2d_system`] in `RenderSet::Extract` so
+/// [`FrameLight2dStaging`] receives exact SVG outline occluders without requiring
+/// `AssetServer` in standalone lighting unit tests.
+pub fn extract_svg_occluders_2d_system(
+    mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
+    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d, &Sprite, Option<&SceneMember>)>,
+    assets: Res<AssetServer>,
+    mut staging: ResMut<FrameLight2dStaging>,
+    mut stats: ResMut<Light2dExtractionStats>,
+) {
+    if !staging.active {
+        return;
+    }
+
+    let gi_enabled = staging.mode == LightingMode2d::RayTraced && staging.ray_traced.enable_gi;
+    let mut any_shadow_caster = false;
+    let mut active_shadow_mask_or: u32 = 0;
+    let mut max_light_radius: f32 = 0.0;
+    for light in &staging.lights {
+        if (light.flags & LIGHT_2D_FLAG_CASTS_SHADOWS) != 0 && light.shadow_mask != 0 {
+            any_shadow_caster = true;
+            active_shadow_mask_or |= light.shadow_mask;
+            max_light_radius = max_light_radius.max(light.pos_radius_falloff[2]);
+        }
+    }
+
+    let need_occluders = (any_shadow_caster && active_shadow_mask_or != 0) || gi_enabled;
+    if !need_occluders {
+        return;
+    }
+
+    let mut active_cam: Option<(Entity, GlobalTransform, Camera2d)> = None;
+    cameras.for_each_slices(|entities, (tfs, cams, members)| {
+        for (idx, (tf, cam)) in tfs.iter().zip(cams.iter()).enumerate() {
+            let member = members.map(|m| &m[idx]);
+            if !cam.active || !camera_is_visible(member) {
+                continue;
+            }
+            let entity = entities[idx];
+            if prefer_active_camera_2d(
+                active_cam.as_ref().map(|(e, _, prev)| (*e, prev)),
+                (entity, cam),
+            ) {
+                active_cam = Some((entity, *tf, *cam));
+            }
+        }
+    });
+
+    let Some((_, cam_tf, cam)) = active_cam else {
+        return;
+    };
+
+    let max_occluders = match staging.mode {
+        LightingMode2d::Analytical => usize::MAX,
+        LightingMode2d::RayTraced => staging.ray_traced.max_bvh_occluders.max(1) as usize,
+    };
+    let effective_layer_mask = if gi_enabled {
+        u32::MAX
+    } else {
+        active_shadow_mask_or
+    };
+
+    let view_rect = cam.world_rect(&cam_tf);
+    let pad_world = if gi_enabled {
+        let half = cam.half_extents();
+        let px_w = (half.x * 2.0) / (staging.scene_dims.0.max(1) as f32);
+        let px_h = (half.y * 2.0) / (staging.scene_dims.1.max(1) as f32);
+        Vec2::new(px_w, px_h) * staging.ray_traced.viewport_padding_px.clamp(0.0, 512.0)
+    } else {
+        Vec2::ZERO
+    };
+    let margin = Vec2::splat(max_light_radius).max(pad_world);
+    let occ_cull_rect = Rect2d::new(view_rect.min - margin, view_rect.max + margin);
+
+    let mut resolved_segments = Vec::new();
+    occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
+        for (idx, ((tf, occ), sprite)) in tfs
+            .iter()
+            .zip(occ_slice.iter())
+            .zip(sprites.iter())
+            .enumerate()
+        {
+            if staging.occluders.len() >= max_occluders {
+                break;
+            }
+            if !occ.enabled || !occ.match_sprite || sprite.svg.is_none() {
+                continue;
+            }
+            let member = members.map(|m| &m[idx]);
+            if (occ.shadow_layers & effective_layer_mask) == 0
+                || !entity_visible_to_layers(member, cam.render_layers)
+            {
+                continue;
+            }
+            occ.resolve_segments_with_assets(Some(sprite), Some(&assets), &mut resolved_segments);
+            if resolved_segments.is_empty() {
+                continue;
+            }
+            let mat = tf.to_mat4();
+            let flipped = (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
+            let occ_flags = occ.cull_mode.to_gpu_flags();
+            for &[la, lb] in &resolved_segments {
+                if staging.occluders.len() >= max_occluders {
+                    break;
+                }
+                let mut wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
+                let mut wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+                if flipped {
+                    std::mem::swap(&mut wa, &mut wb);
+                }
+                let seg_rect = Rect2d::new(wa.min(wb), wa.max(wb));
+                if cam.culling && !occ_cull_rect.intersects(seg_rect) {
+                    continue;
+                }
+                staging.occluders.push(GpuOccluderSegment2d {
+                    a: [wa.x, wa.y],
+                    b: [wb.x, wb.y],
+                    shadow_layers: occ.shadow_layers,
+                    flags: occ_flags,
+                    shadow_group: occ.shadow_group,
+                    _pad: 0,
+                });
+                stats.submitted_occluder_segments += 1;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

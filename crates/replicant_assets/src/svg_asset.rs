@@ -10,8 +10,8 @@
 use replicant_gfx::SvgAssetGpu;
 use replicant_svg::{
     DecodedSvgGeometry, LoopBlinnQuadraticBackend, SvgDiagnostic, SvgDocument, SvgFallbackPolicy,
-    SvgGeometryBackend, SvgGeometryStats, SvgLoadLimits, SvgRect, parse_svg,
-    validate_decoded_geometry,
+    SvgGeometryBackend, SvgGeometryStats, SvgIsolationRange, SvgLoadLimits, SvgOccluderData,
+    SvgRect, parse_svg, validate_decoded_geometry,
 };
 
 use crate::asset::{Asset, AssetLoader, GpuUploadContext, LoadContext, LoadedDependencies};
@@ -33,6 +33,8 @@ pub struct SvgAsset {
     pub view_box: SvgRect,
     pub content_bounds: SvgRect,
     pub geometry_bounds: SvgRect,
+    pub occluder_data: SvgOccluderData,
+    pub isolation_groups: Vec<SvgIsolationRange>,
     pub diagnostics: Vec<SvgDiagnostic>,
     pub stats: SvgGeometryStats,
 }
@@ -87,6 +89,8 @@ impl Asset for SvgAsset {
             view_box: decoded.geometry.view_box,
             content_bounds: decoded.geometry.content_bounds,
             geometry_bounds: decoded.geometry.geometry_bounds,
+            occluder_data: decoded.geometry.occluder_data,
+            isolation_groups: decoded.geometry.isolation_groups,
             diagnostics: decoded.geometry.diagnostics,
             stats: decoded.geometry.stats,
         })

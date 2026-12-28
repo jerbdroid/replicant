@@ -451,12 +451,36 @@ impl SvgPathGeometry {
     }
 }
 
+/// Vector clip path normalized into document space (from SVG `<clipPath>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SvgClipPath {
+    pub contours: Vec<SvgContour>,
+    pub fill_rule: SvgFillRule,
+}
+
+/// Decoupled shadow/collision occluder contour in SVG document space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SvgOccluderContour {
+    pub points: Vec<Vec2>,
+    pub closed: bool,
+}
+
+/// Optional decoupled vector occluder representation extracted from an SVG document
+/// for 2D lighting shadow casters (separate from visual render triangles).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SvgOccluderData {
+    pub contours: Vec<SvgOccluderContour>,
+    pub fill_rule: SvgFillRule,
+}
+
 /// Kind of node in the pre-order [`SvgDocument::nodes`] hierarchy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SvgNodeKind {
-    /// Group container (`<g>`). `has_isolation` is an analysis/diagnostic flag only
-    /// (true when `opacity < 1.0` with >1 child); it is NOT a compositing substitute.
-    Group { has_isolation: bool },
+    /// Group container (`<g>`). `has_isolation` is true when `opacity < 1.0` with >1 child.
+    Group {
+        has_isolation: bool,
+        clip_path: Option<SvgClipPath>,
+    },
     /// Renderable vector path (`<path>`, `<circle>`, `<rect>`, etc. normalized by `usvg`).
     Path(SvgPathGeometry),
 }

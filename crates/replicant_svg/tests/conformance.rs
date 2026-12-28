@@ -435,3 +435,49 @@ fn nested_group_translations_and_mirror_matrices_are_applied() {
     // Center gap (50, 50) must be empty.
     assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(50.13, 50.17)), 0);
 }
+
+#[test]
+fn clip_path_exact_planar_intersection_and_occluder_extraction() {
+    // Full circle at (50, 50) r=40 clipped to the right half x in [50..100] via <clipPath>.
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <defs>
+                <clipPath id="right_half">
+                    <rect x="50" y="0" width="50" height="100"/>
+                </clipPath>
+            </defs>
+            <g clip-path="url(#right_half)">
+                <circle cx="50" cy="50" r="40" fill="#ff5500"/>
+            </g>
+        </svg>
+    "##;
+    let geom = decode_svg(svg);
+    // Right half of circle (70, 50) must be covered!
+    assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(70.13, 50.17)), 1);
+    // Left half of circle (30, 50) must be clipped away!
+    assert_eq!(cpu_loop_blinn_hit_count(&geom, Vec2::new(30.13, 50.17)), 0);
+    // Still preserves Loop-Blinn curve boundaries on the surviving semicircle arc!
+    assert!(geom.stats.convex_curve_triangles > 0);
+    // Decoupled occluder data extracted for the clipped silhouette.
+    assert!(!geom.occluder_data.contours.is_empty());
+    assert!(geom.occluder_data.contours[0].closed);
+    assert!(geom.occluder_data.contours[0].points.len() >= 4);
+}
+
+#[test]
+fn group_isolation_ranges_recorded_for_translucent_multi_child_groups() {
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <g id="iso" opacity="0.5">
+                <rect x="10" y="10" width="40" height="40" fill="#ff0000"/>
+                <rect x="30" y="30" width="40" height="40" fill="#0000ff"/>
+            </g>
+        </svg>
+    "##;
+    let geom = decode_svg(svg);
+    assert_eq!(geom.isolation_groups.len(), 1);
+    let iso = geom.isolation_groups[0];
+    assert!((iso.opacity - 0.5).abs() < 1e-4);
+    assert!(iso.index_count > 0);
+    assert_eq!(iso.first_index + iso.index_count, geom.indices.len() as u32);
+}

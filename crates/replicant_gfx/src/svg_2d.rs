@@ -878,6 +878,33 @@ pub fn record_standalone_svg_pass(
     });
 }
 
+/// Phase 5 offscreen group-isolation helper: renders `group_packets` into a transient
+/// offscreen RGBA target cleared to transparent black (`[0, 0, 0, 0]`), returning the
+/// transient [`GraphTexture`] ready to be composited onto the main 2D target with group opacity.
+pub fn record_svg_isolated_group_layer(
+    graph: &mut RenderGraph,
+    target_format: TextureFormat,
+    dimensions: (u32, u32),
+    group_packets: Vec<Svg2dStandalonePacket>,
+) -> GraphTexture {
+    let layer = graph.create_transient_texture(replicant_rhi::TextureDesc::d2(
+        Some("svg_2d_isolated_group".to_string()),
+        dimensions.0.max(1),
+        dimensions.1.max(1),
+        target_format,
+        replicant_rhi::TextureUsage::RENDER_TARGET | replicant_rhi::TextureUsage::SAMPLED,
+    ));
+    record_standalone_svg_pass(
+        graph,
+        layer,
+        None,
+        dimensions,
+        group_packets,
+        LoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
+    );
+    layer
+}
+
 #[cfg(test)]
 mod tests {
     use glam::Vec2;

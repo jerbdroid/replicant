@@ -9,22 +9,22 @@ pub mod stroke;
 pub mod validate;
 
 pub use arrangement::{
-    BoundaryEdge, PlanarArrangementResult, PlanarSeg, build_planar_arrangement,
-    normalize_contours_to_planar,
+    BoundaryEdge, PlanarArrangementResult, PlanarSeg, build_clipped_planar_arrangement,
+    build_planar_arrangement, normalize_contours_to_planar,
 };
 pub use backend::{
     DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgGradientTransform, GpuSvgInstance,
     GpuSvgNodeResolved, GpuSvgPaint, GpuSvgVertex, LoopBlinnQuadraticBackend, PRIM_AA_FRINGE,
     PRIM_CURVE_CONCAVE, PRIM_CURVE_CONVEX, PRIM_INTERIOR, PRIM_KIND_MASK,
     SVG_PAINT_LINEAR_GRADIENT, SVG_PAINT_RADIAL_GRADIENT, SVG_PAINT_SOLID, SVG_SPREAD_PAD,
-    SVG_SPREAD_REFLECT, SVG_SPREAD_REPEAT, SvgGeometryBackend, SvgGeometryStats,
+    SVG_SPREAD_REFLECT, SVG_SPREAD_REPEAT, SvgGeometryBackend, SvgGeometryStats, SvgIsolationRange,
     VERTEX_FLAG_FRINGE_OUTER, VERTEX_FLAG_IS_STROKE,
 };
 pub use ir::{
-    SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFeature, SvgFillRule,
-    SvgGradientStop, SvgLineCap, SvgLineJoin, SvgLoadLimits, SvgNode, SvgNodeKind, SvgPaintDef,
-    SvgPaintOrder, SvgPaintRef, SvgPathGeometry, SvgRect, SvgSegment, SvgSpreadMethod,
-    SvgStrokeDef,
+    SvgClipPath, SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFeature,
+    SvgFillRule, SvgGradientStop, SvgLineCap, SvgLineJoin, SvgLoadLimits, SvgNode, SvgNodeKind,
+    SvgOccluderContour, SvgOccluderData, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgPathGeometry,
+    SvgRect, SvgSegment, SvgSpreadMethod, SvgStrokeDef,
 };
 pub use parser::parse_svg;
 pub use stroke::expand_stroke_to_contours;

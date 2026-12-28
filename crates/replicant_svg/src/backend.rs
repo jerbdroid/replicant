@@ -7,11 +7,13 @@ use lyon_tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
 };
 
-use crate::arrangement::{BoundaryEdge, build_planar_arrangement};
+use crate::arrangement::{
+    BoundaryEdge, PlanarArrangementResult, build_clipped_planar_arrangement,
+};
 use crate::ir::{
-    SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule,
-    SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgRect, SvgSegment,
-    SvgSpreadMethod,
+    SvgClipPath, SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule,
+    SvgLoadLimits, SvgNodeKind, SvgOccluderContour, SvgOccluderData, SvgPaintDef, SvgPaintOrder,
+    SvgPaintRef, SvgRect, SvgSegment, SvgSpreadMethod,
 };
 use crate::stroke::expand_stroke_to_contours;
 
@@ -226,8 +228,17 @@ const _: () = {
     assert!((VERTEX_FLAG_FRINGE_OUTER & VERTEX_FLAG_IS_STROKE) == 0);
 };
 
+/// Index range of a `<g opacity < 1>` isolation group for optional offscreen compositing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgIsolationRange {
+    pub node_index: u32,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub opacity: f32,
+}
+
 /// CPU-side decoded geometry produced by an [`SvgGeometryBackend`], ready for validation
-/// and Phase 1B GPU upload.
+/// and GPU upload.
 #[derive(Debug, Clone)]
 pub struct DecodedSvgGeometry {
     pub view_box: SvgRect,
@@ -238,6 +249,8 @@ pub struct DecodedSvgGeometry {
     pub paints: Vec<GpuSvgPaint>,
     pub gradient_stops: Vec<GpuSvgGradientStop>,
     pub gradient_transforms: Vec<GpuSvgGradientTransform>,
+    pub occluder_data: SvgOccluderData,
+    pub isolation_groups: Vec<SvgIsolationRange>,
     pub diagnostics: Vec<SvgDiagnostic>,
     pub stats: SvgGeometryStats,
 }
@@ -430,6 +443,7 @@ struct GeometryEmitter<'a> {
     paints: Vec<GpuSvgPaint>,
     gradient_stops: Vec<GpuSvgGradientStop>,
     gradient_transforms: Vec<GpuSvgGradientTransform>,
+    occluder_contours: Vec<SvgOccluderContour>,
     geometry_bounds: SvgRect,
     stats: SvgGeometryStats,
     emit_aa_fringes: bool,
@@ -467,18 +481,23 @@ impl<'a> GeometryEmitter<'a> {
         Ok(idx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_arrangement(
         &mut self,
         contours: &[crate::ir::SvgContour],
         fill_rule: SvgFillRule,
+        clips: &[(&[SvgContour], SvgFillRule)],
         cubic_tol: f32,
         node_index: u16,
         paint_index: u16,
         is_stroke: bool,
     ) -> Result<(), SvgError> {
-        let arr = build_planar_arrangement(contours, fill_rule, cubic_tol);
+        let arr = build_clipped_planar_arrangement(contours, fill_rule, clips, cubic_tol);
         if arr.boundary_edges.is_empty() {
             return Ok(());
+        }
+        if !is_stroke {
+            extract_occluder_contours(&arr, (cubic_tol * 20.0).max(0.25), &mut self.occluder_contours);
         }
 
         let node_and_paint = GpuSvgVertex::pack_node_and_paint(node_index, paint_index);
@@ -707,6 +726,72 @@ fn transform_contours(contours: &[SvgContour], affine: Affine2) -> Vec<SvgContou
         .collect()
 }
 
+fn extract_occluder_contours(
+    arr: &PlanarArrangementResult,
+    flatness_tol: f32,
+    out: &mut Vec<SvgOccluderContour>,
+) {
+    for loop_edges in &arr.boundary_loops {
+        if loop_edges.is_empty() {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(loop_edges.len() * 2);
+        for &ei in loop_edges {
+            match arr.boundary_edges[ei] {
+                BoundaryEdge::Line { p0, .. } => {
+                    if pts.last().is_none_or(|last: &Vec2| last.distance_squared(p0) > 1e-8) {
+                        pts.push(p0);
+                    }
+                }
+                BoundaryEdge::CurveConvex { p0, p1, p2 }
+                | BoundaryEdge::CurveConcave { p0, p1, p2 } => {
+                    let q = lyon_geom::QuadraticBezierSegment {
+                        from: lyon_geom::point(p0.x, p0.y),
+                        ctrl: lyon_geom::point(p1.x, p1.y),
+                        to: lyon_geom::point(p2.x, p2.y),
+                    };
+                    if pts.last().is_none_or(|last: &Vec2| last.distance_squared(p0) > 1e-8) {
+                        pts.push(p0);
+                    }
+                    for seg in q.flattened(flatness_tol.max(1e-3)) {
+                        let pt = Vec2::new(seg.x, seg.y);
+                        if pt.distance_squared(p2) > 1e-8
+                            && pts
+                                .last()
+                                .is_none_or(|last: &Vec2| last.distance_squared(pt) > 1e-8)
+                        {
+                            pts.push(pt);
+                        }
+                    }
+                }
+            }
+        }
+        if pts.len() >= 3 {
+            out.push(SvgOccluderContour {
+                points: pts,
+                closed: true,
+            });
+        }
+    }
+}
+
+fn collect_ancestor_clips<'a>(doc: &'a SvgDocument, node_idx: usize) -> Vec<(&'a [SvgContour], SvgFillRule)> {
+    let mut clips: Vec<(&'a [SvgContour], SvgFillRule)> = Vec::new();
+    let mut cur = doc.nodes[node_idx].parent;
+    while let Some(p) = cur {
+        let pnode = &doc.nodes[p as usize];
+        if let SvgNodeKind::Group {
+            clip_path: Some(SvgClipPath { contours, fill_rule }),
+            ..
+        } = &pnode.kind
+        {
+            clips.push((contours.as_slice(), *fill_rule));
+        }
+        cur = pnode.parent;
+    }
+    clips
+}
+
 impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
     fn build(
         &self,
@@ -724,6 +809,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             paints: Vec::new(),
             gradient_stops: Vec::new(),
             gradient_transforms: Vec::new(),
+            occluder_contours: Vec::new(),
             geometry_bounds: SvgRect::EMPTY,
             stats: SvgGeometryStats::default(),
             emit_aa_fringes: self.emit_aa_fringes,
@@ -733,6 +819,9 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
         let rest_world = doc.compute_rest_world_transforms();
         let mut eff_opacities = Vec::with_capacity(doc.nodes.len());
         let mut eff_visible = Vec::with_capacity(doc.nodes.len());
+        let mut isolation_groups: Vec<SvgIsolationRange> = Vec::new();
+        let mut active_iso_stack: Vec<(u32, usize)> = Vec::new(); // (group_node_idx, iso_vec_idx)
+
         for node in &doc.nodes {
             let parent_op = node
                 .parent
@@ -746,11 +835,51 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             eff_visible.push(parent_vis && node.visible);
         }
 
+        // Helper to test if `candidate` is a descendant of `ancestor` in pre-order tree.
+        let is_descendant = |mut candidate: usize, ancestor: u32| -> bool {
+            while let Some(p) = doc.nodes[candidate].parent {
+                if p == ancestor {
+                    return true;
+                }
+                candidate = p as usize;
+            }
+            false
+        };
+
         // Emit paths in strict SVG document painter's order.
         for (node_idx, node) in doc.nodes.iter().enumerate() {
+            // Close any finished isolation groups before processing a sibling/uncle node.
+            while let Some(&(grp_idx, iso_idx)) = active_iso_stack.last() {
+                if !is_descendant(node_idx, grp_idx) {
+                    let end_idx = emitter.indices.len() as u32;
+                    let start_idx = isolation_groups[iso_idx].first_index;
+                    isolation_groups[iso_idx].index_count = end_idx.saturating_sub(start_idx);
+                    active_iso_stack.pop();
+                } else {
+                    break;
+                }
+            }
+
             if !eff_visible[node_idx] {
                 continue;
             }
+
+            if let SvgNodeKind::Group {
+                has_isolation: true,
+                ..
+            } = node.kind
+            {
+                let iso_idx = isolation_groups.len();
+                isolation_groups.push(SvgIsolationRange {
+                    node_index: node_idx as u32,
+                    first_index: emitter.indices.len() as u32,
+                    index_count: 0,
+                    opacity: node.opacity,
+                });
+                active_iso_stack.push((node_idx as u32, iso_idx));
+                continue;
+            }
+
             let SvgNodeKind::Path(ref path) = node.kind else {
                 continue;
             };
@@ -761,6 +890,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             })?;
             let node_op = eff_opacities[node_idx];
             let world_tf = rest_world[node_idx];
+            let ancestor_clips = collect_ancestor_clips(doc, node_idx);
             // Scale stroke-expansion tolerance into local space so strokes remain crisp under group scaling.
             let tf_scale = world_tf
                 .matrix2
@@ -787,6 +917,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                     emitter.emit_arrangement(
                         &world_contours,
                         path.fill_rule,
+                        &ancestor_clips,
                         cubic_tol,
                         node_u16,
                         pid,
@@ -819,6 +950,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                         emitter.emit_arrangement(
                             &world_stroke_contours,
                             SvgFillRule::NonZero,
+                            &ancestor_clips,
                             cubic_tol,
                             node_u16,
                             pid,
@@ -841,6 +973,14 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             }
         }
 
+        // Finalize any still-open isolation groups.
+        let total_indices = emitter.indices.len() as u32;
+        for &(_, iso_idx) in &active_iso_stack {
+            let start_idx = isolation_groups[iso_idx].first_index;
+            isolation_groups[iso_idx].index_count = total_indices.saturating_sub(start_idx);
+        }
+        isolation_groups.retain(|g| g.index_count > 0);
+
         Ok(DecodedSvgGeometry {
             view_box: doc.view_box,
             content_bounds: doc.content_bounds,
@@ -850,6 +990,11 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             paints: emitter.paints,
             gradient_stops: emitter.gradient_stops,
             gradient_transforms: emitter.gradient_transforms,
+            occluder_data: SvgOccluderData {
+                contours: emitter.occluder_contours,
+                fill_rule: SvgFillRule::NonZero,
+            },
+            isolation_groups,
             diagnostics: doc.diagnostics.clone(),
             stats: emitter.stats,
         })

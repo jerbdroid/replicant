@@ -6,9 +6,10 @@ use glam::{Affine2, Mat2, Vec2};
 use usvg::tiny_skia_path::PathSegment;
 
 use crate::ir::{
-    SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFeature, SvgFillRule, SvgGradientStop,
-    SvgLineCap, SvgLineJoin, SvgLoadLimits, SvgNode, SvgNodeKind, SvgPaintDef, SvgPaintOrder,
-    SvgPaintRef, SvgPathGeometry, SvgRect, SvgSegment, SvgSpreadMethod, SvgStrokeDef,
+    SvgClipPath, SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFeature, SvgFillRule,
+    SvgGradientStop, SvgLineCap, SvgLineJoin, SvgLoadLimits, SvgNode, SvgNodeKind, SvgPaintDef,
+    SvgPaintOrder, SvgPaintRef, SvgPathGeometry, SvgRect, SvgSegment, SvgSpreadMethod,
+    SvgStrokeDef,
 };
 
 #[inline]
@@ -199,12 +200,29 @@ impl<'a> ParseBuilder<'a> {
             Some(group.id().to_string())
         };
 
-        if group.clip_path().is_some() {
-            self.diagnostics.push(SvgDiagnostic::UnsupportedFeature {
-                feature: SvgFeature::ClipPath,
-                node_id: id_opt.clone(),
-            });
-        }
+        let rest_transform = usvg_transform_to_affine2(group.transform());
+        let world_tf = parent_world * rest_transform;
+
+        let clip_path = if let Some(cp) = group.clip_path() {
+            let mut clip_contours = Vec::new();
+            let mut clip_rule = SvgFillRule::NonZero;
+            let cp_world = world_tf * usvg_transform_to_affine2(cp.transform());
+            self.collect_clip_group(cp.root(), cp_world, &mut clip_contours, &mut clip_rule)?;
+            if clip_contours.is_empty() {
+                self.diagnostics.push(SvgDiagnostic::UnsupportedFeature {
+                    feature: SvgFeature::ClipPath,
+                    node_id: id_opt.clone(),
+                });
+                None
+            } else {
+                Some(SvgClipPath {
+                    contours: clip_contours,
+                    fill_rule: clip_rule,
+                })
+            }
+        } else {
+            None
+        };
         if group.mask().is_some() {
             self.diagnostics.push(SvgDiagnostic::UnsupportedFeature {
                 feature: SvgFeature::Mask,
@@ -233,9 +251,6 @@ impl<'a> ParseBuilder<'a> {
             });
         }
 
-        let rest_transform = usvg_transform_to_affine2(group.transform());
-        let world_tf = parent_world * rest_transform;
-
         let group_idx = self.alloc_node(SvgNode {
             id: id_opt,
             parent,
@@ -243,7 +258,10 @@ impl<'a> ParseBuilder<'a> {
             local_bounds: SvgRect::EMPTY,
             opacity,
             visible: true,
-            kind: SvgNodeKind::Group { has_isolation },
+            kind: SvgNodeKind::Group {
+                has_isolation,
+                clip_path,
+            },
         })?;
 
         let mut group_local_bounds = SvgRect::EMPTY;
@@ -288,6 +306,61 @@ impl<'a> ParseBuilder<'a> {
 
         self.nodes[group_idx as usize].local_bounds = group_local_bounds;
         Ok(group_local_bounds)
+    }
+
+    fn collect_clip_group(
+        &mut self,
+        group: &usvg::Group,
+        parent_world: Affine2,
+        out_contours: &mut Vec<SvgContour>,
+        out_rule: &mut SvgFillRule,
+    ) -> Result<(), SvgError> {
+        let world = parent_world * usvg_transform_to_affine2(group.transform());
+        for child in group.children() {
+            match child {
+                usvg::Node::Group(sub) => {
+                    self.collect_clip_group(sub, world, out_contours, out_rule)?;
+                }
+                usvg::Node::Path(path) => {
+                    if let Some(fill) = path.fill() {
+                        *out_rule = match fill.rule() {
+                            usvg::FillRule::NonZero => SvgFillRule::NonZero,
+                            usvg::FillRule::EvenOdd => SvgFillRule::EvenOdd,
+                        };
+                    }
+                    let local_contours = self.extract_contours(path.data(), None)?;
+                    for c in local_contours {
+                        let transformed_segs = c
+                            .segments
+                            .into_iter()
+                            .map(|seg| match seg {
+                                SvgSegment::Line { p0, p1 } => SvgSegment::Line {
+                                    p0: world.transform_point2(p0),
+                                    p1: world.transform_point2(p1),
+                                },
+                                SvgSegment::Quadratic { p0, p1, p2 } => SvgSegment::Quadratic {
+                                    p0: world.transform_point2(p0),
+                                    p1: world.transform_point2(p1),
+                                    p2: world.transform_point2(p2),
+                                },
+                                SvgSegment::Cubic { p0, p1, p2, p3 } => SvgSegment::Cubic {
+                                    p0: world.transform_point2(p0),
+                                    p1: world.transform_point2(p1),
+                                    p2: world.transform_point2(p2),
+                                    p3: world.transform_point2(p3),
+                                },
+                            })
+                            .collect();
+                        out_contours.push(SvgContour {
+                            segments: transformed_segs,
+                            closed: c.closed,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn walk_path(

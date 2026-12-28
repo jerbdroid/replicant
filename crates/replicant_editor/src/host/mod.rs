@@ -243,6 +243,10 @@ pub struct InspectedEntity {
     pub sprite_resolved_size: Option<Vec2>,
     /// Non-fatal SVG loader diagnostics (unsupported features, fallbacks, limits) when `sprite.svg` is set.
     pub svg_diagnostics: Vec<String>,
+    /// Resolved local-space occluder segments matching `sprite` (including exact SVG vector contours
+    /// when `sprite.svg` is set), used by the Inspector's `LightOccluder2d` card for segment count
+    /// readout and "Bake to Custom" / "Match Sprite" presets.
+    pub sprite_occluder_segments: Option<Vec<[Vec2; 2]>>,
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
@@ -3786,6 +3790,17 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             })
             .map(|asset| asset.diagnostics.iter().map(|d| format!("{d:?}")).collect())
             .unwrap_or_default();
+        let sprite_occluder_segments: Option<Vec<[Vec2; 2]>> = sprite.as_ref().map(|s| {
+            let mut segs = Vec::new();
+            LightOccluder2d::default()
+                .with_match_sprite(true)
+                .resolve_segments_with_assets(
+                    Some(s),
+                    world.resource::<AssetServer>(),
+                    &mut segs,
+                );
+            segs
+        });
         let sort_order = world.get::<SortOrder2d>(entity).copied();
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
@@ -3887,6 +3902,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             sprite_texture_path,
             sprite_resolved_size,
             svg_diagnostics,
+            sprite_occluder_segments,
             sort_order,
             camera_2d,
             point_light_2d,

@@ -63,8 +63,9 @@ pub use scene_2d::{
     TextureAtlas, TextureAtlasFile, TextureAtlasLoader, TileChunk, Tilemap, TilemapExtractionStats,
     Tileset, VirtualFit, advance_sprite_animations_system, clear_frame_2d_system,
     clear_frame_svg_2d_system, compute_svg_to_world_affine, extract_lighting_2d_system,
-    extract_particles_2d_system, extract_sprites_2d_system, extract_svgs_2d_system,
-    extract_tilemaps_2d_system, simulate_particles_2d_system, sync_camera_2d_viewport_system,
+    extract_particles_2d_system, extract_sprites_2d_system, extract_svg_occluders_2d_system,
+    extract_svgs_2d_system, extract_tilemaps_2d_system, simulate_particles_2d_system,
+    sync_camera_2d_viewport_system,
 };
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,
