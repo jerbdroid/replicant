@@ -1,0 +1,666 @@
+//! GPU vertex/paint/instance layouts and the [`SvgGeometryBackend`] trait +
+//! [`LoopBlinnQuadraticBackend`] implementation.
+
+use glam::Vec2;
+use lyon_tessellation::path::Path as LyonPath;
+use lyon_tessellation::{
+    BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
+};
+
+use crate::arrangement::{BoundaryEdge, build_planar_arrangement};
+use crate::ir::{
+    SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule, SvgLoadLimits,
+    SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgRect,
+};
+use crate::stroke::expand_stroke_to_contours;
+
+// ---------------------------------------------------------------------------
+// GPU Primitive & Vertex Flag Bit Encoding (bits 0..=1, bit 2, bit 3)
+// ---------------------------------------------------------------------------
+
+/// 2-bit mask for `PrimKind` stored in bits `0..=1` of [`GpuSvgVertex::flags`].
+pub const PRIM_KIND_MASK: u32 = 0b0000_0011;
+/// Flat interior triangle (full coverage = 1.0).
+pub const PRIM_INTERIOR: u32 = 0;
+/// Loop-Blinn quadratic curve patch bulging outward (`u^2 - v <= 0` is inside).
+pub const PRIM_CURVE_CONVEX: u32 = 1;
+/// Loop-Blinn quadratic curve patch bulging inward (`u^2 - v >= 0` is inside).
+pub const PRIM_CURVE_CONCAVE: u32 = 2;
+/// Straight-edge clip-space AA fringe triangle.
+pub const PRIM_AA_FRINGE: u32 = 3;
+
+/// Vertex flag (bit 2): marks outer vertices of an `AA_FRINGE` quad (coverage 0.0, extruded in VS).
+pub const VERTEX_FLAG_FRINGE_OUTER: u32 = 1 << 2;
+/// Vertex flag (bit 3): marks geometry generated from an SVG stroke outline.
+pub const VERTEX_FLAG_IS_STROKE: u32 = 1 << 3;
+
+/// Paint kind: solid sRGB RGBA8 color.
+pub const SVG_PAINT_SOLID: u32 = 0;
+/// Paint kind: linear gradient (Phase 4).
+pub const SVG_PAINT_LINEAR_GRADIENT: u32 = 1;
+/// Paint kind: radial gradient (Phase 4).
+pub const SVG_PAINT_RADIAL_GRADIENT: u32 = 2;
+
+/// Immutable per-asset GPU vertex (32 bytes, 16-byte aligned stride).
+///
+/// Layout matches `shaders/svg_2d.slang` verbatim.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgVertex {
+    /// Local SVG-space position (interpolated).
+    pub position: [f32; 2],
+    /// Canonical Loop-Blinn `(u, v)` for curve patches; `[0.0, 0.0]` otherwise (interpolated).
+    pub curve_uv: [f32; 2],
+    /// Packed `node_index (u16) | (paint_index (u16) << 16)` (`nointerpolation` / flat).
+    pub node_and_paint: u32,
+    /// Bits `0..=1`: `PrimKind`; bit 2: `VERTEX_FLAG_FRINGE_OUTER`; bit 3: `VERTEX_FLAG_IS_STROKE`.
+    pub flags: u32,
+    /// Local oriented edge tangent for `AA_FRINGE` outer vertices; `[0.0, 0.0]` otherwise.
+    pub edge_tangent: [f32; 2],
+}
+
+impl GpuSvgVertex {
+    pub const STRIDE: usize = 32;
+
+    #[inline]
+    #[must_use]
+    pub const fn pack_node_and_paint(node_index: u16, paint_index: u16) -> u32 {
+        (node_index as u32) | ((paint_index as u32) << 16)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn node_index(self) -> u16 {
+        (self.node_and_paint & 0xFFFF) as u16
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn paint_index(self) -> u16 {
+        ((self.node_and_paint >> 16) & 0xFFFF) as u16
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn prim_kind(self) -> u32 {
+        self.flags & PRIM_KIND_MASK
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_fringe_outer(self) -> bool {
+        (self.flags & VERTEX_FLAG_FRINGE_OUTER) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_stroke(self) -> bool {
+        (self.flags & VERTEX_FLAG_IS_STROKE) != 0
+    }
+}
+
+/// Immutable per-asset GPU paint record (48 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgPaint {
+    pub kind: u32,
+    pub flags: u32,
+    pub stop_offset: u32,
+    pub stop_count: u32,
+    /// Packed sRGB RGBA8 (`r | (g << 8) | (b << 16) | (a << 24)`).
+    pub color_rgba8: u32,
+    pub transform_index: u32,
+    pub _pad: [u32; 2],
+    pub parameters: [f32; 4],
+}
+
+impl GpuSvgPaint {
+    pub const STRIDE: usize = 48;
+
+    #[inline]
+    #[must_use]
+    pub const fn pack_rgba8(rgba: [u8; 4]) -> u32 {
+        (rgba[0] as u32)
+            | ((rgba[1] as u32) << 8)
+            | ((rgba[2] as u32) << 16)
+            | ((rgba[3] as u32) << 24)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn solid(rgba: [u8; 4]) -> Self {
+        Self {
+            kind: SVG_PAINT_SOLID,
+            flags: 0,
+            stop_offset: 0,
+            stop_count: 0,
+            color_rgba8: Self::pack_rgba8(rgba),
+            transform_index: 0,
+            _pad: [0, 0],
+            parameters: [0.0; 4],
+        }
+    }
+}
+
+/// Immutable per-asset gradient stop record (8 bytes, Phase 4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgGradientStop {
+    pub offset: f32,
+    pub color_rgba8: u32,
+}
+
+impl GpuSvgGradientStop {
+    pub const STRIDE: usize = 8;
+}
+
+/// Per-frame GPU SVG instance descriptor (64 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgInstance {
+    pub basis_xy: [f32; 4],
+    pub origin_z_aa: [f32; 4],
+    pub tint_rgba8: u32,
+    pub flags: u32,
+    pub light_layers: u32,
+    pub node_override_offset: u32,
+    pub node_override_count: u32,
+    pub _pad: [u32; 3],
+}
+
+impl GpuSvgInstance {
+    pub const STRIDE: usize = 64;
+}
+
+/// Per-frame CPU-resolved hierarchical node transform & color override (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgNodeResolved {
+    pub basis: [f32; 4],
+    pub trans_opacity_vis: [f32; 4],
+    pub tint_rgba8: u32,
+    pub _pad: [u32; 3],
+}
+
+impl GpuSvgNodeResolved {
+    pub const STRIDE: usize = 48;
+}
+
+// Compile-time layout assertions matching `shaders/svg_2d.slang`.
+const _: () = {
+    assert!(std::mem::size_of::<GpuSvgVertex>() == 32);
+    assert!(std::mem::align_of::<GpuSvgVertex>() == 4);
+    assert!(std::mem::size_of::<GpuSvgPaint>() == 48);
+    assert!(std::mem::align_of::<GpuSvgPaint>() == 4);
+    assert!(std::mem::size_of::<GpuSvgGradientStop>() == 8);
+    assert!(std::mem::size_of::<GpuSvgInstance>() == 64);
+    assert!(std::mem::size_of::<GpuSvgNodeResolved>() == 48);
+    // Bit-encoding disjointness assertions.
+    assert!((PRIM_KIND_MASK & VERTEX_FLAG_FRINGE_OUTER) == 0);
+    assert!((PRIM_KIND_MASK & VERTEX_FLAG_IS_STROKE) == 0);
+    assert!((VERTEX_FLAG_FRINGE_OUTER & VERTEX_FLAG_IS_STROKE) == 0);
+};
+
+/// CPU-side decoded geometry produced by an [`SvgGeometryBackend`], ready for validation
+/// and Phase 1B GPU upload.
+#[derive(Debug, Clone)]
+pub struct DecodedSvgGeometry {
+    pub view_box: SvgRect,
+    pub content_bounds: SvgRect,
+    pub geometry_bounds: SvgRect,
+    pub vertices: Vec<GpuSvgVertex>,
+    pub indices: Vec<u32>,
+    pub paints: Vec<GpuSvgPaint>,
+    pub gradient_stops: Vec<GpuSvgGradientStop>,
+    pub diagnostics: Vec<SvgDiagnostic>,
+    pub stats: SvgGeometryStats,
+}
+
+/// Geometry generation counters for profiling and conformance verification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SvgGeometryStats {
+    pub interior_triangles: u32,
+    pub convex_curve_triangles: u32,
+    pub concave_curve_triangles: u32,
+    pub aa_fringe_triangles: u32,
+    pub stroke_triangles: u32,
+}
+
+/// Decoupled geometry-generation backend interface operating on [`SvgDocument`] IR.
+pub trait SvgGeometryBackend {
+    fn build(
+        &self,
+        doc: &SvgDocument,
+        limits: &SvgLoadLimits,
+        fallback: SvgFallbackPolicy,
+    ) -> Result<DecodedSvgGeometry, SvgError>;
+}
+
+/// Phase 1 Loop-Blinn quadratic geometry backend:
+/// - Explicit planar arrangement + `NonZero`/`EvenOdd` face classification
+/// - `lyon_tessellation::FillTessellator` for interior triangulation on clean planar faces
+/// - Watertight Loop-Blinn quadratic curve patches (`CurveConvex` / `CurveConcave`)
+/// - Covariant tangent-based straight-edge AA fringes
+/// - Stroke-to-Bézier-outline expansion (`kurbo::stroke`) through the same pipeline
+#[derive(Debug, Clone, Copy)]
+pub struct LoopBlinnQuadraticBackend {
+    /// Optional explicit object-space cubic-to-quadratic approximation tolerance.
+    /// When `None`, defaults to `1e-4 * max(view_box.w, view_box.h).max(1.0)`.
+    pub cubic_tolerance: Option<f32>,
+    /// Whether to emit straight-edge clip-space AA fringes on exterior straight edges.
+    pub emit_aa_fringes: bool,
+}
+
+impl Default for LoopBlinnQuadraticBackend {
+    fn default() -> Self {
+        Self {
+            cubic_tolerance: None,
+            emit_aa_fringes: true,
+        }
+    }
+}
+
+impl LoopBlinnQuadraticBackend {
+    #[must_use]
+    pub fn with_cubic_tolerance(mut self, tol: f32) -> Self {
+        self.cubic_tolerance = Some(tol.max(1e-7));
+        self
+    }
+
+    #[must_use]
+    pub fn with_aa_fringes(mut self, enabled: bool) -> Self {
+        self.emit_aa_fringes = enabled;
+        self
+    }
+}
+
+fn resolve_gpu_paint(
+    doc: &SvgDocument,
+    paint_ref: SvgPaintRef,
+    node_opacity: f32,
+    fallback: SvgFallbackPolicy,
+) -> Option<GpuSvgPaint> {
+    let def = doc.paints.get(paint_ref.paint_index as usize)?;
+    let eff_opacity = (paint_ref.opacity * node_opacity).clamp(0.0, 1.0);
+    let scale_alpha = |rgba: [u8; 4]| -> [u8; 4] {
+        let a = ((rgba[3] as f32 / 255.0) * eff_opacity * 255.0).round() as u8;
+        [rgba[0], rgba[1], rgba[2], a]
+    };
+
+    match def {
+        SvgPaintDef::Solid { rgba8 } => Some(GpuSvgPaint::solid(scale_alpha(*rgba8))),
+        SvgPaintDef::LinearGradient { stops, .. } | SvgPaintDef::RadialGradient { stops, .. } => {
+            match fallback {
+                SvgFallbackPolicy::FirstStop => {
+                    let base = stops.first().map_or([255, 255, 255, 255], |s| s.rgba8);
+                    Some(GpuSvgPaint::solid(scale_alpha(base)))
+                }
+                SvgFallbackPolicy::MagentaDebug => {
+                    Some(GpuSvgPaint::solid(scale_alpha([255, 0, 255, 255])))
+                }
+                SvgFallbackPolicy::Skip => None,
+            }
+        }
+    }
+}
+
+struct GeometryEmitter<'a> {
+    limits: &'a SvgLoadLimits,
+    vertices: Vec<GpuSvgVertex>,
+    indices: Vec<u32>,
+    paints: Vec<GpuSvgPaint>,
+    geometry_bounds: SvgRect,
+    stats: SvgGeometryStats,
+    emit_aa_fringes: bool,
+}
+
+impl<'a> GeometryEmitter<'a> {
+    fn push_paint(&mut self, paint: GpuSvgPaint) -> Result<u16, SvgError> {
+        let max_paints = self.limits.max_paints.min(u16::MAX as u32);
+        let next = self.paints.len() as u32 + 1;
+        if next > max_paints {
+            return Err(SvgError::LimitExceeded {
+                limit: "max_paints",
+                actual: next,
+                max: max_paints,
+            });
+        }
+        let idx = self.paints.len() as u16;
+        self.paints.push(paint);
+        Ok(idx)
+    }
+
+    fn push_vertex(&mut self, v: GpuSvgVertex) -> Result<u32, SvgError> {
+        let next = self.vertices.len() as u32 + 1;
+        if next > self.limits.max_vertices {
+            return Err(SvgError::LimitExceeded {
+                limit: "max_vertices",
+                actual: next,
+                max: self.limits.max_vertices,
+            });
+        }
+        self.geometry_bounds
+            .include_point(Vec2::new(v.position[0], v.position[1]));
+        let idx = self.vertices.len() as u32;
+        self.vertices.push(v);
+        Ok(idx)
+    }
+
+    fn emit_arrangement(
+        &mut self,
+        contours: &[crate::ir::SvgContour],
+        fill_rule: SvgFillRule,
+        cubic_tol: f32,
+        node_index: u16,
+        paint_index: u16,
+        is_stroke: bool,
+    ) -> Result<(), SvgError> {
+        let arr = build_planar_arrangement(contours, fill_rule, cubic_tol);
+        if arr.boundary_edges.is_empty() {
+            return Ok(());
+        }
+
+        let node_and_paint = GpuSvgVertex::pack_node_and_paint(node_index, paint_index);
+        let stroke_flag = if is_stroke { VERTEX_FLAG_IS_STROKE } else { 0 };
+
+        // 1. Assemble interior polygon from closed boundary loops:
+        //    - Line -> line
+        //    - CurveConvex -> chord (p0 -> p2)
+        //    - CurveConcave -> control legs (p0 -> p1 -> p2)
+        let mut path_builder = LyonPath::builder();
+        let mut has_interior_edges = false;
+        for loop_edges in &arr.boundary_loops {
+            if loop_edges.is_empty() {
+                continue;
+            }
+            let first_start = match arr.boundary_edges[loop_edges[0]] {
+                BoundaryEdge::Line { p0, .. }
+                | BoundaryEdge::CurveConvex { p0, .. }
+                | BoundaryEdge::CurveConcave { p0, .. } => p0,
+            };
+            path_builder.begin(lyon_tessellation::math::point(first_start.x, first_start.y));
+            for &ei in loop_edges {
+                match arr.boundary_edges[ei] {
+                    BoundaryEdge::Line { p1, .. } => {
+                        path_builder.line_to(lyon_tessellation::math::point(p1.x, p1.y));
+                    }
+                    BoundaryEdge::CurveConvex { p2, .. } => {
+                        path_builder.line_to(lyon_tessellation::math::point(p2.x, p2.y));
+                    }
+                    BoundaryEdge::CurveConcave { p1, p2, .. } => {
+                        path_builder.line_to(lyon_tessellation::math::point(p1.x, p1.y));
+                        path_builder.line_to(lyon_tessellation::math::point(p2.x, p2.y));
+                    }
+                }
+            }
+            path_builder.end(true);
+            has_interior_edges = true;
+        }
+
+        if has_interior_edges {
+            let lyon_path = path_builder.build();
+            let mut buffers: VertexBuffers<[f32; 2], u32> = VertexBuffers::new();
+            let mut tess = FillTessellator::new();
+            // Faces are already classified and oriented by the planar arrangement;
+            // NonZero on oriented shells/holes triangulates the exact filled interior.
+            let opts = FillOptions::default().with_fill_rule(FillRule::NonZero);
+            tess.tessellate_path(
+                &lyon_path,
+                &opts,
+                &mut BuffersBuilder::new(&mut buffers, |v: FillVertex| {
+                    let p = v.position();
+                    [p.x, p.y]
+                }),
+            )
+            .map_err(|e| SvgError::Geometry(format!("lyon interior tessellation failed: {e:?}")))?;
+
+            let base_v = self.vertices.len() as u32;
+            for pos in buffers.vertices {
+                self.push_vertex(GpuSvgVertex {
+                    position: pos,
+                    curve_uv: [0.0, 0.0],
+                    node_and_paint,
+                    flags: PRIM_INTERIOR | stroke_flag,
+                    edge_tangent: [0.0, 0.0],
+                })?;
+            }
+            let tri_count = (buffers.indices.len() / 3) as u32;
+            for idx in buffers.indices {
+                self.indices.push(base_v + idx);
+            }
+            self.stats.interior_triangles += tri_count;
+            if is_stroke {
+                self.stats.stroke_triangles += tri_count;
+            }
+        }
+
+        // 2. Emit Loop-Blinn curve boundary patches & straight-edge AA fringes.
+        for edge in &arr.boundary_edges {
+            match *edge {
+                BoundaryEdge::CurveConvex { p0, p1, p2 } => {
+                    let flags = PRIM_CURVE_CONVEX | stroke_flag;
+                    let i0 = self.push_vertex(GpuSvgVertex {
+                        position: [p0.x, p0.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let i1 = self.push_vertex(GpuSvgVertex {
+                        position: [p1.x, p1.y],
+                        curve_uv: [0.5, 0.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let i2 = self.push_vertex(GpuSvgVertex {
+                        position: [p2.x, p2.y],
+                        curve_uv: [1.0, 1.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    self.indices.extend_from_slice(&[i0, i1, i2]);
+                    self.stats.convex_curve_triangles += 1;
+                    if is_stroke {
+                        self.stats.stroke_triangles += 1;
+                    }
+                }
+                BoundaryEdge::CurveConcave { p0, p1, p2 } => {
+                    let flags = PRIM_CURVE_CONCAVE | stroke_flag;
+                    let i0 = self.push_vertex(GpuSvgVertex {
+                        position: [p0.x, p0.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let i1 = self.push_vertex(GpuSvgVertex {
+                        position: [p1.x, p1.y],
+                        curve_uv: [0.5, 0.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let i2 = self.push_vertex(GpuSvgVertex {
+                        position: [p2.x, p2.y],
+                        curve_uv: [1.0, 1.0],
+                        node_and_paint,
+                        flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    self.indices.extend_from_slice(&[i0, i1, i2]);
+                    self.stats.concave_curve_triangles += 1;
+                    if is_stroke {
+                        self.stats.stroke_triangles += 1;
+                    }
+                }
+                BoundaryEdge::Line { p0, p1 } if self.emit_aa_fringes => {
+                    let dir = p1 - p0;
+                    let len = dir.length();
+                    if len <= 1e-7 {
+                        continue;
+                    }
+                    let tangent = (dir / len).to_array();
+                    let inner_flags = PRIM_AA_FRINGE | stroke_flag;
+                    let outer_flags = PRIM_AA_FRINGE | VERTEX_FLAG_FRINGE_OUTER | stroke_flag;
+
+                    let v0_in = self.push_vertex(GpuSvgVertex {
+                        position: [p0.x, p0.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags: inner_flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let v1_in = self.push_vertex(GpuSvgVertex {
+                        position: [p1.x, p1.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags: inner_flags,
+                        edge_tangent: [0.0, 0.0],
+                    })?;
+                    let v0_out = self.push_vertex(GpuSvgVertex {
+                        position: [p0.x, p0.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags: outer_flags,
+                        edge_tangent: tangent,
+                    })?;
+                    let v1_out = self.push_vertex(GpuSvgVertex {
+                        position: [p1.x, p1.y],
+                        curve_uv: [0.0, 0.0],
+                        node_and_paint,
+                        flags: outer_flags,
+                        edge_tangent: tangent,
+                    })?;
+
+                    self.indices
+                        .extend_from_slice(&[v0_in, v1_in, v1_out, v0_in, v1_out, v0_out]);
+                    self.stats.aa_fringe_triangles += 2;
+                    if is_stroke {
+                        self.stats.stroke_triangles += 2;
+                    }
+                }
+                BoundaryEdge::Line { .. } => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
+    fn build(
+        &self,
+        doc: &SvgDocument,
+        limits: &SvgLoadLimits,
+        fallback: SvgFallbackPolicy,
+    ) -> Result<DecodedSvgGeometry, SvgError> {
+        let scale = doc.view_box.max_extent().max(1.0);
+        let cubic_tol = self.cubic_tolerance.unwrap_or(scale * 1e-4);
+
+        let mut emitter = GeometryEmitter {
+            limits,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            paints: Vec::new(),
+            geometry_bounds: SvgRect::EMPTY,
+            stats: SvgGeometryStats::default(),
+            emit_aa_fringes: self.emit_aa_fringes,
+        };
+
+        // Precompute accumulated rest opacity along pre-order node hierarchy.
+        let mut eff_opacities = Vec::with_capacity(doc.nodes.len());
+        let mut eff_visible = Vec::with_capacity(doc.nodes.len());
+        for node in &doc.nodes {
+            let parent_op = node
+                .parent
+                .and_then(|p| eff_opacities.get(p as usize).copied())
+                .unwrap_or(1.0);
+            let parent_vis = node
+                .parent
+                .and_then(|p| eff_visible.get(p as usize).copied())
+                .unwrap_or(true);
+            eff_opacities.push((parent_op * node.opacity).clamp(0.0, 1.0));
+            eff_visible.push(parent_vis && node.visible);
+        }
+
+        // Emit paths in strict SVG document painter's order.
+        for (node_idx, node) in doc.nodes.iter().enumerate() {
+            if !eff_visible[node_idx] {
+                continue;
+            }
+            let SvgNodeKind::Path(ref path) = node.kind else {
+                continue;
+            };
+            let node_u16 = u16::try_from(node_idx).map_err(|_| SvgError::LimitExceeded {
+                limit: "max_nodes",
+                actual: node_idx as u32 + 1,
+                max: u16::MAX as u32,
+            })?;
+            let node_op = eff_opacities[node_idx];
+
+            let emit_fill = |emitter: &mut GeometryEmitter<'_>| -> Result<(), SvgError> {
+                if let Some(fill_ref) = path.fill
+                    && let Some(gpu_paint) = resolve_gpu_paint(doc, fill_ref, node_op, fallback)
+                {
+                    let pid = emitter.push_paint(gpu_paint)?;
+                    emitter.emit_arrangement(
+                        &path.contours,
+                        path.fill_rule,
+                        cubic_tol,
+                        node_u16,
+                        pid,
+                        false,
+                    )?;
+                }
+                Ok(())
+            };
+
+            let emit_stroke = |emitter: &mut GeometryEmitter<'_>| -> Result<(), SvgError> {
+                if let Some(ref stroke_def) = path.stroke
+                    && let Some(gpu_paint) =
+                        resolve_gpu_paint(doc, stroke_def.paint, node_op, fallback)
+                {
+                    let stroke_contours =
+                        expand_stroke_to_contours(&path.contours, stroke_def, cubic_tol);
+                    if !stroke_contours.is_empty() {
+                        let pid = emitter.push_paint(gpu_paint)?;
+                        emitter.emit_arrangement(
+                            &stroke_contours,
+                            SvgFillRule::NonZero,
+                            cubic_tol,
+                            node_u16,
+                            pid,
+                            true,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+
+            match path.paint_order {
+                SvgPaintOrder::FillAndStroke => {
+                    emit_fill(&mut emitter)?;
+                    emit_stroke(&mut emitter)?;
+                }
+                SvgPaintOrder::StrokeAndFill => {
+                    emit_stroke(&mut emitter)?;
+                    emit_fill(&mut emitter)?;
+                }
+            }
+        }
+
+        Ok(DecodedSvgGeometry {
+            view_box: doc.view_box,
+            content_bounds: doc.content_bounds,
+            geometry_bounds: emitter.geometry_bounds,
+            vertices: emitter.vertices,
+            indices: emitter.indices,
+            paints: emitter.paints,
+            gradient_stops: Vec::new(),
+            diagnostics: doc.diagnostics.clone(),
+            stats: emitter.stats,
+        })
+    }
+}

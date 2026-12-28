@@ -18,6 +18,7 @@ members = [
     "crates/replicant_script_macros",
     "crates/replicant_script_sdk",
     "crates/replicant_scripting",
+    "crates/replicant_svg",
     "crates/replicant_text",
 ]
 resolver = "3"
@@ -35,7 +36,10 @@ gpui = { path = "../gpui/crates/gpui" }
 gpui_platform = { path = "../gpui/crates/gpui_platform" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ktx2 = "0.4"
+kurbo = "0.13"
 log = "0.4"
+lyon_geom = "1.0"
+lyon_tessellation = "1.0"
 lsp-types = "0.97"
 postcard = { version = "1", features = ["use-std"] }
 raw-window-handle = "0.6"
@@ -45,6 +49,7 @@ ruzstd = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+usvg = { version = "0.51", default-features = false }
 wasmtime = { version = "27", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
 windows-link = "0.2"
 replicant = { path = "." }
@@ -62,6 +67,7 @@ replicant_publish = { path = "crates/replicant_publish" }
 replicant_rhi = { path = "crates/replicant_rhi" }
 replicant_script_sdk = { path = "crates/replicant_script_sdk" }
 replicant_scripting = { path = "crates/replicant_scripting" }
+replicant_svg = { path = "crates/replicant_svg" }
 replicant_text = { path = "crates/replicant_text" }
 
 [package]

@@ -1,0 +1,12 @@
+[package]
+name = "replicant_svg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+kurbo.workspace = true
+lyon_geom.workspace = true
+lyon_tessellation.workspace = true
+serde.workspace = true
+usvg.workspace = true
