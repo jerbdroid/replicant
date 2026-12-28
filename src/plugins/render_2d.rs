@@ -9,12 +9,12 @@
 use cerberus::ecs::World;
 use cerberus::scheduler::{NonSendMut, Res, ResMut};
 use replicant_app::{App, AppError, IntoSystemConfigs, Plugin, PreUpdateSet, RenderSet, ScheduleLabel};
-use replicant_assets::{AssetServer, TextureAssetLoader};
+use replicant_assets::{AssetServer, SvgAssetLoader, TextureAssetLoader};
 use replicant_gfx::{
     Frame2dDraw, FrameDebugDraw, FrameOverlay, Gi2dRenderer, Gi2dUploadParams, GraphTexture,
     GraphicsEngine, LIGHT_LAYERS_2D_FORMAT, LIGHTMAP_2D_FORMAT, Light2dRenderer,
     LightingDebugView2d, LoadOp, RenderGraph, RhiError, Sprite2dRenderer, SurfaceFrameStatus,
-    TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer,
+    Svg2dRenderer, TextureDesc, TextureDimension, TextureFormat, TextureUsage, Tilemap2dRenderer,
     ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass, record_2d_lit_pass_mrt,
     record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass_with_layers,
     record_debug_draw_pass, record_gi_2d_history_pass, record_gi_2d_passes,
@@ -38,6 +38,7 @@ use crate::scene::{
 pub struct Sprite2dGpuState {
     renderer: Sprite2dRenderer,
     tilemap_renderer: Tilemap2dRenderer,
+    svg_renderer: Svg2dRenderer,
     light_renderer: Light2dRenderer,
     gi_renderer: Option<Gi2dRenderer>,
 }
@@ -52,9 +53,18 @@ impl Sprite2dGpuState {
                 return Err(err);
             }
         };
+        let svg_renderer = match Svg2dRenderer::new(engine, target_format) {
+            Ok(sr) => sr,
+            Err(err) => {
+                let _ = tilemap_renderer.retire(engine);
+                let _ = renderer.retire(engine);
+                return Err(err);
+            }
+        };
         let light_renderer = match Light2dRenderer::new(engine, target_format) {
             Ok(lr) => lr,
             Err(err) => {
+                let _ = svg_renderer.retire(engine);
                 let _ = tilemap_renderer.retire(engine);
                 let _ = renderer.retire(engine);
                 return Err(err);
@@ -72,9 +82,14 @@ impl Sprite2dGpuState {
         Ok(Self {
             renderer,
             tilemap_renderer,
+            svg_renderer,
             light_renderer,
             gi_renderer,
         })
+    }
+
+    pub fn svg_renderer_mut(&mut self) -> &mut Svg2dRenderer {
+        &mut self.svg_renderer
     }
 
     fn retire(self, engine: &mut GraphicsEngine) -> Result<(), RhiError> {
@@ -82,6 +97,7 @@ impl Sprite2dGpuState {
             gi.retire(engine)?;
         }
         self.light_renderer.retire(engine)?;
+        self.svg_renderer.retire(engine)?;
         self.tilemap_renderer.retire(engine)?;
         self.renderer.retire(engine)
     }
@@ -489,6 +505,7 @@ impl Plugin for Sprite2dPlugin {
             server.register_loader(TextureAssetLoader::default());
             server.register_loader(TextureAtlasLoader);
             server.register_loader(ParticleEffect2dLoader);
+            server.register_loader(SvgAssetLoader::default());
         }
     }
 

@@ -8,10 +8,11 @@
 
 use glam::{Mat4, Vec2};
 use replicant_rhi::{
-    BindlessSamplerIndex, BindlessTextureIndex, BlendFactor, BlendOp, ColorBlendState,
-    ColorTargetState, CullMode, FrontFace, GraphicsPipelineDesc, LoadOp, PipelineId, PolygonMode,
-    PrimitiveTopology, RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, StoreOp,
-    TextureFormat, Viewport,
+    BindlessSamplerIndex, BindlessStorageBufferIndex, BindlessTextureIndex, BlendFactor, BlendOp,
+    ColorBlendState, ColorTargetState, CullMode, FrontFace, GraphicsPipelineDesc, LoadOp,
+    MAX_PUSH_CONSTANT_BYTES, PipelineId, PolygonMode, PrimitiveTopology, PushConstantBytes,
+    RhiResult, SamplerDesc, SamplerId, ScissorRect, ShaderModuleId, StoreOp, TextureFormat,
+    Viewport,
 };
 
 use crate::GraphicsEngine;
@@ -464,16 +465,92 @@ pub struct Sprite2dBatch {
     pub sort_key: u64,
 }
 
-/// Recorded GPU draw packet emitted into [`Frame2dDraw`] by [`Sprite2dRenderer`] or
-/// [`crate::Tilemap2dRenderer`].
+/// Geometry category of a generalized [`Draw2dPacket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Draw2dKind {
+    Sprite,
+    Tilemap,
+    Svg,
+    Particle,
+}
+
+/// Self-contained bindless resource references bound by a [`Draw2dPacket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draw2dResources {
+    Sprite {
+        instance_buf: BindlessStorageBufferIndex,
+    },
+    Tilemap {
+        chunk_buf: BindlessStorageBufferIndex,
+        tile_buf: BindlessStorageBufferIndex,
+    },
+    Svg {
+        asset_generation: u64,
+        instance_buf: BindlessStorageBufferIndex,
+        vertex_buf: BindlessStorageBufferIndex,
+        index_buf: BindlessStorageBufferIndex,
+        paint_buf: BindlessStorageBufferIndex,
+    },
+}
+
+/// Draw call descriptor for a generalized [`Draw2dPacket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draw2dCommand {
+    /// Vertex-pulled draw (`encoder.draw(vertex_count, instance_count, first_vertex, 0)`).
+    /// Authoritative first-instance offset is carried in push constants (`base_instance`).
+    VertexPulled {
+        vertex_count: u32,
+        first_vertex: u32,
+        instance_count: u32,
+    },
+}
+
+impl Draw2dCommand {
+    #[inline]
+    #[must_use]
+    pub const fn instance_count(self) -> u32 {
+        match self {
+            Self::VertexPulled { instance_count, .. } => instance_count,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn vertex_count(self) -> u32 {
+        match self {
+            Self::VertexPulled { vertex_count, .. } => vertex_count,
+        }
+    }
+}
+
+/// Geometry-agnostic GPU draw packet emitted into [`Frame2dDraw`] by [`Sprite2dRenderer`],
+/// [`crate::Tilemap2dRenderer`], and [`crate::Svg2dRenderer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sprite2dDrawPacket {
-    pub pipeline: PipelineId,
-    pub push_constants: [u8; 32],
-    pub scissor: Option<ScissorRect>,
-    pub instance_count: u32,
-    /// Ascending draw order inside the `"sprite_2d"` pass.
+pub struct Draw2dPacket {
+    pub kind: Draw2dKind,
+    /// Ascending back-to-front draw order inside the unified 2D render pass.
     pub sort_key: u64,
+    pub pipeline: PipelineId,
+    pub resources: Draw2dResources,
+    pub push_constants: PushConstantBytes,
+    /// Optional byte offset inside `push_constants` where `record_2d_packets_pass` stamps
+    /// `(viewport_width: f32, viewport_height: f32)`.
+    pub viewport_pc_offset: Option<u8>,
+    pub scissor: Option<ScissorRect>,
+    pub draw: Draw2dCommand,
+}
+
+/// Backwards-compatible alias for [`Draw2dPacket`].
+pub type Sprite2dDrawPacket = Draw2dPacket;
+
+/// Per-frame draw-packet profiling counters derived from [`Frame2dDraw`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Frame2dDrawStats {
+    pub sprite_packets: u32,
+    pub tilemap_packets: u32,
+    pub svg_packets: u32,
+    pub svg_instances: u32,
+    pub svg_vertices: u64,
 }
 
 /// Upscaling filter used when presenting a low-resolution pixel-art virtual canvas.
@@ -528,19 +605,40 @@ impl Frame2dDraw {
         }
     }
 
-    pub fn push(&mut self, packet: Sprite2dDrawPacket) {
-        if packet.instance_count > 0 {
+    pub fn push(&mut self, packet: Draw2dPacket) {
+        if packet.draw.instance_count() > 0 && packet.draw.vertex_count() > 0 {
             self.packets.push(packet);
         }
     }
 
-    /// Appends an unlit/emissive draw packet (e.g. additive VFX particles) that renders
-    /// **after** `composite_2d` when 2D lighting is enabled, or interleaves into the main
+    /// Appends an unlit/emissive draw packet (e.g. additive VFX particles or unlit SVGs) that
+    /// renders **after** `composite_2d` when 2D lighting is enabled, or interleaves into the main
     /// `"sprite_2d"` pass when lighting is disabled.
-    pub fn push_unlit(&mut self, packet: Sprite2dDrawPacket) {
-        if packet.instance_count > 0 {
+    pub fn push_unlit(&mut self, packet: Draw2dPacket) {
+        if packet.draw.instance_count() > 0 && packet.draw.vertex_count() > 0 {
             self.unlit_packets.push(packet);
         }
+    }
+
+    /// Aggregates per-geometry packet, instance, and vertex profiling counters.
+    #[must_use]
+    pub fn stats(&self) -> Frame2dDrawStats {
+        let mut s = Frame2dDrawStats::default();
+        for p in self.packets.iter().chain(self.unlit_packets.iter()) {
+            match p.kind {
+                Draw2dKind::Sprite | Draw2dKind::Particle => s.sprite_packets += 1,
+                Draw2dKind::Tilemap => s.tilemap_packets += 1,
+                Draw2dKind::Svg => {
+                    s.svg_packets += 1;
+                    let inst = p.draw.instance_count();
+                    s.svg_instances = s.svg_instances.saturating_add(inst);
+                    s.svg_vertices = s
+                        .svg_vertices
+                        .saturating_add(u64::from(p.draw.vertex_count()) * u64::from(inst));
+                }
+            }
+        }
+        s
     }
 
     pub fn clear(&mut self) {
@@ -830,12 +928,21 @@ impl Sprite2dRenderer {
             pc[12..16].copy_from_slice(&batch.first_instance.to_le_bytes());
             pc[16..20].copy_from_slice(&batch_pc_flags.to_le_bytes());
 
-            Sprite2dDrawPacket {
-                pipeline: pipeline_table[batch.blend.as_index()],
-                push_constants: pc,
-                scissor: batch.scissor,
-                instance_count: batch.instance_count,
+            Draw2dPacket {
+                kind: Draw2dKind::Sprite,
                 sort_key: batch.sort_key,
+                pipeline: pipeline_table[batch.blend.as_index()],
+                resources: Draw2dResources::Sprite {
+                    instance_buf: buf_bindless,
+                },
+                push_constants: PushConstantBytes::new(&pc),
+                viewport_pc_offset: Some(24),
+                scissor: batch.scissor,
+                draw: Draw2dCommand::VertexPulled {
+                    vertex_count: 6,
+                    first_vertex: 0,
+                    instance_count: batch.instance_count,
+                },
             }
         };
 
@@ -943,13 +1050,26 @@ fn record_2d_packets_pass(
                     current_scissor = Some(clamped);
                 }
 
-                let mut pc = packet.push_constants;
-                // Stamp target viewport dimensions into bytes 24..32 (reserved padding in both
-                // `Sprite2dPushConstants` and `TilemapChunkPushConstants`) for VS analytic AA pad.
-                pc[24..28].copy_from_slice(&(width as f32).to_le_bytes());
-                pc[28..32].copy_from_slice(&(height as f32).to_le_bytes());
-                encoder.set_push_constants(&pc);
-                encoder.draw(6, packet.instance_count, 0, 0);
+                let mut pc_buf = [0u8; MAX_PUSH_CONSTANT_BYTES];
+                let pc_len = packet.push_constants.len();
+                pc_buf[..pc_len].copy_from_slice(packet.push_constants.as_slice());
+                if let Some(vp_off) = packet.viewport_pc_offset {
+                    let off = vp_off as usize;
+                    if off + 8 <= pc_len {
+                        pc_buf[off..off + 4].copy_from_slice(&(width as f32).to_le_bytes());
+                        pc_buf[off + 4..off + 8].copy_from_slice(&(height as f32).to_le_bytes());
+                    }
+                }
+                encoder.set_push_constants(&pc_buf[..pc_len]);
+                match packet.draw {
+                    Draw2dCommand::VertexPulled {
+                        vertex_count,
+                        first_vertex,
+                        instance_count,
+                    } => {
+                        encoder.draw(vertex_count, instance_count, first_vertex, 0);
+                    }
+                }
             }
         }
     });
@@ -1269,7 +1389,7 @@ mod tests {
 
         let pc_flags = |idx: usize| {
             u32::from_le_bytes(
-                frame_2d.packets()[idx].push_constants[16..20]
+                frame_2d.packets()[idx].push_constants.as_slice()[16..20]
                     .try_into()
                     .unwrap(),
             )

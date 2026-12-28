@@ -95,7 +95,8 @@ pub use screen_quad::{
     QuadBatch, QuadFilter, SCREEN_QUAD_FLAG_SOLID, ScreenQuad, ScreenQuadRenderer,
 };
 pub use sprite_2d::{
-    BlendMode2d, Frame2dDraw, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
+    BlendMode2d, Draw2dCommand, Draw2dKind, Draw2dPacket, Draw2dResources, Frame2dDraw,
+    Frame2dDrawStats, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
     SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SHAPE_HARD_EDGE, SPRITE_FLAG_SHAPE_MASK,
     SPRITE_FLAG_SHAPE_SHIFT, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket,
     Sprite2dRenderer, SpriteFilter, SpriteShapeKind, UpscaleFilter, VirtualCanvasTarget,
@@ -103,8 +104,8 @@ pub use sprite_2d::{
     record_pixel_upscale_pass,
 };
 pub use svg_2d::{
-    SVG_INST_FLAG_HARD_EDGE, Svg2dBatch, Svg2dPushConstants, Svg2dRenderer, Svg2dStandalonePacket,
-    SvgAssetGpu, record_standalone_svg_pass,
+    SVG_INST_FLAG_HARD_EDGE, Svg2dBatch, Svg2dBatchKey, Svg2dPushConstants, Svg2dRenderer,
+    Svg2dStandalonePacket, SvgAssetGpu, coalesce_svg_batches, record_standalone_svg_pass,
 };
 pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{

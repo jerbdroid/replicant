@@ -9,7 +9,8 @@ use glam::Mat4;
 use replicant_rhi::{
     BindlessStorageBufferIndex, BufferId, BufferUsage, ColorTargetState, CullMode, FrontFace,
     GraphicsPipelineDesc, LoadOp, MemoryLocation, PipelineId, PolygonMode, PrimitiveTopology,
-    RhiError, RhiResult, ScissorRect, ShaderModuleId, StoreOp, TextureFormat, Viewport,
+    PushConstantBytes, RhiError, RhiResult, ScissorRect, ShaderModuleId, StoreOp, TextureFormat,
+    Viewport,
 };
 use replicant_svg::{
     DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgInstance, GpuSvgNodeResolved, GpuSvgPaint,
@@ -20,7 +21,10 @@ use crate::GraphicsEngine;
 use crate::graph::{GraphTexture, RenderGraph};
 use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
-use crate::sprite_2d::{BlendMode2d, SPRITE_2D_HEADER_BYTES};
+use crate::sprite_2d::{
+    BlendMode2d, Draw2dCommand, Draw2dKind, Draw2dPacket, Draw2dResources, Frame2dDraw,
+    SPRITE_2D_HEADER_BYTES,
+};
 
 /// Instance flag: binary hard-edge cutoff on both Loop-Blinn curves and straight-edge fringes
 /// (ideal for crisp pixel-art virtual canvases).
@@ -323,6 +327,22 @@ impl SvgAssetGpu {
     }
 }
 
+/// Explicit GPU compatibility key for contiguous order-preserving SVG draw batching.
+///
+/// Two adjacent sorted SVG instances coalesce into one instanced [`Draw2dPacket`] if and
+/// only if their [`Svg2dBatchKey`] values are identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Svg2dBatchKey {
+    pub asset_generation: u64,
+    pub vertex_buf: BindlessStorageBufferIndex,
+    pub index_buf: BindlessStorageBufferIndex,
+    pub paint_buf: BindlessStorageBufferIndex,
+    pub pipeline: PipelineId,
+    pub blend: BlendMode2d,
+    pub scissor: Option<ScissorRect>,
+    pub unlit: bool,
+}
+
 /// Contiguous instanced batch of identical-asset SVGs sharing blend mode and scissor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Svg2dBatch {
@@ -332,6 +352,54 @@ pub struct Svg2dBatch {
     pub first_instance: u32,
     pub instance_count: u32,
     pub sort_key: u64,
+}
+
+/// Coalesces a pre-sorted slice of `(asset, blend, scissor, unlit, sort_key)` entries into
+/// contiguous compatible lit and unlit [`Svg2dBatch`] lists, preserving strict painter's order.
+pub fn coalesce_svg_batches(
+    entries: &[(SvgAssetGpu, BlendMode2d, Option<ScissorRect>, bool, u64)],
+    renderer: &Svg2dRenderer,
+    use_mrt: bool,
+    out_lit: &mut Vec<Svg2dBatch>,
+    out_unlit: &mut Vec<Svg2dBatch>,
+) {
+    out_lit.clear();
+    out_unlit.clear();
+
+    let mut cur_key: Option<Svg2dBatchKey> = None;
+    for (idx, &(asset, blend, scissor, unlit, sort_key)) in entries.iter().enumerate() {
+        if asset.index_count == 0 {
+            continue;
+        }
+        let pipeline = renderer.pipeline(blend, use_mrt && !unlit);
+        let key = Svg2dBatchKey {
+            asset_generation: asset.generation,
+            vertex_buf: asset.vertex_buf_bindless,
+            index_buf: asset.index_buf_bindless,
+            paint_buf: asset.paint_buf_bindless,
+            pipeline,
+            blend,
+            scissor,
+            unlit,
+        };
+        let target = if unlit { &mut *out_unlit } else { &mut *out_lit };
+        if cur_key == Some(key)
+            && let Some(last) = target.last_mut()
+            && last.first_instance + last.instance_count == idx as u32
+        {
+            last.instance_count += 1;
+        } else {
+            target.push(Svg2dBatch {
+                asset,
+                blend,
+                scissor,
+                first_instance: idx as u32,
+                instance_count: 1,
+                sort_key,
+            });
+            cur_key = Some(key);
+        }
+    }
 }
 
 /// Standalone Phase 1B SVG draw packet (promoted to generalized `Draw2dPacket` in Phase 2).
@@ -429,6 +497,115 @@ impl Svg2dRenderer {
         } else {
             self.pipelines[blend.as_index()]
         }
+    }
+
+    /// Uploads `view_proj`, `instances`, and optional `node_overrides` once into the next ring
+    /// slot and emits generalized [`Draw2dPacket`]s into [`Frame2dDraw`] (`lit_batches` into
+    /// `out.packets` using single-RT or MRT pipelines, and `unlit_batches` into `out.unlit_packets`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_and_emit_split_with_mrt(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        instances: &[GpuSvgInstance],
+        node_overrides: &[GpuSvgNodeResolved],
+        lit_batches: &[Svg2dBatch],
+        unlit_batches: &[Svg2dBatch],
+        use_mrt: bool,
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        if instances.is_empty() || (lit_batches.is_empty() && unlit_batches.is_empty()) {
+            return Ok(());
+        }
+
+        let instance_base_offset = SPRITE_2D_HEADER_BYTES as u32;
+        let node_base_offset =
+            instance_base_offset + (instances.len() * GpuSvgInstance::STRIDE) as u32;
+        let total_bytes =
+            node_base_offset as usize + node_overrides.len() * GpuSvgNodeResolved::STRIDE;
+
+        self.staging_bytes.clear();
+        self.staging_bytes.reserve(total_bytes);
+
+        for col in view_proj.to_cols_array_2d() {
+            for v in col {
+                self.staging_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(self.staging_bytes.len(), SPRITE_2D_HEADER_BYTES);
+
+        for inst in instances {
+            write_svg_instance_le(inst, &mut self.staging_bytes);
+        }
+        debug_assert_eq!(self.staging_bytes.len(), node_base_offset as usize);
+
+        for node in node_overrides {
+            write_svg_node_resolved_le(node, &mut self.staging_bytes);
+        }
+
+        let instance_buf = self.ring.write_next(engine, &self.staging_bytes)?;
+        let base_pc_flags = if self.output_is_srgb {
+            PC_FLAG_OUTPUT_LINEAR
+        } else {
+            0
+        };
+
+        let build_packet = |batch: &Svg2dBatch, mrt: bool| -> Draw2dPacket {
+            let mut pc_flags = base_pc_flags;
+            if matches!(
+                batch.blend,
+                BlendMode2d::Premultiplied | BlendMode2d::Multiply
+            ) {
+                pc_flags |= PC_FLAG_PREMULTIPLY_ALPHA;
+            }
+            let pc = Svg2dPushConstants {
+                instance_buf: instance_buf.raw(),
+                vertex_buf: batch.asset.vertex_buf_bindless.raw(),
+                index_buf: batch.asset.index_buf_bindless.raw(),
+                paint_buf: batch.asset.paint_buf_bindless.raw(),
+                header_byte_offset: 0,
+                instance_base_offset,
+                node_base_offset,
+                base_instance: batch.first_instance,
+                pc_flags,
+                _pad0: 0,
+                viewport_width: 0.0,
+                viewport_height: 0.0,
+            };
+            Draw2dPacket {
+                kind: Draw2dKind::Svg,
+                sort_key: batch.sort_key,
+                pipeline: self.pipeline(batch.blend, mrt),
+                resources: Draw2dResources::Svg {
+                    asset_generation: batch.asset.generation,
+                    instance_buf,
+                    vertex_buf: batch.asset.vertex_buf_bindless,
+                    index_buf: batch.asset.index_buf_bindless,
+                    paint_buf: batch.asset.paint_buf_bindless,
+                },
+                push_constants: PushConstantBytes::new(&pc.to_le_bytes()),
+                viewport_pc_offset: Some(Svg2dPushConstants::VIEWPORT_OFFSET),
+                scissor: batch.scissor,
+                draw: Draw2dCommand::VertexPulled {
+                    vertex_count: batch.asset.index_count,
+                    first_vertex: 0,
+                    instance_count: batch.instance_count,
+                },
+            }
+        };
+
+        for batch in lit_batches {
+            if batch.instance_count > 0 && batch.asset.index_count > 0 {
+                out.push(build_packet(batch, use_mrt));
+            }
+        }
+        for batch in unlit_batches {
+            if batch.instance_count > 0 && batch.asset.index_count > 0 {
+                out.push_unlit(build_packet(batch, false));
+            }
+        }
+
+        Ok(())
     }
 
     /// Uploads `view_proj`, `instances`, and optional `node_overrides` into the next ring slot
@@ -1084,6 +1261,293 @@ mod tests {
             "v2 center={center2:?}"
         );
 
+        gen2.retire(&mut engine).unwrap();
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn frame_2d_interleaves_sprites_and_svgs_with_exact_painter_order_and_mrt() {
+        use crate::color::Color;
+        use crate::sprite_2d::{
+            GpuSpriteInstance, Sprite2dBatch, Sprite2dRenderer, record_2d_lit_pass_mrt,
+        };
+
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "svg_frame2d_interleave_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut sprite_renderer = Sprite2dRenderer::new(&mut engine, format).unwrap();
+        let mut svg_renderer = Svg2dRenderer::new(&mut engine, format).unwrap();
+
+        let svg_xml = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <circle cx="50" cy="50" r="35" fill="#00ff00"/>
+            </svg>
+        "##;
+        let svg_asset = build_svg_gpu(&mut engine, svg_xml, 1);
+
+        let view_proj = svg_ortho_100();
+        let sampler = sprite_renderer.nearest_sampler_bindless();
+
+        // Sprite 0 (back, sort_key = 10): full-screen red quad, light_layers = 0x1.
+        let mut bg_sprite = GpuSpriteInstance::from_world_matrix(
+            Mat4::from_translation(glam::Vec3::new(50.0, 50.0, 0.0)),
+            Vec2::new(100.0, 100.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::rgba(255, 0, 0, 255),
+            0,
+            None,
+            sampler,
+        );
+        bg_sprite.light_layers = 0x1;
+
+        // Sprite 1 (front, sort_key = 30): right-half blue quad (x in [50..100]), light_layers = 0x8.
+        let mut fg_sprite = GpuSpriteInstance::from_world_matrix(
+            Mat4::from_translation(glam::Vec3::new(75.0, 50.0, 0.0)),
+            Vec2::new(50.0, 100.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::rgba(0, 0, 255, 255),
+            0,
+            None,
+            sampler,
+        );
+        fg_sprite.light_layers = 0x8;
+
+        let sprite_batches = [
+            Sprite2dBatch {
+                blend: BlendMode2d::Alpha,
+                scissor: None,
+                first_instance: 0,
+                instance_count: 1,
+                sort_key: 10,
+            },
+            Sprite2dBatch {
+                blend: BlendMode2d::Alpha,
+                scissor: None,
+                first_instance: 1,
+                instance_count: 1,
+                sort_key: 30,
+            },
+        ];
+
+        // SVG (middle, sort_key = 20): green circle, light_layers = 0x4.
+        let svg_instances = [identity_instance(0, 0x4)];
+        let svg_batches = [Svg2dBatch {
+            asset: svg_asset,
+            blend: BlendMode2d::Premultiplied,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 1,
+            sort_key: 20,
+        }];
+
+        let mut frame_2d = Frame2dDraw::new();
+        sprite_renderer
+            .upload_and_emit_split_with_mrt(
+                &mut engine,
+                view_proj,
+                &[bg_sprite, fg_sprite],
+                &sprite_batches,
+                &[],
+                true,
+                &mut frame_2d,
+            )
+            .unwrap();
+        svg_renderer
+            .upload_and_emit_split_with_mrt(
+                &mut engine,
+                view_proj,
+                &svg_instances,
+                &[],
+                &svg_batches,
+                &[],
+                true,
+                &mut frame_2d,
+            )
+            .unwrap();
+
+        let stats = frame_2d.stats();
+        assert_eq!(stats.sprite_packets, 2);
+        assert_eq!(stats.svg_packets, 1);
+        assert_eq!(stats.svg_instances, 1);
+        assert!(stats.svg_vertices > 0);
+
+        let (width, height) = (64u32, 64u32);
+        let color_tex = engine
+            .create_texture(TextureDesc::d2(
+                Some("interleave_color".to_string()),
+                width,
+                height,
+                format,
+                TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            ))
+            .unwrap();
+        let layers_tex = engine
+            .create_texture(TextureDesc::d2(
+                Some("interleave_layers".to_string()),
+                width,
+                height,
+                TextureFormat::R32Uint,
+                TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            ))
+            .unwrap();
+
+        let mut graph = RenderGraph::new();
+        let g_color = graph.import_texture_with_final_state(
+            color_tex,
+            ResourceState::Undefined,
+            ResourceState::CopySrc,
+        );
+        let g_layers = graph.import_texture_with_final_state(
+            layers_tex,
+            ResourceState::Undefined,
+            ResourceState::CopySrc,
+        );
+        record_2d_lit_pass_mrt(
+            &mut graph,
+            g_color,
+            g_layers,
+            (width, height),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+
+        let compiled = graph.compile();
+        assert_eq!(compiled.pass_count(), 1, "sprites and SVGs must share 1 unified pass");
+        let (render_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+
+        let byte_count = (width * height * 4) as usize;
+        let color_rb = engine
+            .create_buffer(BufferDesc {
+                label: Some("interleave_color_rb".to_string()),
+                size_bytes: byte_count as u64,
+                usage: BufferUsage::COPY_DST,
+                memory: MemoryLocation::GpuToCpu,
+            })
+            .unwrap();
+        let layers_rb = engine
+            .create_buffer(BufferDesc {
+                label: Some("interleave_layers_rb".to_string()),
+                size_bytes: byte_count as u64,
+                usage: BufferUsage::COPY_DST,
+                memory: MemoryLocation::GpuToCpu,
+            })
+            .unwrap();
+
+        let mut copy_enc = CommandEncoder::new(engine.active_backend());
+        {
+            let mut xfer = copy_enc.begin_transfer_pass();
+            xfer.copy_texture_to_buffer(
+                color_tex,
+                color_rb,
+                BufferTextureCopy::full_2d(width, height),
+            );
+            xfer.copy_texture_to_buffer(
+                layers_tex,
+                layers_rb,
+                BufferTextureCopy::full_2d(width, height),
+            );
+        }
+        engine
+            .device
+            .submit(&[render_cmd, copy_enc.finish()], None)
+            .unwrap();
+        engine.wait_idle().unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        let mut raw_c = vec![0u8; byte_count];
+        let mut raw_l = vec![0u8; byte_count];
+        engine.read_buffer(color_rb, 0, &mut raw_c).unwrap();
+        engine.read_buffer(layers_rb, 0, &mut raw_l).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [raw_c[o], raw_c[o + 1], raw_c[o + 2], raw_c[o + 3]]
+        };
+        let layer = |x: usize, y: usize| -> u32 {
+            let o = (y * 64 + x) * 4;
+            u32::from_le_bytes([raw_l[o], raw_l[o + 1], raw_l[o + 2], raw_l[o + 3]])
+        };
+
+        // Top-left (4, 4): only red background sprite
+        let p_bg = px(4, 4);
+        assert!(p_bg[0] >= 250 && p_bg[1] <= 5 && p_bg[2] <= 5, "bg={p_bg:?}");
+        assert_eq!(layer(4, 4), 0x1);
+
+        // Center-left (22, 32): green SVG over red sprite
+        let p_mid = px(22, 32);
+        assert!(p_mid[0] <= 5 && p_mid[1] >= 250 && p_mid[2] <= 5, "mid={p_mid:?}");
+        assert_eq!(layer(22, 32), 0x4);
+
+        // Center-right (42, 32): blue foreground sprite over green SVG over red sprite
+        let p_fg = px(42, 32);
+        assert!(p_fg[0] <= 5 && p_fg[1] <= 5 && p_fg[2] >= 250, "fg={p_fg:?}");
+        assert_eq!(layer(42, 32), 0x8);
+
+        engine.retire_buffer(color_rb).unwrap();
+        engine.retire_buffer(layers_rb).unwrap();
+        engine.retire_texture(color_tex).unwrap();
+        engine.retire_texture(layers_tex).unwrap();
+        svg_asset.retire(&mut engine).unwrap();
+        svg_renderer.retire(&mut engine).unwrap();
+        sprite_renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn coalesce_svg_batches_preserves_order_and_splits_incompatible_variants() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "svg_batch_coalesce_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let renderer = Svg2dRenderer::new(&mut engine, TextureFormat::Rgba8UnormSrgb).unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>"##;
+        let gen1 = build_svg_gpu(&mut engine, svg, 1);
+        let gen2 = build_svg_gpu(&mut engine, svg, 2);
+
+        let entries = [
+            // 0 & 1: identical gen1 + Premultiplied + lit -> merge into 1 batch of 2
+            (gen1, BlendMode2d::Premultiplied, None, false, 10),
+            (gen1, BlendMode2d::Premultiplied, None, false, 11),
+            // 2: different blend (Additive) -> separate batch
+            (gen1, BlendMode2d::Additive, None, false, 12),
+            // 3: gen2 (different generation) -> separate batch
+            (gen2, BlendMode2d::Premultiplied, None, false, 13),
+            // 4: unlit -> routes to unlit_batches
+            (gen1, BlendMode2d::Premultiplied, None, true, 14),
+        ];
+
+        let mut lit = Vec::new();
+        let mut unlit = Vec::new();
+        coalesce_svg_batches(&entries, &renderer, true, &mut lit, &mut unlit);
+
+        assert_eq!(lit.len(), 3);
+        assert_eq!(lit[0].first_instance, 0);
+        assert_eq!(lit[0].instance_count, 2);
+        assert_eq!(lit[1].first_instance, 2);
+        assert_eq!(lit[1].instance_count, 1);
+        assert_eq!(lit[2].first_instance, 3);
+        assert_eq!(lit[2].instance_count, 1);
+        assert_eq!(lit[2].asset.generation, 2);
+
+        assert_eq!(unlit.len(), 1);
+        assert_eq!(unlit[0].first_instance, 4);
+        assert_eq!(unlit[0].instance_count, 1);
+
+        gen1.retire(&mut engine).unwrap();
         gen2.retire(&mut engine).unwrap();
         renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();

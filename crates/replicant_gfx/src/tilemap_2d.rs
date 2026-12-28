@@ -8,8 +8,8 @@
 use glam::Mat4;
 use replicant_rhi::{
     BindlessSamplerIndex, BindlessTextureIndex, ColorTargetState, CullMode, FrontFace,
-    GraphicsPipelineDesc, PipelineId, PolygonMode, PrimitiveTopology, RhiResult, ScissorRect,
-    ShaderModuleId, TextureFormat,
+    GraphicsPipelineDesc, PipelineId, PolygonMode, PrimitiveTopology, PushConstantBytes,
+    RhiResult, ScissorRect, ShaderModuleId, TextureFormat,
 };
 
 use crate::GraphicsEngine;
@@ -17,7 +17,8 @@ use crate::color::Color;
 use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
 use crate::sprite_2d::{
-    BlendMode2d, Frame2dDraw, SPRITE_2D_HEADER_BYTES, Sprite2dDrawPacket,
+    BlendMode2d, Draw2dCommand, Draw2dKind, Draw2dPacket, Draw2dResources, Frame2dDraw,
+    SPRITE_2D_HEADER_BYTES,
 };
 
 /// Push-constant flag: convert sRGB tint color to linear for `*Srgb` render targets.
@@ -264,12 +265,22 @@ impl Tilemap2dRenderer {
             pc[16..20].copy_from_slice(&batch.first_chunk.to_le_bytes());
             pc[20..24].copy_from_slice(&pc_flags.to_le_bytes());
 
-            out.push(Sprite2dDrawPacket {
-                pipeline: active_pipeline,
-                push_constants: pc,
-                scissor: batch.scissor,
-                instance_count: batch.chunk_count,
+            out.push(Draw2dPacket {
+                kind: Draw2dKind::Tilemap,
                 sort_key: batch.sort_key,
+                pipeline: active_pipeline,
+                resources: Draw2dResources::Tilemap {
+                    chunk_buf: chunk_buf_idx,
+                    tile_buf: tile_buf_idx,
+                },
+                push_constants: PushConstantBytes::new(&pc),
+                viewport_pc_offset: Some(24),
+                scissor: batch.scissor,
+                draw: Draw2dCommand::VertexPulled {
+                    vertex_count: 6,
+                    first_vertex: 0,
+                    instance_count: batch.chunk_count,
+                },
             });
         }
 
