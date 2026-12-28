@@ -37,7 +37,7 @@ pub struct Sprite2dGpuState {
     renderer: Sprite2dRenderer,
     tilemap_renderer: Tilemap2dRenderer,
     light_renderer: Light2dRenderer,
-    gi_renderer: Gi2dRenderer,
+    gi_renderer: Option<Gi2dRenderer>,
 }
 
 impl Sprite2dGpuState {
@@ -59,12 +59,12 @@ impl Sprite2dGpuState {
             }
         };
         let gi_renderer = match Gi2dRenderer::new(engine, target_format) {
-            Ok(gr) => gr,
+            Ok(gr) => Some(gr),
             Err(err) => {
-                let _ = light_renderer.retire(engine);
-                let _ = tilemap_renderer.retire(engine);
-                let _ = renderer.retire(engine);
-                return Err(err);
+                log::warn!(
+                    "2D GI/optics renderer unavailable ({err}); falling back to direct 2D lighting"
+                );
+                None
             }
         };
         Ok(Self {
@@ -76,7 +76,9 @@ impl Sprite2dGpuState {
     }
 
     fn retire(self, engine: &mut GraphicsEngine) -> Result<(), RhiError> {
-        self.gi_renderer.retire(engine)?;
+        if let Some(gi) = self.gi_renderer {
+            gi.retire(engine)?;
+        }
         self.light_renderer.retire(engine)?;
         self.tilemap_renderer.retire(engine)?;
         self.renderer.retire(engine)
@@ -92,7 +94,7 @@ pub fn upload_sprites_2d_system(
     mut staging: ResMut<Frame2dStaging>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
     (light_staging, debug_state): (Res<FrameLight2dStaging>, Res<Lighting2dDebugState>),
-    mut frame_2d: ResMut<Frame2dDraw>,
+    (mut frame_2d, mut light_stats): (ResMut<Frame2dDraw>, ResMut<Light2dExtractionStats>),
 ) -> Result<(), RhiError> {
     if !staging.has_active_camera {
         return Ok(());
@@ -167,6 +169,7 @@ pub fn upload_sprites_2d_system(
             light_staging.mode.to_gpu_trace_mode(),
         )?;
         light_data.debug_view = debug_view;
+        light_stats.bvh_node_count = light_data.bvh_node_count;
 
         let gi_active = light_staging.mode == LightingMode2d::RayTraced
             && light_staging.ray_traced.enable_gi
@@ -181,43 +184,56 @@ pub fn upload_sprites_2d_system(
                         | LightingDebugView2d::Sdf2d
                         | LightingDebugView2d::GiIrradiance
                 ));
-        if gi_active {
-            let gi_params = Gi2dUploadParams {
-                view_proj: staging.view_proj,
-                scene_dims: light_staging.scene_dims,
-                resolution_scale: light_staging.ray_traced.gi_resolution_scale,
-                cascade_count: light_staging.ray_traced.cascade_count,
-                viewport_padding_px: light_staging.ray_traced.viewport_padding_px,
-                enable_multi_bounce: light_staging.ray_traced.enable_multi_bounce,
-                bounce_intensity: light_staging.ray_traced.bounce_intensity,
-                history_epoch: debug_state.history_epoch,
-                occluder_buf: light_data.occluder_buf,
-                occluder_count: light_data.occluder_count,
-                bvh_node_buf: light_data.bvh_node_buf,
-                bvh_node_count: light_data.bvh_node_count,
-                debug_view,
-            };
-            let gi_data = gpu.gi_renderer.upload_and_build(
-                &mut engine,
-                &gi_params,
-                &light_staging.emitters,
-            )?;
-            frame_2d.gi_2d = Some(gi_data);
-        }
+        if let Some(gi_renderer) = gpu.gi_renderer.as_mut() {
+            if gi_active {
+                let gi_params = Gi2dUploadParams {
+                    view_proj: staging.view_proj,
+                    scene_dims: light_staging.scene_dims,
+                    resolution_scale: light_staging.ray_traced.gi_resolution_scale,
+                    cascade_count: light_staging.ray_traced.cascade_count,
+                    viewport_padding_px: light_staging.ray_traced.viewport_padding_px,
+                    enable_multi_bounce: light_staging.ray_traced.enable_multi_bounce,
+                    bounce_intensity: light_staging.ray_traced.bounce_intensity,
+                    history_epoch: debug_state.history_epoch,
+                    occluder_buf: light_data.occluder_buf,
+                    occluder_count: light_data.occluder_count,
+                    bvh_node_buf: light_data.bvh_node_buf,
+                    bvh_node_count: light_data.bvh_node_count,
+                    debug_view,
+                };
+                match gi_renderer.upload_and_build(
+                    &mut engine,
+                    &gi_params,
+                    &light_staging.emitters,
+                ) {
+                    Ok(gi_data) => frame_2d.gi_2d = Some(gi_data),
+                    Err(err) => {
+                        log::warn!("2D GI upload failed ({err}); skipping GI pass this frame");
+                    }
+                }
+            }
 
-        let optics_active = light_staging.mode == LightingMode2d::RayTraced
-            && (debug_view == LightingDebugView2d::OpticsMask
-                || (light_staging.ray_traced.enable_optics && !light_staging.optics.is_empty()));
-        if optics_active {
-            let optics_data = gpu.gi_renderer.upload_optics_and_build(
-                &mut engine,
-                staging.view_proj,
-                light_staging.scene_dims,
-                frame_2d.gi_2d,
-                debug_view,
-                &light_staging.optics,
-            )?;
-            frame_2d.optics_2d = Some(optics_data);
+            let optics_active = light_staging.mode == LightingMode2d::RayTraced
+                && (debug_view == LightingDebugView2d::OpticsMask
+                    || (light_staging.ray_traced.enable_optics
+                        && !light_staging.optics.is_empty()));
+            if optics_active {
+                match gi_renderer.upload_optics_and_build(
+                    &mut engine,
+                    staging.view_proj,
+                    light_staging.scene_dims,
+                    frame_2d.gi_2d,
+                    debug_view,
+                    &light_staging.optics,
+                ) {
+                    Ok(optics_data) => frame_2d.optics_2d = Some(optics_data),
+                    Err(err) => {
+                        log::warn!(
+                            "2D optics upload failed ({err}); skipping optics pass this frame"
+                        );
+                    }
+                }
+            }
         }
 
         frame_2d.lighting_2d = Some(light_data);

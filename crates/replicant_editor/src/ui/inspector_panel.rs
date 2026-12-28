@@ -22,9 +22,9 @@ use replicant::collision_core::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
-    LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d, ScalingMode2d,
-    SceneValue, ScriptData, ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape,
-    SpriteShapeKind, Transform,
+    LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d,
+    RayTracedLighting2dSettings, RayTracedQualityPreset2d, ScalingMode2d, SceneValue, ScriptData,
+    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
 };
 
 use crate::commands::{
@@ -3275,6 +3275,36 @@ impl InspectorPanel {
                 cx,
             );
 
+            let active_preset = ambient.ray_traced.detected_preset();
+            let mut preset_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
+            for preset in RayTracedQualityPreset2d::SELECTABLE {
+                preset_chips = preset_chips.child(small_chip(
+                    ("amb-rt-preset", preset as usize),
+                    preset.label(),
+                    active_preset == preset,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = ambient;
+                        next.ray_traced = RayTracedLighting2dSettings::from_preset(preset);
+                        if next != ambient {
+                            this.host.borrow_mut().invalidate_lighting_2d_history();
+                            this.run_cmd(
+                                Box::new(SetAmbientLight2dCommand::new(scene_id, ambient, next)),
+                                cx,
+                            );
+                        }
+                    }),
+                ));
+            }
+            if active_preset == RayTracedQualityPreset2d::Custom {
+                preset_chips = preset_chips.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8c92a4))
+                        .px(px(4.0))
+                        .child("Custom"),
+                );
+            }
+
             let mut debug_chips = div().flex().flex_wrap().items_center().gap(px(4.0));
             for view in LightingDebugView2d::ALL {
                 debug_chips = debug_chips.child(small_chip(
@@ -3290,6 +3320,7 @@ impl InspectorPanel {
             }
 
             card = card
+                .child(preset_chips)
                 .child(
                     div()
                         .flex()
@@ -3480,9 +3511,10 @@ impl InspectorPanel {
                         .text_xs()
                         .text_color(rgb(0x8c92a4))
                         .child(format!(
-                            "BVH: {} / {}  |  Emissives: {}  |  Optics: {}",
+                            "BVH: {} / {} ({} nodes)  |  Emissives: {}  |  Optics: {}",
                             light_stats.submitted_occluder_segments,
                             ambient.ray_traced.max_bvh_occluders,
+                            light_stats.bvh_node_count,
                             light_stats.submitted_emissive_sprites,
                             light_stats.submitted_optics_sprites,
                         )),

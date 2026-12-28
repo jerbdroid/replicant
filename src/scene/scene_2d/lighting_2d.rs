@@ -41,6 +41,35 @@ impl LightingMode2d {
     }
 }
 
+/// Quality preset for [`RayTracedLighting2dSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RayTracedQualityPreset2d {
+    /// Quarter-res GI, 3 cascades, single-bounce, optics off (fast on integrated GPUs).
+    Low,
+    /// Half-res GI, 4 cascades, multi-bounce on, optics off (balanced default).
+    #[default]
+    Medium,
+    /// Full-res GI, 5 cascades, multi-bounce + reflection/refraction optics on.
+    High,
+    /// User-customized settings that do not match a built-in preset.
+    Custom,
+}
+
+impl RayTracedQualityPreset2d {
+    pub const SELECTABLE: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 /// Configuration for [`LightingMode2d::RayTraced`] stored on [`AmbientLight2d`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,17 +96,60 @@ pub struct RayTracedLighting2dSettings {
 
 impl Default for RayTracedLighting2dSettings {
     fn default() -> Self {
-        Self {
-            max_bvh_occluders: 16_384,
-            enable_gi: true,
-            enable_multi_bounce: true,
-            bounce_intensity: 0.6,
-            gi_resolution_scale: 0.5,
-            cascade_count: 4,
-            ray_count_base: 4,
-            viewport_padding_px: 128.0,
-            enable_optics: false,
+        Self::from_preset(RayTracedQualityPreset2d::Medium)
+    }
+}
+
+impl RayTracedLighting2dSettings {
+    /// Returns the built-in settings for `preset` (`Custom` falls back to `Medium`).
+    #[must_use]
+    pub const fn from_preset(preset: RayTracedQualityPreset2d) -> Self {
+        match preset {
+            RayTracedQualityPreset2d::Low => Self {
+                max_bvh_occluders: 4_096,
+                enable_gi: true,
+                enable_multi_bounce: false,
+                bounce_intensity: 0.4,
+                gi_resolution_scale: 0.25,
+                cascade_count: 3,
+                ray_count_base: 4,
+                viewport_padding_px: 64.0,
+                enable_optics: false,
+            },
+            RayTracedQualityPreset2d::Medium | RayTracedQualityPreset2d::Custom => Self {
+                max_bvh_occluders: 16_384,
+                enable_gi: true,
+                enable_multi_bounce: true,
+                bounce_intensity: 0.6,
+                gi_resolution_scale: 0.5,
+                cascade_count: 4,
+                ray_count_base: 4,
+                viewport_padding_px: 128.0,
+                enable_optics: false,
+            },
+            RayTracedQualityPreset2d::High => Self {
+                max_bvh_occluders: 32_768,
+                enable_gi: true,
+                enable_multi_bounce: true,
+                bounce_intensity: 0.65,
+                gi_resolution_scale: 1.0,
+                cascade_count: 5,
+                ray_count_base: 4,
+                viewport_padding_px: 192.0,
+                enable_optics: true,
+            },
         }
+    }
+
+    /// Detects which built-in [`RayTracedQualityPreset2d`] matches these settings, or `Custom`.
+    #[must_use]
+    pub fn detected_preset(&self) -> RayTracedQualityPreset2d {
+        for preset in RayTracedQualityPreset2d::SELECTABLE {
+            if *self == Self::from_preset(preset) {
+                return preset;
+            }
+        }
+        RayTracedQualityPreset2d::Custom
     }
 }
 
@@ -861,6 +933,7 @@ pub struct Light2dExtractionStats {
     pub culled_lights: u32,
     pub submitted_lights: u32,
     pub submitted_occluder_segments: u32,
+    pub bvh_node_count: u32,
     pub submitted_emissive_sprites: u32,
     pub submitted_optics_sprites: u32,
 }
@@ -1341,5 +1414,16 @@ mod tests {
         let decoded: AmbientLight2d = ron::from_str(&encoded).expect("deserialize AmbientLight2d");
         assert_eq!(decoded, amb);
         assert_eq!(decoded.mode.to_gpu_trace_mode(), Light2dTraceMode::RayTracedBvh);
+    }
+
+    #[test]
+    fn ray_traced_quality_presets_detect_and_roundtrip() {
+        for preset in RayTracedQualityPreset2d::SELECTABLE {
+            let settings = RayTracedLighting2dSettings::from_preset(preset);
+            assert_eq!(settings.detected_preset(), preset);
+        }
+        let mut custom = RayTracedLighting2dSettings::from_preset(RayTracedQualityPreset2d::Medium);
+        custom.cascade_count = 6;
+        assert_eq!(custom.detected_preset(), RayTracedQualityPreset2d::Custom);
     }
 }
