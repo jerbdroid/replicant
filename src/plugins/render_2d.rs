@@ -16,8 +16,8 @@ use replicant_gfx::{
     RhiError, Sprite2dRenderer, SurfaceFrameStatus, TextureDesc, TextureDimension, TextureFormat,
     TextureUsage, Tilemap2dRenderer, ViewportSurface, VirtualCanvasTarget, record_2d_lit_pass,
     record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass, record_debug_draw_pass,
-    record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass, record_overlay_pass,
-    record_pixel_upscale_pass,
+    record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass, record_optics_2d_pass,
+    record_overlay_pass, record_pixel_upscale_pass,
 };
 use replicant_platform::WindowEvent;
 
@@ -58,7 +58,7 @@ impl Sprite2dGpuState {
                 return Err(err);
             }
         };
-        let gi_renderer = match Gi2dRenderer::new(engine) {
+        let gi_renderer = match Gi2dRenderer::new(engine, target_format) {
             Ok(gr) => gr,
             Err(err) => {
                 let _ = light_renderer.retire(engine);
@@ -205,6 +205,21 @@ pub fn upload_sprites_2d_system(
             frame_2d.gi_2d = Some(gi_data);
         }
 
+        let optics_active = light_staging.mode == LightingMode2d::RayTraced
+            && (debug_view == LightingDebugView2d::OpticsMask
+                || (light_staging.ray_traced.enable_optics && !light_staging.optics.is_empty()));
+        if optics_active {
+            let optics_data = gpu.gi_renderer.upload_optics_and_build(
+                &mut engine,
+                staging.view_proj,
+                light_staging.scene_dims,
+                frame_2d.gi_2d,
+                debug_view,
+                &light_staging.optics,
+            )?;
+            frame_2d.optics_2d = Some(optics_data);
+        }
+
         frame_2d.lighting_2d = Some(light_data);
     }
 
@@ -264,18 +279,50 @@ pub fn record_2d_viewport_graph(
         });
         record_2d_lit_pass(graph, albedo, scene_dims, frame_2d, LoadOp::Clear(clear_color));
         record_light_2d_pass(graph, lightmap, scene_dims, light_data);
-        if let Some(gi_data) = frame_2d.gi_2d {
-            record_gi_2d_passes(graph, lightmap, scene_dims, gi_data);
+        let sdf_tex = if let Some(gi_data) = frame_2d.gi_2d {
+            let sdf = record_gi_2d_passes(graph, lightmap, scene_dims, gi_data);
             record_gi_2d_history_pass(graph, albedo, lightmap, gi_data);
+            sdf
+        } else {
+            None
+        };
+        if let Some(optics_data) = frame_2d.optics_2d {
+            let lit_scene = graph.create_transient_texture(TextureDesc {
+                label: Some("scene_2d_lit".to_string()),
+                width: scene_dims.0.max(1),
+                height: scene_dims.1.max(1),
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: target_format,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            record_composite_2d_pass(
+                graph,
+                albedo,
+                lightmap,
+                lit_scene,
+                scene_dims,
+                light_data,
+            );
+            record_optics_2d_pass(
+                graph,
+                lit_scene,
+                sdf_tex,
+                final_2d_target,
+                scene_dims,
+                optics_data,
+            );
+        } else {
+            record_composite_2d_pass(
+                graph,
+                albedo,
+                lightmap,
+                final_2d_target,
+                scene_dims,
+                light_data,
+            );
         }
-        record_composite_2d_pass(
-            graph,
-            albedo,
-            lightmap,
-            final_2d_target,
-            scene_dims,
-            light_data,
-        );
         record_2d_unlit_pass(graph, final_2d_target, scene_dims, frame_2d);
     } else {
         record_2d_pass(

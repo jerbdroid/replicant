@@ -7,7 +7,7 @@ use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant_gfx::{
-    GpuEmissive2d, GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
+    GpuEmissive2d, GpuLight2d, GpuOccluderSegment2d, GpuOptics2d, LIGHT_2D_FLAG_CASTS_SHADOWS,
     LIGHT_2D_FLAG_FRUSTUM, Light2dTraceMode, LightingDebugView2d, OCCLUDER_2D_CULL_BACK,
     OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
@@ -862,6 +862,7 @@ pub struct Light2dExtractionStats {
     pub submitted_lights: u32,
     pub submitted_occluder_segments: u32,
     pub submitted_emissive_sprites: u32,
+    pub submitted_optics_sprites: u32,
 }
 
 /// Non-serialized runtime/editor debug visualization & history state for 2D lighting & GI.
@@ -893,6 +894,7 @@ pub struct FrameLight2dStaging {
     pub lights: Vec<GpuLight2d>,
     pub occluders: Vec<GpuOccluderSegment2d>,
     pub emitters: Vec<GpuEmissive2d>,
+    pub optics: Vec<GpuOptics2d>,
 }
 
 impl FrameLight2dStaging {
@@ -909,6 +911,7 @@ impl FrameLight2dStaging {
         self.lights.clear();
         self.occluders.clear();
         self.emitters.clear();
+        self.optics.clear();
     }
 }
 
@@ -1144,6 +1147,7 @@ pub fn extract_lighting_2d_system(
     });
 
     let gi_enabled = ambient.mode == LightingMode2d::RayTraced && ambient.ray_traced.enable_gi;
+    let optics_enabled = ambient.mode == LightingMode2d::RayTraced && ambient.ray_traced.enable_optics;
     let scene_dims = cam.render_target_dimensions();
     let pad_world = if gi_enabled {
         let half = cam.half_extents();
@@ -1154,11 +1158,16 @@ pub fn extract_lighting_2d_system(
         Vec2::ZERO
     };
 
-    if gi_enabled {
+    if gi_enabled || optics_enabled {
         let gi_cull_rect = Rect2d::new(view_rect.min - pad_world, view_rect.max + pad_world);
         emissive_sprites.for_each_slices(|_, (tfs, sprite_slice, members)| {
             for (idx, (tf, sprite)) in tfs.iter().zip(sprite_slice.iter()).enumerate() {
-                if !sprite.visible || sprite.emissive_intensity <= 0.0 {
+                if !sprite.visible {
+                    continue;
+                }
+                let is_emissive = gi_enabled && sprite.emissive_intensity > 0.0;
+                let is_optics = optics_enabled && (sprite.reflectivity > 1e-4 || sprite.ior > 1.001);
+                if !is_emissive && !is_optics {
                     continue;
                 }
                 let member = members.map(|m| &m[idx]);
@@ -1180,9 +1189,6 @@ pub fn extract_lighting_2d_system(
                     .truncate();
                 let bound_r = (half_w * half_w + half_h * half_h).sqrt();
                 let em_rect = Rect2d::from_center_half_extents(center, Vec2::splat(bound_r));
-                if cam.culling && !gi_cull_rect.intersects(em_rect) {
-                    continue;
-                }
                 let dir_x = Vec2::new(mat.x_axis.x, mat.x_axis.y).normalize_or(Vec2::X);
                 let param0 = match sprite.shape {
                     SpriteShape::RoundedRect { corner_radius } => corner_radius.max(0.0),
@@ -1190,26 +1196,49 @@ pub fn extract_lighting_2d_system(
                     SpriteShape::Triangle { apex_offset } => apex_offset,
                     _ => 0.0,
                 };
-                let intensity = sprite.emissive_intensity.max(0.0);
-                staging.emitters.push(GpuEmissive2d {
-                    pos_rot: [center.x, center.y, dir_x.x, dir_x.y],
-                    half_w,
-                    half_h,
-                    param0,
-                    shape_kind: sprite.shape.kind() as u32,
-                    emissive_rgba: [
-                        sprite.emissive_color[0] * intensity,
-                        sprite.emissive_color[1] * intensity,
-                        sprite.emissive_color[2] * intensity,
-                        1.0,
-                    ],
-                });
-                stats.submitted_emissive_sprites += 1;
+                if is_emissive && (!cam.culling || gi_cull_rect.intersects(em_rect)) {
+                    let intensity = sprite.emissive_intensity.max(0.0);
+                    staging.emitters.push(GpuEmissive2d {
+                        pos_rot: [center.x, center.y, dir_x.x, dir_x.y],
+                        half_w,
+                        half_h,
+                        param0,
+                        shape_kind: sprite.shape.kind() as u32,
+                        emissive_rgba: [
+                            sprite.emissive_color[0] * intensity,
+                            sprite.emissive_color[1] * intensity,
+                            sprite.emissive_color[2] * intensity,
+                            1.0,
+                        ],
+                    });
+                    stats.submitted_emissive_sprites += 1;
+                }
+                if is_optics && (!cam.culling || view_rect.intersects(em_rect)) {
+                    staging.optics.push(GpuOptics2d {
+                        pos_rot: [center.x, center.y, dir_x.x, dir_x.y],
+                        half_w,
+                        half_h,
+                        param0,
+                        shape_kind: sprite.shape.kind() as u32,
+                        reflectivity: sprite.reflectivity.clamp(0.0, 1.0),
+                        ior: if sprite.ior > 1.001 {
+                            sprite.ior.clamp(1.0, 2.5)
+                        } else {
+                            0.0
+                        },
+                        _pad: [0.0; 2],
+                    });
+                    stats.submitted_optics_sprites += 1;
+                }
             }
         });
     }
 
-    if !ambient.enabled && staging.lights.is_empty() && staging.emitters.is_empty() {
+    if !ambient.enabled
+        && staging.lights.is_empty()
+        && staging.emitters.is_empty()
+        && staging.optics.is_empty()
+    {
         return;
     }
 

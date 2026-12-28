@@ -16,7 +16,7 @@ use replicant_rhi::{
 
 use crate::GraphicsEngine;
 use crate::color::Color;
-use crate::gi_2d::FrameGi2dData;
+use crate::gi_2d::{FrameGi2dData, FrameOptics2dData};
 use crate::graph::{GraphTexture, RenderGraph};
 use crate::light_2d::FrameLight2dData;
 use crate::material::builtin_shaders;
@@ -501,6 +501,7 @@ pub struct Frame2dDraw {
     pub virtual_canvas: Option<VirtualCanvasTarget>,
     pub lighting_2d: Option<FrameLight2dData>,
     pub gi_2d: Option<FrameGi2dData>,
+    pub optics_2d: Option<FrameOptics2dData>,
 }
 
 impl Frame2dDraw {
@@ -513,6 +514,7 @@ impl Frame2dDraw {
             virtual_canvas: None,
             lighting_2d: None,
             gi_2d: None,
+            optics_2d: None,
         }
     }
 
@@ -537,6 +539,7 @@ impl Frame2dDraw {
         self.virtual_canvas = None;
         self.lighting_2d = None;
         self.gi_2d = None;
+        self.optics_2d = None;
     }
 
     #[inline]

@@ -22,10 +22,16 @@ use crate::ring_buffer::RingStorageBuffer;
 /// Byte size of `Gi2dSeedHeader` prepended before `GpuEmissive2d` records in `gi_2d_seed.slang`.
 pub const GI_2D_SEED_HEADER_BYTES: usize = 192;
 
+/// Byte size of `Optics2dHeader` prepended before `GpuOptics2d` records in `optics_2d.slang`.
+pub const OPTICS_2D_HEADER_BYTES: usize = 80;
+
 /// Default initial emitter capacity per ring-buffered frame slot.
 const DEFAULT_INITIAL_EMITTER_CAPACITY: usize = 128;
 
-/// Debug visualization modes for the 2D lighting / GI pipeline.
+/// Default initial optics shape capacity per ring-buffered frame slot.
+const DEFAULT_INITIAL_OPTICS_CAPACITY: usize = 64;
+
+/// Debug visualization modes for the 2D lighting / GI / optics pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum LightingDebugView2d {
@@ -40,15 +46,18 @@ pub enum LightingDebugView2d {
     Sdf2d = 3,
     /// Resolved 2D Radiance Cascades GI irradiance only.
     GiIrradiance = 4,
+    /// 2D reflection / refraction mask (`R = reflectivity, G = IOR, B = normal.x`).
+    OpticsMask = 5,
 }
 
 impl LightingDebugView2d {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Final,
         Self::DirectLightmap,
         Self::EmissiveMask,
         Self::Sdf2d,
         Self::GiIrradiance,
+        Self::OpticsMask,
     ];
 
     #[inline]
@@ -60,6 +69,7 @@ impl LightingDebugView2d {
             Self::EmissiveMask => "Emissive Mask",
             Self::Sdf2d => "2D SDF",
             Self::GiIrradiance => "GI Irradiance",
+            Self::OpticsMask => "Optics Mask",
         }
     }
 
@@ -71,7 +81,8 @@ impl LightingDebugView2d {
             Self::DirectLightmap => Self::EmissiveMask,
             Self::EmissiveMask => Self::Sdf2d,
             Self::Sdf2d => Self::GiIrradiance,
-            Self::GiIrradiance => Self::Final,
+            Self::GiIrradiance => Self::OpticsMask,
+            Self::OpticsMask => Self::Final,
         }
     }
 }
@@ -109,6 +120,57 @@ impl GpuEmissive2d {
             dst.extend_from_slice(&v.to_le_bytes());
         }
     }
+}
+
+/// 48-byte GPU reflective/refractive 2D shape record matching `shaders/optics_2d.slang`.
+///
+/// Layout:
+/// - `offset  0`: `float4(pos_x, pos_y, cos_rot, sin_rot)`
+/// - `offset 16`: `float4(half_w, half_h, param0, asfloat(shape_kind))`
+/// - `offset 32`: `float4(reflectivity, ior, _pad0, _pad1)`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuOptics2d {
+    pub pos_rot: [f32; 4],
+    pub half_w: f32,
+    pub half_h: f32,
+    pub param0: f32,
+    pub shape_kind: u32,
+    pub reflectivity: f32,
+    pub ior: f32,
+    pub _pad: [f32; 2],
+}
+
+impl GpuOptics2d {
+    pub const STRIDE: usize = 48;
+
+    #[inline]
+    pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
+        for v in self.pos_rot {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+        dst.extend_from_slice(&self.half_w.to_le_bytes());
+        dst.extend_from_slice(&self.half_h.to_le_bytes());
+        dst.extend_from_slice(&self.param0.to_le_bytes());
+        dst.extend_from_slice(&self.shape_kind.to_le_bytes());
+        dst.extend_from_slice(&self.reflectivity.to_le_bytes());
+        dst.extend_from_slice(&self.ior.to_le_bytes());
+        dst.extend_from_slice(&self._pad[0].to_le_bytes());
+        dst.extend_from_slice(&self._pad[1].to_le_bytes());
+    }
+}
+
+/// Per-frame 2D optics pass payload attached to [`crate::Frame2dDraw`] when reflection/refraction
+/// is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameOptics2dData {
+    pub optics_buf: BindlessStorageBufferIndex,
+    pub optics_count: u32,
+    pub gi_width: u32,
+    pub gi_height: u32,
+    pub debug_view: LightingDebugView2d,
+    pub optics_pipeline: PipelineId,
+    pub linear_sampler: BindlessSamplerIndex,
 }
 
 /// Parameters controlling a single frame's 2D GI compute pass.
@@ -151,7 +213,7 @@ pub struct FrameGi2dData {
     pub linear_sampler: BindlessSamplerIndex,
 }
 
-/// Ring-buffered 2D GI renderer (JFA → 2D SDF → Radiance Cascades + multi-bounce history).
+/// Ring-buffered 2D GI renderer (JFA → 2D SDF → Radiance Cascades + multi-bounce history + optics).
 pub struct Gi2dRenderer {
     seed_pipeline: PipelineId,
     jfa_pipeline: PipelineId,
@@ -160,6 +222,7 @@ pub struct Gi2dRenderer {
     history_pipeline: PipelineId,
     apply_additive_pipeline: PipelineId,
     apply_opaque_pipeline: PipelineId,
+    optics_pipeline: PipelineId,
     seed_cs: ShaderModuleId,
     jfa_cs: ShaderModuleId,
     sdf_cs: ShaderModuleId,
@@ -167,10 +230,13 @@ pub struct Gi2dRenderer {
     history_cs: ShaderModuleId,
     apply_vs: ShaderModuleId,
     apply_fs: ShaderModuleId,
+    optics_fs: ShaderModuleId,
     linear_sampler: SamplerId,
     linear_sampler_bindless: BindlessSamplerIndex,
     gi_ring: RingStorageBuffer,
     gi_staging: Vec<u8>,
+    optics_ring: RingStorageBuffer,
+    optics_staging: Vec<u8>,
     history_textures: Option<[TextureId; 2]>,
     history_dims: (u32, u32),
     history_valid: [bool; 2],
@@ -181,9 +247,10 @@ pub struct Gi2dRenderer {
 }
 
 impl Gi2dRenderer {
-    /// Creates the 2D GI compute pipelines (seed, JFA, SDF, Radiance Cascades), fullscreen
-    /// apply pipelines targeting `LIGHTMAP_2D_FORMAT`, and ring storage buffer.
-    pub fn new(engine: &mut GraphicsEngine) -> RhiResult<Self> {
+    /// Creates the 2D GI compute pipelines (seed, JFA, SDF, Radiance Cascades, history),
+    /// fullscreen apply pipelines targeting `LIGHTMAP_2D_FORMAT`, fullscreen optics pipeline
+    /// targeting `output_format`, and ring storage buffers.
+    pub fn new(engine: &mut GraphicsEngine, output_format: TextureFormat) -> RhiResult<Self> {
         let seed_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_seed_cs())?;
         let jfa_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_jfa_cs())?;
         let sdf_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_sdf_cs())?;
@@ -191,6 +258,7 @@ impl Gi2dRenderer {
         let history_cs = engine.create_shader_asset(&builtin_shaders::gi_2d_history_cs())?;
         let apply_vs = engine.create_shader_asset(&builtin_shaders::composite_2d_vs())?;
         let apply_fs = engine.create_shader_asset(&builtin_shaders::gi_2d_apply_fs())?;
+        let optics_fs = engine.create_shader_asset(&builtin_shaders::optics_2d_fs())?;
 
         let make_compute = |engine: &mut GraphicsEngine, label: &str, shader: ShaderModuleId| {
             let mut desc = ComputePipelineDesc::new(shader);
@@ -234,6 +302,12 @@ impl Gi2dRenderer {
         apply_opaque_desc.color_targets = vec![ColorTargetState::opaque(LIGHTMAP_2D_FORMAT)];
         let apply_opaque_pipeline = engine.create_graphics_pipeline(&apply_opaque_desc)?;
 
+        let mut optics_desc = apply_opaque_desc;
+        optics_desc.label = Some("optics_2d".to_string());
+        optics_desc.fragment_shader = Some(optics_fs);
+        optics_desc.color_targets = vec![ColorTargetState::opaque(output_format)];
+        let optics_pipeline = engine.create_graphics_pipeline(&optics_desc)?;
+
         let linear_sampler =
             engine.create_sampler(&SamplerDesc::linear_clamp().with_label("gi_2d_linear"))?;
         let linear_sampler_bindless = engine.sampler_bindless_index(linear_sampler)?;
@@ -241,6 +315,9 @@ impl Gi2dRenderer {
         let initial_bytes =
             GI_2D_SEED_HEADER_BYTES + DEFAULT_INITIAL_EMITTER_CAPACITY * GpuEmissive2d::STRIDE;
         let gi_ring = RingStorageBuffer::new(engine, initial_bytes, "gi_2d_buf")?;
+        let optics_bytes =
+            OPTICS_2D_HEADER_BYTES + DEFAULT_INITIAL_OPTICS_CAPACITY * GpuOptics2d::STRIDE;
+        let optics_ring = RingStorageBuffer::new(engine, optics_bytes, "optics_2d_buf")?;
 
         Ok(Self {
             seed_pipeline,
@@ -250,6 +327,7 @@ impl Gi2dRenderer {
             history_pipeline,
             apply_additive_pipeline,
             apply_opaque_pipeline,
+            optics_pipeline,
             seed_cs,
             jfa_cs,
             sdf_cs,
@@ -257,10 +335,13 @@ impl Gi2dRenderer {
             history_cs,
             apply_vs,
             apply_fs,
+            optics_fs,
             linear_sampler,
             linear_sampler_bindless,
             gi_ring,
             gi_staging: Vec::with_capacity(initial_bytes),
+            optics_ring,
+            optics_staging: Vec::with_capacity(optics_bytes),
             history_textures: None,
             history_dims: (0, 0),
             history_valid: [false, false],
@@ -474,6 +555,55 @@ impl Gi2dRenderer {
         })
     }
 
+    /// Uploads reflective/refractive 2D shape records and returns a [`FrameOptics2dData`]
+    /// packet for [`record_optics_2d_pass`].
+    pub fn upload_optics_and_build(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        scene_dims: (u32, u32),
+        gi_data: Option<FrameGi2dData>,
+        debug_view: LightingDebugView2d,
+        optics: &[GpuOptics2d],
+    ) -> RhiResult<FrameOptics2dData> {
+        let inv_vp = view_proj.inverse();
+        let (gi_width, gi_height, pad_uv_x, pad_uv_y) = gi_data.map_or((0, 0, 0.0, 0.0), |g| {
+            (g.gi_width, g.gi_height, g.pad_uv_x, g.pad_uv_y)
+        });
+
+        let total_bytes = OPTICS_2D_HEADER_BYTES + optics.len() * GpuOptics2d::STRIDE;
+        self.optics_staging.clear();
+        self.optics_staging.reserve(total_bytes);
+
+        for col in inv_vp.to_cols_array_2d() {
+            for v in col {
+                self.optics_staging.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.optics_staging.extend_from_slice(&pad_uv_x.to_le_bytes());
+        self.optics_staging.extend_from_slice(&pad_uv_y.to_le_bytes());
+        self.optics_staging
+            .extend_from_slice(&(scene_dims.0.max(1) as f32).to_le_bytes());
+        self.optics_staging
+            .extend_from_slice(&(scene_dims.1.max(1) as f32).to_le_bytes());
+
+        for shape in optics {
+            shape.write_le_bytes(&mut self.optics_staging);
+        }
+
+        let optics_buf = self.optics_ring.write_next(engine, &self.optics_staging)?;
+
+        Ok(FrameOptics2dData {
+            optics_buf,
+            optics_count: optics.len() as u32,
+            gi_width,
+            gi_height,
+            debug_view,
+            optics_pipeline: self.optics_pipeline,
+            linear_sampler: self.linear_sampler_bindless,
+        })
+    }
+
     /// Retires all GPU resources owned by this renderer.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
         if let Some([tex_a, tex_b]) = self.history_textures {
@@ -481,6 +611,7 @@ impl Gi2dRenderer {
             engine.retire_texture(tex_b)?;
         }
         self.gi_ring.retire(engine)?;
+        self.optics_ring.retire(engine)?;
         engine.retire_sampler(self.linear_sampler)?;
         engine.retire_compute_pipeline(self.seed_pipeline)?;
         engine.retire_compute_pipeline(self.jfa_pipeline)?;
@@ -489,6 +620,7 @@ impl Gi2dRenderer {
         engine.retire_compute_pipeline(self.history_pipeline)?;
         engine.retire_graphics_pipeline(self.apply_additive_pipeline)?;
         engine.retire_graphics_pipeline(self.apply_opaque_pipeline)?;
+        engine.retire_graphics_pipeline(self.optics_pipeline)?;
         engine.retire_shader_module(self.seed_cs)?;
         engine.retire_shader_module(self.jfa_cs)?;
         engine.retire_shader_module(self.sdf_cs)?;
@@ -496,20 +628,24 @@ impl Gi2dRenderer {
         engine.retire_shader_module(self.history_cs)?;
         engine.retire_shader_module(self.apply_vs)?;
         engine.retire_shader_module(self.apply_fs)?;
+        engine.retire_shader_module(self.optics_fs)?;
         Ok(())
     }
 }
 
 /// Appends the 2D GI compute pipeline (Seed → JFA → SDF → Radiance Cascades) and resolves
 /// indirect irradiance onto `lightmap_target` (`Rgba16Float`).
+///
+/// Returns the transient 2D SDF texture handle when generated so downstream passes (such as
+/// [`record_optics_2d_pass`]) can reuse it for SDF raymarching.
 pub fn record_gi_2d_passes(
     graph: &mut RenderGraph,
     lightmap_target: GraphTexture,
     scene_dims: (u32, u32),
     gi: FrameGi2dData,
-) {
+) -> Option<GraphTexture> {
     if gi.debug_view == LightingDebugView2d::DirectLightmap {
-        return;
+        return None;
     }
 
     let gi_w = gi.gi_width.max(1);
@@ -686,7 +822,12 @@ pub fn record_gi_2d_passes(
     // 5. Resolve Cascade 0 (or debug buffer) onto `lightmap_target`.
     let out_w = scene_dims.0.max(1);
     let out_h = scene_dims.1.max(1);
-    let is_debug_overwrite = gi.debug_view != LightingDebugView2d::Final;
+    let is_debug_overwrite = matches!(
+        gi.debug_view,
+        LightingDebugView2d::EmissiveMask
+            | LightingDebugView2d::Sdf2d
+            | LightingDebugView2d::GiIrradiance
+    );
     let load_op = if is_debug_overwrite {
         LoadOp::DontCare
     } else {
@@ -728,6 +869,54 @@ pub fn record_gi_2d_passes(
             pc[20..24].copy_from_slice(&gi_h.to_le_bytes());
             pc[24..28].copy_from_slice(&gi.pad_uv_x.to_le_bytes());
             pc[28..32].copy_from_slice(&pad_y_and_mode.to_le_bytes());
+            encoder.set_push_constants(&pc);
+            encoder.draw(3, 1, 0, 0);
+        }
+    });
+
+    Some(sdf_tex)
+}
+
+/// Appends the fullscreen 2D reflection & refraction optics pass reading the composited
+/// `lit_scene_tex` (and optional `sdf_tex`) and writing the final color into `dst_target`.
+pub fn record_optics_2d_pass(
+    graph: &mut RenderGraph,
+    lit_scene_tex: GraphTexture,
+    sdf_tex: Option<GraphTexture>,
+    dst_target: GraphTexture,
+    dimensions: (u32, u32),
+    optics: FrameOptics2dData,
+) {
+    let width = dimensions.0.max(1);
+    let height = dimensions.1.max(1);
+
+    graph.add_render_pass("optics_2d", |pass| {
+        pass.weight(12);
+        pass.read_texture(lit_scene_tex);
+        if let Some(sdf) = sdf_tex {
+            pass.read_texture(sdf);
+        }
+        pass.write_color(dst_target, LoadOp::DontCare, StoreOp::Store);
+        move |encoder, resources| {
+            let scene_idx = resources
+                .texture_sampled_index(lit_scene_tex)
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            let sdf_idx = sdf_tex
+                .and_then(|s| resources.texture_sampled_index(s))
+                .unwrap_or(BindlessTextureIndex::INVALID);
+            encoder.set_viewport(Viewport::new(0.0, 0.0, width as f32, height as f32));
+            encoder.set_scissor(ScissorRect::new(0, 0, width, height));
+            encoder.set_pipeline(optics.optics_pipeline);
+
+            let mut pc = [0u8; 32];
+            pc[0..4].copy_from_slice(&scene_idx.raw().to_le_bytes());
+            pc[4..8].copy_from_slice(&sdf_idx.raw().to_le_bytes());
+            pc[8..12].copy_from_slice(&optics.optics_buf.raw().to_le_bytes());
+            pc[12..16].copy_from_slice(&optics.linear_sampler.raw().to_le_bytes());
+            pc[16..20].copy_from_slice(&optics.optics_count.to_le_bytes());
+            pc[20..24].copy_from_slice(&optics.gi_width.to_le_bytes());
+            pc[24..28].copy_from_slice(&optics.gi_height.to_le_bytes());
+            pc[28..32].copy_from_slice(&(optics.debug_view as u32).to_le_bytes());
             encoder.set_push_constants(&pc);
             encoder.draw(3, 1, 0, 0);
         }
@@ -799,6 +988,7 @@ mod tests {
     #[test]
     fn gpu_emissive_2d_size_matches_slang_layout() {
         assert_eq!(std::mem::size_of::<GpuEmissive2d>(), 48);
+        assert_eq!(std::mem::size_of::<GpuOptics2d>(), 48);
     }
 
     #[test]
@@ -811,7 +1001,7 @@ mod tests {
             return;
         };
 
-        let mut gi_renderer = Gi2dRenderer::new(&mut engine).unwrap();
+        let mut gi_renderer = Gi2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
         let emitters = vec![GpuEmissive2d {
             pos_rot: [0.0, 0.0, 1.0, 0.0],
             half_w: 1.0,
@@ -902,6 +1092,49 @@ mod tests {
             .upload_and_build(&mut engine, &reset_params, &emitters)
             .unwrap();
         assert!(gi_frame3.prev_history_tex.is_none());
+
+        let optics_shapes = vec![GpuOptics2d {
+            pos_rot: [0.5, 0.0, 1.0, 0.0],
+            half_w: 0.75,
+            half_h: 0.75,
+            param0: 0.0,
+            shape_kind: 1,
+            reflectivity: 0.6,
+            ior: 1.5,
+            _pad: [0.0; 2],
+        }];
+        let optics_data = gi_renderer
+            .upload_optics_and_build(
+                &mut engine,
+                Mat4::IDENTITY,
+                (128, 128),
+                Some(gi_frame2),
+                LightingDebugView2d::Final,
+                &optics_shapes,
+            )
+            .unwrap();
+        assert_eq!(optics_data.optics_count, 1);
+
+        let mut opt_graph = RenderGraph::new();
+        let opt_scene = opt_graph.create_transient_texture(TextureDesc {
+            label: Some("lit_scene".to_string()),
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+            mip_levels: 1,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+            dimension: TextureDimension::D2,
+        });
+        let opt_out = opt_graph.create_color_target("opt_out", 128, 128, TextureFormat::Rgba8Unorm);
+        opt_graph.add_render_pass("seed_scene", |pass| {
+            pass.write_color(opt_scene, LoadOp::Clear([0.2, 0.3, 0.4, 1.0]), StoreOp::Store);
+            move |_enc, _res| {}
+        });
+        record_optics_2d_pass(&mut opt_graph, opt_scene, None, opt_out, (128, 128), optics_data);
+        let compiled_opt = opt_graph.compile();
+        let (_cmd_opt, tr_opt) = compiled_opt.encode(&mut engine.device).unwrap();
+        tr_opt.release(&mut engine.device).unwrap();
 
         gi_renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();

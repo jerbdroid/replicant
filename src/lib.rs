@@ -61,9 +61,10 @@ pub use gfx::{
     DebugScreenBatch, DebugSegment, DebugWorldBatch, DepthStencilStateDesc, DrawEntry,
     DrawListCompiler, DrawListShard, DrawMobility, DrawPhase, DrawPhaseMask, Frame2dDraw,
     FrameDebugDraw, FrameDrawLists, FrameGi2dData, FrameInstanceBufferPool, FrameLight2dData,
-    FrameOverlay, FrameSceneLightingPool, FrontFace, Frustum, FrustumIntersection, FrustumSoa,
-    GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams, GpuEmissive2d, GpuLight2d,
-    GpuOccluderSegment2d, LightingDebugView2d,
+    FrameOptics2dData, FrameOverlay, FrameSceneLightingPool, FrontFace, Frustum,
+    FrustumIntersection, FrustumSoa, GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams,
+    GpuEmissive2d, GpuLight2d, GpuOccluderSegment2d, GpuOptics2d, LightingDebugView2d,
+    OPTICS_2D_HEADER_BYTES,
     GpuSpriteInstance, GpuTileChunkDesc, GraphicsConfig, GraphicsEngine, GraphicsPipelineDesc,
     HdrGraphOutputs, HighLevelDrawList, InstanceBuffer, InstanceData, ANALYTICAL_MAX_OCCLUDERS_2D,
     BVH2D_LEAF_FLAG, BVH2D_MAX_LEAF_SEGMENTS, Bvh2dBuildScratch, GpuBvh2dNode,
@@ -86,7 +87,7 @@ pub use gfx::{
     enumerate_adapters, pack_indices, pack_instances, pack_vertices, primitives, probe_backends,
     record_2d_lit_pass, record_2d_pass, record_2d_unlit_pass, record_composite_2d_pass,
     record_debug_draw_pass, record_gi_2d_history_pass, record_gi_2d_passes, record_light_2d_pass,
-    record_overlay_pass, record_pixel_upscale_pass,
+    record_optics_2d_pass, record_overlay_pass, record_pixel_upscale_pass,
     record_viewport_draw_lists_pass, record_viewport_draw_lists_pass_with_depth,
 };
 pub use gltf::{

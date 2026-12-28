@@ -183,6 +183,7 @@ pub mod builtin_shaders {
     const GI_2D_CASCADES_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_CASCADES_CS"));
     const GI_2D_APPLY_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_APPLY_FS"));
     const GI_2D_HISTORY_CS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_GI_2D_HISTORY_CS"));
+    const OPTICS_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_OPTICS_2D_FS"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -748,6 +749,21 @@ pub mod builtin_shaders {
             "cs_main",
             ShaderStage::Compute,
             GI_2D_HISTORY_CS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D reflection & refraction optics fragment shader (`shaders/optics_2d.slang::fs_main`).
+    #[must_use]
+    pub fn optics_2d_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "optics_2d_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            OPTICS_2D_FS_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: GI_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,

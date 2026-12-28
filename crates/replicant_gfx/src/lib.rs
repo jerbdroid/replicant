@@ -46,8 +46,9 @@ pub use draw_list::{
     VertexStreamBinding, ViewId,
 };
 pub use gi_2d::{
-    FrameGi2dData, GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams, GpuEmissive2d,
-    LightingDebugView2d, record_gi_2d_history_pass, record_gi_2d_passes,
+    FrameGi2dData, FrameOptics2dData, GI_2D_SEED_HEADER_BYTES, Gi2dRenderer, Gi2dUploadParams,
+    GpuEmissive2d, GpuOptics2d, LightingDebugView2d, OPTICS_2D_HEADER_BYTES,
+    record_gi_2d_history_pass, record_gi_2d_passes, record_optics_2d_pass,
 };
 pub use graph::{
     CompiledPassPlan, CompiledRenderGraph, ComputePassBuilder, GraphBuffer, GraphResources,

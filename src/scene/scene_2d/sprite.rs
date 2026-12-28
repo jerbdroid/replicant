@@ -320,6 +320,10 @@ pub struct Sprite {
     pub emissive_color: [f32; 3],
     /// Emissive radiance multiplier (`0.0` = non-emissive; `> 0.0` emits into 2D GI).
     pub emissive_intensity: f32,
+    /// Mirror reflectivity (`0.0` = diffuse, `1.0` = full mirror) for 2D optics pass.
+    pub reflectivity: f32,
+    /// Index of refraction (`0.0` = opaque/off, `1.33` = water, `1.50` = glass) for 2D optics pass.
+    pub ior: f32,
 }
 
 impl Default for Sprite {
@@ -344,6 +348,8 @@ impl Default for Sprite {
             visible: true,
             emissive_color: [1.0, 1.0, 1.0],
             emissive_intensity: 0.0,
+            reflectivity: 0.0,
+            ior: 0.0,
         }
     }
 }
@@ -365,6 +371,22 @@ impl Sprite {
     pub const fn with_emissive(mut self, color: [f32; 3], intensity: f32) -> Self {
         self.emissive_color = color;
         self.emissive_intensity = intensity;
+        self
+    }
+
+    /// Sets mirror reflectivity (`0.0..=1.0`) for the 2D optics pass.
+    #[inline]
+    #[must_use]
+    pub fn with_reflectivity(mut self, reflectivity: f32) -> Self {
+        self.reflectivity = reflectivity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets index of refraction (`0.0` = disabled, `1.0..=2.5`) for the 2D optics pass.
+    #[inline]
+    #[must_use]
+    pub fn with_ior(mut self, ior: f32) -> Self {
+        self.ior = if ior <= 0.0 { 0.0 } else { ior.clamp(1.0, 2.5) };
         self
     }
 

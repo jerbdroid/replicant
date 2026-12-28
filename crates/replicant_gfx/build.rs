@@ -278,6 +278,13 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         out_file: "gi_2d_history.cs_main.spv",
         env_var: "REPLICANT_SHADER_GI_2D_HISTORY_CS",
     },
+    ShaderEntry {
+        source_rel: "shaders/optics_2d.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "optics_2d.fs_main.spv",
+        env_var: "REPLICANT_SHADER_OPTICS_2D_FS",
+    },
 ];
 
 fn find_slangc() -> PathBuf {

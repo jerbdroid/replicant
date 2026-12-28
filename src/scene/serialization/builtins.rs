@@ -732,6 +732,10 @@ struct SpriteProxy {
     emissive_color: [f32; 3],
     #[serde(default)]
     emissive_intensity: f32,
+    #[serde(default)]
+    reflectivity: f32,
+    #[serde(default)]
+    ior: f32,
 }
 
 fn serialize_sprite(
@@ -758,6 +762,8 @@ fn serialize_sprite(
         visible: sprite.visible,
         emissive_color: sprite.emissive_color,
         emissive_intensity: sprite.emissive_intensity,
+        reflectivity: sprite.reflectivity,
+        ior: sprite.ior,
     };
     Some(to_scene_value(&proxy))
 }
@@ -793,6 +799,8 @@ fn deserialize_sprite(
         visible: proxy.visible,
         emissive_color: proxy.emissive_color,
         emissive_intensity: proxy.emissive_intensity,
+        reflectivity: proxy.reflectivity,
+        ior: proxy.ior,
     };
     world.add_component(entity, sprite)?;
     Ok(())
