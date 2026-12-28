@@ -11,6 +11,7 @@ use crate::arrangement::{BoundaryEdge, build_planar_arrangement};
 use crate::ir::{
     SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule,
     SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgRect, SvgSegment,
+    SvgSpreadMethod,
 };
 use crate::stroke::expand_stroke_to_contours;
 
@@ -36,10 +37,15 @@ pub const VERTEX_FLAG_IS_STROKE: u32 = 1 << 3;
 
 /// Paint kind: solid sRGB RGBA8 color.
 pub const SVG_PAINT_SOLID: u32 = 0;
-/// Paint kind: linear gradient (Phase 4).
+/// Paint kind: linear gradient.
 pub const SVG_PAINT_LINEAR_GRADIENT: u32 = 1;
-/// Paint kind: radial gradient (Phase 4).
+/// Paint kind: radial gradient.
 pub const SVG_PAINT_RADIAL_GRADIENT: u32 = 2;
+
+/// Gradient spread method encoded in bits `0..=1` of [`GpuSvgPaint::flags`].
+pub const SVG_SPREAD_PAD: u32 = 0;
+pub const SVG_SPREAD_REFLECT: u32 = 1;
+pub const SVG_SPREAD_REPEAT: u32 = 2;
 
 /// Immutable per-asset GPU vertex (32 bytes, 16-byte aligned stride).
 ///
@@ -142,7 +148,7 @@ impl GpuSvgPaint {
     }
 }
 
-/// Immutable per-asset gradient stop record (8 bytes, Phase 4).
+/// Immutable per-asset gradient stop record (8 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuSvgGradientStop {
@@ -152,6 +158,24 @@ pub struct GpuSvgGradientStop {
 
 impl GpuSvgGradientStop {
     pub const STRIDE: usize = 8;
+}
+
+/// Immutable per-asset inverse gradient transform record (32 bytes, 16-byte aligned).
+///
+/// Maps a document-space SVG point `p_doc` into gradient coordinate space:
+/// `p_grad = [basis.xy * p.x + basis.zw * p.y + trans_extra.xy]`.
+/// For radial gradients, `trans_extra.zw` stores the gradient-space focal point `(fx, fy)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSvgGradientTransform {
+    /// Inverse 2x2 matrix columns `[col0.x, col0.y, col1.x, col1.y]`.
+    pub basis: [f32; 4],
+    /// `[tx, ty, focal_x, focal_y]`.
+    pub trans_extra: [f32; 4],
+}
+
+impl GpuSvgGradientTransform {
+    pub const STRIDE: usize = 32;
 }
 
 /// Per-frame GPU SVG instance descriptor (64 bytes, 16-byte aligned).
@@ -193,6 +217,7 @@ const _: () = {
     assert!(std::mem::size_of::<GpuSvgPaint>() == 48);
     assert!(std::mem::align_of::<GpuSvgPaint>() == 4);
     assert!(std::mem::size_of::<GpuSvgGradientStop>() == 8);
+    assert!(std::mem::size_of::<GpuSvgGradientTransform>() == 32);
     assert!(std::mem::size_of::<GpuSvgInstance>() == 64);
     assert!(std::mem::size_of::<GpuSvgNodeResolved>() == 48);
     // Bit-encoding disjointness assertions.
@@ -212,6 +237,7 @@ pub struct DecodedSvgGeometry {
     pub indices: Vec<u32>,
     pub paints: Vec<GpuSvgPaint>,
     pub gradient_stops: Vec<GpuSvgGradientStop>,
+    pub gradient_transforms: Vec<GpuSvgGradientTransform>,
     pub diagnostics: Vec<SvgDiagnostic>,
     pub stats: SvgGeometryStats,
 }
@@ -274,11 +300,22 @@ impl LoopBlinnQuadraticBackend {
     }
 }
 
+fn spread_to_u32(spread: SvgSpreadMethod) -> u32 {
+    match spread {
+        SvgSpreadMethod::Pad => SVG_SPREAD_PAD,
+        SvgSpreadMethod::Reflect => SVG_SPREAD_REFLECT,
+        SvgSpreadMethod::Repeat => SVG_SPREAD_REPEAT,
+    }
+}
+
 fn resolve_gpu_paint(
     doc: &SvgDocument,
     paint_ref: SvgPaintRef,
     node_opacity: f32,
-    fallback: SvgFallbackPolicy,
+    world_tf: Affine2,
+    _fallback: SvgFallbackPolicy,
+    gradient_stops: &mut Vec<GpuSvgGradientStop>,
+    gradient_transforms: &mut Vec<GpuSvgGradientTransform>,
 ) -> Option<GpuSvgPaint> {
     let def = doc.paints.get(paint_ref.paint_index as usize)?;
     let eff_opacity = (paint_ref.opacity * node_opacity).clamp(0.0, 1.0);
@@ -289,17 +326,99 @@ fn resolve_gpu_paint(
 
     match def {
         SvgPaintDef::Solid { rgba8 } => Some(GpuSvgPaint::solid(scale_alpha(*rgba8))),
-        SvgPaintDef::LinearGradient { stops, .. } | SvgPaintDef::RadialGradient { stops, .. } => {
-            match fallback {
-                SvgFallbackPolicy::FirstStop => {
-                    let base = stops.first().map_or([255, 255, 255, 255], |s| s.rgba8);
-                    Some(GpuSvgPaint::solid(scale_alpha(base)))
-                }
-                SvgFallbackPolicy::MagentaDebug => {
-                    Some(GpuSvgPaint::solid(scale_alpha([255, 0, 255, 255])))
-                }
-                SvgFallbackPolicy::Skip => None,
+        SvgPaintDef::LinearGradient {
+            start,
+            end,
+            transform,
+            spread,
+            stops,
+        } => {
+            if stops.is_empty() {
+                return None;
             }
+            if stops.len() == 1 {
+                return Some(GpuSvgPaint::solid(scale_alpha(stops[0].rgba8)));
+            }
+            let stop_offset = gradient_stops.len() as u32;
+            for s in stops {
+                gradient_stops.push(GpuSvgGradientStop {
+                    offset: s.offset.clamp(0.0, 1.0),
+                    color_rgba8: GpuSvgPaint::pack_rgba8(s.rgba8),
+                });
+            }
+            let grad_to_doc = world_tf * *transform;
+            let doc_to_grad = if grad_to_doc.matrix2.determinant().abs() > 1e-12 {
+                grad_to_doc.inverse()
+            } else {
+                Affine2::IDENTITY
+            };
+            let xform_idx = gradient_transforms.len() as u32;
+            let m = doc_to_grad.matrix2;
+            gradient_transforms.push(GpuSvgGradientTransform {
+                basis: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
+                trans_extra: [doc_to_grad.translation.x, doc_to_grad.translation.y, 0.0, 0.0],
+            });
+            let op_u8 = (eff_opacity * 255.0).round() as u8;
+            Some(GpuSvgPaint {
+                kind: SVG_PAINT_LINEAR_GRADIENT,
+                flags: spread_to_u32(*spread),
+                stop_offset,
+                stop_count: stops.len() as u32,
+                color_rgba8: GpuSvgPaint::pack_rgba8([255, 255, 255, op_u8]),
+                transform_index: xform_idx,
+                _pad: [0, 0],
+                parameters: [start.x, start.y, end.x, end.y],
+            })
+        }
+        SvgPaintDef::RadialGradient {
+            center,
+            focal,
+            radius,
+            transform,
+            spread,
+            stops,
+        } => {
+            if stops.is_empty() {
+                return None;
+            }
+            if stops.len() == 1 || *radius <= 1e-7 {
+                return Some(GpuSvgPaint::solid(scale_alpha(stops[0].rgba8)));
+            }
+            let stop_offset = gradient_stops.len() as u32;
+            for s in stops {
+                gradient_stops.push(GpuSvgGradientStop {
+                    offset: s.offset.clamp(0.0, 1.0),
+                    color_rgba8: GpuSvgPaint::pack_rgba8(s.rgba8),
+                });
+            }
+            let grad_to_doc = world_tf * *transform;
+            let doc_to_grad = if grad_to_doc.matrix2.determinant().abs() > 1e-12 {
+                grad_to_doc.inverse()
+            } else {
+                Affine2::IDENTITY
+            };
+            let xform_idx = gradient_transforms.len() as u32;
+            let m = doc_to_grad.matrix2;
+            gradient_transforms.push(GpuSvgGradientTransform {
+                basis: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
+                trans_extra: [
+                    doc_to_grad.translation.x,
+                    doc_to_grad.translation.y,
+                    focal.x,
+                    focal.y,
+                ],
+            });
+            let op_u8 = (eff_opacity * 255.0).round() as u8;
+            Some(GpuSvgPaint {
+                kind: SVG_PAINT_RADIAL_GRADIENT,
+                flags: spread_to_u32(*spread),
+                stop_offset,
+                stop_count: stops.len() as u32,
+                color_rgba8: GpuSvgPaint::pack_rgba8([255, 255, 255, op_u8]),
+                transform_index: xform_idx,
+                _pad: [0, 0],
+                parameters: [center.x, center.y, *radius, 0.0],
+            })
         }
     }
 }
@@ -309,6 +428,8 @@ struct GeometryEmitter<'a> {
     vertices: Vec<GpuSvgVertex>,
     indices: Vec<u32>,
     paints: Vec<GpuSvgPaint>,
+    gradient_stops: Vec<GpuSvgGradientStop>,
+    gradient_transforms: Vec<GpuSvgGradientTransform>,
     geometry_bounds: SvgRect,
     stats: SvgGeometryStats,
     emit_aa_fringes: bool,
@@ -601,6 +722,8 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             vertices: Vec::new(),
             indices: Vec::new(),
             paints: Vec::new(),
+            gradient_stops: Vec::new(),
+            gradient_transforms: Vec::new(),
             geometry_bounds: SvgRect::EMPTY,
             stats: SvgGeometryStats::default(),
             emit_aa_fringes: self.emit_aa_fringes,
@@ -649,7 +772,15 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
 
             let emit_fill = |emitter: &mut GeometryEmitter<'_>| -> Result<(), SvgError> {
                 if let Some(fill_ref) = path.fill
-                    && let Some(gpu_paint) = resolve_gpu_paint(doc, fill_ref, node_op, fallback)
+                    && let Some(gpu_paint) = resolve_gpu_paint(
+                        doc,
+                        fill_ref,
+                        node_op,
+                        world_tf,
+                        fallback,
+                        &mut emitter.gradient_stops,
+                        &mut emitter.gradient_transforms,
+                    )
                 {
                     let pid = emitter.push_paint(gpu_paint)?;
                     let world_contours = transform_contours(&path.contours, world_tf);
@@ -667,8 +798,15 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
 
             let emit_stroke = |emitter: &mut GeometryEmitter<'_>| -> Result<(), SvgError> {
                 if let Some(ref stroke_def) = path.stroke
-                    && let Some(gpu_paint) =
-                        resolve_gpu_paint(doc, stroke_def.paint, node_op, fallback)
+                    && let Some(gpu_paint) = resolve_gpu_paint(
+                        doc,
+                        stroke_def.paint,
+                        node_op,
+                        world_tf,
+                        fallback,
+                        &mut emitter.gradient_stops,
+                        &mut emitter.gradient_transforms,
+                    )
                 {
                     // Expand stroke in local path space first (preserving stroke_width/caps/joins),
                     // then transform the resulting closed Bézier outline into document space.
@@ -710,7 +848,8 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             vertices: emitter.vertices,
             indices: emitter.indices,
             paints: emitter.paints,
-            gradient_stops: Vec::new(),
+            gradient_stops: emitter.gradient_stops,
+            gradient_transforms: emitter.gradient_transforms,
             diagnostics: doc.diagnostics.clone(),
             stats: emitter.stats,
         })

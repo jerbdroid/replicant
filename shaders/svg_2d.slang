@@ -21,33 +21,45 @@ static const uint SVG_INST_FLAG_HARD_EDGE  = 1u << 0u;
 static const uint PC_FLAG_OUTPUT_LINEAR     = 1u << 0u;
 static const uint PC_FLAG_PREMULTIPLY_ALPHA = 1u << 1u;
 
+static const uint SVG_PAINT_SOLID           = 0u;
+static const uint SVG_PAINT_LINEAR_GRADIENT = 1u;
+static const uint SVG_PAINT_RADIAL_GRADIENT = 2u;
+
+static const uint SVG_SPREAD_PAD            = 0u;
+static const uint SVG_SPREAD_REFLECT        = 1u;
+static const uint SVG_SPREAD_REPEAT         = 2u;
+
 struct Svg2dPushConstants {
     uint  instance_buf;         // offset  0: RingStorageBuffer (ViewHeader2d + Instances + Nodes)
     uint  vertex_buf;           // offset  4: Asset immutable GpuSvgVertex[] (32B stride)
     uint  index_buf;            // offset  8: Asset immutable u32[]
     uint  paint_buf;            // offset 12: Asset immutable GpuSvgPaint[] (48B stride)
-    uint  header_byte_offset;   // offset 16: ViewHeader2d byte offset (0)
-    uint  instance_base_offset; // offset 20: GpuSvgInstance[0] byte offset
-    uint  node_base_offset;     // offset 24: GpuSvgNodeResolved[0] byte offset
-    uint  base_instance;        // offset 28: sole authoritative first-instance offset
-    uint  pc_flags;             // offset 32: bit 0 = OUTPUT_LINEAR, bit 1 = PREMULTIPLY_ALPHA
-    uint  _pad0;                // offset 36
-    float viewport_width;       // offset 40: target viewport width in physical pixels
-    float viewport_height;      // offset 44: target viewport height in physical pixels
+    uint  gradient_stop_buf;    // offset 16: Asset immutable GpuSvgGradientStop[] (8B stride) or INVALID
+    uint  gradient_xform_buf;   // offset 20: Asset immutable GpuSvgGradientTransform[] (32B stride) or INVALID
+    uint  header_byte_offset;   // offset 24: ViewHeader2d byte offset (0)
+    uint  instance_base_offset; // offset 28: GpuSvgInstance[0] byte offset
+    uint  node_base_offset;     // offset 32: GpuSvgNodeResolved[0] byte offset
+    uint  base_instance;        // offset 36: sole authoritative first-instance offset
+    uint  pc_flags;             // offset 40: bit 0 = OUTPUT_LINEAR, bit 1 = PREMULTIPLY_ALPHA
+    uint  _pad0;                // offset 44
+    float viewport_width;       // offset 48: target viewport width in physical pixels
+    float viewport_height;      // offset 52: target viewport height in physical pixels
 };
 
 [[vk::push_constant]]
 ConstantBuffer<Svg2dPushConstants> svg_pc;
 
 struct VertexOutput {
-    float4 clip_position             : SV_Position;
-    float2 curve_uv                  : TEXCOORD0;
-    float  fringe_coverage           : TEXCOORD1;
+    float4 clip_position               : SV_Position;
+    float2 curve_uv                    : TEXCOORD0;
+    float  fringe_coverage             : TEXCOORD1;
     nointerpolation float4 linear_rgba : COLOR0;
-    nointerpolation uint prim_kind   : TEXCOORD2;
-    nointerpolation uint inst_flags  : TEXCOORD3;
-    nointerpolation uint light_layers: TEXCOORD4;
+    nointerpolation uint prim_kind     : TEXCOORD2;
+    nointerpolation uint inst_flags    : TEXCOORD3;
+    nointerpolation uint light_layers  : TEXCOORD4;
     nointerpolation float aa_fringe_px : TEXCOORD5;
+    float2 svg_doc_pos                 : TEXCOORD6;
+    nointerpolation uint paint_idx     : TEXCOORD7;
 };
 
 float srgb_channel_to_linear(float c) {
@@ -255,7 +267,114 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.inst_flags      = inst_flags;
     out.light_layers    = light_layers;
     out.aa_fringe_px    = aa_px;
+    out.svg_doc_pos     = local_pos;
+    out.paint_idx       = paint_idx;
     return out;
+}
+
+float apply_spread(float t, uint spread) {
+    if (spread == SVG_SPREAD_REFLECT) {
+        float u = frac(abs(t) * 0.5) * 2.0;
+        return (u > 1.0) ? (2.0 - u) : u;
+    }
+    if (spread == SVG_SPREAD_REPEAT) {
+        return frac(t);
+    }
+    return saturate(t);
+}
+
+float4 sample_gradient_stops(uint stop_offset, uint stop_count, float t) {
+    if (stop_count == 0u || svg_pc.gradient_stop_buf == BINDLESS_INVALID) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    ByteAddressBuffer s_buf = g_buffers[NonUniformResourceIndex(svg_pc.gradient_stop_buf)];
+    uint2 first_raw = s_buf.Load2(stop_offset * 8u);
+    float prev_off = asfloat(first_raw.x);
+    float4 prev_col = unpack_rgba8(first_raw.y);
+    if (t <= prev_off || stop_count == 1u) {
+        return float4(srgb_to_linear(prev_col.rgb), prev_col.a);
+    }
+
+    uint max_stops = min(stop_count, 256u);
+    for (uint i = 1u; i < max_stops; ++i) {
+        uint2 raw = s_buf.Load2((stop_offset + i) * 8u);
+        float cur_off = asfloat(raw.x);
+        float4 cur_col = unpack_rgba8(raw.y);
+        if (t <= cur_off) {
+            float span = max(cur_off - prev_off, 1e-6);
+            float f = saturate((t - prev_off) / span);
+            // Interpolate in sRGB (SVG 1.1 default color-interpolation) then convert to linear light.
+            float4 blended = lerp(prev_col, cur_col, f);
+            return float4(srgb_to_linear(blended.rgb), blended.a);
+        }
+        prev_off = cur_off;
+        prev_col = cur_col;
+    }
+
+    return float4(srgb_to_linear(prev_col.rgb), prev_col.a);
+}
+
+float4 eval_svg_paint(VertexOutput input) {
+    float4 base_rgba = input.linear_rgba;
+    if (svg_pc.gradient_stop_buf == BINDLESS_INVALID || svg_pc.gradient_xform_buf == BINDLESS_INVALID) {
+        return base_rgba;
+    }
+
+    ByteAddressBuffer p_buf = g_buffers[NonUniformResourceIndex(svg_pc.paint_buf)];
+    uint p_off = input.paint_idx * 48u;
+    uint4 praw0 = p_buf.Load4(p_off + 0u);
+    uint paint_kind = praw0.x;
+    if (paint_kind == SVG_PAINT_SOLID) {
+        return base_rgba;
+    }
+
+    uint spread      = praw0.y & 0x3u;
+    uint stop_offset = praw0.z;
+    uint stop_count  = praw0.w;
+
+    uint4 praw1 = p_buf.Load4(p_off + 16u);
+    uint xform_idx = praw1.y;
+    float4 params  = asfloat(p_buf.Load4(p_off + 32u));
+
+    ByteAddressBuffer x_buf = g_buffers[NonUniformResourceIndex(svg_pc.gradient_xform_buf)];
+    uint x_off = xform_idx * 32u;
+    float4 x_basis = asfloat(x_buf.Load4(x_off + 0u));
+    float4 x_extra = asfloat(x_buf.Load4(x_off + 16u));
+
+    float2 p_grad = mul_basis_2x2(x_basis, input.svg_doc_pos) + x_extra.xy;
+
+    float t = 0.0;
+    if (paint_kind == SVG_PAINT_LINEAR_GRADIENT) {
+        float2 p0 = params.xy;
+        float2 p1 = params.zw;
+        float2 d = p1 - p0;
+        float len2 = dot(d, d);
+        t = (len2 > 1e-10) ? (dot(p_grad - p0, d) / len2) : 0.0;
+    } else if (paint_kind == SVG_PAINT_RADIAL_GRADIENT) {
+        float2 c = params.xy;
+        float r = max(params.z, 1e-6);
+        float2 f_pt = x_extra.zw;
+        float2 f_vec = f_pt - c;
+        float f_len = length(f_vec);
+        if (f_len <= 1e-5 * r) {
+            t = length(p_grad - c) / r;
+        } else {
+            // Clamp focal point strictly inside circle per SVG spec.
+            if (f_len >= 0.999 * r) {
+                f_vec = f_vec * (0.999 * r / f_len);
+                f_pt = c + f_vec;
+            }
+            float2 d = p_grad - f_pt;
+            float k = max(r * r - dot(f_vec, f_vec), 1e-6);
+            float df = dot(d, f_vec);
+            float disc = max(df * df + k * dot(d, d), 0.0);
+            t = (df + sqrt(disc)) / k;
+        }
+    }
+
+    float t_spread = apply_spread(t, spread);
+    float4 grad_lin = sample_gradient_stops(stop_offset, stop_count, t_spread);
+    return float4(grad_lin.rgb * base_rgba.rgb, grad_lin.a * base_rgba.a);
 }
 
 float4 eval_svg_color(VertexOutput input) {
@@ -284,12 +403,13 @@ float4 eval_svg_color(VertexOutput input) {
         }
     }
 
-    float alpha_out = input.linear_rgba.a * coverage;
+    float4 paint_rgba = eval_svg_paint(input);
+    float alpha_out = paint_rgba.a * coverage;
     if (alpha_out <= 0.001) {
         discard;
     }
 
-    float3 rgb_out = input.linear_rgba.rgb;
+    float3 rgb_out = paint_rgba.rgb;
     if ((svg_pc.pc_flags & PC_FLAG_OUTPUT_LINEAR) == 0u) {
         rgb_out = linear_to_srgb(rgb_out);
     }

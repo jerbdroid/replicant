@@ -375,7 +375,9 @@ fn diagnostics_limits_and_fallback_policies() {
     "##;
     let limits = SvgLoadLimits::default();
     let doc = parse_svg(svg.as_bytes(), &limits).unwrap();
-    assert!(doc.diagnostics.iter().any(|d| matches!(
+    // Phase 4 supports LinearGradient natively (no UnsupportedFeature diagnostic for it),
+    // while GroupOpacityIsolation still emits a diagnostic.
+    assert!(!doc.diagnostics.iter().any(|d| matches!(
         d,
         SvgDiagnostic::UnsupportedFeature {
             feature: SvgFeature::LinearGradient,
@@ -391,13 +393,11 @@ fn diagnostics_limits_and_fallback_policies() {
     )));
 
     let backend = LoopBlinnQuadraticBackend::default();
-    let g_first = backend
+    let geom = backend
         .build(&doc, &limits, SvgFallbackPolicy::FirstStop)
         .unwrap();
-    let g_skip = backend
-        .build(&doc, &limits, SvgFallbackPolicy::Skip)
-        .unwrap();
-    assert!(g_first.paints.len() > g_skip.paints.len());
+    assert!(!geom.gradient_stops.is_empty());
+    assert!(!geom.gradient_transforms.is_empty());
 
     // Limit enforcement
     let tiny_limits = SvgLoadLimits {

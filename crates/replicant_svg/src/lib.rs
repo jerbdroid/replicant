@@ -13,11 +13,12 @@ pub use arrangement::{
     normalize_contours_to_planar,
 };
 pub use backend::{
-    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgInstance, GpuSvgNodeResolved, GpuSvgPaint,
-    GpuSvgVertex, LoopBlinnQuadraticBackend, PRIM_AA_FRINGE, PRIM_CURVE_CONCAVE, PRIM_CURVE_CONVEX,
-    PRIM_INTERIOR, PRIM_KIND_MASK, SVG_PAINT_LINEAR_GRADIENT, SVG_PAINT_RADIAL_GRADIENT,
-    SVG_PAINT_SOLID, SvgGeometryBackend, SvgGeometryStats, VERTEX_FLAG_FRINGE_OUTER,
-    VERTEX_FLAG_IS_STROKE,
+    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgGradientTransform, GpuSvgInstance,
+    GpuSvgNodeResolved, GpuSvgPaint, GpuSvgVertex, LoopBlinnQuadraticBackend, PRIM_AA_FRINGE,
+    PRIM_CURVE_CONCAVE, PRIM_CURVE_CONVEX, PRIM_INTERIOR, PRIM_KIND_MASK,
+    SVG_PAINT_LINEAR_GRADIENT, SVG_PAINT_RADIAL_GRADIENT, SVG_PAINT_SOLID, SVG_SPREAD_PAD,
+    SVG_SPREAD_REFLECT, SVG_SPREAD_REPEAT, SvgGeometryBackend, SvgGeometryStats,
+    VERTEX_FLAG_FRINGE_OUTER, VERTEX_FLAG_IS_STROKE,
 };
 pub use ir::{
     SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFeature, SvgFillRule,

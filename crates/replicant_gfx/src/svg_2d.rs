@@ -13,8 +13,8 @@ use replicant_rhi::{
     Viewport,
 };
 use replicant_svg::{
-    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgInstance, GpuSvgNodeResolved, GpuSvgPaint,
-    GpuSvgVertex,
+    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgGradientTransform, GpuSvgInstance,
+    GpuSvgNodeResolved, GpuSvgPaint, GpuSvgVertex,
 };
 
 use crate::GraphicsEngine;
@@ -39,7 +39,7 @@ const PC_FLAG_PREMULTIPLY_ALPHA: u32 = 1 << 1;
 /// Default initial SVG instance capacity per ring-buffered frame slot.
 const DEFAULT_INITIAL_SVG_INSTANCE_CAPACITY: usize = 256;
 
-/// 48-byte push-constant layout matching `Svg2dPushConstants` in `shaders/svg_2d.slang`.
+/// 56-byte push-constant layout matching `Svg2dPushConstants` in `shaders/svg_2d.slang`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Svg2dPushConstants {
@@ -47,6 +47,8 @@ pub struct Svg2dPushConstants {
     pub vertex_buf: u32,
     pub index_buf: u32,
     pub paint_buf: u32,
+    pub gradient_stop_buf: u32,
+    pub gradient_xform_buf: u32,
     pub header_byte_offset: u32,
     pub instance_base_offset: u32,
     pub node_base_offset: u32,
@@ -58,7 +60,7 @@ pub struct Svg2dPushConstants {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Svg2dPushConstants>() == 48);
+    assert!(std::mem::size_of::<Svg2dPushConstants>() == 56);
     assert!(
         std::mem::size_of::<Svg2dPushConstants>()
             == builtin_shaders::SVG_2D_PUSH_CONSTANT_BYTES as usize
@@ -66,23 +68,25 @@ const _: () = {
 };
 
 impl Svg2dPushConstants {
-    pub const VIEWPORT_OFFSET: u8 = 40;
+    pub const VIEWPORT_OFFSET: u8 = 48;
 
     #[must_use]
-    pub fn to_le_bytes(self) -> [u8; 48] {
-        let mut out = [0u8; 48];
+    pub fn to_le_bytes(self) -> [u8; 56] {
+        let mut out = [0u8; 56];
         out[0..4].copy_from_slice(&self.instance_buf.to_le_bytes());
         out[4..8].copy_from_slice(&self.vertex_buf.to_le_bytes());
         out[8..12].copy_from_slice(&self.index_buf.to_le_bytes());
         out[12..16].copy_from_slice(&self.paint_buf.to_le_bytes());
-        out[16..20].copy_from_slice(&self.header_byte_offset.to_le_bytes());
-        out[20..24].copy_from_slice(&self.instance_base_offset.to_le_bytes());
-        out[24..28].copy_from_slice(&self.node_base_offset.to_le_bytes());
-        out[28..32].copy_from_slice(&self.base_instance.to_le_bytes());
-        out[32..36].copy_from_slice(&self.pc_flags.to_le_bytes());
-        out[36..40].copy_from_slice(&self._pad0.to_le_bytes());
-        out[40..44].copy_from_slice(&self.viewport_width.to_le_bytes());
-        out[44..48].copy_from_slice(&self.viewport_height.to_le_bytes());
+        out[16..20].copy_from_slice(&self.gradient_stop_buf.to_le_bytes());
+        out[20..24].copy_from_slice(&self.gradient_xform_buf.to_le_bytes());
+        out[24..28].copy_from_slice(&self.header_byte_offset.to_le_bytes());
+        out[28..32].copy_from_slice(&self.instance_base_offset.to_le_bytes());
+        out[32..36].copy_from_slice(&self.node_base_offset.to_le_bytes());
+        out[36..40].copy_from_slice(&self.base_instance.to_le_bytes());
+        out[40..44].copy_from_slice(&self.pc_flags.to_le_bytes());
+        out[44..48].copy_from_slice(&self._pad0.to_le_bytes());
+        out[48..52].copy_from_slice(&self.viewport_width.to_le_bytes());
+        out[52..56].copy_from_slice(&self.viewport_height.to_le_bytes());
         out
     }
 }
@@ -115,6 +119,15 @@ fn write_svg_paint_le(p: &GpuSvgPaint, dst: &mut Vec<u8>) {
 fn write_svg_stop_le(s: &GpuSvgGradientStop, dst: &mut Vec<u8>) {
     dst.extend_from_slice(&s.offset.to_le_bytes());
     dst.extend_from_slice(&s.color_rgba8.to_le_bytes());
+}
+
+fn write_svg_grad_xform_le(t: &GpuSvgGradientTransform, dst: &mut Vec<u8>) {
+    for v in t.basis {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in t.trans_extra {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 fn write_svg_instance_le(inst: &GpuSvgInstance, dst: &mut Vec<u8>) {
@@ -163,6 +176,8 @@ pub struct SvgAssetGpu {
     pub paint_buf_bindless: BindlessStorageBufferIndex,
     pub gradient_stop_buffer: Option<BufferId>,
     pub gradient_stop_buf_bindless: Option<BindlessStorageBufferIndex>,
+    pub gradient_xform_buffer: Option<BufferId>,
+    pub gradient_xform_buf_bindless: Option<BindlessStorageBufferIndex>,
     pub vertex_count: u32,
     pub index_count: u32,
 }
@@ -300,6 +315,51 @@ impl SvgAssetGpu {
                 (None, None)
             };
 
+        let (gradient_xform_buffer, gradient_xform_buf_bindless) =
+            if !decoded.gradient_transforms.is_empty() {
+                let mut x_bytes = Vec::with_capacity(
+                    decoded.gradient_transforms.len() * GpuSvgGradientTransform::STRIDE,
+                );
+                for t in &decoded.gradient_transforms {
+                    write_svg_grad_xform_le(t, &mut x_bytes);
+                }
+                let buf = match engine.create_buffer_with_data(
+                    Some(format!("{prefix}_g{generation}_gxforms")),
+                    BufferUsage::STORAGE,
+                    MemoryLocation::GpuOnly,
+                    &x_bytes,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        if let Some(sb) = gradient_stop_buffer {
+                            let _ = engine.retire_buffer(sb);
+                        }
+                        let _ = engine.retire_buffer(paint_buffer);
+                        let _ = engine.retire_buffer(index_buffer);
+                        let _ = engine.retire_buffer(vertex_buffer);
+                        return Err(err);
+                    }
+                };
+                let bidx = match engine.buffer_storage_index(buf)? {
+                    Some(idx) => idx,
+                    None => {
+                        let _ = engine.retire_buffer(buf);
+                        if let Some(sb) = gradient_stop_buffer {
+                            let _ = engine.retire_buffer(sb);
+                        }
+                        let _ = engine.retire_buffer(paint_buffer);
+                        let _ = engine.retire_buffer(index_buffer);
+                        let _ = engine.retire_buffer(vertex_buffer);
+                        return Err(RhiError::InvalidHandle {
+                            resource_kind: "svg_gradient_xform_storage_buffer",
+                        });
+                    }
+                };
+                (Some(buf), Some(bidx))
+            } else {
+                (None, None)
+            };
+
         Ok(Self {
             generation,
             vertex_buffer,
@@ -310,6 +370,8 @@ impl SvgAssetGpu {
             paint_buf_bindless,
             gradient_stop_buffer,
             gradient_stop_buf_bindless,
+            gradient_xform_buffer,
+            gradient_xform_buf_bindless,
             vertex_count: decoded.vertices.len() as u32,
             index_count: decoded.indices.len() as u32,
         })
@@ -317,6 +379,9 @@ impl SvgAssetGpu {
 
     /// Defers retirement of all GPU buffers belonging to this asset generation.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
+        if let Some(xforms) = self.gradient_xform_buffer {
+            engine.retire_buffer(xforms)?;
+        }
         if let Some(stops) = self.gradient_stop_buffer {
             engine.retire_buffer(stops)?;
         }
@@ -406,7 +471,7 @@ pub fn coalesce_svg_batches(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Svg2dStandalonePacket {
     pub pipeline: PipelineId,
-    pub push_constants: [u8; 48],
+    pub push_constants: [u8; 56],
     pub scissor: Option<ScissorRect>,
     pub vertex_count: u32,
     pub instance_count: u32,
@@ -563,6 +628,16 @@ impl Svg2dRenderer {
                 vertex_buf: batch.asset.vertex_buf_bindless.raw(),
                 index_buf: batch.asset.index_buf_bindless.raw(),
                 paint_buf: batch.asset.paint_buf_bindless.raw(),
+                gradient_stop_buf: batch
+                    .asset
+                    .gradient_stop_buf_bindless
+                    .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                    .raw(),
+                gradient_xform_buf: batch
+                    .asset
+                    .gradient_xform_buf_bindless
+                    .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                    .raw(),
                 header_byte_offset: 0,
                 instance_base_offset,
                 node_base_offset,
@@ -673,6 +748,16 @@ impl Svg2dRenderer {
                 vertex_buf: batch.asset.vertex_buf_bindless.raw(),
                 index_buf: batch.asset.index_buf_bindless.raw(),
                 paint_buf: batch.asset.paint_buf_bindless.raw(),
+                gradient_stop_buf: batch
+                    .asset
+                    .gradient_stop_buf_bindless
+                    .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                    .raw(),
+                gradient_xform_buf: batch
+                    .asset
+                    .gradient_xform_buf_bindless
+                    .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                    .raw(),
                 header_byte_offset: 0,
                 instance_base_offset,
                 node_base_offset,
@@ -784,8 +869,8 @@ pub fn record_standalone_svg_pass(
                 }
 
                 let mut pc = packet.push_constants;
-                pc[40..44].copy_from_slice(&(width as f32).to_le_bytes());
-                pc[44..48].copy_from_slice(&(height as f32).to_le_bytes());
+                pc[48..52].copy_from_slice(&(width as f32).to_le_bytes());
+                pc[52..56].copy_from_slice(&(height as f32).to_le_bytes());
                 encoder.set_push_constants(&pc);
                 encoder.draw(packet.vertex_count, packet.instance_count, 0, 0);
             }
@@ -1549,6 +1634,115 @@ mod tests {
 
         gen1.retire(&mut engine).unwrap();
         gen2.retire(&mut engine).unwrap();
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn gpu_linear_and_radial_gradients_with_spread_and_focal_point() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "svg_gpu_gradients_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Svg2dRenderer::new(&mut engine, format).unwrap();
+
+        // 1. Horizontal LinearGradient (Red -> Blue, objectBoundingBox, pad)
+        let lin_svg = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <defs>
+                    <linearGradient id="lg" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#ff0000"/>
+                        <stop offset="100%" stop-color="#0000ff"/>
+                    </linearGradient>
+                </defs>
+                <rect x="0" y="0" width="100" height="100" fill="url(#lg)"/>
+            </svg>
+        "##;
+        let lin_asset = build_svg_gpu(&mut engine, lin_svg, 1);
+        let inst = [identity_instance(0, 1)];
+        let lin_batch = [Svg2dBatch {
+            asset: lin_asset,
+            blend: BlendMode2d::Premultiplied,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 1,
+            sort_key: 0,
+        }];
+        let (lin_px, _) = render_and_readback(
+            &mut engine,
+            &mut renderer,
+            format,
+            64,
+            64,
+            [0.0, 0.0, 0.0, 1.0],
+            svg_ortho_100(),
+            &inst,
+            &lin_batch,
+            false,
+        );
+        let left = lin_px[32 * 64 + 2];
+        let mid = lin_px[32 * 64 + 32];
+        let right = lin_px[32 * 64 + 61];
+        assert!(left[0] >= 230 && left[2] <= 25, "left={left:?}");
+        assert!(
+            (mid[0] as i32 - mid[2] as i32).abs() <= 20 && mid[0] >= 100,
+            "mid={mid:?}"
+        );
+        assert!(right[2] >= 230 && right[0] <= 25, "right={right:?}");
+
+        // 2. RadialGradient with off-center focal point (White at focal (30,50) -> Blue at radius 40)
+        let rad_svg = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <defs>
+                    <radialGradient id="rg" gradientUnits="userSpaceOnUse"
+                                    cx="50" cy="50" r="40" fx="30" fy="50">
+                        <stop offset="0%" stop-color="#ffffff"/>
+                        <stop offset="100%" stop-color="#0000ff"/>
+                    </radialGradient>
+                </defs>
+                <circle cx="50" cy="50" r="40" fill="url(#rg)"/>
+            </svg>
+        "##;
+        let rad_asset = build_svg_gpu(&mut engine, rad_svg, 1);
+        let rad_batch = [Svg2dBatch {
+            asset: rad_asset,
+            blend: BlendMode2d::Premultiplied,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 1,
+            sort_key: 0,
+        }];
+        let (rad_px, _) = render_and_readback(
+            &mut engine,
+            &mut renderer,
+            format,
+            64,
+            64,
+            [0.0, 0.0, 0.0, 1.0],
+            svg_ortho_100(),
+            &inst,
+            &rad_batch,
+            false,
+        );
+        // Focal point (30, 50) maps to pixel (~19, 32); outer right (88, 50) maps to (~56, 32).
+        let focal_px = rad_px[32 * 64 + 19];
+        let edge_px = rad_px[32 * 64 + 56];
+        assert!(
+            focal_px[0] >= 230 && focal_px[1] >= 230 && focal_px[2] >= 230,
+            "focal={focal_px:?}"
+        );
+        assert!(
+            edge_px[2] >= 230 && edge_px[0] <= 40 && edge_px[1] <= 40,
+            "edge={edge_px:?}"
+        );
+
+        lin_asset.retire(&mut engine).unwrap();
+        rad_asset.retire(&mut engine).unwrap();
         renderer.retire(&mut engine).unwrap();
         engine.wait_idle().unwrap();
     }

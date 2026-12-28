@@ -134,7 +134,7 @@ pub mod builtin_shaders {
     pub const GI_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
     /// Size in bytes of `Svg2dPushConstants` in `shaders/svg_2d.slang`.
-    pub const SVG_2D_PUSH_CONSTANT_BYTES: u32 = 48;
+    pub const SVG_2D_PUSH_CONSTANT_BYTES: u32 = 56;
 
     const MESH_UNLIT_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_VS"));
     const MESH_UNLIT_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_MESH_UNLIT_FS"));

@@ -72,10 +72,6 @@ impl<'a> ParseBuilder<'a> {
                 rgba8: usvg_color_to_rgba8(*c, 1.0),
             },
             usvg::Paint::LinearGradient(lg) => {
-                self.diagnostics.push(SvgDiagnostic::UnsupportedFeature {
-                    feature: SvgFeature::LinearGradient,
-                    node_id: node_id.map(str::to_string),
-                });
                 let stops = self.convert_stops(lg.stops())?;
                 SvgPaintDef::LinearGradient {
                     start: Vec2::new(lg.x1(), lg.y1()),
@@ -86,10 +82,6 @@ impl<'a> ParseBuilder<'a> {
                 }
             }
             usvg::Paint::RadialGradient(rg) => {
-                self.diagnostics.push(SvgDiagnostic::UnsupportedFeature {
-                    feature: SvgFeature::RadialGradient,
-                    node_id: node_id.map(str::to_string),
-                });
                 let stops = self.convert_stops(rg.stops())?;
                 SvgPaintDef::RadialGradient {
                     center: Vec2::new(rg.cx(), rg.cy()),
