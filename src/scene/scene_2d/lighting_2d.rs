@@ -8,6 +8,7 @@ use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant_gfx::{
     GpuLight2d, GpuOccluderSegment2d, LIGHT_2D_FLAG_CASTS_SHADOWS, LIGHT_2D_FLAG_FRUSTUM,
+    OCCLUDER_2D_CULL_BACK, OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,42 @@ pub const FRUSTUM_MIN_OUTER_ANGLE_RAD: f32 = 0.5 * PI / 180.0;
 /// Maximum half-angle (in radians, 85°) for a 2D cone frustum so the flat near plane cuts both sides.
 pub const FRUSTUM_MAX_OUTER_ANGLE_RAD: f32 = 85.0 * PI / 180.0;
 
+const fn default_shadow_mask() -> u32 {
+    u32::MAX
+}
+
+const fn default_shadow_layers() -> u32 {
+    1
+}
+
+/// Controls which oriented faces of a [`LightOccluder2d`] segment cast shadows.
+///
+/// Assumes CCW polygon winding (matching all closed [`LightOccluder2d`] shape constructors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ShadowCullMode2d {
+    /// Both sides cast shadows (best for thin/open single segments).
+    Both,
+    /// Skip edges facing the light; only back-facing edges cast shadows.
+    /// Keeps the interior/front face of closed shapes lit while casting shadow behind them.
+    #[default]
+    CullFront,
+    /// Skip edges facing away from the light; only light-facing edges cast shadows.
+    /// Darkens the interior from the lit boundary inward (useful for hollow rooms / silhouettes).
+    CullBack,
+}
+
+impl ShadowCullMode2d {
+    #[inline]
+    #[must_use]
+    pub const fn to_gpu_flags(self) -> u32 {
+        match self {
+            Self::Both => OCCLUDER_2D_CULL_BOTH,
+            Self::CullFront => OCCLUDER_2D_CULL_FRONT,
+            Self::CullBack => OCCLUDER_2D_CULL_BACK,
+        }
+    }
+}
+
 /// 2D point, spotlight cone, or cone-frustum light ECS component positioned by
 /// [`GlobalTransform::translation()`].
 ///
@@ -107,6 +144,12 @@ pub struct PointLight2d {
     pub casts_shadows: bool,
     /// World-space light source radius controlling shadow penumbra softness (`0.0` = hard shadows).
     pub shadow_softness: f32,
+    /// 32-bit shadow layer mask tested against [`LightOccluder2d::shadow_layers`].
+    #[serde(default = "default_shadow_mask")]
+    pub shadow_mask: u32,
+    /// Optional self-exclusion group ID (`0` = disabled; skips occluders with the same non-zero ID).
+    #[serde(default)]
+    pub shadow_group: u32,
     pub enabled: bool,
 }
 
@@ -123,6 +166,8 @@ impl Default for PointLight2d {
             height_z: 0.5,
             casts_shadows: true,
             shadow_softness: 0.12,
+            shadow_mask: default_shadow_mask(),
+            shadow_group: 0,
             enabled: true,
         }
     }
@@ -194,6 +239,8 @@ impl PointLight2d {
             height_z: 0.5,
             casts_shadows: true,
             shadow_softness: 0.12,
+            shadow_mask: default_shadow_mask(),
+            shadow_group: 0,
             enabled: true,
         }
     }
@@ -212,6 +259,8 @@ impl PointLight2d {
             height_z: 0.5,
             casts_shadows: true,
             shadow_softness: 0.12,
+            shadow_mask: default_shadow_mask(),
+            shadow_group: 0,
             enabled: true,
         }
     }
@@ -265,6 +314,20 @@ impl PointLight2d {
 
     #[inline]
     #[must_use]
+    pub const fn with_shadow_mask(mut self, shadow_mask: u32) -> Self {
+        self.shadow_mask = shadow_mask;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_group(mut self, shadow_group: u32) -> Self {
+        self.shadow_group = shadow_group;
+        self
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -281,6 +344,15 @@ pub struct LightOccluder2d {
     /// rendering instead of using the manually stored [`Self::segments`].
     #[serde(default)]
     pub match_sprite: bool,
+    /// 32-bit shadow layer bitmask tested against [`PointLight2d::shadow_mask`].
+    #[serde(default = "default_shadow_layers")]
+    pub shadow_layers: u32,
+    /// Face culling mode for shadow casting (defaults to [`ShadowCullMode2d::CullFront`]).
+    #[serde(default)]
+    pub cull_mode: ShadowCullMode2d,
+    /// Optional self-exclusion group ID (`0` = disabled; skipped by lights with the same non-zero ID).
+    #[serde(default)]
+    pub shadow_group: u32,
 }
 
 impl Default for LightOccluder2d {
@@ -289,18 +361,25 @@ impl Default for LightOccluder2d {
             segments: Vec::new(),
             enabled: true,
             match_sprite: false,
+            shadow_layers: default_shadow_layers(),
+            cull_mode: ShadowCullMode2d::default(),
+            shadow_group: 0,
         }
     }
 }
 
 impl LightOccluder2d {
     /// Creates a single local-space shadow-casting segment `a -> b`.
+    /// Defaults to [`ShadowCullMode2d::Both`] because a single open segment has no interior.
     #[must_use]
     pub fn segment(a: Vec2, b: Vec2) -> Self {
         Self {
             segments: vec![[a, b]],
             enabled: true,
             match_sprite: false,
+            shadow_layers: default_shadow_layers(),
+            cull_mode: ShadowCullMode2d::Both,
+            shadow_group: 0,
         }
     }
 
@@ -309,6 +388,35 @@ impl LightOccluder2d {
     pub const fn with_match_sprite(mut self, match_sprite: bool) -> Self {
         self.match_sprite = match_sprite;
         self
+    }
+
+    /// Sets the 32-bit shadow layer membership bitmask.
+    #[must_use]
+    pub const fn with_shadow_layers(mut self, shadow_layers: u32) -> Self {
+        self.shadow_layers = shadow_layers;
+        self
+    }
+
+    /// Sets the face culling mode for shadow casting.
+    #[must_use]
+    pub const fn with_cull_mode(mut self, cull_mode: ShadowCullMode2d) -> Self {
+        self.cull_mode = cull_mode;
+        self
+    }
+
+    /// Sets the optional self-exclusion group ID (`0` = disabled).
+    #[must_use]
+    pub const fn with_shadow_group(mut self, shadow_group: u32) -> Self {
+        self.shadow_group = shadow_group;
+        self
+    }
+
+    /// Reverses the winding direction of all stored segments (`[a, b] -> [b, a]` and reverses order).
+    pub fn flip_winding(&mut self) {
+        for seg in &mut self.segments {
+            seg.swap(0, 1);
+        }
+        self.segments.reverse();
     }
 
     /// Creates a closed 4-segment rectangular occluder centered at `(0, 0)`.
@@ -333,6 +441,9 @@ impl LightOccluder2d {
             segments: vec![[p0, p1], [p1, p2], [p2, p3], [p3, p0]],
             enabled: true,
             match_sprite: false,
+            shadow_layers: default_shadow_layers(),
+            cull_mode: ShadowCullMode2d::default(),
+            shadow_group: 0,
         }
     }
 
@@ -345,6 +456,9 @@ impl LightOccluder2d {
             segments,
             enabled: true,
             match_sprite: false,
+            shadow_layers: default_shadow_layers(),
+            cull_mode: ShadowCullMode2d::default(),
+            shadow_group: 0,
         }
     }
 
@@ -843,6 +957,7 @@ pub fn extract_lighting_2d_system(
     let view_rect = cam.world_rect(&cam_tf);
     let mut max_light_radius: f32 = 0.0;
     let mut any_shadow_caster = false;
+    let mut active_shadow_mask_or: u32 = 0;
 
     lights.for_each_slices(|_, (tfs, light_slice, members)| {
         for (idx, (tf, light)) in tfs.iter().zip(light_slice.iter()).enumerate() {
@@ -894,6 +1009,7 @@ pub fn extract_lighting_2d_system(
             if light.casts_shadows {
                 flags |= LIGHT_2D_FLAG_CASTS_SHADOWS;
                 any_shadow_caster = true;
+                active_shadow_mask_or |= light.shadow_mask;
             }
             if is_frustum {
                 flags |= LIGHT_2D_FLAG_FRUSTUM;
@@ -911,6 +1027,9 @@ pub fn extract_lighting_2d_system(
                 height_softness: [light.height_z, light.shadow_softness.max(0.0)],
                 flags,
                 near_dist,
+                shadow_mask: light.shadow_mask,
+                shadow_group: light.shadow_group,
+                _pad: [0; 2],
             });
             stats.submitted_lights += 1;
         }
@@ -924,7 +1043,7 @@ pub fn extract_lighting_2d_system(
     staging.ambient_rgb = ambient.effective_rgb();
     staging.exposure = ambient.exposure;
 
-    if any_shadow_caster {
+    if any_shadow_caster && active_shadow_mask_or != 0 {
         // Expand culling rect by max_light_radius so off-screen occluders can still cast
         // shadows onto the visible viewport.
         let occ_cull_rect = Rect2d::new(
@@ -935,7 +1054,10 @@ pub fn extract_lighting_2d_system(
         occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
             for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
                 let member = members.map(|m| &m[idx]);
-                if !occ.enabled || !entity_visible_to_layers(member, cam.render_layers) {
+                if !occ.enabled
+                    || (occ.shadow_layers & active_shadow_mask_or) == 0
+                    || !entity_visible_to_layers(member, cam.render_layers)
+                {
                     continue;
                 }
                 let sprite = sprites.map(|s| &s[idx]);
@@ -944,9 +1066,16 @@ pub fn extract_lighting_2d_system(
                     continue;
                 }
                 let mat = tf.to_mat4();
+                // Preserve outward normal orientation for negative-scale (flipped) transforms.
+                let flipped =
+                    (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
+                let occ_flags = occ.cull_mode.to_gpu_flags();
                 for &[la, lb] in &resolved_segments {
-                    let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
-                    let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+                    let mut wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
+                    let mut wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+                    if flipped {
+                        std::mem::swap(&mut wa, &mut wb);
+                    }
                     let seg_rect = Rect2d::new(wa.min(wb), wa.max(wb));
                     if cam.culling && !occ_cull_rect.intersects(seg_rect) {
                         continue;
@@ -954,6 +1083,10 @@ pub fn extract_lighting_2d_system(
                     staging.occluders.push(GpuOccluderSegment2d {
                         a: [wa.x, wa.y],
                         b: [wb.x, wb.y],
+                        shadow_layers: occ.shadow_layers,
+                        flags: occ_flags,
+                        shadow_group: occ.shadow_group,
+                        _pad: 0,
                     });
                     stats.submitted_occluder_segments += 1;
                 }

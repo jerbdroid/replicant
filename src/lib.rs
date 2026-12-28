@@ -163,6 +163,7 @@ pub use scene::{
     PendingSceneInstance, PersistentId, PixelSnapMode, PointLight2d, PrefabAsset,
     PrefabAssetLoader, PrefabDocument, PrefabInstance, PrefabNodeOverride, PrefabRef, Projection,
     RangeF32, RangeU32, RangeVec2, Rect2d, RenderAssetBinding, ResourceRegistration, ScalingMode2d,
+    ShadowCullMode2d,
     SimulationSpace2d, SortOrder2d, SortingLayer, Sprite, SpriteExtractionStats, SpriteShape,
     SpriteSheetAnimation, SpriteSlice, SpriteSortKey, StagedVirtualCanvas, TextureAtlas,
     TextureAtlasFile, TextureAtlasLoader, TileChunk, Tilemap, TilemapExtractionStats, Tileset,

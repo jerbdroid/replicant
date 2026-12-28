@@ -22,6 +22,7 @@ use replicant::collision_core::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, Name, PointLight2d, ScalingMode2d,
+    ShadowCullMode2d,
     SceneValue, ScriptData, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind,
     Transform,
 };
@@ -254,6 +255,7 @@ pub struct InspectorPanel {
     transform_3d_override: Option<bool>,
     show_all_components: bool,
     collapsed_components: HashSet<String>,
+    expanded_shadow_masks: HashSet<&'static str>,
     scroll_handle: ScrollHandle,
     active_edit: Option<ActiveEdit>,
     cursor_blink: CursorBlink,
@@ -274,6 +276,7 @@ impl InspectorPanel {
             transform_3d_override: None,
             show_all_components: false,
             collapsed_components: HashSet::new(),
+            expanded_shadow_masks: HashSet::new(),
             scroll_handle: ScrollHandle::new(),
             active_edit: None,
             cursor_blink: CursorBlink::new(),
@@ -3038,7 +3041,177 @@ impl InspectorPanel {
                 ));
         }
 
+        card = card.child(self.render_shadow_mask_editor(
+            "lgt-shadow-mask",
+            "Shadow Mask",
+            entity,
+            light.shadow_mask,
+            Rc::new(move |this, next_mask, cx| {
+                let mut next = light;
+                next.shadow_mask = next_mask;
+                this.run_cmd(
+                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                    cx,
+                );
+            }),
+            cx,
+        ));
+        card = card.child(self.int_stepper_row(
+            "lgt-shadow-group",
+            "Shadow Group",
+            entity,
+            i64::from(light.shadow_group),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = light;
+                next.shadow_group = next.shadow_group.saturating_sub(1);
+                this.run_cmd(
+                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = light;
+                next.shadow_group = next.shadow_group.saturating_add(1);
+                this.run_cmd(
+                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = light;
+                next.shadow_group = val.clamp(0, i64::from(u32::MAX)) as u32;
+                this.run_cmd(
+                    Box::new(SetPointLight2dCommand::new(entity, Some(light), Some(next))),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
         card.into_any_element()
+    }
+
+    fn render_shadow_mask_editor(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        entity: Entity,
+        mask: u32,
+        on_change: Rc<dyn Fn(&mut InspectorPanel, u32, &mut Context<InspectorPanel>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let show_all_32 = self.expanded_shadow_masks.contains(id_prefix);
+        let bit_count = if show_all_32 { 32u32 } else { 16u32 };
+
+        let on_all = on_change.clone();
+        let on_none = on_change.clone();
+        let on_hex = on_change.clone();
+        let hex_commit: CommitFn = Rc::new(move |this, text, cx| {
+            let trimmed = text
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            if let Ok(parsed) = u32::from_str_radix(trimmed, 16) {
+                on_hex(this, parsed, cx);
+            }
+        });
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(div().text_xs().text_color(rgb(0x94a3b8)).child(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(small_chip(
+                        (id_prefix, 100usize),
+                        "All",
+                        mask == u32::MAX,
+                        cx.listener(move |this, _, _, cx| {
+                            on_all(this, u32::MAX, cx);
+                        }),
+                    ))
+                    .child(small_chip(
+                        (id_prefix, 101usize),
+                        "None",
+                        mask == 0,
+                        cx.listener(move |this, _, _, cx| {
+                            on_none(this, 0, cx);
+                        }),
+                    ))
+                    .child(small_chip(
+                        (id_prefix, 102usize),
+                        if show_all_32 { "0-15" } else { "All 32" },
+                        show_all_32,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_shadow_masks.remove(id_prefix) {
+                                this.expanded_shadow_masks.insert(id_prefix);
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        let mut grid = div().flex().flex_col().gap(px(2.0));
+        for row in 0..(bit_count / 8) {
+            let mut row_div = div().flex().gap(px(2.0));
+            for col in 0..8u32 {
+                let bit = row * 8 + col;
+                let active = (mask & (1u32 << bit)) != 0;
+                let on_bit = on_change.clone();
+                row_div = row_div.child(
+                    div()
+                        .id((id_prefix, bit as usize))
+                        .w(px(22.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .cursor_pointer()
+                        .bg(if active { rgb(0x2563eb) } else { rgb(0x2b303b) })
+                        .text_xs()
+                        .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
+                        .flex()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_bit(this, mask ^ (1u32 << bit), cx);
+                        }))
+                        .child(format!("{bit}")),
+                );
+            }
+            grid = grid.child(row_div);
+        }
+
+        let hex_box = self.render_value_box_with_mode(
+            (id_prefix, 103usize),
+            92.0,
+            entity,
+            FieldKey::Static(id_prefix),
+            format!("0x{mask:08X}"),
+            format!("0x{mask:08X}"),
+            EditMode::Text,
+            hex_commit,
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pt(px(2.0))
+            .child(header)
+            .child(grid)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0x64748b)).child("Hex"))
+                    .child(hex_box),
+            )
+            .into_any_element()
     }
 
     fn render_collider_2d_card(
@@ -4166,6 +4339,10 @@ impl InspectorPanel {
         let o_match = occluder.clone();
         let o_seg = occluder.clone();
         let o_clear = occluder.clone();
+        let o_flip = occluder.clone();
+        let o_cull = occluder.clone();
+        let o_layers = occluder.clone();
+        let o_group = occluder.clone();
         let o_add = occluder.clone();
 
         let mut card = section_card(
@@ -4238,6 +4415,143 @@ impl InspectorPanel {
             ));
         }
 
+        let o_cull_both = o_cull.clone();
+        let o_cull_front = o_cull.clone();
+        let o_cull_back = o_cull.clone();
+        let cull_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Cull Mode"))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.0))
+                    .child(small_chip(
+                        "occ-cull-both",
+                        "Both",
+                        occluder.cull_mode == ShadowCullMode2d::Both,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_cull_both.clone();
+                            next.cull_mode = ShadowCullMode2d::Both;
+                            this.run_cmd(
+                                Box::new(
+                                    SetComponentCommand::new(
+                                        entity,
+                                        Some(o_cull_both.clone()),
+                                        Some(next),
+                                    )
+                                    .with_label("Set LightOccluder2d Cull Mode"),
+                                ),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "occ-cull-front",
+                        "CullFront",
+                        occluder.cull_mode == ShadowCullMode2d::CullFront,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_cull_front.clone();
+                            next.cull_mode = ShadowCullMode2d::CullFront;
+                            this.run_cmd(
+                                Box::new(
+                                    SetComponentCommand::new(
+                                        entity,
+                                        Some(o_cull_front.clone()),
+                                        Some(next),
+                                    )
+                                    .with_label("Set LightOccluder2d Cull Mode"),
+                                ),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(small_chip(
+                        "occ-cull-back",
+                        "CullBack",
+                        occluder.cull_mode == ShadowCullMode2d::CullBack,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = o_cull_back.clone();
+                            next.cull_mode = ShadowCullMode2d::CullBack;
+                            this.run_cmd(
+                                Box::new(
+                                    SetComponentCommand::new(
+                                        entity,
+                                        Some(o_cull_back.clone()),
+                                        Some(next),
+                                    )
+                                    .with_label("Set LightOccluder2d Cull Mode"),
+                                ),
+                                cx,
+                            );
+                        }),
+                    )),
+            );
+
+        let layers_editor = self.render_shadow_mask_editor(
+            "occ-shadow-layers",
+            "Shadow Layers",
+            entity,
+            occluder.shadow_layers,
+            Rc::new(move |this, next_layers, cx| {
+                let mut next = o_layers.clone();
+                next.shadow_layers = next_layers;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_layers.clone()), Some(next))
+                            .with_label("Edit LightOccluder2d Shadow Layers"),
+                    ),
+                    cx,
+                );
+            }),
+            cx,
+        );
+
+        let o_group_dec = o_group.clone();
+        let o_group_inc = o_group.clone();
+        let group_row = self.int_stepper_row(
+            "occ-shadow-group",
+            "Shadow Group",
+            entity,
+            i64::from(occluder.shadow_group),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = o_group_dec.clone();
+                next.shadow_group = next.shadow_group.saturating_sub(1);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_group_dec.clone()), Some(next))
+                            .with_label("Edit LightOccluder2d Shadow Group"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = o_group_inc.clone();
+                next.shadow_group = next.shadow_group.saturating_add(1);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_group_inc.clone()), Some(next))
+                            .with_label("Edit LightOccluder2d Shadow Group"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = o_group.clone();
+                next.shadow_group = val.clamp(0, i64::from(u32::MAX)) as u32;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_group.clone()), Some(next))
+                            .with_label("Edit LightOccluder2d Shadow Group"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        );
+
         if following_sprite {
             let (shape, size, anchor) = sprite_info.unwrap();
             let resolved_len =
@@ -4250,6 +4564,9 @@ impl InspectorPanel {
                     let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
                     next.enabled = o_bake.enabled;
                     next.match_sprite = false;
+                    next.shadow_layers = o_bake.shadow_layers;
+                    next.cull_mode = o_bake.cull_mode;
+                    next.shadow_group = o_bake.shadow_group;
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_bake.clone()), Some(next))
@@ -4259,12 +4576,17 @@ impl InspectorPanel {
                     );
                 }),
             ));
-            card = card.child(top_row).child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child(format!("Following Sprite ({resolved_len} segments)")),
-            );
+            card = card
+                .child(top_row)
+                .child(cull_row)
+                .child(layers_editor)
+                .child(group_row)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!("Following Sprite ({resolved_len} segments)")),
+                );
             return card.into_any_element();
         }
 
@@ -4280,6 +4602,9 @@ impl InspectorPanel {
                     };
                     next.enabled = o_rect.enabled;
                     next.match_sprite = false;
+                    next.shadow_layers = o_rect.shadow_layers;
+                    next.cull_mode = o_rect.cull_mode;
+                    next.shadow_group = o_rect.shadow_group;
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_rect.clone()), Some(next))
@@ -4298,6 +4623,9 @@ impl InspectorPanel {
                         let mut next = LightOccluder2d::from_sprite_shape(shape, size, anchor);
                         next.enabled = o_match.enabled;
                         next.match_sprite = false;
+                        next.shadow_layers = o_match.shadow_layers;
+                        next.cull_mode = o_match.cull_mode;
+                        next.shadow_group = o_match.shadow_group;
                         this.run_cmd(
                             Box::new(
                                 SetComponentCommand::new(
@@ -4321,10 +4649,28 @@ impl InspectorPanel {
                         LightOccluder2d::segment(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0));
                     next.enabled = o_seg.enabled;
                     next.match_sprite = false;
+                    next.shadow_layers = o_seg.shadow_layers;
+                    next.shadow_group = o_seg.shadow_group;
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_seg.clone()), Some(next))
                                 .with_label("Set LightOccluder2d Segment"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "occ-flip-winding",
+                "Flip Winding",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = o_flip.clone();
+                    next.flip_winding();
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(o_flip.clone()), Some(next))
+                                .with_label("Flip LightOccluder2d Winding"),
                         ),
                         cx,
                     );
@@ -4348,7 +4694,12 @@ impl InspectorPanel {
                 }),
             ));
 
-        card = card.child(top_row).child(
+        card = card
+            .child(top_row)
+            .child(cull_row)
+            .child(layers_editor)
+            .child(group_row)
+            .child(
             div()
                 .flex()
                 .items_center()

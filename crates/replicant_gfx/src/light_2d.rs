@@ -19,13 +19,22 @@ pub const LIGHT_2D_FLAG_CASTS_SHADOWS: u32 = 1 << 0;
 /// Light flag: clip the 2D spotlight cone by a flat near plane at `near_dist` along its forward axis.
 pub const LIGHT_2D_FLAG_FRUSTUM: u32 = 1 << 1;
 
+/// Occluder cull mode: both faces cast shadows.
+pub const OCCLUDER_2D_CULL_BOTH: u32 = 0;
+/// Occluder cull mode: skip light-facing edges (keeps closed interiors lit, casts shadow behind).
+pub const OCCLUDER_2D_CULL_FRONT: u32 = 1;
+/// Occluder cull mode: skip back-facing edges (only light-facing edges cast shadows).
+pub const OCCLUDER_2D_CULL_BACK: u32 = 2;
+/// Bitmask for the cull mode stored in [`GpuOccluderSegment2d::flags`].
+pub const OCCLUDER_2D_CULL_MASK: u32 = 0x3;
+
 /// Default `Rgba16Float` HDR lightmap format.
 pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 const DEFAULT_INITIAL_LIGHT_CAPACITY: usize = 64;
 const DEFAULT_INITIAL_OCCLUDER_CAPACITY: usize = 256;
 
-/// 64-byte GPU 2D light record matching `shaders/light_2d.slang`.
+/// 80-byte GPU 2D light record matching `shaders/light_2d.slang`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuLight2d {
@@ -42,12 +51,17 @@ pub struct GpuLight2d {
     /// Planar near-clip distance from the virtual apex along `cone_params.xy`
     /// (used when `LIGHT_2D_FLAG_FRUSTUM` is set; `0.0` otherwise).
     pub near_dist: f32,
+    /// 32-bit shadow layer mask tested against `GpuOccluderSegment2d::shadow_layers`.
+    pub shadow_mask: u32,
+    /// Optional self-exclusion group ID (`0` = disabled; skips occluders with the same non-zero ID).
+    pub shadow_group: u32,
+    pub _pad: [u32; 2],
 }
 
 impl GpuLight2d {
-    pub const STRIDE: usize = 64;
+    pub const STRIDE: usize = 80;
 
-    /// Serializes this light into 64 little-endian bytes.
+    /// Serializes this light into 80 little-endian bytes.
     #[inline]
     pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
         for v in self.pos_radius_falloff {
@@ -64,19 +78,30 @@ impl GpuLight2d {
         }
         dst.extend_from_slice(&self.flags.to_le_bytes());
         dst.extend_from_slice(&self.near_dist.to_le_bytes());
+        dst.extend_from_slice(&self.shadow_mask.to_le_bytes());
+        dst.extend_from_slice(&self.shadow_group.to_le_bytes());
+        dst.extend_from_slice(&self._pad[0].to_le_bytes());
+        dst.extend_from_slice(&self._pad[1].to_le_bytes());
     }
 }
 
-/// 16-byte GPU 2D shadow-casting line segment (`a -> b` in world space).
+/// 32-byte GPU 2D shadow-casting line segment (`a -> b` in world space) with layer/cull/group metadata.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuOccluderSegment2d {
     pub a: [f32; 2],
     pub b: [f32; 2],
+    /// 32-bit layer membership mask tested against `GpuLight2d::shadow_mask`.
+    pub shadow_layers: u32,
+    /// Bits `0..2` store `OCCLUDER_2D_CULL_*`.
+    pub flags: u32,
+    /// Optional self-exclusion group ID (`0` = disabled).
+    pub shadow_group: u32,
+    pub _pad: u32,
 }
 
 impl GpuOccluderSegment2d {
-    pub const STRIDE: usize = 16;
+    pub const STRIDE: usize = 32;
 
     #[inline]
     pub fn write_le_bytes(&self, dst: &mut Vec<u8>) {
@@ -84,6 +109,10 @@ impl GpuOccluderSegment2d {
         dst.extend_from_slice(&self.a[1].to_le_bytes());
         dst.extend_from_slice(&self.b[0].to_le_bytes());
         dst.extend_from_slice(&self.b[1].to_le_bytes());
+        dst.extend_from_slice(&self.shadow_layers.to_le_bytes());
+        dst.extend_from_slice(&self.flags.to_le_bytes());
+        dst.extend_from_slice(&self.shadow_group.to_le_bytes());
+        dst.extend_from_slice(&self._pad.to_le_bytes());
     }
 }
 
@@ -344,8 +373,8 @@ mod tests {
 
     #[test]
     fn gpu_light_and_occluder_sizes_match_slang_layout() {
-        assert_eq!(std::mem::size_of::<GpuLight2d>(), 64);
-        assert_eq!(std::mem::size_of::<GpuOccluderSegment2d>(), 16);
+        assert_eq!(std::mem::size_of::<GpuLight2d>(), 80);
+        assert_eq!(std::mem::size_of::<GpuOccluderSegment2d>(), 32);
     }
 
     #[test]
@@ -367,6 +396,9 @@ mod tests {
                 height_softness: [0.5, 0.15],
                 flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
                 near_dist: 0.0,
+                shadow_mask: u32::MAX,
+                shadow_group: 0,
+                _pad: [0; 2],
             },
             GpuLight2d {
                 pos_radius_falloff: [-1.0, 0.5, 8.0, 1.8],
@@ -380,6 +412,9 @@ mod tests {
                 height_softness: [0.5, 0.12],
                 flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
                 near_dist: 0.0,
+                shadow_mask: u32::MAX,
+                shadow_group: 0,
+                _pad: [0; 2],
             },
             GpuLight2d {
                 pos_radius_falloff: [-2.0, -0.5, 9.5, 2.0],
@@ -393,11 +428,18 @@ mod tests {
                 height_softness: [0.5, 0.10],
                 flags: LIGHT_2D_FLAG_CASTS_SHADOWS | LIGHT_2D_FLAG_FRUSTUM,
                 near_dist: 1.5,
+                shadow_mask: u32::MAX,
+                shadow_group: 0,
+                _pad: [0; 2],
             },
         ];
         let occluders = vec![GpuOccluderSegment2d {
             a: [-1.0, 1.0],
             b: [1.0, 1.0],
+            shadow_layers: 1,
+            flags: OCCLUDER_2D_CULL_FRONT,
+            shadow_group: 0,
+            _pad: 0,
         }];
 
         let data = renderer

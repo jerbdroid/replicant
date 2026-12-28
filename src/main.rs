@@ -6,7 +6,7 @@ use replicant::app::{
     App, AppControl, IntoSystemConfigs, PluginGroup, PreUpdateSet, RenderSet, ScheduleLabel,
     UpdateSet,
 };
-use replicant::console::{CVarRegistry, ConsoleAppExt, set_cvar_in_world};
+use replicant::console::{CVarRegistry, ConsoleAppExt};
 use replicant::gfx::{
     BackendPreference, DrawPhaseMask, GraphicsConfig, GraphicsEngine, LoadOp, MaterialDesc,
     MaterialPushConstants, MaterialRegistry, MeshRegistry, PhaseTargetTable, PipelineRegistry,

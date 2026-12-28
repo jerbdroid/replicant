@@ -9,7 +9,7 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
     Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d, ScalingMode2d,
-    Sprite, Transform, ViewportScale,
+    ShadowCullMode2d, Sprite, Transform, ViewportScale,
 };
 
 use super::{EditorCamera2d, ViewportMode};
@@ -545,12 +545,36 @@ pub fn draw_editor_2d_gizmos_system(
             Color::rgba(56, 189, 248, 150)
         };
         let mat = gtf.to_mat4();
+        let flipped = (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
+        let show_normals = occluder.cull_mode != ShadowCullMode2d::Both;
+        let normal_color = if !occluder.enabled {
+            Color::rgba(148, 163, 184, 70)
+        } else if is_sel {
+            Color::rgba(253, 186, 116, 220)
+        } else {
+            Color::rgba(125, 211, 252, 160)
+        };
+        let tick_len_world = 7.0 / editor_cam.pixels_per_unit().max(1e-3);
         for &[la, lb] in &resolved_segments {
-            let wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
-            let wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+            let mut wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
+            let mut wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
+            if flipped {
+                std::mem::swap(&mut wa, &mut wb);
+            }
             let pa = editor_cam.world_to_screen(wa, logical);
             let pb = editor_cam.world_to_screen(wb, logical);
             debug_draw.line_2d(pa, pb, color);
+            if show_normals && (pb - pa).length_squared() >= 16.0 {
+                let ws = wb - wa;
+                let outward_n = Vec2::new(ws.y, -ws.x).normalize_or_zero();
+                if outward_n != Vec2::ZERO {
+                    let mid_w = (wa + wb) * 0.5;
+                    let tip_w = mid_w + outward_n * tick_len_world;
+                    let p_mid = editor_cam.world_to_screen(mid_w, logical);
+                    let p_tip = editor_cam.world_to_screen(tip_w, logical);
+                    debug_draw.line_2d(p_mid, p_tip, normal_color);
+                }
+            }
         }
     }
 

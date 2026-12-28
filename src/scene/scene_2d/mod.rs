@@ -24,7 +24,7 @@ pub use extract_2d::{
 pub use helpers::{SpriteSheetAnimation, SpriteSlice, advance_sprite_animations_system};
 pub use lighting_2d::{
     AmbientLight2d, FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD, FrameLight2dStaging,
-    Light2dExtractionStats, LightOccluder2d, PointLight2d, cone_bounds_2d,
+    Light2dExtractionStats, LightOccluder2d, PointLight2d, ShadowCullMode2d, cone_bounds_2d,
     extract_lighting_2d_system, frustum_bounds_2d,
 };
 pub use particles_2d::{
@@ -1544,5 +1544,107 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn occluder_shadow_layers_cull_mode_group_and_negative_scale_winding() {
+        use crate::scene::{Transform, propagate_transforms_system, spawn_spatial};
+
+        // Defaults: closed shapes use CullFront, single segment uses Both.
+        assert_eq!(LightOccluder2d::default().cull_mode, ShadowCullMode2d::CullFront);
+        assert_eq!(LightOccluder2d::rect(Vec2::ONE).cull_mode, ShadowCullMode2d::CullFront);
+        assert_eq!(
+            LightOccluder2d::segment(Vec2::ZERO, Vec2::X).cull_mode,
+            ShadowCullMode2d::Both
+        );
+        assert_eq!(PointLight2d::default().shadow_mask, u32::MAX);
+        assert_eq!(LightOccluder2d::default().shadow_layers, 1);
+
+        // flip_winding swaps segment endpoints and reverses order.
+        let mut poly = LightOccluder2d::polygon(&[Vec2::ZERO, Vec2::X, Vec2::Y]);
+        let orig_first = poly.segments[0];
+        poly.flip_winding();
+        assert_eq!(
+            poly.segments.last().copied().unwrap(),
+            [orig_first[1], orig_first[0]]
+        );
+
+        let mut runtime = EngineRuntime::new(Some(2));
+        runtime.world_mut().insert_resource(AmbientLight2d::default());
+        runtime
+            .world_mut()
+            .insert_resource(FrameLight2dStaging::new());
+        runtime
+            .world_mut()
+            .insert_resource(Light2dExtractionStats::default());
+        runtime
+            .world_mut()
+            .insert_resource(crate::scene::SceneManager::new());
+
+        let cam = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                cam,
+                Camera2d::fixed_height(10.0).with_viewport(1000, 500),
+            )
+            .unwrap();
+
+        // Light only sees layer 1 (bit 1) and belongs to group 7.
+        let light = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(
+                light,
+                PointLight2d::default()
+                    .with_shadow_mask(1 << 1)
+                    .with_shadow_group(7),
+            )
+            .unwrap();
+
+        // Occluder on layer 0 should be culled on CPU during extraction.
+        let occ_l0 = spawn_spatial(runtime.world_mut(), Transform::IDENTITY);
+        runtime
+            .world_mut()
+            .add_component(occ_l0, LightOccluder2d::segment(Vec2::ZERO, Vec2::X))
+            .unwrap();
+
+        // Occluder on layer 1 with negative X scale should have swapped endpoints and propagate group 7.
+        let mut tf = Transform::IDENTITY;
+        tf.scale = glam::Vec3::new(-1.0, 1.0, 1.0);
+        let occ_l1 = spawn_spatial(runtime.world_mut(), tf);
+        runtime
+            .world_mut()
+            .add_component(
+                occ_l1,
+                LightOccluder2d::segment(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0))
+                    .with_shadow_layers(1 << 1)
+                    .with_cull_mode(ShadowCullMode2d::CullBack)
+                    .with_shadow_group(7),
+            )
+            .unwrap();
+
+        let mut builder = runtime.schedule_builder("lighting_layers_cull_group_test");
+        let prop = builder.add_system(propagate_transforms_system);
+        let ext = builder.add_system(extract_lighting_2d_system);
+        builder.before(prop, ext);
+        let mut schedule = builder.build().unwrap();
+        runtime
+            .step_with_delta(&mut schedule, std::time::Duration::from_millis(16))
+            .unwrap();
+
+        let staging = runtime.world().resource::<FrameLight2dStaging>().unwrap();
+        assert_eq!(staging.lights.len(), 1);
+        assert_eq!(staging.lights[0].shadow_mask, 1 << 1);
+        assert_eq!(staging.lights[0].shadow_group, 7);
+
+        assert_eq!(staging.occluders.len(), 1);
+        let seg = staging.occluders[0];
+        assert_eq!(seg.shadow_layers, 1 << 1);
+        assert_eq!(seg.flags, replicant_gfx::OCCLUDER_2D_CULL_BACK);
+        assert_eq!(seg.shadow_group, 7);
+        // Original (0,0)->(1,0) scaled by (-1,1) is (0,0)->(-1,0), then flipped to (-1,0)->(0,0).
+        assert!((seg.a[0] - (-1.0)).abs() < 1e-5);
+        assert!((seg.b[0] - 0.0).abs() < 1e-5);
     }
 }

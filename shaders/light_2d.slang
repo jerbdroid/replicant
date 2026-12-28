@@ -3,19 +3,27 @@
 // Draws 1 bounding quad per visible `PointLight2d` (`draw(6, light_count, 0, 0)`).
 // Reads:
 //   - 64-byte `ViewHeader2d` (`float4x4 view_proj`) at offset 0 of `pc.light_buf`
-//   - 64-byte `GpuLight2d` records starting at offset 64 of `pc.light_buf`
-//   - Optional 16-byte `GpuOccluderSegment2d` records (`float4(ax, ay, bx, by)`) from `pc.occluder_buf`
+//   - 80-byte `GpuLight2d` records starting at offset 64 of `pc.light_buf`
+//   - Optional 32-byte `GpuOccluderSegment2d` records from `pc.occluder_buf`:
+//       offset  0: float4(ax, ay, bx, by)
+//       offset 16: uint4(shadow_layers, flags, shadow_group, _pad)
 //
-// `GpuLight2d` layout (64 bytes, 16-byte aligned):
+// `GpuLight2d` layout (80 bytes, 16-byte aligned):
 //   float4 pos_radius_falloff  (offset  0: x, y, radius, falloff)
 //   float4 color_intensity     (offset 16: r, g, b, intensity)
 //   float4 cone_params         (offset 32: dir_x, dir_y, cos_inner, cos_outer)
 //   float4 extra               (offset 48: height_z, shadow_softness, asfloat(flags), near_dist)
+//   uint4  shadow_meta         (offset 64: shadow_mask, shadow_group, _pad0, _pad1)
 
 import bindless;
 
 static const uint LIGHT_2D_FLAG_CASTS_SHADOWS = 1u << 0u;
 static const uint LIGHT_2D_FLAG_FRUSTUM       = 1u << 1u;
+
+static const uint OCCLUDER_2D_CULL_BOTH  = 0u;
+static const uint OCCLUDER_2D_CULL_FRONT = 1u;
+static const uint OCCLUDER_2D_CULL_BACK  = 2u;
+static const uint OCCLUDER_2D_CULL_MASK  = 0x3u;
 
 struct Light2dPushConstants {
     uint light_buf;
@@ -39,6 +47,7 @@ struct VertexOutput {
     nointerpolation float4 cone_params          : TEXCOORD3;
     nointerpolation float3 height_softness_near : TEXCOORD4;
     nointerpolation uint   light_flags          : TEXCOORD5;
+    nointerpolation uint2  shadow_mask_group    : TEXCOORD6;
 };
 
 float4x4 load_mat4(ByteAddressBuffer buf, uint byte_offset) {
@@ -119,12 +128,13 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     float4x4 view_proj = load_mat4(buf, l2d_pc.header_byte_offset);
 
     uint idx = l2d_pc.base_light + instance_id;
-    uint off = l2d_pc.light_base_byte_offset + idx * 64u;
+    uint off = l2d_pc.light_base_byte_offset + idx * 80u;
 
-    float4 pos_rf = asfloat(buf.Load4(off +  0u));
-    float4 col_in = asfloat(buf.Load4(off + 16u));
-    float4 cone   = asfloat(buf.Load4(off + 32u));
-    uint4  extra  = buf.Load4(off + 48u);
+    float4 pos_rf      = asfloat(buf.Load4(off +  0u));
+    float4 col_in      = asfloat(buf.Load4(off + 16u));
+    float4 cone        = asfloat(buf.Load4(off + 32u));
+    uint4  extra       = buf.Load4(off + 48u);
+    uint4  shadow_meta = buf.Load4(off + 64u);
 
     uint  flags     = extra.z;
     bool  is_frustum = (flags & LIGHT_2D_FLAG_FRUSTUM) != 0u;
@@ -154,6 +164,7 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.cone_params = cone;
     out.height_softness_near = float3(asfloat(extra.x), asfloat(extra.y), near_dist);
     out.light_flags = flags;
+    out.shadow_mask_group = shadow_meta.xy;
     return out;
 }
 
@@ -223,9 +234,31 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         }
         ByteAddressBuffer occ_buf = g_buffers[NonUniformResourceIndex(l2d_pc.occluder_buf)];
         float softness = input.height_softness_near.y;
+        uint light_shadow_mask = input.shadow_mask_group.x;
+        uint light_shadow_group = input.shadow_mask_group.y;
         uint count = min(l2d_pc.occluder_count, 512u);
         for (uint i = 0u; i < count; i++) {
-            float4 seg = asfloat(occ_buf.Load4(i * 16u));
+            uint occ_off = i * 32u;
+            uint4 meta = occ_buf.Load4(occ_off + 16u);
+            if ((light_shadow_mask & meta.x) == 0u) {
+                continue;
+            }
+            if (light_shadow_group != 0u && light_shadow_group == meta.z) {
+                continue;
+            }
+            float4 seg = asfloat(occ_buf.Load4(occ_off));
+            uint cull_mode = meta.y & OCCLUDER_2D_CULL_MASK;
+            if (cull_mode != OCCLUDER_2D_CULL_BOTH) {
+                float2 s = seg.zw - seg.xy;
+                float2 outward_n = float2(s.y, -s.x);
+                float facing = dot(seg.xy - shadow_origin, outward_n);
+                if (cull_mode == OCCLUDER_2D_CULL_FRONT && facing <= 0.0) {
+                    continue;
+                }
+                if (cull_mode == OCCLUDER_2D_CULL_BACK && facing >= 0.0) {
+                    continue;
+                }
+            }
             visibility *= ray_segment_visibility(shadow_origin, input.world_xy, seg.xy, seg.zw, softness);
             if (visibility <= 0.002) {
                 visibility = 0.0;
