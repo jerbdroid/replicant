@@ -2637,170 +2637,196 @@ impl InspectorPanel {
             },
             cx,
         ))
-        .child(swatch_row)
-        .child(self.float_stepper_row(
-            "spr-emissive-int",
-            "Emissive",
-            entity,
-            sprite.emissive_intensity,
-            cx.listener(move |this, _, _, cx| {
-                let mut next = s_em_dec.clone();
-                next.emissive_intensity = (next.emissive_intensity - 0.25).max(0.0);
-                this.run_cmd(
-                    Box::new(SetSpriteCommand::new(entity, Some(s_em_dec.clone()), Some(next))),
+        .child(swatch_row);
+        if self.host.borrow().ambient_light_2d().mode == LightingMode2d::RayTraced {
+            card = card.child(self.float_stepper_row(
+                "spr-emissive-int",
+                "Emissive",
+                entity,
+                sprite.emissive_intensity,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_em_dec.clone();
+                    next.emissive_intensity = (next.emissive_intensity - 0.25).max(0.0);
+                    this.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(s_em_dec.clone()), Some(next))),
+                        cx,
+                    );
+                }),
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_em_inc.clone();
+                    next.emissive_intensity += 0.25;
+                    this.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(s_em_inc.clone()), Some(next))),
+                        cx,
+                    );
+                }),
+                move |this, val, cx| {
+                    let mut next = s_em_set.clone();
+                    next.emissive_intensity = val.max(0.0);
+                    this.run_cmd(
+                        Box::new(SetSpriteCommand::new(entity, Some(s_em_set.clone()), Some(next))),
+                        cx,
+                    );
+                },
+                cx,
+            ));
+            if let Some(em_row) = emissive_color_row {
+                card = card.child(em_row);
+            }
+            card = card
+                .child(self.float_stepper_row(
+                    "spr-reflectivity",
+                    "Reflect",
+                    entity,
+                    sprite.reflectivity,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_ref_dec.clone();
+                        next.reflectivity = (next.reflectivity - 0.1).clamp(0.0, 1.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ref_dec.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_ref_inc.clone();
+                        next.reflectivity = (next.reflectivity + 0.1).clamp(0.0, 1.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ref_inc.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_ref_set.clone();
+                        next.reflectivity = val.clamp(0.0, 1.0);
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ref_set.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    },
                     cx,
-                );
-            }),
-            cx.listener(move |this, _, _, cx| {
-                let mut next = s_em_inc.clone();
-                next.emissive_intensity += 0.25;
-                this.run_cmd(
-                    Box::new(SetSpriteCommand::new(entity, Some(s_em_inc.clone()), Some(next))),
+                ))
+                .child(self.float_stepper_row(
+                    "spr-ior",
+                    "IOR",
+                    entity,
+                    sprite.ior,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_ior_dec.clone();
+                        next.ior = if next.ior <= 1.05 {
+                            0.0
+                        } else {
+                            (next.ior - 0.1).clamp(1.0, 2.5)
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ior_dec.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = s_ior_inc.clone();
+                        next.ior = if next.ior <= 0.01 {
+                            1.33
+                        } else {
+                            (next.ior + 0.1).clamp(1.0, 2.5)
+                        };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ior_inc.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    }),
+                    move |this, val, cx| {
+                        let mut next = s_ior_set.clone();
+                        next.ior = if val <= 0.01 { 0.0 } else { val.clamp(1.0, 2.5) };
+                        this.run_cmd(
+                            Box::new(SetSpriteCommand::new(
+                                entity,
+                                Some(s_ior_set.clone()),
+                                Some(next),
+                            )),
+                            cx,
+                        );
+                    },
                     cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(small_chip(
+                            "spr-ior-off",
+                            "Opaque",
+                            sprite.ior <= 0.01,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_ior_off.clone();
+                                next.ior = 0.0;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_ior_off.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "spr-ior-water",
+                            "Water 1.33",
+                            (sprite.ior - 1.33).abs() < 0.02,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_ior_water.clone();
+                                next.ior = 1.33;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_ior_water.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "spr-ior-glass",
+                            "Glass 1.50",
+                            (sprite.ior - 1.50).abs() < 0.02,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = s_ior_glass.clone();
+                                next.ior = 1.50;
+                                this.run_cmd(
+                                    Box::new(SetSpriteCommand::new(
+                                        entity,
+                                        Some(s_ior_glass.clone()),
+                                        Some(next),
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        )),
                 );
-            }),
-            move |this, val, cx| {
-                let mut next = s_em_set.clone();
-                next.emissive_intensity = val.max(0.0);
-                this.run_cmd(
-                    Box::new(SetSpriteCommand::new(entity, Some(s_em_set.clone()), Some(next))),
-                    cx,
-                );
-            },
-            cx,
-        ));
-        if let Some(em_row) = emissive_color_row {
-            card = card.child(em_row);
         }
-        card = card
-            .child(self.float_stepper_row(
-                "spr-reflectivity",
-                "Reflect",
-                entity,
-                sprite.reflectivity,
-                cx.listener(move |this, _, _, cx| {
-                    let mut next = s_ref_dec.clone();
-                    next.reflectivity = (next.reflectivity - 0.1).clamp(0.0, 1.0);
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ref_dec.clone()), Some(next))),
-                        cx,
-                    );
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    let mut next = s_ref_inc.clone();
-                    next.reflectivity = (next.reflectivity + 0.1).clamp(0.0, 1.0);
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ref_inc.clone()), Some(next))),
-                        cx,
-                    );
-                }),
-                move |this, val, cx| {
-                    let mut next = s_ref_set.clone();
-                    next.reflectivity = val.clamp(0.0, 1.0);
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ref_set.clone()), Some(next))),
-                        cx,
-                    );
-                },
-                cx,
-            ))
-            .child(self.float_stepper_row(
-                "spr-ior",
-                "IOR",
-                entity,
-                sprite.ior,
-                cx.listener(move |this, _, _, cx| {
-                    let mut next = s_ior_dec.clone();
-                    next.ior = if next.ior <= 1.05 {
-                        0.0
-                    } else {
-                        (next.ior - 0.1).clamp(1.0, 2.5)
-                    };
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ior_dec.clone()), Some(next))),
-                        cx,
-                    );
-                }),
-                cx.listener(move |this, _, _, cx| {
-                    let mut next = s_ior_inc.clone();
-                    next.ior = if next.ior <= 0.01 {
-                        1.33
-                    } else {
-                        (next.ior + 0.1).clamp(1.0, 2.5)
-                    };
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ior_inc.clone()), Some(next))),
-                        cx,
-                    );
-                }),
-                move |this, val, cx| {
-                    let mut next = s_ior_set.clone();
-                    next.ior = if val <= 0.01 { 0.0 } else { val.clamp(1.0, 2.5) };
-                    this.run_cmd(
-                        Box::new(SetSpriteCommand::new(entity, Some(s_ior_set.clone()), Some(next))),
-                        cx,
-                    );
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(small_chip(
-                        "spr-ior-off",
-                        "Opaque",
-                        sprite.ior <= 0.01,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut next = s_ior_off.clone();
-                            next.ior = 0.0;
-                            this.run_cmd(
-                                Box::new(SetSpriteCommand::new(
-                                    entity,
-                                    Some(s_ior_off.clone()),
-                                    Some(next),
-                                )),
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(small_chip(
-                        "spr-ior-water",
-                        "Water 1.33",
-                        (sprite.ior - 1.33).abs() < 0.02,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut next = s_ior_water.clone();
-                            next.ior = 1.33;
-                            this.run_cmd(
-                                Box::new(SetSpriteCommand::new(
-                                    entity,
-                                    Some(s_ior_water.clone()),
-                                    Some(next),
-                                )),
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(small_chip(
-                        "spr-ior-glass",
-                        "Glass 1.50",
-                        (sprite.ior - 1.50).abs() < 0.02,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut next = s_ior_glass.clone();
-                            next.ior = 1.50;
-                            this.run_cmd(
-                                Box::new(SetSpriteCommand::new(
-                                    entity,
-                                    Some(s_ior_glass.clone()),
-                                    Some(next),
-                                )),
-                                cx,
-                            );
-                        }),
-                    )),
-            );
         card.into_any_element()
     }
 
