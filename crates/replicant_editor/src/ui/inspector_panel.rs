@@ -5801,6 +5801,24 @@ impl InspectorPanel {
             ));
         }
 
+        let o_self_shadow = occluder.clone();
+        top_row = top_row.child(small_chip(
+            "occ-self-shadow",
+            "Self Shadow",
+            occluder.self_shadow,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = o_self_shadow.clone();
+                next.self_shadow = !next.self_shadow;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(o_self_shadow.clone()), Some(next))
+                            .with_label("Toggle LightOccluder2d Self Shadow"),
+                    ),
+                    cx,
+                );
+            }),
+        ));
+
         let o_cull_both = o_cull.clone();
         let o_cull_front = o_cull.clone();
         let o_cull_back = o_cull.clone();
@@ -5953,6 +5971,7 @@ impl InspectorPanel {
                         shadow_layers: o_bake.shadow_layers,
                         cull_mode: o_bake.cull_mode,
                         shadow_group: o_bake.shadow_group,
+                        self_shadow: o_bake.self_shadow,
                     };
                     this.run_cmd(
                         Box::new(
@@ -5992,6 +6011,7 @@ impl InspectorPanel {
                     next.shadow_layers = o_rect.shadow_layers;
                     next.cull_mode = o_rect.cull_mode;
                     next.shadow_group = o_rect.shadow_group;
+                    next.self_shadow = o_rect.self_shadow;
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_rect.clone()), Some(next))
@@ -6014,6 +6034,7 @@ impl InspectorPanel {
                             shadow_layers: o_match.shadow_layers,
                             cull_mode: o_match.cull_mode,
                             shadow_group: o_match.shadow_group,
+                            self_shadow: o_match.self_shadow,
                         };
                         this.run_cmd(
                             Box::new(
@@ -6040,6 +6061,7 @@ impl InspectorPanel {
                     next.match_sprite = false;
                     next.shadow_layers = o_seg.shadow_layers;
                     next.shadow_group = o_seg.shadow_group;
+                    next.self_shadow = o_seg.self_shadow;
                     this.run_cmd(
                         Box::new(
                             SetComponentCommand::new(entity, Some(o_seg.clone()), Some(next))

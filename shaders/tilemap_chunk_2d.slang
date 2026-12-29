@@ -191,7 +191,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
 struct FragmentOutputMrt {
     float4 color        : SV_Target0;
-    uint   light_layers : SV_Target1;
+    uint2  light_layers : SV_Target1;
 };
 
 [shader("fragment")]
@@ -202,6 +202,6 @@ FragmentOutputMrt fs_main_mrt(VertexOutput input) {
     }
     FragmentOutputMrt res;
     res.color = out_color;
-    res.light_layers = input.light_layers;
+    res.light_layers = uint2(input.light_layers, 0u);
     return res;
 }

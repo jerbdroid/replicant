@@ -219,8 +219,10 @@ pub struct GpuSpriteInstance {
     pub custom_data: u32,
     /// 32-bit 2D light layer membership mask (`0` = unaffected by lighting / unlit; default `1`).
     pub light_layers: u32,
+    /// Per-entity receiver self-shadow exclusion ID (`0` = disabled).
+    pub occluder_id: u32,
     /// Reserved 16-byte alignment padding.
-    pub _pad: [u32; 3],
+    pub _pad: [u32; 2],
 }
 
 impl GpuSpriteInstance {
@@ -424,7 +426,8 @@ impl GpuSpriteInstance {
             normal_idx: BindlessTextureIndex::INVALID.raw(),
             custom_data: 0,
             light_layers: 1,
-            _pad: [0; 3],
+            occluder_id: 0,
+            _pad: [0; 2],
         }
     }
 
@@ -448,6 +451,7 @@ impl GpuSpriteInstance {
         dst.extend_from_slice(&self.normal_idx.to_le_bytes());
         dst.extend_from_slice(&self.custom_data.to_le_bytes());
         dst.extend_from_slice(&self.light_layers.to_le_bytes());
+        dst.extend_from_slice(&self.occluder_id.to_le_bytes());
         for p in self._pad {
             dst.extend_from_slice(&p.to_le_bytes());
         }
@@ -750,7 +754,7 @@ impl Sprite2dRenderer {
                     format: target_format,
                     blend: Some(blend.blend_state()),
                 },
-                ColorTargetState::opaque(TextureFormat::R32Uint),
+                ColorTargetState::opaque(crate::LIGHT_LAYERS_2D_FORMAT),
             ];
             pipelines_mrt[i] = engine.create_graphics_pipeline(&mrt_desc)?;
         }

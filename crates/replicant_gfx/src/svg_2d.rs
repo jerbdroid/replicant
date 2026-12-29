@@ -142,6 +142,7 @@ fn write_svg_instance_le(inst: &GpuSvgInstance, dst: &mut Vec<u8>) {
     dst.extend_from_slice(&inst.light_layers.to_le_bytes());
     dst.extend_from_slice(&inst.node_override_offset.to_le_bytes());
     dst.extend_from_slice(&inst.node_override_count.to_le_bytes());
+    dst.extend_from_slice(&inst.occluder_id.to_le_bytes());
     for p in inst._pad {
         dst.extend_from_slice(&p.to_le_bytes());
     }
@@ -533,7 +534,7 @@ impl Svg2dRenderer {
                     format: target_format,
                     blend: Some(blend.blend_state()),
                 },
-                ColorTargetState::opaque(TextureFormat::R32Uint),
+                ColorTargetState::opaque(crate::LIGHT_LAYERS_2D_FORMAT),
             ];
             pipelines_mrt[i] = engine.create_graphics_pipeline(&mrt_desc)?;
         }
@@ -964,7 +965,7 @@ mod tests {
                         Some("svg_test_layers".to_string()),
                         width,
                         height,
-                        TextureFormat::R32Uint,
+                        crate::LIGHT_LAYERS_2D_FORMAT,
                         TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
                     ))
                     .expect("create layers tex"),
@@ -1009,12 +1010,13 @@ mod tests {
             })
             .expect("create color readback");
 
+        let layers_byte_count = (width * height * 8) as usize;
         let layers_readback = if use_mrt {
             Some(
                 engine
                     .create_buffer(BufferDesc {
                         label: Some("svg_layers_readback".to_string()),
-                        size_bytes: byte_count as u64,
+                        size_bytes: layers_byte_count as u64,
                         usage: BufferUsage::COPY_DST,
                         memory: MemoryLocation::GpuToCpu,
                     })
@@ -1057,9 +1059,9 @@ mod tests {
             .collect();
 
         let layers = layers_readback.map(|lb| {
-            let mut raw = vec![0u8; byte_count];
+            let mut raw = vec![0u8; layers_byte_count];
             engine.read_buffer(lb, 0, &mut raw).expect("read layers");
-            raw.chunks_exact(4)
+            raw.chunks_exact(8)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()
         });
@@ -1089,7 +1091,8 @@ mod tests {
             light_layers,
             node_override_offset: 0,
             node_override_count: 0,
-            _pad: [0; 3],
+            occluder_id: 0,
+            _pad: [0; 2],
         }
     }
 
@@ -1311,7 +1314,8 @@ mod tests {
             light_layers: 1,
             node_override_offset: 0,
             node_override_count: 0,
-            _pad: [0; 3],
+            occluder_id: 0,
+            _pad: [0; 2],
         }];
         let batch1 = [Svg2dBatch {
             asset: gen1,
@@ -1511,7 +1515,7 @@ mod tests {
                 Some("interleave_layers".to_string()),
                 width,
                 height,
-                TextureFormat::R32Uint,
+                crate::LIGHT_LAYERS_2D_FORMAT,
                 TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
             ))
             .unwrap();
@@ -1549,10 +1553,11 @@ mod tests {
                 memory: MemoryLocation::GpuToCpu,
             })
             .unwrap();
+        let layers_byte_count = (width * height * 8) as usize;
         let layers_rb = engine
             .create_buffer(BufferDesc {
                 label: Some("interleave_layers_rb".to_string()),
-                size_bytes: byte_count as u64,
+                size_bytes: layers_byte_count as u64,
                 usage: BufferUsage::COPY_DST,
                 memory: MemoryLocation::GpuToCpu,
             })
@@ -1580,7 +1585,7 @@ mod tests {
         transient.release(&mut engine.device).unwrap();
 
         let mut raw_c = vec![0u8; byte_count];
-        let mut raw_l = vec![0u8; byte_count];
+        let mut raw_l = vec![0u8; layers_byte_count];
         engine.read_buffer(color_rb, 0, &mut raw_c).unwrap();
         engine.read_buffer(layers_rb, 0, &mut raw_l).unwrap();
         let px = |x: usize, y: usize| -> [u8; 4] {
@@ -1588,7 +1593,7 @@ mod tests {
             [raw_c[o], raw_c[o + 1], raw_c[o + 2], raw_c[o + 3]]
         };
         let layer = |x: usize, y: usize| -> u32 {
-            let o = (y * 64 + x) * 4;
+            let o = (y * 64 + x) * 8;
             u32::from_le_bytes([raw_l[o], raw_l[o + 1], raw_l[o + 2], raw_l[o + 3]])
         };
 

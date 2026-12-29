@@ -33,8 +33,8 @@ pub const OCCLUDER_2D_CULL_MASK: u32 = 0x3;
 /// Default `Rgba16Float` HDR lightmap format.
 pub const LIGHTMAP_2D_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
-/// Per-pixel 32-bit light-layer mask G-buffer format (`R32Uint`).
-pub const LIGHT_LAYERS_2D_FORMAT: TextureFormat = TextureFormat::R32Uint;
+/// Per-pixel 2D lighting G-buffer format (`Rg32Uint`: `.x` = 32-bit light-layer mask, `.y` = 32-bit receiver occluder ID).
+pub const LIGHT_LAYERS_2D_FORMAT: TextureFormat = TextureFormat::Rg32Uint;
 
 /// Maximum occluder segments evaluated per light in [`Light2dTraceMode::Analytical`] mode.
 pub const ANALYTICAL_MAX_OCCLUDERS_2D: u32 = 512;
@@ -117,9 +117,10 @@ pub struct GpuOccluderSegment2d {
     pub shadow_layers: u32,
     /// Bits `0..2` store `OCCLUDER_2D_CULL_*`.
     pub flags: u32,
-    /// Optional self-exclusion group ID (`0` = disabled).
+    /// Optional self-exclusion group ID (`0` = disabled; skipped by lights with the same non-zero ID).
     pub shadow_group: u32,
-    pub _pad: u32,
+    /// Per-entity receiver self-shadow exclusion ID (`0` = disabled; skipped by fragments with the same non-zero ID).
+    pub occluder_id: u32,
 }
 
 impl GpuOccluderSegment2d {
@@ -134,7 +135,7 @@ impl GpuOccluderSegment2d {
         dst.extend_from_slice(&self.shadow_layers.to_le_bytes());
         dst.extend_from_slice(&self.flags.to_le_bytes());
         dst.extend_from_slice(&self.shadow_group.to_le_bytes());
-        dst.extend_from_slice(&self._pad.to_le_bytes());
+        dst.extend_from_slice(&self.occluder_id.to_le_bytes());
     }
 }
 
@@ -624,7 +625,7 @@ mod tests {
             shadow_layers: 1,
             flags: OCCLUDER_2D_CULL_FRONT,
             shadow_group: 0,
-            _pad: 0,
+            occluder_id: 0,
         }];
 
         let data = renderer
@@ -678,7 +679,7 @@ mod tests {
                     shadow_layers: 1,
                     flags: OCCLUDER_2D_CULL_FRONT,
                     shadow_group: 0,
-                    _pad: 0,
+                    occluder_id: 0,
                 }
             })
             .collect();
@@ -856,6 +857,254 @@ mod tests {
         assert_eq!(compiled.pass_count(), 3);
         let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
         transient.release(&mut engine.device).unwrap();
+
+        light_renderer.retire(&mut engine).unwrap();
+        sprite_renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn light_2d_receiver_occluder_id_prevents_self_shadowing() {
+        use crate::color::Color;
+        use crate::sprite_2d::{
+            BlendMode2d, Frame2dDraw, GpuSpriteInstance, Sprite2dBatch, Sprite2dRenderer,
+            record_2d_lit_pass_mrt,
+        };
+        use glam::{Vec2, Vec3};
+        use replicant_rhi::{
+            BufferDesc, BufferTextureCopy, BufferUsage, CommandEncoder, MemoryLocation,
+            ResourceState,
+        };
+
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "light_2d_self_shadow_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut sprite_renderer =
+            Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let mut light_renderer =
+            Light2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+
+        // Ortho view covering world X in [-4, 4], Y in [-4, 4] on a 64x64 target.
+        let view_proj = Mat4::orthographic_rh(-4.0, 4.0, -4.0, 4.0, -1.0, 1.0);
+        let width = 64u32;
+        let height = 64u32;
+
+        // Sprite A centered at x = 0.0 (width 2.0, x in [-1, 1]) with occluder_id = 42.
+        let mut sprite_a = GpuSpriteInstance::from_world_matrix(
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            Vec2::new(2.0, 2.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::WHITE,
+            0,
+            None,
+            sprite_renderer.nearest_sampler_bindless(),
+        );
+        sprite_a.occluder_id = 42;
+
+        // Sprite B centered at x = 2.5 (width 2.0, x in [1.5, 3.5]) with occluder_id = 99.
+        let mut sprite_b = GpuSpriteInstance::from_world_matrix(
+            Mat4::from_translation(Vec3::new(2.5, 0.0, 0.0)),
+            Vec2::new(2.0, 2.0),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::WHITE,
+            0,
+            None,
+            sprite_renderer.nearest_sampler_bindless(),
+        );
+        sprite_b.occluder_id = 99;
+
+        let instances = [sprite_a, sprite_b];
+        let batches = [Sprite2dBatch {
+            blend: BlendMode2d::Alpha,
+            scissor: None,
+            first_instance: 0,
+            instance_count: 2,
+            sort_key: 0,
+        }];
+
+        // Light on the left at x = -3.0 with large radius and hard shadows.
+        let lights = [GpuLight2d {
+            pos_radius_falloff: [-3.0, 0.0, 12.0, 1.0],
+            color_intensity: [1.0, 1.0, 1.0, 4.0],
+            cone_params: [1.0, 0.0, -1.0, -2.0],
+            height_softness: [0.5, 0.0],
+            flags: LIGHT_2D_FLAG_CASTS_SHADOWS,
+            near_dist: 0.0,
+            shadow_mask: u32::MAX,
+            shadow_group: 0,
+            light_mask: u32::MAX,
+            _pad: 0,
+        }];
+
+        // Vertical occluder segment at x = -0.5 belonging to Sprite A (occluder_id = 42).
+        // It sits between the light (-3.0) and both Sprite A's center (0.0) and Sprite B (2.5).
+        let occluders = [GpuOccluderSegment2d {
+            a: [-0.5, -2.0],
+            b: [-0.5, 2.0],
+            shadow_layers: 1,
+            flags: OCCLUDER_2D_CULL_BOTH,
+            shadow_group: 0,
+            occluder_id: 42,
+        }];
+
+        for mode in [Light2dTraceMode::Analytical, Light2dTraceMode::RayTracedBvh] {
+            let mut frame_2d = Frame2dDraw::new();
+            sprite_renderer
+                .upload_and_emit_split_with_mrt(
+                    &mut engine,
+                    view_proj,
+                    &instances,
+                    &batches,
+                    &[],
+                    true,
+                    &mut frame_2d,
+                )
+                .unwrap();
+
+            let mut data = light_renderer
+                .upload_and_build_with_mode(
+                    &mut engine,
+                    view_proj,
+                    [0.0, 0.0, 0.0],
+                    1.0,
+                    &lights,
+                    &occluders,
+                    mode,
+                )
+                .unwrap();
+            data.use_light_layers = true;
+
+            let out_tex = engine
+                .create_texture(TextureDesc::d2(
+                    Some("self_shadow_out".to_string()),
+                    width,
+                    height,
+                    TextureFormat::Rgba8Unorm,
+                    TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+                ))
+                .unwrap();
+
+            let mut graph = RenderGraph::new();
+            let albedo = graph.create_transient_texture(TextureDesc {
+                label: Some("albedo".to_string()),
+                width,
+                height,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            let light_layers = graph.create_transient_texture(TextureDesc {
+                label: Some("light_layers".to_string()),
+                width,
+                height,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: LIGHT_LAYERS_2D_FORMAT,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            let lightmap = graph.create_transient_texture(TextureDesc {
+                label: Some("lightmap".to_string()),
+                width,
+                height,
+                depth_or_array_layers: 1,
+                mip_levels: 1,
+                format: LIGHTMAP_2D_FORMAT,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
+                dimension: TextureDimension::D2,
+            });
+            let g_out = graph.import_texture_with_final_state(
+                out_tex,
+                ResourceState::Undefined,
+                ResourceState::CopySrc,
+            );
+
+            record_2d_lit_pass_mrt(
+                &mut graph,
+                albedo,
+                light_layers,
+                (width, height),
+                &frame_2d,
+                LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+            );
+            record_light_2d_pass_with_layers(
+                &mut graph,
+                lightmap,
+                Some(light_layers),
+                (width, height),
+                data,
+            );
+            record_composite_2d_pass_with_layers(
+                &mut graph,
+                albedo,
+                lightmap,
+                Some(light_layers),
+                g_out,
+                (width, height),
+                data,
+            );
+
+            let compiled = graph.compile();
+            let (render_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+
+            let byte_count = (width * height * 4) as usize;
+            let readback = engine
+                .create_buffer(BufferDesc {
+                    label: Some("self_shadow_rb".to_string()),
+                    size_bytes: byte_count as u64,
+                    usage: BufferUsage::COPY_DST,
+                    memory: MemoryLocation::GpuToCpu,
+                })
+                .unwrap();
+
+            let mut copy_enc = CommandEncoder::new(engine.active_backend());
+            {
+                let mut xfer = copy_enc.begin_transfer_pass();
+                xfer.copy_texture_to_buffer(
+                    out_tex,
+                    readback,
+                    BufferTextureCopy::full_2d(width, height),
+                );
+            }
+            engine
+                .device
+                .submit(&[render_cmd, copy_enc.finish()], None)
+                .unwrap();
+            engine.wait_idle().unwrap();
+            transient.release(&mut engine.device).unwrap();
+
+            let mut raw = vec![0u8; byte_count];
+            engine.read_buffer(readback, 0, &mut raw).unwrap();
+            let px_r = |x: u32, y: u32| raw[((y * width + x) * 4) as usize];
+
+            // World x=0.0 -> px x=32, y=32 (Sprite A, occluder_id=42): must stay brightly lit!
+            let sprite_a_r = px_r(32, 32);
+            // World x=2.5 -> px x=52, y=32 (Sprite B, occluder_id=99): must be shadowed by Sprite A!
+            let sprite_b_r = px_r(52, 32);
+
+            assert!(
+                sprite_a_r > 150,
+                "mode={mode:?}: Sprite A must not self-shadow (expected >150, got {sprite_a_r})"
+            );
+            assert!(
+                sprite_b_r < 20,
+                "mode={mode:?}: Sprite B must be shadowed by Sprite A's occluder (expected <20, got {sprite_b_r})"
+            );
+
+            engine.retire_buffer(readback).unwrap();
+            engine.retire_texture(out_tex).unwrap();
+        }
 
         light_renderer.retire(&mut engine).unwrap();
         sprite_renderer.retire(&mut engine).unwrap();

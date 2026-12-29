@@ -5177,6 +5177,7 @@ fn map_texture_format(format: TextureFormat) -> vk::Format {
         TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         TextureFormat::R32Float => vk::Format::R32_SFLOAT,
         TextureFormat::R32Uint => vk::Format::R32_UINT,
+        TextureFormat::Rg32Uint => vk::Format::R32G32_UINT,
         TextureFormat::Depth32Float => vk::Format::D32_SFLOAT,
         TextureFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
         TextureFormat::Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,

@@ -1630,7 +1630,8 @@ pub fn extract_particles_2d_system(
                     normal_idx: BindlessTextureIndex::INVALID.raw(),
                     custom_data: 0,
                     light_layers: 1,
-                    _pad: [0; 3],
+                    occluder_id: 0,
+                    _pad: [0; 2],
                 };
                 if effect.sprite_shape != SpriteShape::Rect {
                     effect

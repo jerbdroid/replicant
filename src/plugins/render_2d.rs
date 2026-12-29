@@ -138,12 +138,20 @@ pub fn upload_sprites_2d_system(
         .iter()
         .any(|inst| inst.light_layers != 1);
 
+    let has_receiver_occluder_ids = !light_staging.occluders.is_empty()
+        && (staging.instances.iter().any(|inst| inst.occluder_id != 0)
+            || svg_staging
+                .instances
+                .iter()
+                .any(|inst| inst.occluder_id != 0));
+
     let use_light_layers = light_staging.active
         && ((light_staging.ambient_light_mask & 1) == 0
             || light_staging.lights.iter().any(|l| (l.light_mask & 1) == 0)
             || staging.instances.iter().any(|inst| inst.light_layers != 1)
             || tilemap_staging.chunks.iter().any(|c| c.bindings[3] != 1)
-            || svg_has_custom_layers);
+            || svg_has_custom_layers
+            || has_receiver_occluder_ids);
 
     if !staging.instances.is_empty()
         && (!staging.batches.is_empty() || !staging.unlit_batches.is_empty())

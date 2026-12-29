@@ -58,8 +58,8 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     bool has_light_layers = (c2d_pc.light_layers_tex != BINDLESS_INVALID);
     uint pixel_layers = 0xFFFFFFFFu;
     if (has_light_layers) {
-        pixel_layers = g_uint_textures[NonUniformResourceIndex(c2d_pc.light_layers_tex)]
-            .Load(int3(int2(input.clip_position.xy), 0));
+        pixel_layers = g_uint2_textures[NonUniformResourceIndex(c2d_pc.light_layers_tex)]
+            .Load(int3(int2(input.clip_position.xy), 0)).x;
         if ((c2d_pc.ambient_light_mask & pixel_layers) != 0u) {
             light += float3(c2d_pc.ambient_r, c2d_pc.ambient_g, c2d_pc.ambient_b);
         }

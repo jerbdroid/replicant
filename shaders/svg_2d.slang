@@ -60,6 +60,7 @@ struct VertexOutput {
     nointerpolation float aa_fringe_px : TEXCOORD5;
     float2 svg_doc_pos                 : TEXCOORD6;
     nointerpolation uint paint_idx     : TEXCOORD7;
+    nointerpolation uint occluder_id   : TEXCOORD8;
 };
 
 float srgb_channel_to_linear(float c) {
@@ -135,6 +136,7 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     uint   light_layers  = iraw2.z;
     uint   node_ov_off   = iraw2.w;
     uint   node_ov_count = iraw3.x;
+    uint   occluder_id   = iraw3.y;
 
     // Pull vertex index and GpuSvgVertex (32 bytes)
     uint v_idx = i_buf.Load(vertex_id * 4u);
@@ -269,6 +271,7 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.aa_fringe_px    = aa_px;
     out.svg_doc_pos     = local_pos;
     out.paint_idx       = paint_idx;
+    out.occluder_id     = occluder_id;
     return out;
 }
 
@@ -427,7 +430,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
 struct FragmentOutputMrt {
     float4 color        : SV_Target0;
-    uint   light_layers : SV_Target1;
+    uint2  light_layers : SV_Target1;
 };
 
 [shader("fragment")]
@@ -435,6 +438,6 @@ FragmentOutputMrt fs_main_mrt(VertexOutput input) {
     float4 out_color = eval_svg_color(input);
     FragmentOutputMrt res;
     res.color = out_color;
-    res.light_layers = input.light_layers;
+    res.light_layers = uint2(input.light_layers, input.occluder_id);
     return res;
 }

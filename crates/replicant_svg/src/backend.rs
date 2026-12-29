@@ -191,7 +191,8 @@ pub struct GpuSvgInstance {
     pub light_layers: u32,
     pub node_override_offset: u32,
     pub node_override_count: u32,
-    pub _pad: [u32; 3],
+    pub occluder_id: u32,
+    pub _pad: [u32; 2],
 }
 
 impl GpuSvgInstance {
@@ -444,6 +445,8 @@ struct GeometryEmitter<'a> {
     gradient_stops: Vec<GpuSvgGradientStop>,
     gradient_transforms: Vec<GpuSvgGradientTransform>,
     occluder_contours: Vec<SvgOccluderContour>,
+    occluder_fill_contours: Vec<SvgContour>,
+    occluder_fill_path_count: u32,
     geometry_bounds: SvgRect,
     stats: SvgGeometryStats,
     emit_aa_fringes: bool,
@@ -497,7 +500,15 @@ impl<'a> GeometryEmitter<'a> {
             return Ok(());
         }
         if !is_stroke {
-            extract_occluder_contours(&arr, (cubic_tol * 20.0).max(0.25), &mut self.occluder_contours);
+            self.occluder_fill_path_count += 1;
+            arrangement_to_svg_contours(&arr, &mut self.occluder_fill_contours);
+            if self.occluder_fill_path_count == 1 {
+                extract_occluder_contours(
+                    &arr,
+                    (cubic_tol * 20.0).max(0.25),
+                    &mut self.occluder_contours,
+                );
+            }
         }
 
         let node_and_paint = GpuSvgVertex::pack_node_and_paint(node_index, paint_index);
@@ -726,6 +737,32 @@ fn transform_contours(contours: &[SvgContour], affine: Affine2) -> Vec<SvgContou
         .collect()
 }
 
+fn arrangement_to_svg_contours(arr: &PlanarArrangementResult, out: &mut Vec<SvgContour>) {
+    for loop_edges in &arr.boundary_loops {
+        if loop_edges.is_empty() {
+            continue;
+        }
+        let mut segments = Vec::with_capacity(loop_edges.len());
+        for &ei in loop_edges {
+            match arr.boundary_edges[ei] {
+                BoundaryEdge::Line { p0, p1 } => {
+                    segments.push(SvgSegment::Line { p0, p1 });
+                }
+                BoundaryEdge::CurveConvex { p0, p1, p2 }
+                | BoundaryEdge::CurveConcave { p0, p1, p2 } => {
+                    segments.push(SvgSegment::Quadratic { p0, p1, p2 });
+                }
+            }
+        }
+        if !segments.is_empty() {
+            out.push(SvgContour {
+                segments,
+                closed: true,
+            });
+        }
+    }
+}
+
 fn extract_occluder_contours(
     arr: &PlanarArrangementResult,
     flatness_tol: f32,
@@ -854,6 +891,8 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             gradient_stops: Vec::new(),
             gradient_transforms: Vec::new(),
             occluder_contours: Vec::new(),
+            occluder_fill_contours: Vec::new(),
+            occluder_fill_path_count: 0,
             geometry_bounds: SvgRect::EMPTY,
             stats: SvgGeometryStats::default(),
             emit_aa_fringes: self.emit_aa_fringes,
@@ -1036,6 +1075,23 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             isolation_groups[iso_idx].index_count = total_indices.saturating_sub(start_idx);
         }
         isolation_groups.retain(|g| g.index_count > 0);
+
+        // Union multi-path fill silhouettes into a single outer occluder boundary so nested
+        // interior details (e.g. eyes/mouth inside a head) do not emit internal shadow casters.
+        if emitter.occluder_fill_path_count >= 2 && !emitter.occluder_fill_contours.is_empty() {
+            emitter.occluder_contours.clear();
+            let union_arr = build_clipped_planar_arrangement(
+                &emitter.occluder_fill_contours,
+                SvgFillRule::NonZero,
+                &[],
+                cubic_tol,
+            );
+            extract_occluder_contours(
+                &union_arr,
+                (cubic_tol * 20.0).max(0.25),
+                &mut emitter.occluder_contours,
+            );
+        }
 
         let content_bounds = if !emitter.geometry_bounds.is_empty() {
             emitter.geometry_bounds

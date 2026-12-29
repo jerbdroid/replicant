@@ -12,6 +12,7 @@ use replicant_svg::{GpuSvgInstance, GpuSvgNodeResolved, SvgNodeKind, SvgRect};
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
+use super::lighting_2d::{LightOccluder2d, entity_occluder_id_2d};
 use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
 use crate::scene::manager::{
     LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
@@ -491,6 +492,7 @@ fn extract_one_svg(
     svg: &Svg2d,
     sort_order: Option<&SortOrder2d>,
     overrides: Option<&SvgNodeOverrides>,
+    occluder: Option<&LightOccluder2d>,
     member: Option<&SceneMember>,
     cam: &Camera2d,
     view_rect: Rect2d,
@@ -570,6 +572,10 @@ fn extract_one_svg(
         flags |= replicant_gfx::SVG_INST_FLAG_HARD_EDGE;
     }
 
+    let occluder_id = occluder
+        .filter(|occ| occ.enabled && !occ.self_shadow)
+        .map_or(0, |_| entity_occluder_id_2d(entity));
+
     let m = svg_to_world.matrix2;
     let instance = GpuSvgInstance {
         basis_xy: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
@@ -584,7 +590,8 @@ fn extract_one_svg(
         light_layers: if svg.unlit { 0 } else { svg.light_layers },
         node_override_offset,
         node_override_count,
-        _pad: [0; 3],
+        occluder_id,
+        _pad: [0; 2],
     };
 
     staging.extracted.push(ExtractedSvg {
@@ -608,6 +615,7 @@ pub fn extract_svgs_2d_system(
         &Svg2d,
         Option<&SortOrder2d>,
         Option<&SvgNodeOverrides>,
+        Option<&LightOccluder2d>,
         Option<&SceneMember>,
     )>,
     sprite_svgs: QueryView<(
@@ -615,6 +623,7 @@ pub fn extract_svgs_2d_system(
         &Sprite,
         Option<&SortOrder2d>,
         Option<&SvgNodeOverrides>,
+        Option<&LightOccluder2d>,
         Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
@@ -647,7 +656,7 @@ pub fn extract_svgs_2d_system(
     let staging_ref = &mut *staging;
 
     // 1. Standalone Svg2d entities.
-    for (entities, (transforms, svgs_slice, sort_orders, overrides_slice, members)) in
+    for (entities, (transforms, svgs_slice, sort_orders, overrides_slice, occ_slice, members)) in
         svgs.iter_slices()
     {
         if members.is_none() && !cam.render_layers.intersects(LayerMask::DEFAULT) {
@@ -660,6 +669,7 @@ pub fn extract_svgs_2d_system(
                 &svgs_slice[i],
                 sort_orders.map(|s| &s[i]),
                 overrides_slice.map(|o| &o[i]),
+                occ_slice.map(|o| &o[i]),
                 members.map(|m| &m[i]),
                 &cam,
                 view_rect,
@@ -671,7 +681,7 @@ pub fn extract_svgs_2d_system(
     }
 
     // 2. Unified Sprite entities with `sprite.svg.is_some()`.
-    for (entities, (transforms, sprites_slice, sort_orders, overrides_slice, members)) in
+    for (entities, (transforms, sprites_slice, sort_orders, overrides_slice, occ_slice, members)) in
         sprite_svgs.iter_slices()
     {
         if members.is_none() && !cam.render_layers.intersects(LayerMask::DEFAULT) {
@@ -705,6 +715,7 @@ pub fn extract_svgs_2d_system(
                 &svg_view,
                 sort_orders.map(|s| &s[i]),
                 overrides_slice.map(|o| &o[i]),
+                occ_slice.map(|o| &o[i]),
                 members.map(|m| &m[i]),
                 &cam,
                 view_rect,

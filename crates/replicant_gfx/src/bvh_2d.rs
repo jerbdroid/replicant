@@ -221,7 +221,7 @@ mod tests {
             shadow_layers: layers,
             flags: OCCLUDER_2D_CULL_BOTH,
             shadow_group: 0,
-            _pad: 0,
+            occluder_id: 0,
         }
     }
 

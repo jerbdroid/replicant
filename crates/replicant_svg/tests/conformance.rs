@@ -517,3 +517,42 @@ fn group_isolation_ranges_recorded_for_translucent_multi_child_groups() {
     assert!(iso.index_count > 0);
     assert_eq!(iso.first_index + iso.index_count, geom.indices.len() as u32);
 }
+
+#[test]
+fn multi_path_nested_details_union_into_outer_occluder_silhouette() {
+    // Head circle containing two eye circles and a mouth rect, plus an overlapping torso
+    // and a disjoint leg below. Nested eyes/mouth must be absorbed into the head's outer
+    // silhouette so they never emit internal shadow casters.
+    let face_svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="35" fill="#e9c6af"/>
+            <circle cx="38" cy="42" r="5" fill="#222222"/>
+            <circle cx="62" cy="42" r="5" fill="#222222"/>
+            <rect x="38" y="58" width="24" height="8" fill="#662222"/>
+        </svg>
+    "##;
+    let face_geom = decode_svg(face_svg);
+    assert_eq!(
+        face_geom.occluder_data.contours.len(),
+        1,
+        "eyes and mouth inside head must union into a single outer occluder contour"
+    );
+    assert!(face_geom.occluder_data.contours[0].closed);
+
+    // Adding a disjoint leg produces 2 outer contours (still no internal eyes/mouth).
+    let character_svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 150">
+            <circle cx="50" cy="40" r="25" fill="#e9c6af"/>
+            <circle cx="42" cy="36" r="4" fill="#222222"/>
+            <circle cx="58" cy="36" r="4" fill="#222222"/>
+            <circle cx="50" cy="75" r="20" fill="#e9c6af"/>
+            <rect x="35" y="110" width="12" height="30" fill="#e9c6af"/>
+        </svg>
+    "##;
+    let char_geom = decode_svg(character_svg);
+    assert_eq!(
+        char_geom.occluder_data.contours.len(),
+        2,
+        "overlapping head+torso with eyes should union into 1 contour + 1 disjoint leg contour"
+    );
+}

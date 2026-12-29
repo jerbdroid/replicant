@@ -18,7 +18,8 @@
 //   uint   normal_idx  (offset 56: optional 2D lighting normal map)
 //   uint   custom_data (offset 60: packed shape_param1, e.g. sides | (unorm16 << 16))
 //   uint   light_layers(offset 64: 32-bit 2D light layer mask; 0 = unlit)
-//   uint3  _pad        (offset 68..80)
+//   uint   occluder_id (offset 68: per-entity receiver self-shadow exclusion ID; 0 = disabled)
+//   uint2  _pad        (offset 72..80)
 //
 // Push constants (32 bytes):
 //   uint  sprite_buf                (offset  0, BindlessStorageBufferIndex)
@@ -82,6 +83,7 @@ struct VertexOutput {
     nointerpolation uint  shape_p1    : TEXCOORD7;
     nointerpolation float4 uv_bounds  : TEXCOORD8;
     nointerpolation uint light_layers : TEXCOORD9;
+    nointerpolation uint occluder_id  : TEXCOORD10;
 };
 
 struct SdfSample {
@@ -449,6 +451,7 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
     out.shape_p1 = raw3.w;
     out.uv_bounds = float4(min(uv_min, uv_max), max(uv_min, uv_max));
     out.light_layers = raw4.x;
+    out.occluder_id = raw4.y;
     return out;
 }
 
@@ -530,7 +533,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
 
 struct FragmentOutputMrt {
     float4 color        : SV_Target0;
-    uint   light_layers : SV_Target1;
+    uint2  light_layers : SV_Target1;
 };
 
 [shader("fragment")]
@@ -541,6 +544,6 @@ FragmentOutputMrt fs_main_mrt(VertexOutput input) {
     }
     FragmentOutputMrt res;
     res.color = out_color;
-    res.light_layers = input.light_layers;
+    res.light_layers = uint2(input.light_layers, input.occluder_id);
     return res;
 }

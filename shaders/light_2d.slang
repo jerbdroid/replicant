@@ -6,7 +6,7 @@
 //   - 80-byte `GpuLight2d` records starting at offset 64 of `pc.light_buf`
 //   - Optional 32-byte `GpuOccluderSegment2d` records from `pc.occluder_buf`:
 //       offset  0: float4(ax, ay, bx, by)
-//       offset 16: uint4(shadow_layers, flags, shadow_group, _pad)
+//       offset 16: uint4(shadow_layers, flags, shadow_group, occluder_id)
 //
 // `GpuLight2d` layout (80 bytes, 16-byte aligned):
 //   float4 pos_radius_falloff  (offset  0: x, y, radius, falloff)
@@ -174,12 +174,14 @@ VertexOutput vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_Instanc
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
+    uint pixel_occluder_id = 0u;
     if (l2d_pc.light_layers_tex != BINDLESS_INVALID) {
-        uint pixel_layers = g_uint_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
+        uint2 pixel_meta = g_uint2_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
             .Load(int3(int2(input.clip_position.xy), 0));
-        if ((input.shadow_mask_group_light.z & pixel_layers) == 0u) {
+        if ((input.shadow_mask_group_light.z & pixel_meta.x) == 0u) {
             discard;
         }
+        pixel_occluder_id = pixel_meta.y;
     }
 
     float2 light_pos = input.pos_radius_falloff.xy;
@@ -256,6 +258,9 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
                 continue;
             }
             if (light_shadow_group != 0u && light_shadow_group == meta.z) {
+                continue;
+            }
+            if (pixel_occluder_id != 0u && pixel_occluder_id == meta.w) {
                 continue;
             }
             float4 seg = asfloat(occ_buf.Load4(occ_off));

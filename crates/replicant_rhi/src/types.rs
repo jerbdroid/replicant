@@ -331,6 +331,7 @@ pub enum TextureFormat {
     Rgba16Float,
     R32Float,
     R32Uint,
+    Rg32Uint,
     Depth32Float,
     // Block Compression (BCn)
     Bc1RgbaUnorm,
@@ -426,7 +427,7 @@ impl TextureFormat {
     #[inline]
     #[must_use]
     pub const fn is_uint(self) -> bool {
-        matches!(self, Self::R32Uint)
+        matches!(self, Self::R32Uint | Self::Rg32Uint)
     }
 
     /// Returns the texel block dimensions `(block_width, block_height)` (`(1, 1)` for uncompressed).
@@ -441,6 +442,7 @@ impl TextureFormat {
             | Self::Rgba16Float
             | Self::R32Float
             | Self::R32Uint
+            | Self::Rg32Uint
             | Self::Depth32Float => (1, 1),
             Self::Bc1RgbaUnorm
             | Self::Bc1RgbaUnormSrgb
@@ -470,7 +472,11 @@ impl TextureFormat {
             | Self::R32Float
             | Self::R32Uint
             | Self::Depth32Float => 4,
-            Self::Rgba16Float | Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
+            Self::Rgba16Float
+            | Self::Rg32Uint
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc4RUnorm => 8,
             Self::Bc3RgbaUnorm
             | Self::Bc3RgbaUnormSrgb
             | Self::Bc5RgUnorm
@@ -815,6 +821,8 @@ mod tests {
         assert_eq!(TextureFormat::R32Float.bytes_per_pixel(), 4);
         assert_eq!(TextureFormat::R32Uint.bytes_per_pixel(), 4);
         assert!(TextureFormat::R32Uint.is_uint());
+        assert_eq!(TextureFormat::Rg32Uint.bytes_per_pixel(), 8);
+        assert!(TextureFormat::Rg32Uint.is_uint());
         assert!(!TextureFormat::R32Float.is_uint());
         assert_eq!(TextureFormat::Depth32Float.bytes_per_pixel(), 4);
         assert_eq!(TextureFormat::Rgba16Float.bytes_per_pixel(), 8);

@@ -15,6 +15,7 @@ use replicant_gfx::{
 use super::atlas::TextureAtlas;
 use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d};
 use super::helpers::SpriteSlice;
+use super::lighting_2d::{LightOccluder2d, entity_occluder_id_2d};
 use super::sprite::{SortOrder2d, Sprite, SpriteShape, SpriteSortKey};
 use crate::scene::manager::{
     LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
@@ -146,6 +147,7 @@ fn extract_sprite_slice(
     sprites: &[Sprite],
     sort_orders: Option<&[SortOrder2d]>,
     slices: Option<&[SpriteSlice]>,
+    occluders: Option<&[LightOccluder2d]>,
     members: Option<&[SceneMember]>,
     cam: &Camera2d,
     view_rect: Rect2d,
@@ -259,6 +261,11 @@ fn extract_sprite_slice(
             entity.index(),
         );
 
+        let occluder_id = occluders
+            .map(|o| &o[idx])
+            .filter(|occ| occ.enabled && !occ.self_shadow)
+            .map_or(0, |_| entity_occluder_id_2d(entity));
+
         if let Some(nine_slice) = slices.map(|s| &s[idx])
             && matches!(sprite.shape, SpriteShape::Rect)
         {
@@ -277,6 +284,7 @@ fn extract_sprite_slice(
                         instance.normal_idx = n;
                     }
                     instance.light_layers = sprite.light_layers;
+                    instance.occluder_id = occluder_id;
                     out.sprites.push(ExtractedSprite {
                         sort_key,
                         blend: sprite.blend,
@@ -305,6 +313,7 @@ fn extract_sprite_slice(
                 instance.normal_idx = n;
             }
             instance.light_layers = sprite.light_layers;
+            instance.occluder_id = occluder_id;
             out.sprites.push(ExtractedSprite {
                 sort_key,
                 blend: sprite.blend,
@@ -326,6 +335,7 @@ pub fn extract_sprites_2d_system(
         &Sprite,
         Option<&SortOrder2d>,
         Option<&SpriteSlice>,
+        Option<&LightOccluder2d>,
         Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
@@ -381,7 +391,7 @@ pub fn extract_sprites_2d_system(
     let assets_ref: Option<&AssetServer> = Some(&*assets);
 
     sprites.for_each_slices(
-        |entities, (transforms, sprite_slice, sort_slice, nine_slices, members)| {
+        |entities, (transforms, sprite_slice, sort_slice, nine_slices, occ_slice, members)| {
             let len = entities.len();
             if len >= PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE * 2 && pool.thread_count() > 1 {
                 let chunk_count = len.div_ceil(PARALLEL_SPRITE_EXTRACT_CHUNK_SIZE);
@@ -400,6 +410,7 @@ pub fn extract_sprites_2d_system(
                         &sprite_slice[start..end],
                         sort_slice.map(|s| &s[start..end]),
                         nine_slices.map(|s| &s[start..end]),
+                        occ_slice.map(|o| &o[start..end]),
                         members.map(|m| &m[start..end]),
                         &cam,
                         view_rect,
@@ -440,6 +451,7 @@ pub fn extract_sprites_2d_system(
                     sprite_slice,
                     sort_slice,
                     nine_slices,
+                    occ_slice,
                     members,
                     &cam,
                     view_rect,

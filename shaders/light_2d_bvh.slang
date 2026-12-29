@@ -144,12 +144,14 @@ float ray_segment_visibility(float2 origin, float2 target, float2 a, float2 b, f
 
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
+    uint pixel_occluder_id = 0u;
     if (l2d_pc.light_layers_tex != BINDLESS_INVALID) {
-        uint pixel_layers = g_uint_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
+        uint2 pixel_meta = g_uint2_textures[NonUniformResourceIndex(l2d_pc.light_layers_tex)]
             .Load(int3(int2(input.clip_position.xy), 0));
-        if ((input.shadow_mask_group_light.z & pixel_layers) == 0u) {
+        if ((input.shadow_mask_group_light.z & pixel_meta.x) == 0u) {
             discard;
         }
+        pixel_occluder_id = pixel_meta.y;
     }
 
     float2 light_pos = input.pos_radius_falloff.xy;
@@ -247,6 +249,9 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
                         continue;
                     }
                     if (light_shadow_group != 0u && light_shadow_group == meta.z) {
+                        continue;
+                    }
+                    if (pixel_occluder_id != 0u && pixel_occluder_id == meta.w) {
                         continue;
                     }
                     float4 seg = asfloat(occ_buf.Load4(occ_off));

@@ -517,6 +517,17 @@ impl PointLight2d {
     }
 }
 
+/// Computes the deterministic non-zero per-entity receiver self-shadow exclusion ID
+/// shared between sprite/SVG extraction and `LightOccluder2d` segment extraction.
+#[inline]
+#[must_use]
+pub const fn entity_occluder_id_2d(entity: Entity) -> u32 {
+    match entity.index().checked_add(1) {
+        Some(id) => id,
+        None => 1,
+    }
+}
+
 /// 2D shadow-casting occluder geometry in local entity space, transformed by [`GlobalTransform`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightOccluder2d {
@@ -536,6 +547,10 @@ pub struct LightOccluder2d {
     /// Optional self-exclusion group ID (`0` = disabled; skipped by lights with the same non-zero ID).
     #[serde(default)]
     pub shadow_group: u32,
+    /// When `false` (default), this entity's own sprite/SVG pixels ignore shadows cast by
+    /// this occluder so concave or multi-part silhouettes do not shadow themselves.
+    #[serde(default)]
+    pub self_shadow: bool,
 }
 
 impl Default for LightOccluder2d {
@@ -547,6 +562,7 @@ impl Default for LightOccluder2d {
             shadow_layers: default_shadow_layers(),
             cull_mode: ShadowCullMode2d::default(),
             shadow_group: 0,
+            self_shadow: false,
         }
     }
 }
@@ -563,6 +579,7 @@ impl LightOccluder2d {
             shadow_layers: default_shadow_layers(),
             cull_mode: ShadowCullMode2d::Both,
             shadow_group: 0,
+            self_shadow: false,
         }
     }
 
@@ -591,6 +608,13 @@ impl LightOccluder2d {
     #[must_use]
     pub const fn with_shadow_group(mut self, shadow_group: u32) -> Self {
         self.shadow_group = shadow_group;
+        self
+    }
+
+    /// Enables or disables self-shadowing on this entity's own sprite/SVG pixels.
+    #[must_use]
+    pub const fn with_self_shadow(mut self, self_shadow: bool) -> Self {
+        self.self_shadow = self_shadow;
         self
     }
 
@@ -627,6 +651,7 @@ impl LightOccluder2d {
             shadow_layers: default_shadow_layers(),
             cull_mode: ShadowCullMode2d::default(),
             shadow_group: 0,
+            self_shadow: false,
         }
     }
 
@@ -642,6 +667,7 @@ impl LightOccluder2d {
             shadow_layers: default_shadow_layers(),
             cull_mode: ShadowCullMode2d::default(),
             shadow_group: 0,
+            self_shadow: false,
         }
     }
 
@@ -963,6 +989,7 @@ impl LightOccluder2d {
             shadow_layers: default_shadow_layers(),
             cull_mode: ShadowCullMode2d::default(),
             shadow_group: 0,
+            self_shadow: false,
         }
     }
 
@@ -1447,7 +1474,7 @@ pub fn extract_lighting_2d_system(
         let margin = Vec2::splat(max_light_radius).max(pad_world);
         let occ_cull_rect = Rect2d::new(view_rect.min - margin, view_rect.max + margin);
         let mut resolved_segments = Vec::new();
-        occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
+        occluders.for_each_slices(|entities, (tfs, occ_slice, sprites, members)| {
             for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
                 if staging.occluders.len() >= max_occluders {
                     break;
@@ -1469,6 +1496,11 @@ pub fn extract_lighting_2d_system(
                 let flipped =
                     (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
                 let occ_flags = occ.cull_mode.to_gpu_flags();
+                let occ_id = if occ.self_shadow {
+                    0
+                } else {
+                    entity_occluder_id_2d(entities[idx])
+                };
                 for &[la, lb] in &resolved_segments {
                     if staging.occluders.len() >= max_occluders {
                         break;
@@ -1488,7 +1520,7 @@ pub fn extract_lighting_2d_system(
                         shadow_layers: occ.shadow_layers,
                         flags: occ_flags,
                         shadow_group: occ.shadow_group,
-                        _pad: 0,
+                        occluder_id: occ_id,
                     });
                     stats.submitted_occluder_segments += 1;
                 }
@@ -1576,7 +1608,7 @@ pub fn extract_svg_occluders_2d_system(
     let occ_cull_rect = Rect2d::new(view_rect.min - margin, view_rect.max + margin);
 
     let mut resolved_segments = Vec::new();
-    occluders.for_each_slices(|_, (tfs, occ_slice, sprites, members)| {
+    occluders.for_each_slices(|entities, (tfs, occ_slice, sprites, members)| {
         for (idx, ((tf, occ), sprite)) in tfs
             .iter()
             .zip(occ_slice.iter())
@@ -1602,6 +1634,11 @@ pub fn extract_svg_occluders_2d_system(
             let mat = tf.to_mat4();
             let flipped = (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
             let occ_flags = occ.cull_mode.to_gpu_flags();
+            let occ_id = if occ.self_shadow {
+                0
+            } else {
+                entity_occluder_id_2d(entities[idx])
+            };
             for &[la, lb] in &resolved_segments {
                 if staging.occluders.len() >= max_occluders {
                     break;
@@ -1621,7 +1658,7 @@ pub fn extract_svg_occluders_2d_system(
                     shadow_layers: occ.shadow_layers,
                     flags: occ_flags,
                     shadow_group: occ.shadow_group,
-                    _pad: 0,
+                    occluder_id: occ_id,
                 });
                 stats.submitted_occluder_segments += 1;
             }
@@ -1665,5 +1702,19 @@ mod tests {
         let mut custom = RayTracedLighting2dSettings::from_preset(RayTracedQualityPreset2d::Medium);
         custom.cascade_count = 6;
         assert_eq!(custom.detected_preset(), RayTracedQualityPreset2d::Custom);
+    }
+
+    #[test]
+    fn light_occluder_2d_self_shadow_defaults_false_and_deserializes_legacy() {
+        assert!(!LightOccluder2d::default().self_shadow);
+        assert!(LightOccluder2d::default().with_self_shadow(true).self_shadow);
+
+        let legacy = "(segments: [], enabled: true)";
+        let parsed: LightOccluder2d =
+            ron::from_str(legacy).expect("deserialize legacy LightOccluder2d");
+        assert!(!parsed.self_shadow);
+
+        let entity = Entity::new(0, 1);
+        assert_ne!(entity_occluder_id_2d(entity), 0);
     }
 }

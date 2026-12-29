@@ -162,7 +162,7 @@ impl Tilemap2dRenderer {
                 format: target_format,
                 blend: Some(BlendMode2d::Alpha.blend_state()),
             },
-            ColorTargetState::opaque(TextureFormat::R32Uint),
+            ColorTargetState::opaque(crate::LIGHT_LAYERS_2D_FORMAT),
         ];
         let pipeline_mrt = engine.create_graphics_pipeline(&mrt_desc)?;
 
