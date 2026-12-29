@@ -1165,4 +1165,176 @@ mod tests {
 
         built.shutdown().unwrap();
     }
+
+    #[test]
+    fn svg_sprite_collider_2d_respects_svg_bounds_and_fit_modes() {
+        use crate::collision::{Collider2d, CollisionBridge2d, CollisionPlugin, SpriteColliderFit};
+        use crate::plugins::{
+            AssetPlugin, DefaultPlugins, GraphicsPlugin, TaskPoolPlugin, ViewportRenderPlugin,
+            WindowPlugin,
+        };
+        use crate::scene::{Sprite, SvgAspectMode, SvgBoundsMode};
+        use replicant_assets::{AssetServer, SvgAsset};
+        use replicant_collision::{QueryFilter, Ray2d, Shape2d};
+        use replicant_io::{FileSystem, MemoryBackend, StorageDomain};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // Tall narrow diamond inside a square 100x100 viewBox:
+        // Content bounds = x in [30..70] (w=40), y in [10..90] (h=80).
+        let diamond_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <polygon points="50,10 70,50 50,90 30,50" fill="white"/>
+        </svg>"#;
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(TaskPoolPlugin::with_threads(Some(2)))
+                .set(AssetPlugin::inline())
+                .set(WindowPlugin::disabled())
+                .set(GraphicsPlugin::headless(GraphicsConfig {
+                    application_name: "replicant_svg_2d_collider_test".to_string(),
+                    enable_validation: false,
+                    ..GraphicsConfig::default()
+                }))
+                .disable::<ViewportRenderPlugin>()
+                .add(Sprite2dPlugin::default())
+                .add(Render2dPlugin)
+                .add(CollisionPlugin),
+        );
+
+        let mut built = app.build().unwrap();
+        let backend = Arc::new(
+            MemoryBackend::new_read_only()
+                .with_file("diamond.svg", diamond_svg.to_vec())
+                .unwrap(),
+        );
+        built
+            .world()
+            .resource::<FileSystem>()
+            .unwrap()
+            .mount(StorageDomain::Assets, 0, backend);
+
+        let svg_handle = built
+            .world()
+            .resource::<AssetServer>()
+            .unwrap()
+            .load_str::<SvgAsset>("diamond.svg")
+            .unwrap();
+
+        // Box size 2.0x2.0 with Bounds=Content & Aspect=Preserve:
+        // Content is 40x80 (1:2 aspect), so Preserve fits it to 1.0x2.0!
+        let mut spr = Sprite::from_svg(svg_handle.clone());
+        spr.custom_size = Some(Vec2::new(2.0, 2.0));
+        spr.svg_aspect_mode = SvgAspectMode::Preserve;
+        spr.svg_bounds_mode = SvgBoundsMode::Content;
+
+        let entity = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+        built.world_mut().add_component(entity, spr).unwrap();
+        built
+            .world_mut()
+            .add_component(
+                entity,
+                Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5)))
+                    .with_match_sprite(true)
+                    .with_match_sprite_fit(SpriteColliderFit::Box),
+            )
+            .unwrap();
+
+        built.run_startup().unwrap();
+        let mut loaded = false;
+        for _ in 0..20 {
+            built.update_with_delta(Duration::from_millis(16)).unwrap();
+            if built
+                .world()
+                .resource::<AssetServer>()
+                .unwrap()
+                .get(svg_handle.id())
+                .is_some()
+            {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded, "diamond.svg should load");
+
+        // 1. Box mode should fit 1.0 x 2.0 (half extents 0.5 x 1.0), NOT raw 2.0 x 2.0!
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+        {
+            let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+            let handle = bridge.primary_handle(entity).unwrap();
+            let rec = bridge.world.get(handle).unwrap();
+            let shape = bridge.world.shapes().get(rec.shape_id).unwrap();
+            match shape {
+                Shape2d::Box { half_extents } => {
+                    assert!(
+                        (half_extents.x - 0.5).abs() < 1e-3 && (half_extents.y - 1.0).abs() < 1e-3,
+                        "expected Preserve+Content fitted box half_extents (0.5, 1.0), got {half_extents:?}"
+                    );
+                }
+                other => panic!("expected Box shape, got {other:?}"),
+            }
+        }
+
+        // 2. Switch to Capsule mode -> vertical capsule with radius 0.5, half_height 0.5.
+        built
+            .world_mut()
+            .get_mut::<Collider2d>(entity)
+            .unwrap()
+            .match_sprite_fit = SpriteColliderFit::Capsule;
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+        {
+            let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+            let handle = bridge.primary_handle(entity).unwrap();
+            let rec = bridge.world.get(handle).unwrap();
+            let shape = bridge.world.shapes().get(rec.shape_id).unwrap();
+            match shape {
+                Shape2d::Capsule(cap) => {
+                    assert!((cap.radius - 0.5).abs() < 1e-3);
+                    assert!((cap.half_height - 0.5).abs() < 1e-3);
+                }
+                other => panic!("expected Capsule shape, got {other:?}"),
+            }
+        }
+
+        // 3. Switch to ConvexHull mode -> 4-vertex diamond ConvexPolygon; raycast at corner misses!
+        built
+            .world_mut()
+            .get_mut::<Collider2d>(entity)
+            .unwrap()
+            .match_sprite_fit = SpriteColliderFit::ConvexHull;
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+        {
+            let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+            let handle = bridge.primary_handle(entity).unwrap();
+            let rec = bridge.world.get(handle).unwrap();
+            let shape = bridge.world.shapes().get(rec.shape_id).unwrap();
+            match shape {
+                Shape2d::ConvexPolygon(poly) => {
+                    assert_eq!(poly.vertices().len(), 4, "diamond hull should have 4 verts");
+                }
+                other => panic!("expected ConvexPolygon shape, got {other:?}"),
+            }
+            // Ray through center hits the diamond.
+            let hit_center = bridge.world.raycast(
+                Ray2d::new(Vec2::new(-2.0, 0.0), Vec2::X).unwrap(),
+                5.0,
+                QueryFilter::ALL,
+            );
+            assert!(hit_center.is_some(), "ray through diamond center should hit");
+            // Ray grazing the top-left AABB corner (y = 0.9) misses the tapered diamond!
+            let hit_corner = bridge.world.raycast(
+                Ray2d::new(Vec2::new(-2.0, 0.9), Vec2::X).unwrap(),
+                1.6,
+                QueryFilter::ALL,
+            );
+            assert!(
+                hit_corner.is_none(),
+                "ray grazing outside tapered diamond corner should miss"
+            );
+        }
+
+        built.shutdown().unwrap();
+    }
 }

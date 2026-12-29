@@ -555,4 +555,27 @@ fn multi_path_nested_details_union_into_outer_occluder_silhouette() {
         2,
         "overlapping head+torso with eyes should union into 1 contour + 1 disjoint leg contour"
     );
+
+    // Precomputed convex hull for 2D physics colliders: strictly convex and within vertex budget.
+    for (label, hull) in [
+        ("face", &face_geom.occluder_data.convex_hull),
+        ("character", &char_geom.occluder_data.convex_hull),
+    ] {
+        assert!(
+            (3..=replicant_svg::DEFAULT_SVG_COLLIDER_HULL_MAX_VERTICES).contains(&hull.len()),
+            "{label} convex hull should have 3..=12 verts, got {}",
+            hull.len()
+        );
+        // Verify strict CCW convexity.
+        for i in 0..hull.len() {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            let c = hull[(i + 2) % hull.len()];
+            let cross = (b - a).perp_dot(c - b);
+            assert!(
+                cross >= -1e-4,
+                "{label} convex hull must be convex at vertex {i}, got cross={cross}"
+            );
+        }
+    }
 }

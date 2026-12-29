@@ -399,6 +399,29 @@ impl Sprite {
         }
     }
 
+    /// Builds an [`Svg2d`](super::svg::Svg2d) view matching this sprite's SVG layout settings
+    /// so rendering, lighting occluders, and 2D colliders share identical SVG-to-local transforms.
+    #[must_use]
+    pub fn to_svg_2d_view(&self) -> super::svg::Svg2d {
+        super::svg::Svg2d {
+            asset: self.svg.clone(),
+            size: self.custom_size,
+            units_per_svg_unit: self.svg_units_per_svg_unit,
+            aspect_mode: self.svg_aspect_mode,
+            bounds_mode: self.svg_bounds_mode,
+            anchor: self.anchor,
+            color: self.color,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            blend: self.blend,
+            hard_edges: self.hard_edges,
+            aa_fringe_px: self.svg_aa_fringe_px,
+            light_layers: self.light_layers,
+            unlit: self.light_layers == 0,
+            visible: self.visible,
+        }
+    }
+
     /// Sets linear RGB emissive radiance for 2D GI (`LightingMode2d::RayTraced`).
     #[inline]
     #[must_use]

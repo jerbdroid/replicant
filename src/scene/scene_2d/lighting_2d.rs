@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::sprite::{Sprite, SpriteShape};
-use super::svg::{Svg2d, compute_svg_to_world_affine};
+use super::svg::compute_svg_to_world_affine;
 use crate::scene::manager::{
     SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
 };
@@ -1014,23 +1014,7 @@ impl LightOccluder2d {
             if let Some(ref svg_handle) = sprite.svg
                 && let Some(asset) = assets.and_then(|s| s.get::<SvgAsset>(svg_handle.id()))
             {
-                let svg_view = Svg2d {
-                    asset: sprite.svg.clone(),
-                    size: sprite.custom_size,
-                    units_per_svg_unit: sprite.svg_units_per_svg_unit,
-                    aspect_mode: sprite.svg_aspect_mode,
-                    bounds_mode: sprite.svg_bounds_mode,
-                    anchor: sprite.anchor,
-                    color: sprite.color,
-                    flip_x: sprite.flip_x,
-                    flip_y: sprite.flip_y,
-                    blend: sprite.blend,
-                    hard_edges: sprite.hard_edges,
-                    aa_fringe_px: sprite.svg_aa_fringe_px,
-                    light_layers: sprite.light_layers,
-                    unlit: sprite.light_layers == 0,
-                    visible: sprite.visible,
-                };
+                let svg_view = sprite.to_svg_2d_view();
                 let (svg_to_local, _) = compute_svg_to_world_affine(&svg_view, asset, Mat4::IDENTITY);
                 let derived = Self::from_svg_occluder_data(&asset.occluder_data, svg_to_local);
                 out.extend_from_slice(&derived.segments);

@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::events::EventWriter;
-use cerberus::scheduler::ResMut;
+use cerberus::scheduler::{Res, ResMut};
 use glam::Vec2;
+use replicant_assets::AssetServer;
 use replicant_collision::{
     ColliderDesc2d, ColliderDesc3d, ColliderHandle, ColliderRole, QueryFilter, RawSensorEvent,
     TriggerExitReason,
@@ -36,7 +37,7 @@ pub fn snapshot_previous_transforms_system(
 
 /// Synchronizes ECS `Collider2d` components into `CollisionBridge2d::world` (`FixedUpdateSet::PrePhysics`).
 pub fn sync_colliders_2d_system(
-    mut query: QueryView<(
+    query: QueryView<(
         &Transform,
         Option<&GlobalTransform>,
         &Collider2d,
@@ -44,6 +45,36 @@ pub fn sync_colliders_2d_system(
         Option<&SceneMember>,
     )>,
     mut bridge: ResMut<CollisionBridge2d>,
+) {
+    sync_colliders_2d_impl(query, &mut bridge, None);
+}
+
+/// Asset-aware variant of [`sync_colliders_2d_system`] that resolves SVG sprite bounds and
+/// convex hulls via [`AssetServer`] when [`Collider2d::match_sprite`] is enabled.
+pub fn sync_colliders_2d_with_assets_system(
+    query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    mut bridge: ResMut<CollisionBridge2d>,
+    assets: Res<AssetServer>,
+) {
+    sync_colliders_2d_impl(query, &mut bridge, Some(&assets));
+}
+
+fn sync_colliders_2d_impl(
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    bridge: &mut CollisionBridge2d,
+    assets: Option<&AssetServer>,
 ) {
     let mut seen: HashSet<Entity> = HashSet::new();
 
@@ -68,7 +99,8 @@ pub fn sync_colliders_2d_system(
                 || Vec2::new(tf.scale.x.abs(), tf.scale.y.abs()),
                 global_transform_scale_2d,
             );
-            let (shape, local_pose) = col.resolve_shape_and_pose(sprite, world_scale);
+            let (shape, local_pose) =
+                col.resolve_shape_and_pose_with_assets(sprite, assets, world_scale);
 
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
@@ -179,7 +211,7 @@ pub fn sync_colliders_3d_system(
 /// Finalizes 2D collider sync after `Simulation`, updates sensor overlaps, and publishes
 /// deterministically sorted `CollisionEvent2d` transitions (`FixedUpdateSet::PostSimulation`).
 pub fn finalize_sync_and_sensors_2d_system(
-    mut query: QueryView<(
+    query: QueryView<(
         &Transform,
         Option<&GlobalTransform>,
         &Collider2d,
@@ -188,6 +220,38 @@ pub fn finalize_sync_and_sensors_2d_system(
     )>,
     mut bridge: ResMut<CollisionBridge2d>,
     mut events: EventWriter<CollisionEvent2d>,
+) {
+    finalize_sync_and_sensors_2d_impl(query, &mut bridge, &mut events, None);
+}
+
+/// Asset-aware variant of [`finalize_sync_and_sensors_2d_system`] that resolves SVG sprite
+/// bounds and convex hulls via [`AssetServer`].
+pub fn finalize_sync_and_sensors_2d_with_assets_system(
+    query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    mut bridge: ResMut<CollisionBridge2d>,
+    mut events: EventWriter<CollisionEvent2d>,
+    assets: Res<AssetServer>,
+) {
+    finalize_sync_and_sensors_2d_impl(query, &mut bridge, &mut events, Some(&assets));
+}
+
+fn finalize_sync_and_sensors_2d_impl(
+    mut query: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    bridge: &mut CollisionBridge2d,
+    events: &mut EventWriter<CollisionEvent2d>,
+    assets: Option<&AssetServer>,
 ) {
     // Re-sync any transforms modified during Simulation.
     let mut seen: HashSet<Entity> = HashSet::new();
@@ -212,7 +276,7 @@ pub fn finalize_sync_and_sensors_2d_system(
                 );
                 let sprite = sprites.and_then(|ss| ss.get(i));
                 let (shape, local_pose) =
-                    colliders[i].resolve_shape_and_pose(sprite, world_scale);
+                    colliders[i].resolve_shape_and_pose_with_assets(sprite, assets, world_scale);
                 bridge.world.set_pose(handle, world_pose);
                 bridge.world.set_local_pose(handle, local_pose);
                 bridge.world.set_shape(handle, shape);

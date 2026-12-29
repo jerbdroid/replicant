@@ -1099,6 +1099,11 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             doc.content_bounds
         };
 
+        let convex_hull = compute_simplified_convex_hull(
+            &emitter.occluder_contours,
+            DEFAULT_SVG_COLLIDER_HULL_MAX_VERTICES,
+        );
+
         Ok(DecodedSvgGeometry {
             view_box: doc.view_box,
             content_bounds,
@@ -1111,10 +1116,122 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             occluder_data: SvgOccluderData {
                 contours: emitter.occluder_contours,
                 fill_rule: SvgFillRule::NonZero,
+                convex_hull,
             },
             isolation_groups,
             diagnostics: doc.diagnostics.clone(),
             stats: emitter.stats,
         })
     }
+}
+
+/// Default vertex budget for precomputed SVG convex hull colliders.
+pub const DEFAULT_SVG_COLLIDER_HULL_MAX_VERTICES: usize = 12;
+
+/// Computes a deterministic, strictly convex 2D hull in SVG document coordinates
+/// from `contours` using Andrew's monotone chain, then simplifies it to at most
+/// `max_vertices.max(3)` vertices by iteratively dropping the vertex whose removal
+/// reduces hull area the least.
+///
+/// Returns an empty `Vec` if the input points are degenerate (fewer than 3 non-collinear points).
+#[must_use]
+pub fn compute_simplified_convex_hull(
+    contours: &[SvgOccluderContour],
+    max_vertices: usize,
+) -> Vec<Vec2> {
+    let mut pts: Vec<Vec2> = contours
+        .iter()
+        .flat_map(|c| c.points.iter().copied())
+        .filter(|p| p.is_finite())
+        .collect();
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+
+    // Deduplicate coincident / near-coincident points.
+    let mut unique: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if unique
+            .last()
+            .is_none_or(|prev| prev.distance_squared(p) > 1e-10)
+        {
+            unique.push(p);
+        }
+    }
+    if unique.len() < 3 {
+        return Vec::new();
+    }
+
+    #[inline]
+    fn cross_f64(o: Vec2, a: Vec2, b: Vec2) -> f64 {
+        let ax = (a.x as f64) - (o.x as f64);
+        let ay = (a.y as f64) - (o.y as f64);
+        let bx = (b.x as f64) - (o.x as f64);
+        let by = (b.y as f64) - (o.y as f64);
+        ax * by - ay * bx
+    }
+
+    let mut lower: Vec<Vec2> = Vec::with_capacity(unique.len());
+    for &p in &unique {
+        while lower.len() >= 2 && cross_f64(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<Vec2> = Vec::with_capacity(unique.len());
+    for &p in unique.iter().rev() {
+        while upper.len() >= 2 && cross_f64(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    let mut hull = lower;
+
+    if hull.len() < 3 {
+        return Vec::new();
+    }
+
+    // Iteratively drop the vertex with minimum lost triangle area until within budget.
+    let budget = max_vertices.max(3);
+    while hull.len() > budget {
+        let n = hull.len();
+        let mut min_idx = 0;
+        let mut min_area2 = f64::INFINITY;
+        for i in 0..n {
+            let prev = hull[(i + n - 1) % n];
+            let curr = hull[i];
+            let next = hull[(i + 1) % n];
+            let area2 = cross_f64(prev, curr, next).abs();
+            if area2 < min_area2 {
+                min_area2 = area2;
+                min_idx = i;
+            }
+        }
+        hull.remove(min_idx);
+    }
+
+    // Verify non-degenerate positive area and edge lengths.
+    let mut area2 = 0.0f64;
+    for i in 0..hull.len() {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        if a.distance_squared(b) <= 1e-12 {
+            return Vec::new();
+        }
+        area2 += (a.x as f64) * (b.y as f64) - (a.y as f64) * (b.x as f64);
+    }
+    if area2.abs() <= 1e-8 {
+        return Vec::new();
+    }
+
+    hull
 }

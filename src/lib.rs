@@ -116,7 +116,7 @@ pub use platform::{
 pub use crate::collision::{
     Collider2d, Collider3d, CollisionBridge2d, CollisionBridge3d, CollisionDebugConfig,
     CollisionDebugPlugin, CollisionEvent2d, CollisionEvent3d, CollisionPlugin, PreviousTransform,
-    TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
+    SpriteColliderFit, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
 pub use console::{
     CVarChangeHook, CVarEntry, CVarRegistry, CVarValue, CapturedLog, CommandArgs, CommandFn,

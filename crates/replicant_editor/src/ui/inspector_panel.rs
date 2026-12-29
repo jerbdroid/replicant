@@ -16,12 +16,13 @@ use gpui::{
     rgb, size,
 };
 use replicant::collision_core::{
-    ColliderMobility, ColliderRole, OneWayPolicy2d, OneWayPolicy3d, Shape2d, Shape3d,
+    ColliderMobility, ColliderRole, OneWayPolicy2d, OneWayPolicy3d, Pose2d, Shape2d, Shape3d,
     ShapeSource2d, ShapeSource3d,
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
+    SpriteColliderFit,
     LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d,
     RayTracedLighting2dSettings, RayTracedQualityPreset2d, ScalingMode2d, SceneValue, ScriptData,
     ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
@@ -4599,6 +4600,7 @@ impl InspectorPanel {
         entity: Entity,
         collider: Collider2d,
         sprite: Option<Sprite>,
+        sprite_collider_resolved: Option<(Shape2d, Pose2d)>,
         scale_xy: Vec2,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -4710,6 +4712,7 @@ impl InspectorPanel {
         if let Some(ref spr) = sprite {
             let c_follow = collider.clone();
             let spr_follow = spr.clone();
+            let resolved_follow = sprite_collider_resolved.clone();
             top_row = top_row.child(small_chip(
                 "col2d-follow-sprite",
                 "Follow Sprite",
@@ -4718,7 +4721,14 @@ impl InspectorPanel {
                     let mut next = c_follow.clone();
                     if next.match_sprite {
                         let (resolved_shape, resolved_pose) =
-                            next.resolve_shape_and_pose(Some(&spr_follow), scale_xy);
+                            if let Some((ref sh, sp)) = resolved_follow {
+                                (
+                                    ShapeSource2d::Inline(sh.clone()),
+                                    next.local_pose.compose(sp),
+                                )
+                            } else {
+                                next.resolve_shape_and_pose(Some(&spr_follow), scale_xy)
+                            };
                         next.shape = resolved_shape;
                         next.local_pose = resolved_pose;
                         next.match_sprite = false;
@@ -4733,15 +4743,65 @@ impl InspectorPanel {
 
         if following_sprite {
             let spr_ref = sprite.as_ref().unwrap();
-            let (resolved_shape, _) = collider.resolve_shape_and_pose(Some(spr_ref), scale_xy);
-            let shape_label = match resolved_shape {
-                ShapeSource2d::Inline(Shape2d::Box { .. }) => "Box",
-                ShapeSource2d::Inline(Shape2d::Circle(_)) => "Circle",
-                ShapeSource2d::Inline(Shape2d::Capsule(_)) => "Capsule",
-                _ => "Shape",
+            let resolved_shape = sprite_collider_resolved
+                .as_ref()
+                .map(|(sh, _)| ShapeSource2d::Inline(sh.clone()))
+                .unwrap_or_else(|| collider.resolve_shape_and_pose(Some(spr_ref), scale_xy).0);
+            let shape_label = match &resolved_shape {
+                ShapeSource2d::Inline(Shape2d::Box { .. }) => "Box".to_string(),
+                ShapeSource2d::Inline(Shape2d::Circle(_)) => "Circle".to_string(),
+                ShapeSource2d::Inline(Shape2d::Capsule(_)) => "Capsule".to_string(),
+                ShapeSource2d::Inline(Shape2d::ConvexPolygon(poly)) => {
+                    format!("Convex Hull, {} verts", poly.vertices().len())
+                }
+                _ => "Shape".to_string(),
             };
+            // Fit mode selector chips: Auto / Box / Capsule / Convex Hull
+            let mut fit_row = div().flex().flex_wrap().items_center().gap(px(4.0)).child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x94a3b8))
+                    .child("Fit"),
+            );
+            let fit_options: &[(&str, &str, SpriteColliderFit)] = if spr_ref.svg.is_some() {
+                &[
+                    ("col2d-fit-auto", "Auto", SpriteColliderFit::Auto),
+                    ("col2d-fit-box", "Box", SpriteColliderFit::Box),
+                    ("col2d-fit-capsule", "Capsule", SpriteColliderFit::Capsule),
+                    (
+                        "col2d-fit-hull",
+                        "Convex Hull",
+                        SpriteColliderFit::ConvexHull,
+                    ),
+                ]
+            } else {
+                &[
+                    ("col2d-fit-auto", "Auto", SpriteColliderFit::Auto),
+                    ("col2d-fit-box", "Box", SpriteColliderFit::Box),
+                    ("col2d-fit-capsule", "Capsule", SpriteColliderFit::Capsule),
+                ]
+            };
+            for &(chip_id, label, fit_val) in fit_options {
+                let c_fit = collider.clone();
+                fit_row = fit_row.child(small_chip(
+                    chip_id,
+                    label,
+                    collider.match_sprite_fit == fit_val,
+                    cx.listener(move |this, _, _, cx| {
+                        if c_fit.match_sprite_fit == fit_val {
+                            return;
+                        }
+                        let mut next = c_fit.clone();
+                        next.match_sprite_fit = fit_val;
+                        this.run_cmd(edit_cmd(&c_fit, next), cx);
+                    }),
+                ));
+            }
+            card = card.child(fit_row);
+
             let c_bake = collider.clone();
             let spr_bake = spr_ref.clone();
+            let resolved_bake = sprite_collider_resolved.clone();
             card = card.child(
                 div()
                     .flex()
@@ -4761,7 +4821,14 @@ impl InspectorPanel {
                         cx.listener(move |this, _, _, cx| {
                             let mut next = c_bake.clone();
                             let (baked_shape, baked_pose) =
-                                next.resolve_shape_and_pose(Some(&spr_bake), scale_xy);
+                                if let Some((ref sh, sp)) = resolved_bake {
+                                    (
+                                        ShapeSource2d::Inline(sh.clone()),
+                                        next.local_pose.compose(sp),
+                                    )
+                                } else {
+                                    next.resolve_shape_and_pose(Some(&spr_bake), scale_xy)
+                                };
                             next.shape = baked_shape;
                             next.local_pose = baked_pose;
                             next.match_sprite = false;
@@ -4832,6 +4899,7 @@ impl InspectorPanel {
             if let Some(ref spr) = sprite {
                 let c_match = collider.clone();
                 let spr_match = spr.clone();
+                let resolved_match = sprite_collider_resolved.clone();
                 shape_row = shape_row.child(small_chip(
                     "col2d-preset-match-sprite",
                     "Match Sprite",
@@ -4839,7 +4907,11 @@ impl InspectorPanel {
                     cx.listener(move |this, _, _, cx| {
                         let mut next = c_match.clone();
                         let (matched_shape, matched_pose) =
-                            Collider2d::shape_from_sprite(&spr_match, scale_xy);
+                            if let Some((ref sh, sp)) = resolved_match {
+                                (sh.clone(), sp)
+                            } else {
+                                Collider2d::shape_from_sprite(&spr_match, scale_xy)
+                            };
                         next.shape = ShapeSource2d::Inline(matched_shape);
                         next.local_pose = matched_pose;
                         next.match_sprite = false;
@@ -5125,6 +5197,14 @@ impl InspectorPanel {
                             )),
                     );
             }
+                ShapeSource2d::Inline(Shape2d::ConvexPolygon(poly)) => {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!("Convex Polygon ({} verts)", poly.vertices().len())),
+                    );
+                }
                 _ => {}
             }
         }
@@ -8151,6 +8231,7 @@ impl Render for InspectorPanel {
                     entity,
                     collider,
                     info.sprite.clone(),
+                    info.sprite_collider_resolved.clone(),
                     scale_xy,
                     cx,
                 ));

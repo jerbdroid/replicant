@@ -1,14 +1,18 @@
 //! `CollisionPlugin` and `CollisionDebugPlugin` wiring into `replicant_app`.
 
 use replicant_app::{App, FixedUpdateSet, IntoSystemConfigs, Plugin, PostUpdateSet, ScheduleLabel};
+use replicant_assets::AssetServer;
 
 use crate::collision::bridge::{CollisionBridge2d, CollisionBridge3d};
 use crate::collision::components::{Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d};
-use crate::collision::debug_draw::{CollisionDebugConfig, draw_collision_debug_system};
+use crate::collision::debug_draw::{
+    CollisionDebugConfig, draw_collision_debug_system, draw_collision_debug_with_assets_system,
+};
 use crate::collision::script_host::forward_collision_events_to_scripts_system;
 use crate::collision::systems::{
-    finalize_sync_and_sensors_2d_system, finalize_sync_and_sensors_3d_system,
-    snapshot_previous_transforms_system, sync_colliders_2d_system, sync_colliders_3d_system,
+    finalize_sync_and_sensors_2d_system, finalize_sync_and_sensors_2d_with_assets_system,
+    finalize_sync_and_sensors_3d_system, snapshot_previous_transforms_system,
+    sync_colliders_2d_system, sync_colliders_2d_with_assets_system, sync_colliders_3d_system,
 };
 use crate::console::CVarRegistry;
 use crate::scene::{SceneTypeRegistry, propagate_transforms_system};
@@ -39,32 +43,60 @@ impl Plugin for CollisionPlugin {
             let _ = reg.register::<Collider3d>(TYPE_NAME_COLLIDER_3D);
         }
 
+        let has_assets = app.world().contains_resource::<AssetServer>();
+
         // Strict FixedUpdate synchronization contract: runs on every fixed tick.
         // Propagate parent/child transforms before syncing colliders so child colliders
         // follow parent movement and reparenting on the very first fixed tick.
-        app.add_systems(
-            ScheduleLabel::FixedUpdate,
-            (
-                snapshot_previous_transforms_system,
-                propagate_transforms_system,
-                sync_colliders_2d_system,
-                sync_colliders_3d_system,
-            )
-                .chain()
-                .in_set(FixedUpdateSet::PrePhysics),
-        );
+        if has_assets {
+            app.add_systems(
+                ScheduleLabel::FixedUpdate,
+                (
+                    snapshot_previous_transforms_system,
+                    propagate_transforms_system,
+                    sync_colliders_2d_with_assets_system,
+                    sync_colliders_3d_system,
+                )
+                    .chain()
+                    .in_set(FixedUpdateSet::PrePhysics),
+            );
 
-        app.add_systems(
-            ScheduleLabel::FixedUpdate,
-            (
-                propagate_transforms_system,
-                finalize_sync_and_sensors_2d_system,
-                finalize_sync_and_sensors_3d_system,
-                forward_collision_events_to_scripts_system,
-            )
-                .chain()
-                .in_set(FixedUpdateSet::PostSimulation),
-        );
+            app.add_systems(
+                ScheduleLabel::FixedUpdate,
+                (
+                    propagate_transforms_system,
+                    finalize_sync_and_sensors_2d_with_assets_system,
+                    finalize_sync_and_sensors_3d_system,
+                    forward_collision_events_to_scripts_system,
+                )
+                    .chain()
+                    .in_set(FixedUpdateSet::PostSimulation),
+            );
+        } else {
+            app.add_systems(
+                ScheduleLabel::FixedUpdate,
+                (
+                    snapshot_previous_transforms_system,
+                    propagate_transforms_system,
+                    sync_colliders_2d_system,
+                    sync_colliders_3d_system,
+                )
+                    .chain()
+                    .in_set(FixedUpdateSet::PrePhysics),
+            );
+
+            app.add_systems(
+                ScheduleLabel::FixedUpdate,
+                (
+                    propagate_transforms_system,
+                    finalize_sync_and_sensors_2d_system,
+                    finalize_sync_and_sensors_3d_system,
+                    forward_collision_events_to_scripts_system,
+                )
+                    .chain()
+                    .in_set(FixedUpdateSet::PostSimulation),
+            );
+        }
     }
 }
 
@@ -108,9 +140,16 @@ impl Plugin for CollisionDebugPlugin {
             );
         }
 
-        app.add_systems(
-            ScheduleLabel::PostUpdate,
-            draw_collision_debug_system.in_set(PostUpdateSet::BoundsAndSpatial),
-        );
+        if app.world().contains_resource::<AssetServer>() {
+            app.add_systems(
+                ScheduleLabel::PostUpdate,
+                draw_collision_debug_with_assets_system.in_set(PostUpdateSet::BoundsAndSpatial),
+            );
+        } else {
+            app.add_systems(
+                ScheduleLabel::PostUpdate,
+                draw_collision_debug_system.in_set(PostUpdateSet::BoundsAndSpatial),
+            );
+        }
     }
 }

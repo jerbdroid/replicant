@@ -34,6 +34,7 @@ use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
     AppError, AssetPath,
     AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
+    SpriteColliderFit,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
     TYPE_NAME_COLLIDER_3D,
@@ -247,6 +248,13 @@ pub struct InspectedEntity {
     /// when `sprite.svg` is set), used by the Inspector's `LightOccluder2d` card for segment count
     /// readout and "Bake to Custom" / "Match Sprite" presets.
     pub sprite_occluder_segments: Option<Vec<[Vec2; 2]>>,
+    /// Resolved `(Shape2d, Pose2d)` matching `sprite` (including SVG-aware bounds and convex hull
+    /// when `sprite.svg` is set), used by the Inspector's `Collider2d` card for readout,
+    /// "Bake to Custom", and "Match Sprite".
+    pub sprite_collider_resolved: Option<(
+        replicant::collision_core::Shape2d,
+        replicant::collision_core::Pose2d,
+    )>,
     pub sort_order: Option<SortOrder2d>,
     pub camera_2d: Option<Camera2d>,
     pub point_light_2d: Option<PointLight2d>,
@@ -3896,6 +3904,31 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let point_light_2d = world.get::<PointLight2d>(entity).copied();
         let light_occluder_2d = world.get::<LightOccluder2d>(entity).cloned();
         let collider_2d = world.get::<Collider2d>(entity).cloned();
+        let sprite_collider_resolved: Option<(
+            replicant::collision_core::Shape2d,
+            replicant::collision_core::Pose2d,
+        )> = sprite.as_ref().map(|s| {
+            let scale_xy = world
+                .get::<replicant::GlobalTransform>(entity)
+                .map(|gt| {
+                    let m = gt.to_mat4();
+                    Vec2::new(
+                        m.x_axis.truncate().length().abs(),
+                        m.y_axis.truncate().length().abs(),
+                    )
+                })
+                .or_else(|| transform.map(|tf| Vec2::new(tf.scale.x.abs(), tf.scale.y.abs())))
+                .unwrap_or(Vec2::ONE);
+            let fit = collider_2d
+                .as_ref()
+                .map_or(SpriteColliderFit::Auto, |c| c.match_sprite_fit);
+            Collider2d::shape_from_sprite_with_assets(
+                s,
+                world.resource::<AssetServer>(),
+                scale_xy,
+                fit,
+            )
+        });
         let collider_3d = world.get::<Collider3d>(entity).cloned();
         let script_data = world.get::<ScriptData>(entity).cloned();
 
@@ -3993,6 +4026,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             sprite_resolved_size,
             svg_diagnostics,
             sprite_occluder_segments,
+            sprite_collider_resolved,
             sort_order,
             camera_2d,
             point_light_2d,

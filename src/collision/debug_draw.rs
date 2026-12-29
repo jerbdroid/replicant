@@ -5,6 +5,7 @@ use std::f32::consts::TAU;
 use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat3, Vec2, Vec3};
+use replicant_assets::AssetServer;
 use replicant_collision::{
     Aabb2d, ColliderMobility, ColliderRole, HalfSpace2d, HalfSpace3d, Pose2d, Pose3d, Shape2d,
     Shape3d, ShapeSource2d, ShapeSource3d,
@@ -60,6 +61,84 @@ pub fn draw_collision_debug_system(
         Res<CollisionBridge3d>,
         Res<ViewportScale>,
     ),
+    cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
+    cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
+    colliders_2d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    colliders_3d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider3d,
+        Option<&SceneMember>,
+    )>,
+    mut debug_draw: ResMut<DebugDraw>,
+) {
+    draw_collision_debug_impl(
+        &cfg,
+        &bridge_2d,
+        &bridge_3d,
+        &scale,
+        cameras_2d,
+        cameras_3d,
+        colliders_2d,
+        colliders_3d,
+        &mut debug_draw,
+        None,
+    );
+}
+
+/// Asset-aware variant of [`draw_collision_debug_system`] that resolves SVG sprite bounds and
+/// convex hulls via [`AssetServer`] for live Edit/Play wireframe rendering.
+pub fn draw_collision_debug_with_assets_system(
+    (cfg, bridge_2d, bridge_3d, scale, assets): (
+        Res<CollisionDebugConfig>,
+        Res<CollisionBridge2d>,
+        Res<CollisionBridge3d>,
+        Res<ViewportScale>,
+        Res<AssetServer>,
+    ),
+    cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
+    cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
+    colliders_2d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider2d,
+        Option<&Sprite>,
+        Option<&SceneMember>,
+    )>,
+    colliders_3d: QueryView<(
+        &Transform,
+        Option<&GlobalTransform>,
+        &Collider3d,
+        Option<&SceneMember>,
+    )>,
+    mut debug_draw: ResMut<DebugDraw>,
+) {
+    draw_collision_debug_impl(
+        &cfg,
+        &bridge_2d,
+        &bridge_3d,
+        &scale,
+        cameras_2d,
+        cameras_3d,
+        colliders_2d,
+        colliders_3d,
+        &mut debug_draw,
+        Some(&assets),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_collision_debug_impl(
+    cfg: &CollisionDebugConfig,
+    bridge_2d: &CollisionBridge2d,
+    bridge_3d: &CollisionBridge3d,
+    scale: &ViewportScale,
     mut cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
     mut cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
     mut colliders_2d: QueryView<(
@@ -75,12 +154,12 @@ pub fn draw_collision_debug_system(
         &Collider3d,
         Option<&SceneMember>,
     )>,
-    mut debug_draw: ResMut<DebugDraw>,
+    dd: &mut DebugDraw,
+    assets: Option<&AssetServer>,
 ) {
     if !cfg.enabled {
         return;
     }
-    let dd = &mut *debug_draw;
 
     if cfg.draw_2d {
         // Select the active visible Camera2d deterministically to project 2D world shapes into
@@ -129,7 +208,7 @@ pub fn draw_collision_debug_system(
                         global_transform_scale_2d,
                     );
                     let (resolved_shape, local_pose) =
-                        col.resolve_shape_and_pose(sprite, world_scale);
+                        col.resolve_shape_and_pose_with_assets(sprite, assets, world_scale);
                     let shape = match &resolved_shape {
                         ShapeSource2d::Inline(s) => Some(s),
                         ShapeSource2d::Shared(id) => shapes.get(*id),

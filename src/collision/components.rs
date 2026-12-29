@@ -1,14 +1,32 @@
 //! ECS components and deterministic collision events for Replicant's collision layer.
 
 use cerberus::ecs::Entity;
+use replicant_assets::{AssetServer, SvgAsset};
 use replicant_collision::{
-    ColliderHandle, ColliderMobility, ColliderRole, CollisionFilter, OneWayPolicy2d,
-    OneWayPolicy3d, Pose2d, Pose3d, Shape2d, Shape3d, ShapeSource2d, ShapeSource3d,
+    ColliderHandle, ColliderMobility, ColliderRole, CollisionFilter, ConvexPolygon2d,
+    OneWayPolicy2d, OneWayPolicy3d, Pose2d, Pose3d, Shape2d, Shape3d, ShapeSource2d, ShapeSource3d,
     TriggerExitReason,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::scene::scene_2d::compute_svg_to_world_affine;
 use crate::scene::{Sprite, SpriteShape, Transform};
+
+/// Fit strategy used when [`Collider2d::match_sprite`] is enabled (or for one-shot Match Sprite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpriteColliderFit {
+    /// Preserves primitive sprite shapes (`Circle` -> Circle, `Capsule` -> Capsule,
+    /// `Rect`/SVG -> tight bounding `Box` around rendered bounds).
+    #[default]
+    Auto,
+    /// Tight axis-aligned box fitted to the rendered sprite / SVG bounds.
+    Box,
+    /// Inscribed vertical or horizontal capsule fitted to the rendered sprite / SVG bounds.
+    Capsule,
+    /// Simplified 2D convex hull (`Shape2d::ConvexPolygon`) built from SVG vector contours
+    /// (falls back to `Box` for non-SVG sprites or degenerate contours).
+    ConvexHull,
+}
 
 /// 2D collider ECS component (serializable via `SceneTypeRegistry`).
 ///
@@ -26,9 +44,12 @@ pub struct Collider2d {
     pub surface_tag: u16,
     pub enabled: bool,
     /// When `true` and a sibling [`Sprite`] exists, dynamically derives the collision shape
-    /// and anchor offset from the sprite's size, shape, anchor, and world XY scale.
+    /// and anchor offset from the sprite's size, shape, anchor, SVG bounds, and world XY scale.
     #[serde(default)]
     pub match_sprite: bool,
+    /// Fit strategy used when [`Self::match_sprite`] is `true`.
+    #[serde(default)]
+    pub match_sprite_fit: SpriteColliderFit,
 }
 
 impl Collider2d {
@@ -44,6 +65,7 @@ impl Collider2d {
             surface_tag: 0,
             enabled: true,
             match_sprite: false,
+            match_sprite_fit: SpriteColliderFit::Auto,
         }
     }
 
@@ -106,15 +128,30 @@ impl Collider2d {
         self
     }
 
+    /// Sets the fit strategy used when [`Self::match_sprite`] is `true`.
+    #[must_use]
+    pub const fn with_match_sprite_fit(mut self, fit: SpriteColliderFit) -> Self {
+        self.match_sprite_fit = fit;
+        self
+    }
+
     /// Derives a 2D collision shape and local pose (anchor offset + capsule axis rotation)
-    /// from a [`Sprite`] and unsigned world XY scale.
-    ///
-    /// - `SpriteShape::Circle` → inscribed `Shape2d::Circle`
-    /// - `SpriteShape::Capsule` → axis-aligned `Shape2d::Capsule` (rotated 90° when wider than tall)
-    /// - All other shapes → bounding `Shape2d::Box`
+    /// from a [`Sprite`] and unsigned world XY scale using [`SpriteColliderFit::Auto`].
     #[must_use]
     pub fn shape_from_sprite(sprite: &Sprite, world_scale: glam::Vec2) -> (Shape2d, Pose2d) {
-        let base_size = sprite.custom_size.unwrap_or(glam::Vec2::ONE);
+        Self::shape_from_sprite_with_assets(sprite, None, world_scale, SpriteColliderFit::Auto)
+    }
+
+    /// Derives a 2D collision shape and local pose from a [`Sprite`], optional [`AssetServer`]
+    /// (used for SVG-aware bounds and convex hull derivation), unsigned world XY scale, and
+    /// [`SpriteColliderFit`] mode.
+    #[must_use]
+    pub fn shape_from_sprite_with_assets(
+        sprite: &Sprite,
+        assets: Option<&AssetServer>,
+        world_scale: glam::Vec2,
+        fit: SpriteColliderFit,
+    ) -> (Shape2d, Pose2d) {
         let sx = if world_scale.x.is_finite() {
             world_scale.x.abs()
         } else {
@@ -125,30 +162,98 @@ impl Collider2d {
         } else {
             1.0
         };
+
+        // Helper for inscribed vertical/horizontal capsule from `(size, center)`.
+        let fit_capsule = |size: glam::Vec2, center: glam::Vec2| -> (Shape2d, Pose2d) {
+            let half = size * 0.5;
+            if half.x > half.y {
+                let r = half.y;
+                let hh = (half.x - r).max(0.0);
+                (
+                    Shape2d::capsule(hh, r),
+                    Pose2d::new(center, std::f32::consts::FRAC_PI_2),
+                )
+            } else {
+                let r = half.x;
+                let hh = (half.y - r).max(0.0);
+                (Shape2d::capsule(hh, r), Pose2d::new(center, 0.0))
+            }
+        };
+
+        // SVG-aware resolution when `sprite.svg` is loaded in `AssetServer`.
+        if let Some(ref svg_handle) = sprite.svg
+            && let Some(asset) = assets.and_then(|s| s.get::<SvgAsset>(svg_handle.id()))
+        {
+            let svg_view = sprite.to_svg_2d_view();
+            let (svg_to_local, src_rect) =
+                compute_svg_to_world_affine(&svg_view, asset, glam::Mat4::IDENTITY);
+            let scale_vec = glam::Vec2::new(sx, sy);
+
+            let p0 = svg_to_local.transform_point2(src_rect.min) * scale_vec;
+            let p1 = svg_to_local.transform_point2(src_rect.max) * scale_vec;
+            let min_pt = p0.min(p1);
+            let max_pt = p0.max(p1);
+            let size = (max_pt - min_pt).max(glam::Vec2::splat(1e-4));
+            let center = (min_pt + max_pt) * 0.5;
+
+            return match fit {
+                SpriteColliderFit::Auto | SpriteColliderFit::Box => {
+                    (Shape2d::box_half_extents(size * 0.5), Pose2d::new(center, 0.0))
+                }
+                SpriteColliderFit::Capsule => fit_capsule(size, center),
+                SpriteColliderFit::ConvexHull => {
+                    let hull = &asset.occluder_data.convex_hull;
+                    if hull.len() >= 3 {
+                        let mut transformed: Vec<glam::Vec2> = hull
+                            .iter()
+                            .map(|&p| svg_to_local.transform_point2(p) * scale_vec)
+                            .collect();
+                        let centroid = transformed
+                            .iter()
+                            .copied()
+                            .fold(glam::Vec2::ZERO, |acc, v| acc + v)
+                            / (transformed.len() as f32);
+                        for v in &mut transformed {
+                            *v -= centroid;
+                        }
+                        if let Some(poly) = ConvexPolygon2d::from_ccw_vertices(transformed) {
+                            return (
+                                Shape2d::ConvexPolygon(poly),
+                                Pose2d::new(centroid, 0.0),
+                            );
+                        }
+                    }
+                    (Shape2d::box_half_extents(size * 0.5), Pose2d::new(center, 0.0))
+                }
+            };
+        }
+
+        // Non-SVG (or unloaded SVG) fallback using `custom_size` and `anchor`.
+        let base_size = sprite.custom_size.unwrap_or(glam::Vec2::ONE);
         let size = glam::Vec2::new(
             (base_size.x.abs() * sx).max(1e-4),
             (base_size.y.abs() * sy).max(1e-4),
         );
         let center_offset = (glam::Vec2::splat(0.5) - sprite.anchor) * size;
 
-        let (shape, rot) = match sprite.shape {
-            SpriteShape::Circle => (Shape2d::circle(0.5 * size.x.min(size.y)), 0.0),
-            SpriteShape::Capsule => {
-                let half = size * 0.5;
-                if half.x > half.y {
-                    let r = half.y;
-                    let hh = (half.x - r).max(0.0);
-                    (Shape2d::capsule(hh, r), std::f32::consts::FRAC_PI_2)
-                } else {
-                    let r = half.x;
-                    let hh = (half.y - r).max(0.0);
-                    (Shape2d::capsule(hh, r), 0.0)
-                }
-            }
-            _ => (Shape2d::box_half_extents(size * 0.5), 0.0),
-        };
-
-        (shape, Pose2d::new(center_offset, rot))
+        match fit {
+            SpriteColliderFit::Box | SpriteColliderFit::ConvexHull => (
+                Shape2d::box_half_extents(size * 0.5),
+                Pose2d::new(center_offset, 0.0),
+            ),
+            SpriteColliderFit::Capsule => fit_capsule(size, center_offset),
+            SpriteColliderFit::Auto => match sprite.shape {
+                SpriteShape::Circle => (
+                    Shape2d::circle(0.5 * size.x.min(size.y)),
+                    Pose2d::new(center_offset, 0.0),
+                ),
+                SpriteShape::Capsule => fit_capsule(size, center_offset),
+                _ => (
+                    Shape2d::box_half_extents(size * 0.5),
+                    Pose2d::new(center_offset, 0.0),
+                ),
+            },
+        }
     }
 
     /// Resolves the effective `(ShapeSource2d, Pose2d)` for syncing and debug drawing,
@@ -159,10 +264,26 @@ impl Collider2d {
         sprite: Option<&Sprite>,
         world_scale: glam::Vec2,
     ) -> (ShapeSource2d, Pose2d) {
+        self.resolve_shape_and_pose_with_assets(sprite, None, world_scale)
+    }
+
+    /// Resolves the effective `(ShapeSource2d, Pose2d)` using `assets` when `sprite.svg` is set.
+    #[must_use]
+    pub fn resolve_shape_and_pose_with_assets(
+        &self,
+        sprite: Option<&Sprite>,
+        assets: Option<&AssetServer>,
+        world_scale: glam::Vec2,
+    ) -> (ShapeSource2d, Pose2d) {
         if self.match_sprite
             && let Some(sprite) = sprite
         {
-            let (shape, sprite_pose) = Self::shape_from_sprite(sprite, world_scale);
+            let (shape, sprite_pose) = Self::shape_from_sprite_with_assets(
+                sprite,
+                assets,
+                world_scale,
+                self.match_sprite_fit,
+            );
             (
                 ShapeSource2d::Inline(shape),
                 self.local_pose.compose(sprite_pose),
@@ -383,12 +504,44 @@ mod tests {
     fn collider_2d_serde_defaults_match_sprite_to_false() {
         let col = Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5)));
         let ron_str = ron::to_string(&col).unwrap();
-        // Strip the match_sprite field to simulate a pre-existing scene file.
+        // Strip the match_sprite and match_sprite_fit fields to simulate a pre-existing scene file.
         let legacy = ron_str
             .replace(",match_sprite:false", "")
-            .replace("match_sprite:false,", "");
+            .replace("match_sprite:false,", "")
+            .replace(",match_sprite_fit:Auto", "")
+            .replace("match_sprite_fit:Auto,", "");
         assert!(!legacy.contains("match_sprite"));
         let decoded: Collider2d = ron::from_str(&legacy).unwrap();
         assert!(!decoded.match_sprite);
+        assert_eq!(decoded.match_sprite_fit, SpriteColliderFit::Auto);
+    }
+
+    #[test]
+    fn collider_2d_fit_modes_override_non_svg_sprite_shapes() {
+        let rect_spr = Sprite::solid(Vec2::new(2.0, 6.0), replicant_gfx::Color::WHITE);
+
+        let cap_col = Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5)))
+            .with_match_sprite(true)
+            .with_match_sprite_fit(SpriteColliderFit::Capsule);
+        let (shape, pose) = cap_col.resolve_shape_and_pose(Some(&rect_spr), Vec2::ONE);
+        assert_eq!(
+            shape,
+            ShapeSource2d::Inline(Shape2d::Capsule(Capsule2d {
+                half_height: 2.0,
+                radius: 1.0,
+            }))
+        );
+        assert_eq!(pose, Pose2d::IDENTITY);
+
+        let circle_spr = Sprite::solid(Vec2::new(4.0, 2.0), replicant_gfx::Color::WHITE)
+            .with_shape(SpriteShape::Circle);
+        let box_col = Collider2d::new(Shape2d::box_half_extents(Vec2::splat(0.5)))
+            .with_match_sprite(true)
+            .with_match_sprite_fit(SpriteColliderFit::Box);
+        let (shape, _) = box_col.resolve_shape_and_pose(Some(&circle_spr), Vec2::ONE);
+        assert_eq!(
+            shape,
+            ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::new(2.0, 1.0)))
+        );
     }
 }

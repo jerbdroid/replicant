@@ -466,11 +466,16 @@ pub struct SvgOccluderContour {
 }
 
 /// Optional decoupled vector occluder representation extracted from an SVG document
-/// for 2D lighting shadow casters (separate from visual render triangles).
+/// for 2D lighting shadow casters and 2D physics convex-hull colliders (separate from visual render triangles).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SvgOccluderData {
     pub contours: Vec<SvgOccluderContour>,
     pub fill_rule: SvgFillRule,
+    /// Precomputed simplified 2D convex hull in SVG document coordinates (at most
+    /// [`crate::DEFAULT_SVG_COLLIDER_HULL_MAX_VERTICES`] vertices), used for zero-cost
+    /// runtime `ConvexHull` collider derivation.
+    #[serde(default)]
+    pub convex_hull: Vec<Vec2>,
 }
 
 /// Kind of node in the pre-order [`SvgDocument::nodes`] hierarchy.
