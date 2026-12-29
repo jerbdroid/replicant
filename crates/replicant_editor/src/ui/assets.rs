@@ -23,6 +23,11 @@ pub const ICON_WORLD: &str = "icons/world.svg";
 pub const ICON_LOCAL: &str = "icons/local.svg";
 pub const ICON_MODE_2D: &str = "icons/mode-2d.svg";
 pub const ICON_MODE_3D: &str = "icons/mode-3d.svg";
+pub const ICON_GRID: &str = "icons/grid.svg";
+pub const ICON_SCENE: &str = "icons/scene.svg";
+pub const ICON_CODE: &str = "icons/code.svg";
+pub const ICON_SPLIT: &str = "icons/split.svg";
+pub const ICON_INPUT: &str = "icons/input.svg";
 pub const ICON_REPLICANT_LOGO: &str = "replicant_logo.png";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
@@ -44,6 +49,11 @@ const WORLD_SVG: &[u8] = include_bytes!("../../assets/icons/world.svg");
 const LOCAL_SVG: &[u8] = include_bytes!("../../assets/icons/local.svg");
 const MODE_2D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-2d.svg");
 const MODE_3D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-3d.svg");
+const GRID_SVG: &[u8] = include_bytes!("../../assets/icons/grid.svg");
+const SCENE_SVG: &[u8] = include_bytes!("../../assets/icons/scene.svg");
+const CODE_SVG: &[u8] = include_bytes!("../../assets/icons/code.svg");
+const SPLIT_SVG: &[u8] = include_bytes!("../../assets/icons/split.svg");
+const INPUT_SVG: &[u8] = include_bytes!("../../assets/icons/input.svg");
 const REPLICANT_LOGO_PNG: &[u8] = include_bytes!("../../assets/replicant_logo.png");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
@@ -66,6 +76,11 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_LOCAL, LOCAL_SVG),
     (ICON_MODE_2D, MODE_2D_SVG),
     (ICON_MODE_3D, MODE_3D_SVG),
+    (ICON_GRID, GRID_SVG),
+    (ICON_SCENE, SCENE_SVG),
+    (ICON_CODE, CODE_SVG),
+    (ICON_SPLIT, SPLIT_SVG),
+    (ICON_INPUT, INPUT_SVG),
 ];
 
 /// In-memory [`AssetSource`] serving compile-time embedded editor SVG icons.

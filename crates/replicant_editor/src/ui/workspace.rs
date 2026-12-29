@@ -29,9 +29,9 @@ use crate::project::{
     default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::assets::{
-    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_LOCAL, ICON_MODE_2D,
-    ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO, ICON_ROTATE, ICON_SCALE, ICON_SELECT, ICON_SIZE,
-    ICON_WORLD,
+    ICON_ASSETS, ICON_CODE, ICON_CONSOLE, ICON_GRID, ICON_HIERARCHY, ICON_INPUT, ICON_INSPECTOR,
+    ICON_LOCAL, ICON_MODE_2D, ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO, ICON_ROTATE,
+    ICON_SCALE, ICON_SCENE, ICON_SELECT, ICON_SIZE, ICON_SPLIT, ICON_WORLD,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
@@ -1965,6 +1965,63 @@ impl EditorWorkspace {
                 cx.stop_propagation();
                 self.toggle_bottom_panel(BottomDockPanel::Console, cx);
             }
+            "g" if ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.host.borrow_mut().toggle_grid();
+                cx.notify();
+            }
+            "0" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.host.borrow_mut().reset_camera();
+                cx.notify();
+            }
+            "1" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.center_mode = CenterViewMode::Scene;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            "2" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.center_mode = CenterViewMode::Code;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            "3" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.center_mode = CenterViewMode::Split;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            "4" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.center_mode = CenterViewMode::InputMap;
+                if self.action_map_editor.read(cx).file_path().is_none() {
+                    cx.update_entity(&self.action_map_editor, |ed, cx| {
+                        ed.open_project_default(cx);
+                    });
+                }
+                self.pending_restore_focus = Some(self.action_map_editor.read(cx).focus_handle());
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -2222,9 +2279,6 @@ impl Render for EditorWorkspace {
         let (
             stats,
             show_grid,
-            can_undo,
-            can_redo,
-            is_dirty,
             status_text,
             gizmo_tool,
             gizmo_space,
@@ -2235,9 +2289,6 @@ impl Render for EditorWorkspace {
             (
                 h.stats(),
                 h.show_grid(),
-                h.can_undo(),
-                h.can_redo(),
-                h.is_dirty(),
                 h.last_status().map(str::to_string),
                 h.gizmo_tool(),
                 h.gizmo_space(),
@@ -2247,6 +2298,8 @@ impl Render for EditorWorkspace {
         };
         let is_2d = stats.mode == ViewportMode::Mode2D;
         let is_edit = editor_mode.is_edit();
+        let show_gizmo_tools =
+            matches!(self.center_mode, CenterViewMode::Scene | CenterViewMode::Split);
 
         let toolbar = div()
             .h(px(34.0))
@@ -2263,132 +2316,91 @@ impl Render for EditorWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .child(toolbar_btn(
-                        "file-new",
-                        "New",
-                        false,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().new_scene();
-                            this.notify_all(cx);
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "file-open",
-                        "Open",
-                        false,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| this.do_open(cx)),
-                    ))
-                    .child(toolbar_btn(
-                        "file-save",
-                        if is_dirty { "Save*" } else { "Save" },
-                        is_dirty,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| this.do_save(cx)),
-                    ))
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
-                        "edit-undo",
-                        "Undo",
-                        false,
-                        is_edit && can_undo,
-                        cx.listener(|this, _, _, cx| this.do_undo(cx)),
-                    ))
-                    .child(toolbar_btn(
-                        "edit-redo",
-                        "Redo",
-                        false,
-                        is_edit && can_redo,
-                        cx.listener(|this, _, _, cx| this.do_redo(cx)),
-                    ))
-                    .when(
-                        matches!(self.center_mode, CenterViewMode::Scene | CenterViewMode::Split),
-                        |el| {
-                            let (space_icon, space_label) = match gizmo_space {
-                                GizmoSpace::World => (ICON_WORLD, "World Space"),
-                                GizmoSpace::Local => (ICON_LOCAL, "Local Space"),
-                            };
-                            el.child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                                .child(toolbar_icon_btn(
-                                    "tool-select",
-                                    ICON_SELECT,
-                                    "Select",
-                                    "Q",
-                                    gizmo_tool == GizmoTool::Select,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_icon_btn(
-                                    "tool-move",
-                                    ICON_MOVE,
-                                    "Move",
-                                    "W",
-                                    gizmo_tool == GizmoTool::Move,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_icon_btn(
-                                    "tool-rotate",
-                                    ICON_ROTATE,
-                                    "Rotate",
-                                    "E",
-                                    gizmo_tool == GizmoTool::Rotate,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_icon_btn(
-                                    "tool-scale",
-                                    ICON_SCALE,
-                                    "Scale",
-                                    "R",
-                                    gizmo_tool == GizmoTool::Scale,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_icon_btn(
-                                    "tool-size",
-                                    ICON_SIZE,
-                                    "Size",
-                                    "T",
-                                    gizmo_tool == GizmoTool::Size,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_icon_btn(
-                                    "gizmo-space-toggle",
-                                    space_icon,
-                                    space_label,
-                                    "X",
-                                    gizmo_space == GizmoSpace::Local,
-                                    is_edit,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.host.borrow_mut().toggle_gizmo_space();
-                                        this.save_active_project_session(cx);
-                                        cx.notify();
-                                    }),
-                                ))
-                        },
-                    )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
+                    .when(show_gizmo_tools, |el| {
+                        let (space_icon, space_label) = match gizmo_space {
+                            GizmoSpace::World => (ICON_WORLD, "World Space"),
+                            GizmoSpace::Local => (ICON_LOCAL, "Local Space"),
+                        };
+                        el.child(toolbar_icon_btn(
+                            "tool-select",
+                            ICON_SELECT,
+                            "Select",
+                            "Q",
+                            gizmo_tool == GizmoTool::Select,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_icon_btn(
+                            "tool-move",
+                            ICON_MOVE,
+                            "Move",
+                            "W",
+                            gizmo_tool == GizmoTool::Move,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_icon_btn(
+                            "tool-rotate",
+                            ICON_ROTATE,
+                            "Rotate",
+                            "E",
+                            gizmo_tool == GizmoTool::Rotate,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_icon_btn(
+                            "tool-scale",
+                            ICON_SCALE,
+                            "Scale",
+                            "R",
+                            gizmo_tool == GizmoTool::Scale,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_icon_btn(
+                            "tool-size",
+                            ICON_SIZE,
+                            "Size",
+                            "T",
+                            gizmo_tool == GizmoTool::Size,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_icon_btn(
+                            "gizmo-space-toggle",
+                            space_icon,
+                            space_label,
+                            "X",
+                            gizmo_space == GizmoSpace::Local,
+                            is_edit,
+                            cx.listener(|this, _, _, cx| {
+                                this.host.borrow_mut().toggle_gizmo_space();
+                                this.save_active_project_session(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                    })
+                    .child(toolbar_icon_btn(
                         "grid-toggle-btn",
-                        if show_grid { "Grid" } else { "NoGrid" },
+                        ICON_GRID,
+                        if show_grid { "Hide Grid" } else { "Show Grid" },
+                        "Ctrl+Shift+G",
                         show_grid,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -2396,20 +2408,12 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
-                    .child(toolbar_btn(
-                        "reset-cam-btn",
-                        "Reset",
-                        false,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().reset_camera();
-                            cx.notify();
-                        }),
-                    ))
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
+                    .child(toolbar_icon_btn(
                         "view-scene-btn",
+                        ICON_SCENE,
                         "Scene",
+                        "Ctrl+1",
                         self.center_mode == CenterViewMode::Scene,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -2417,9 +2421,11 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
-                    .child(toolbar_btn(
+                    .child(toolbar_icon_btn(
                         "view-code-btn",
+                        ICON_CODE,
                         "Code",
+                        "Ctrl+2",
                         self.center_mode == CenterViewMode::Code,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -2427,9 +2433,11 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
-                    .child(toolbar_btn(
+                    .child(toolbar_icon_btn(
                         "view-split-btn",
+                        ICON_SPLIT,
                         "Split",
+                        "Ctrl+3",
                         self.center_mode == CenterViewMode::Split,
                         true,
                         cx.listener(|this, _, _, cx| {
@@ -2437,9 +2445,11 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
-                    .child(toolbar_btn(
+                    .child(toolbar_icon_btn(
                         "view-input-map-btn",
+                        ICON_INPUT,
                         "Input",
+                        "Ctrl+4",
                         self.center_mode == CenterViewMode::InputMap,
                         true,
                         cx.listener(|this, _, window, cx| {
@@ -3933,14 +3943,17 @@ impl EditorWorkspace {
         left_offset: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_2d = self.host.borrow().viewport_mode() == ViewportMode::Mode2D;
+        let (is_2d, show_grid) = {
+            let h = self.host.borrow();
+            (h.viewport_mode() == ViewportMode::Mode2D, h.show_grid())
+        };
 
         div()
             .id("view-menu-popover")
             .absolute()
             .top(px(2.0))
             .left(left_offset)
-            .w(px(220.0))
+            .w(px(230.0))
             .py(px(4.0))
             .rounded(px(6.0))
             .bg(rgb(0x20242e))
@@ -3970,6 +3983,99 @@ impl EditorWorkspace {
                     this.close_menus(cx);
                     this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
                     this.notify_all(cx);
+                }),
+            ))
+            .child(menu_divider())
+            .child(menu_section_label("Viewport"))
+            .child(menu_item(
+                "menu-view-grid",
+                if show_grid { "Grid  •" } else { "Grid" },
+                Some("Ctrl+Shift+G"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().toggle_grid();
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-reset-camera",
+                "Reset Camera",
+                Some("Ctrl+0"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().reset_camera();
+                    cx.notify();
+                }),
+            ))
+            .child(menu_divider())
+            .child(menu_section_label("Center View"))
+            .child(menu_item(
+                "menu-view-scene",
+                if self.center_mode == CenterViewMode::Scene {
+                    "Scene  •"
+                } else {
+                    "Scene"
+                },
+                Some("Ctrl+1"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.center_mode = CenterViewMode::Scene;
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-code",
+                if self.center_mode == CenterViewMode::Code {
+                    "Code  •"
+                } else {
+                    "Code"
+                },
+                Some("Ctrl+2"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.center_mode = CenterViewMode::Code;
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-split",
+                if self.center_mode == CenterViewMode::Split {
+                    "Split  •"
+                } else {
+                    "Split"
+                },
+                Some("Ctrl+3"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.center_mode = CenterViewMode::Split;
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-input",
+                if self.center_mode == CenterViewMode::InputMap {
+                    "Input  •"
+                } else {
+                    "Input"
+                },
+                Some("Ctrl+4"),
+                true,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    this.center_mode = CenterViewMode::InputMap;
+                    if this.action_map_editor.read(cx).file_path().is_none() {
+                        cx.update_entity(&this.action_map_editor, |ed, cx| {
+                            ed.open_project_default(cx);
+                        });
+                    }
+                    let fh = this.action_map_editor.read(cx).focus_handle();
+                    window.focus(&fh, cx);
+                    cx.notify();
                 }),
             ))
     }
