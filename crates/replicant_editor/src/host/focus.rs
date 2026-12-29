@@ -10,13 +10,15 @@ use std::collections::HashSet;
 use cerberus::ecs::{Entity, QueryView, World};
 use cerberus::scheduler::{Local, Res};
 use glam::{Mat4, Quat, Vec2, Vec3};
+use replicant::scene::{Svg2d, compute_svg_to_world_affine};
 use replicant::{
-    AmbientLight2d, AssetPath, Children, GlobalTransform, Name, Parent, PrefabInstance, SystemSet,
-    Transform, walk_subtree_relative_with,
+    AmbientLight2d, AssetPath, AssetServer, Children, GlobalTransform, Name, Parent,
+    PrefabInstance, SceneId, SceneManager, Sprite, SystemSet, Transform, walk_subtree_relative,
+    walk_subtree_relative_with,
 };
 
 use crate::host::mode::EditorMode;
-use crate::viewport::EditorCamera2d;
+use crate::viewport::{EditorCamera2d, resolve_sprite_world_size};
 
 /// Authoring and persistence policy active for a [`FocusFrame`].
 ///
@@ -372,8 +374,140 @@ impl EditorFocusState {
 pub struct EditorFocusPresentation {
     /// When `true`, temporarily overrides dark scene ambient lighting for readability.
     pub studio_lighting: bool,
+    /// Scene whose `AmbientLight2d` is currently overridden by Studio Lighting.
+    pub overridden_scene: Option<SceneId>,
     /// Original scene `AmbientLight2d` saved before applying the studio-lighting override.
     pub saved_ambient_2d: Option<AmbientLight2d>,
+}
+
+impl EditorFocusPresentation {
+    /// Temporarily applies bright neutral studio ambient lighting to `scene_id` without
+    /// mutating the saved scene baseline (the original `AmbientLight2d` is preserved for
+    /// guaranteed restoration on exit, save, tab switch, or PIE).
+    pub fn apply_studio_ambient(&mut self, world: &mut World, scene_id: SceneId) {
+        if self.overridden_scene == Some(scene_id) && self.saved_ambient_2d.is_some() {
+            return;
+        }
+        // Restore any previously overridden scene first.
+        self.restore_ambient(world);
+
+        let Some(mgr) = world.resource_mut::<SceneManager>() else {
+            return;
+        };
+        let Some(ctx) = mgr.context_mut(scene_id) else {
+            return;
+        };
+        let orig = ctx.ambient_2d;
+        self.saved_ambient_2d = Some(orig);
+        self.overridden_scene = Some(scene_id);
+        ctx.ambient_2d = AmbientLight2d {
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            ..orig
+        };
+    }
+
+    /// Idempotently restores the saved scene `AmbientLight2d`, if currently overridden.
+    pub fn restore_ambient(&mut self, world: &mut World) {
+        let (Some(scene_id), Some(orig)) =
+            (self.overridden_scene.take(), self.saved_ambient_2d.take())
+        else {
+            return;
+        };
+        if let Some(mgr) = world.resource_mut::<SceneManager>()
+            && let Some(ctx) = mgr.context_mut(scene_id)
+        {
+            ctx.ambient_2d = orig;
+        }
+    }
+}
+
+/// Computes the 2D union AABB `(min, max)` of all visible renderable entities in `root`'s
+/// focus-space subtree (with `root` pinned at `Mat4::IDENTITY`).
+///
+/// Accounts for sprite anchor, rotation, and non-uniform scale, ignores hidden renderers,
+/// and returns `None` for empty or non-spatial subtrees.
+#[must_use]
+pub fn compute_focus_subtree_bounds_2d(
+    world: &World,
+    root: Entity,
+    sprite_ppu: f32,
+) -> Option<(Vec2, Vec2)> {
+    let assets = world.resource::<AssetServer>();
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut any = false;
+
+    let mut include_point = |pt: Vec2| {
+        if pt.is_finite() {
+            min = min.min(pt);
+            max = max.max(pt);
+            any = true;
+        }
+    };
+
+    walk_subtree_relative(world, root, |entity, mat| {
+        if let Some(sprite) = world.get::<Sprite>(entity)
+            && sprite.visible
+        {
+            let size = resolve_sprite_world_size(sprite, assets, sprite_ppu);
+            let min_l = Vec2::new(-sprite.anchor.x * size.x, -sprite.anchor.y * size.y);
+            let max_l = Vec2::new(
+                (1.0 - sprite.anchor.x) * size.x,
+                (1.0 - sprite.anchor.y) * size.y,
+            );
+            for corner in [
+                Vec3::new(min_l.x, min_l.y, 0.0),
+                Vec3::new(max_l.x, min_l.y, 0.0),
+                Vec3::new(max_l.x, max_l.y, 0.0),
+                Vec3::new(min_l.x, max_l.y, 0.0),
+            ] {
+                include_point(mat.transform_point3(corner).truncate());
+            }
+        } else if let Some(svg) = world.get::<Svg2d>(entity)
+            && svg.visible
+            && let Some(asset) = svg
+                .asset
+                .as_ref()
+                .and_then(|h| assets.and_then(|s| s.get::<replicant::assets::SvgAsset>(h.id())))
+        {
+            let (svg_to_world, src_rect) = compute_svg_to_world_affine(svg, asset, mat);
+            let bounds = if !asset.geometry_bounds.is_empty() {
+                asset.geometry_bounds
+            } else {
+                src_rect
+            };
+            let aabb = bounds.transform_aabb(svg_to_world);
+            include_point(aabb.min);
+            include_point(aabb.max);
+        }
+    });
+
+    if any { Some((min, max)) } else { None }
+}
+
+/// Frames `cam` onto `root`'s focus-space subtree bounds centered around the focus origin.
+///
+/// Falls back cleanly to `(center = Vec2::ZERO, zoom = 1.0)` when the subtree has no visible
+/// renderable bounds (e.g., empty or non-spatial hierarchies).
+pub fn frame_editor_camera_2d_for_focus(
+    world: &World,
+    root: Entity,
+    cam: &mut EditorCamera2d,
+    viewport_logical: Vec2,
+) {
+    let Some((min, max)) = compute_focus_subtree_bounds_2d(world, root, cam.sprite_ppu()) else {
+        cam.center = Vec2::ZERO;
+        cam.zoom = 1.0;
+        return;
+    };
+
+    cam.center = (min + max) * 0.5;
+    let extent = (max - min).max(Vec2::splat(1.0));
+    let usable_px = (viewport_logical * 0.72).max(Vec2::splat(64.0));
+    let desired_ppu = (usable_px.x / extent.x).min(usable_px.y / extent.y);
+    let desired_zoom = desired_ppu / cam.ppu.max(1e-4);
+    cam.zoom = desired_zoom.clamp(cam.min_zoom, cam.max_zoom);
 }
 
 /// Editor-only [`replicant::ScheduleLabel::PostUpdate`] system set for Entity Focus Mode

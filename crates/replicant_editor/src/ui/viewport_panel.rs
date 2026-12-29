@@ -428,9 +428,40 @@ impl Render for ViewportPanel {
                         .child(policy.label()),
                 );
             }
-            right_controls = right_controls.child(
-                div()
-                    .id("focus-exit-btn")
+            let studio_on = breadcrumbs.studio_lighting;
+            right_controls = right_controls
+                .child(
+                    div()
+                        .id("focus-studio-light-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(if studio_on {
+                            rgb(0xb45309)
+                        } else {
+                            rgb(0x1e293b)
+                        })
+                        .text_xs()
+                        .text_color(if studio_on {
+                            rgb(0xfef3c7)
+                        } else {
+                            rgb(0x94a3b8)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.host.borrow_mut().toggle_focus_studio_lighting();
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child("Studio Light"),
+                )
+                .child(
+                    div()
+                        .id("focus-exit-btn")
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(3.0))

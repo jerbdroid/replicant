@@ -78,7 +78,8 @@ pub use focus::{
     EditorFocusPresentation, EditorFocusState, EditorPostUpdateSet, FocusBreadcrumbItem,
     FocusBreadcrumbSnapshot, FocusCameraSnapshot, FocusCameraSnapshot2d, FocusCameraSnapshot3d,
     FocusEditPolicy, FocusFrame, FocusSelectionSnapshot, FocusStack,
-    apply_entity_focus_space_system, resolve_focus_edit_policy,
+    apply_entity_focus_space_system, compute_focus_subtree_bounds_2d,
+    frame_editor_camera_2d_for_focus, resolve_focus_edit_policy,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -2794,13 +2795,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
-    /// Synchronizes the ECS [`EditorFocusState`] mirror resource and non-mutating
-    /// [`EditorVisibilityFilter`] from the active tab's authoritative [`FocusStack`],
-    /// invalidating `TransformCache` on any previously projected subtree whenever the active
-    /// focus root changes so `propagate_transforms_system` restores authoritative scene-space
-    /// `GlobalTransform`s on the next tick.
+    /// Synchronizes the ECS [`EditorFocusState`] mirror resource, non-mutating
+    /// [`EditorVisibilityFilter`], and [`EditorFocusPresentation`] (Studio Lighting override)
+    /// from the active tab's authoritative [`FocusStack`], invalidating `TransformCache` on
+    /// any previously projected subtree whenever the active focus root changes so
+    /// `propagate_transforms_system` restores authoritative scene-space `GlobalTransform`s
+    /// on the next tick.
     fn sync_editor_focus_state(&mut self) {
         let is_edit = self.editor_mode().is_edit();
+        let edit_scene = self.edit_scene_id();
         let stack_clone = if is_edit {
             Some(self.active_tab().focus_stack.clone())
         } else {
@@ -2829,7 +2832,119 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             }
         }
 
+        if let Some(mut pres) = world.remove_resource::<EditorFocusPresentation>() {
+            if is_edit && next_root.is_some() && pres.studio_lighting {
+                pres.apply_studio_ambient(world, edit_scene);
+            } else {
+                pres.restore_ambient(world);
+            }
+            world.insert_resource(pres);
+        }
+
         self.reconcile_visibility();
+    }
+
+    /// Restores any temporary Studio Lighting ambient override back to the authoritative scene
+    /// (called before `save_world_to_ron` and `PlaySessionSnapshot::capture_scene`).
+    fn restore_focus_presentation_ambient(&mut self) {
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let world = app.world_mut();
+        if let Some(mut pres) = world.remove_resource::<EditorFocusPresentation>() {
+            pres.restore_ambient(world);
+            world.insert_resource(pres);
+        }
+    }
+
+    /// Toggles temporary Studio Lighting while in Entity Focus Mode (never mutates saved scene).
+    pub fn toggle_focus_studio_lighting(&mut self) -> bool {
+        let next = self
+            .app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorFocusPresentation>())
+            .map_or(true, |p| !p.studio_lighting);
+        self.set_focus_studio_lighting(next);
+        next
+    }
+
+    /// Enables or disables temporary Studio Lighting for Entity Focus Mode.
+    pub fn set_focus_studio_lighting(&mut self, enabled: bool) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(pres) = app.world_mut().resource_mut::<EditorFocusPresentation>()
+        {
+            pres.studio_lighting = enabled;
+        }
+        self.sync_editor_focus_state();
+        self.invalidate_lighting_2d_history();
+    }
+
+    /// Centralized post-command reconciliation pipeline run uniformly after Execute, Undo, and
+    /// Redo:
+    /// 1. Validates every frame in the active tab's `focus_stack` (alive, in `edit_scene`,
+    ///    nested containment preserved), popping to the deepest valid depth if broken.
+    /// 2. Re-resolves `EditPrefabInstance` policies if a prefab was detached.
+    /// 3. Reconciles `EditorVisibilityFilter`, `TransformCache` invalidation, and gizmo selection.
+    pub fn reconcile_focus_state(&mut self) {
+        if !self.editor_mode().is_edit() {
+            return;
+        }
+        let edit_scene = self.edit_scene_id();
+        let invalid_depth = {
+            let Some(app) = self.app.as_ref() else {
+                return;
+            };
+            let world = app.world();
+            let frames = self.active_tab().focus_stack.frames();
+            let mut first_invalid = None;
+            for (idx, frame) in frames.iter().enumerate() {
+                let alive = world.is_alive(frame.root) && !world.has::<Transient>(frame.root);
+                let in_scene = alive
+                    && world
+                        .get::<SceneMember>(frame.root)
+                        .is_some_and(|m| m.scene == edit_scene);
+                let nested_ok = idx == 0
+                    || (alive && is_descendant_or_self(world, frames[idx - 1].root, frame.root));
+                if !alive || !in_scene || !nested_ok {
+                    first_invalid = Some(idx);
+                    break;
+                }
+            }
+            first_invalid
+        };
+
+        if let Some(target_depth) = invalid_depth {
+            let _ = self.pop_entity_focus_to(target_depth);
+        }
+
+        // Re-resolve any `EditPrefabInstance` policy whose `prefab_root` lost `PrefabInstance`.
+        if let Some(app) = self.app.as_ref() {
+            let world = app.world();
+            let tab = &mut self.tabs[self.active_tab];
+            let mut updated_policies = Vec::new();
+            for (idx, frame) in tab.focus_stack.frames().iter().enumerate() {
+                if let FocusEditPolicy::EditPrefabInstance { prefab_root } = frame.policy
+                    && (!world.is_alive(prefab_root)
+                        || !world.has::<replicant::PrefabInstance>(prefab_root))
+                {
+                    updated_policies.push((idx, resolve_focus_edit_policy(world, frame.root)));
+                }
+            }
+            if !updated_policies.is_empty() {
+                // Rebuild stack frames with refreshed policies.
+                let mut frames = tab.focus_stack.frames().to_vec();
+                for (idx, pol) in updated_policies {
+                    frames[idx].policy = pol;
+                }
+                tab.focus_stack.clear();
+                for f in frames {
+                    tab.focus_stack.push(f);
+                }
+            }
+        }
+
+        self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
     }
 
     /// Idempotently reconciles [`EditorVisibilityFilter`] against the active focus root's live
@@ -2925,6 +3040,18 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
         self.sync_gizmo_selection();
         self.sync_editor_focus_state();
+        if self.viewport_mode() == ViewportMode::Mode2D
+            && let Some(app) = self.app.as_mut()
+        {
+            let world = app.world_mut();
+            let viewport_logical = world
+                .resource::<ViewportScale>()
+                .map_or(Vec2::new(960.0, 600.0), ViewportScale::viewport_logical);
+            if let Some(mut cam) = world.remove_resource::<EditorCamera2d>() {
+                frame_editor_camera_2d_for_focus(world, entity, &mut cam, viewport_logical);
+                world.insert_resource(cam);
+            }
+        }
         self.last_status = Some(format!("Focused on {label}"));
         Ok(())
     }
@@ -3257,6 +3384,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             AssetPath::parse(&rel_str).ok()
         });
+        // Suspend any temporary Studio Lighting ambient override before snapshotting the scene.
+        self.restore_focus_presentation_ambient();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
@@ -3642,7 +3771,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.tabs[self.active_tab]
             .undo
             .execute(cmd, app.world_mut())?;
-        self.reconcile_visibility();
+        self.reconcile_focus_state();
         self.last_status = Some(desc);
         Ok(())
     }
@@ -3666,8 +3795,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .execute(cmd, app.world_mut())?;
         let newest = self.find_newest_scene_entity(edit_scene);
         self.active_tab_mut().selected = newest;
-        self.sync_gizmo_selection();
-        self.reconcile_visibility();
+        self.reconcile_focus_state();
         self.last_status = Some(format!("Spawned {}", preset.default_name()));
         Ok(newest)
     }
@@ -3795,8 +3923,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(ref l) = label {
             self.last_status = Some(format!("Undo: {l}"));
         }
-        self.sync_gizmo_selection();
-        self.reconcile_visibility();
+        self.reconcile_focus_state();
         Ok(label)
     }
 
@@ -3808,8 +3935,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(ref l) = label {
             self.last_status = Some(format!("Redo: {l}"));
         }
-        self.sync_gizmo_selection();
-        self.reconcile_visibility();
+        self.reconcile_focus_state();
         Ok(label)
     }
 
@@ -3906,15 +4032,22 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     /// Saves all entities and scene-scoped resources in the active Edit scene to a `.rscene.ron` file.
     pub fn save_scene_to_path(&mut self, path: &Path) -> Result<(), String> {
         let edit_scene = self.edit_scene_id();
-        let Some(app) = self.app.as_ref() else {
-            return Err("EngineHost is shut down".to_string());
+        // Temporarily restore any editor-only Studio Lighting override so serialized scene data
+        // is byte-identical whether saved inside or outside Entity Focus Mode.
+        self.restore_focus_presentation_ambient();
+        let ron_result = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            let world = app.world();
+            let reg = world
+                .resource::<SceneTypeRegistry>()
+                .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+            save_world_to_ron(world, reg, &SaveOptions::scene(edit_scene))
+                .map_err(|e| e.to_string())
         };
-        let world = app.world();
-        let reg = world
-            .resource::<SceneTypeRegistry>()
-            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
-        let ron = save_world_to_ron(world, reg, &SaveOptions::scene(edit_scene))
-            .map_err(|e| e.to_string())?;
+        self.sync_editor_focus_state();
+        let ron = ron_result?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -7886,5 +8019,228 @@ mod tests {
         assert!(shear_warn.is_some());
 
         host.shutdown();
+    }
+
+    #[test]
+    fn phase5_focus_undo_redo_reconciliation_and_nested_containment() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Set known outer camera before focusing.
+        {
+            let cam = host
+                .app
+                .as_mut()
+                .unwrap()
+                .world_mut()
+                .resource_mut::<EditorCamera2d>()
+                .unwrap();
+            cam.center = Vec2::new(7.0, -3.0);
+            cam.zoom = 1.75;
+        }
+
+        let parent = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        host.enter_entity_focus(parent).unwrap();
+        assert_eq!(host.focus_depth(), 1);
+        // Empty subtree falls back to (0, 0) at zoom 1.0.
+        {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            assert_eq!(cam.center, Vec2::ZERO);
+            assert_eq!(cam.zoom, 1.0);
+        }
+
+        // Spawn child inside focus_root and drill into depth 2.
+        let child = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        host.enter_entity_focus(child).unwrap();
+        assert_eq!(host.focus_depth(), 2);
+        assert_eq!(host.focus_root(), Some(child));
+
+        // Undo spawning `child`: centralized reconciliation pops depth 2 back to depth 1 (`parent`).
+        host.undo().unwrap();
+        assert_eq!(host.focus_depth(), 1);
+        assert_eq!(host.focus_root(), Some(parent));
+        assert!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorVisibilityFilter>()
+                .unwrap()
+                .is_active()
+        );
+
+        // Undo spawning `parent`: centralized reconciliation pops depth 1 back to full scene,
+        // restoring the exact outer camera and clearing the visibility filter.
+        host.undo().unwrap();
+        assert_eq!(host.focus_depth(), 0);
+        assert!(!host.is_in_focus_mode());
+        assert!(
+            !host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorVisibilityFilter>()
+                .unwrap()
+                .is_active()
+        );
+        {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            assert_eq!(cam.center, Vec2::new(7.0, -3.0));
+            assert_eq!(cam.zoom, 1.75);
+        }
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn phase5_focus_serialization_equivalence_pie_nesting_studio_light_and_scene_load() {
+        use glam::{Quat, Vec3};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (256, 256),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let edit_scene = host.edit_scene_id();
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let child = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+
+        let dark_ambient = AmbientLight2d {
+            color: [0.08, 0.1, 0.16],
+            intensity: 0.05,
+            ..AmbientLight2d::default()
+        };
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(focus_root).unwrap() = Transform {
+                translation: Vec3::new(15.0, -8.0, 0.0),
+                rotation: Quat::from_rotation_z(0.6),
+                scale: Vec3::new(2.0, 1.5, 1.0),
+            };
+            *world.get_mut::<Transform>(child).unwrap() = Transform::from_xyz(1.0, 2.0, 0.0);
+            world
+                .resource_mut::<SceneManager>()
+                .unwrap()
+                .context_mut(edit_scene)
+                .unwrap()
+                .ambient_2d = dark_ambient;
+        }
+        host.step_frame().unwrap();
+
+        // 1. Save scene BEFORE entering Focus Mode.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "replicant_phase5_focus_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let path_before = tmp_dir.join("before.rscene.ron");
+        let path_during = tmp_dir.join("during.rscene.ron");
+        host.save_scene_to_path(&path_before).unwrap();
+        let ron_before = std::fs::read_to_string(&path_before).unwrap();
+
+        // 2. Enter nested Focus Mode (depth 2) + enable Studio Lighting.
+        host.enter_entity_focus(focus_root).unwrap();
+        host.enter_entity_focus(child).unwrap();
+        assert_eq!(host.focus_depth(), 2);
+        assert!(host.toggle_focus_studio_lighting());
+        assert!(
+            (host.ambient_light_2d().intensity - 1.0).abs() < 1e-4,
+            "Studio Lighting should override edit ambient to 1.0"
+        );
+
+        // 3. Save scene DURING Focus Mode with Studio Lighting active: must be byte-identical!
+        host.step_frame().unwrap();
+        host.save_scene_to_path(&path_during).unwrap();
+        let ron_during = std::fs::read_to_string(&path_during).unwrap();
+        assert_eq!(
+            ron_before, ron_during,
+            "Saving during Focus Mode must produce byte-identical .rscene.ron"
+        );
+        // Studio Lighting remains active in the viewport after save.
+        assert!((host.ambient_light_2d().intensity - 1.0).abs() < 1e-4);
+
+        // 4. Start PIE at nested focus depth 2: projection, filter, and Studio Lighting suspend.
+        host.enter_play_mode().unwrap();
+        assert!(!host.is_in_focus_mode());
+        assert!(
+            !host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorVisibilityFilter>()
+                .unwrap()
+                .is_active()
+        );
+        assert!(
+            (host.ambient_light_2d().intensity - 0.05).abs() < 1e-4,
+            "PIE must capture authoritative dark ambient, not Studio Lighting"
+        );
+        host.step_frame().unwrap();
+
+        // 5. Stop PIE: nested focus depth 2, filter, and Studio Lighting restore cleanly.
+        host.stop_play_mode().unwrap();
+        assert_eq!(host.focus_depth(), 2);
+        assert_eq!(host.focus_root(), Some(child));
+        assert!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorVisibilityFilter>()
+                .unwrap()
+                .is_active()
+        );
+        assert!((host.ambient_light_2d().intensity - 1.0).abs() < 1e-4);
+
+        // 6. Loading a scene while focused clears focus stack, filter, and Studio Lighting.
+        host.open_scene_from_path(&path_before).unwrap();
+        assert!(!host.is_in_focus_mode());
+        assert_eq!(host.focus_depth(), 0);
+        assert!(
+            !host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorVisibilityFilter>()
+                .unwrap()
+                .is_active()
+        );
+        assert!((host.ambient_light_2d().intensity - 0.05).abs() < 1e-4);
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
