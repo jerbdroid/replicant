@@ -1,10 +1,17 @@
 //! Per-scene identity, isolation layer bitmasks, allocator, membership component,
 //! and zero-cost Cerberus virtual-combo tags.
 
+use std::any::TypeId;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
+use cerberus::ecs::{Entity, Resource, UnsafeWorldCell, World};
+use cerberus::scheduler::param::UnsafeCommandCell;
+use cerberus::scheduler::{AccessBuilder, AccessConflict, SystemParam};
 use serde::{Deserialize, Serialize};
+
+use crate::scene::hierarchy::Children;
 
 /// Maximum number of concurrent [`IsolationLayer`] slots (0..64).
 ///
@@ -411,5 +418,134 @@ pub const fn entity_visible_to_layers(
     match member {
         Some(m) => m.visible && camera_layers.intersects(m.layer.mask()),
         None => camera_layers.intersects(LayerMask::DEFAULT),
+    }
+}
+
+/// Non-mutating viewport entity visibility filter used by editor presentation modes (such as
+/// Entity Focus Mode) to isolate rendering, lighting, collision debug, picking, and gizmos
+/// to a live subtree without mutating persistent [`SceneMember`] layer or visibility fields.
+///
+/// When absent from the ECS `World` (e.g., player builds) or when inactive (`allowed == None`),
+/// visibility filtering incurs zero overhead.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EditorVisibilityFilter {
+    allowed: Option<HashSet<Entity>>,
+}
+
+impl EditorVisibilityFilter {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { allowed: None }
+    }
+
+    /// Returns `true` when an entity allow-list is currently active.
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.allowed.is_some()
+    }
+
+    /// Disables filtering so all entities visible to the camera's layers render normally.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.allowed = None;
+    }
+
+    /// Activates filtering with an explicit allow-list of entities.
+    #[inline]
+    pub fn set_allowed(&mut self, entities: HashSet<Entity>) {
+        self.allowed = Some(entities);
+    }
+
+    /// Idempotently populates the allow-list from `root` and all live [`Children`] descendants
+    /// in `world` (cycle-safe). Does not mutate any [`SceneMember`] component.
+    pub fn set_from_subtree(&mut self, world: &World, root: Entity) {
+        let mut allowed = HashSet::new();
+        if world.is_alive(root) {
+            let mut stack = vec![root];
+            while let Some(entity) = stack.pop() {
+                if !allowed.insert(entity) || !world.is_alive(entity) {
+                    continue;
+                }
+                if let Some(children) = world.get::<Children>(entity) {
+                    for &child in children.as_slice() {
+                        if world.is_alive(child) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        self.allowed = Some(allowed);
+    }
+
+    /// Returns `true` if filtering is inactive or `entity` is present in the active allow-list.
+    #[inline]
+    #[must_use]
+    pub fn allows(&self, entity: Entity) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|set| set.contains(&entity))
+    }
+
+    /// Returns the number of entities in the active allow-list, or `None` if inactive.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> Option<usize> {
+        self.allowed.as_ref().map(HashSet::len)
+    }
+}
+
+/// Returns `true` if `entity` is visible to a view with `camera_layers` under an optional
+/// non-mutating [`EditorVisibilityFilter`].
+#[inline]
+#[must_use]
+pub fn entity_visible_to_view(
+    entity: Entity,
+    member: Option<&SceneMember>,
+    camera_layers: LayerMask,
+    filter: Option<&EditorVisibilityFilter>,
+) -> bool {
+    entity_visible_to_layers(member, camera_layers) && filter.is_none_or(|f| f.allows(entity))
+}
+
+/// Optional read-only ECS resource [`SystemParam`] that yields `None` when `R` is not
+/// registered in the [`World`] (instead of panicking like [`cerberus::scheduler::Res`]).
+///
+/// Used for editor-only resources such as [`EditorVisibilityFilter`] so core extraction
+/// systems incur zero setup requirement in player builds and standalone tests.
+pub struct OptRes<'w, R: Resource>(Option<&'w R>);
+
+impl<'w, R: Resource> OptRes<'w, R> {
+    #[inline]
+    #[must_use]
+    pub const fn get(&self) -> Option<&'w R> {
+        self.0
+    }
+}
+
+// SAFETY: `OptRes<R>` records `add_resource_read(TypeId::of::<R>())`, conflicting with any
+// mutable access to `R` or `&mut World`, identical to `Res<R>`.
+unsafe impl<R: Resource> SystemParam for OptRes<'_, R> {
+    type State = ();
+    type Item<'w, 's> = OptRes<'w, R>;
+
+    #[inline]
+    fn init_state() -> Self::State {}
+
+    #[inline]
+    fn record_access(builder: &mut AccessBuilder) -> Result<(), AccessConflict> {
+        builder.add_resource_read(TypeId::of::<R>())
+    }
+
+    #[inline]
+    unsafe fn fetch<'w, 's>(
+        _state: &'s mut Self::State,
+        cell: UnsafeWorldCell<'w>,
+        _cmds: UnsafeCommandCell<'s>,
+    ) -> Self::Item<'w, 's> {
+        // SAFETY: Scheduler guarantees no concurrent mutable access to `R`.
+        OptRes(unsafe { cell.resource::<R>() })
     }
 }

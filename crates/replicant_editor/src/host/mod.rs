@@ -39,7 +39,8 @@ use replicant::{
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
     TYPE_NAME_COLLIDER_3D,
-    DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
+    DefaultPlugins, EditorVisibilityFilter, EntityMap, FileSystem, FrameControl, GamepadPoller,
+    GraphicsPlugin, InputEvent,
     InputState,
     IntoSystemConfigs, IntoSystemSetConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats,
     LightOccluder2d, Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
@@ -353,6 +354,7 @@ impl Plugin for EditorHostPlugin {
             .init_resource::<EditorGizmoState>()
             .init_resource::<EditorFocusState>()
             .init_resource::<EditorFocusPresentation>()
+            .init_resource::<EditorVisibilityFilter>()
             .add_systems(ScheduleLabel::Update, sync_editor_camera_2d_system)
             .configure_sets(
                 ScheduleLabel::PostUpdate,
@@ -2788,10 +2790,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
-    /// Synchronizes the ECS [`EditorFocusState`] mirror resource from the active tab's
-    /// authoritative [`FocusStack`], invalidating `TransformCache` on any previously projected
-    /// subtree whenever the active focus root changes so `propagate_transforms_system` restores
-    /// authoritative scene-space `GlobalTransform`s on the next tick.
+    /// Synchronizes the ECS [`EditorFocusState`] mirror resource and non-mutating
+    /// [`EditorVisibilityFilter`] from the active tab's authoritative [`FocusStack`],
+    /// invalidating `TransformCache` on any previously projected subtree whenever the active
+    /// focus root changes so `propagate_transforms_system` restores authoritative scene-space
+    /// `GlobalTransform`s on the next tick.
     fn sync_editor_focus_state(&mut self) {
         let is_edit = self.editor_mode().is_edit();
         let stack_clone = if is_edit {
@@ -2821,6 +2824,26 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 invalidate_subtree_transform_caches(world, new_root);
             }
         }
+
+        self.reconcile_visibility();
+    }
+
+    /// Idempotently reconciles [`EditorVisibilityFilter`] against the active focus root's live
+    /// subtree without mutating any entity's [`SceneMember`] component.
+    pub fn reconcile_visibility(&mut self) {
+        let focus_root = self.focus_root();
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let world = app.world_mut();
+        let Some(mut filter) = world.remove_resource::<EditorVisibilityFilter>() else {
+            return;
+        };
+        match focus_root {
+            Some(root) if world.is_alive(root) => filter.set_from_subtree(world, root),
+            _ => filter.clear(),
+        }
+        world.insert_resource(filter);
     }
 
     /// Enters Entity Focus Mode on `entity` using the automatically resolved [`FocusEditPolicy`]
@@ -3611,6 +3634,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.tabs[self.active_tab]
             .undo
             .execute(cmd, app.world_mut())?;
+        self.reconcile_visibility();
         self.last_status = Some(desc);
         Ok(())
     }
@@ -3633,6 +3657,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let newest = self.find_newest_scene_entity(edit_scene);
         self.active_tab_mut().selected = newest;
         self.sync_gizmo_selection();
+        self.reconcile_visibility();
         self.last_status = Some(format!("Spawned {}", preset.default_name()));
         Ok(newest)
     }
@@ -3734,6 +3759,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             self.last_status = Some(format!("Undo: {l}"));
         }
         self.sync_gizmo_selection();
+        self.reconcile_visibility();
         Ok(label)
     }
 
@@ -3746,6 +3772,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             self.last_status = Some(format!("Redo: {l}"));
         }
         self.sync_gizmo_selection();
+        self.reconcile_visibility();
         Ok(label)
     }
 
@@ -7487,6 +7514,163 @@ mod tests {
             assert!(root_mat.abs_diff_eq(Mat4::IDENTITY, 1e-5));
             assert!(child_mat.is_finite());
             assert!(child_mat.abs_diff_eq(singular_child_tf.to_mat4(), 1e-5));
+        }
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn phase3_focus_non_mutating_visibility_isolation_sprites_lights_picking_and_undo() {
+        use replicant::{IsolationLayer, SpriteExtractionStats};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Outer-scene entities placed right at the origin (0, 0).
+        let outer_sprite = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        let outer_light = host
+            .spawn_preset(EntityPreset::PointLight2d, None)
+            .unwrap()
+            .unwrap();
+
+        // Focused subtree located away from origin in outer scene, with mixed SceneMember layer on one node.
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let inner_sprite = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let inner_light = host
+            .spawn_preset(EntityPreset::PointLight2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let mixed_layer_child = host
+            .spawn_preset(EntityPreset::Empty, Some(focus_root))
+            .unwrap()
+            .unwrap();
+
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(outer_light).unwrap() = Transform::from_xyz(2.0, 0.0, 0.0);
+            *world.get_mut::<Transform>(focus_root).unwrap() = Transform::from_xyz(40.0, 20.0, 0.0);
+            *world.get_mut::<Transform>(inner_sprite).unwrap() = Transform::from_xyz(0.0, 0.0, 0.0);
+            *world.get_mut::<Transform>(inner_light).unwrap() = Transform::from_xyz(1.0, 0.0, 0.0);
+            // Assign a custom non-default layer to verify Focus Mode never overwrites SceneMember.
+            world.get_mut::<SceneMember>(mixed_layer_child).unwrap().layer = IsolationLayer(7);
+        }
+
+        let orig_members = {
+            let world = host.app.as_ref().unwrap().world();
+            (
+                *world.get::<SceneMember>(outer_sprite).unwrap(),
+                *world.get::<SceneMember>(focus_root).unwrap(),
+                *world.get::<SceneMember>(inner_sprite).unwrap(),
+                *world.get::<SceneMember>(mixed_layer_child).unwrap(),
+            )
+        };
+
+        // Full scene: both outer_sprite (at origin) and outer_light are visible to camera at origin.
+        host.step_frame().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let filter = world.resource::<EditorVisibilityFilter>().unwrap();
+            assert!(!filter.is_active());
+            let cam_layers = world.resource::<EditorCamera2d>().unwrap().render_layers;
+            assert_eq!(
+                pick_entity_2d_in_layers(world, Vec2::ZERO, 0.2, cam_layers),
+                Some(outer_sprite)
+            );
+        }
+
+        // Enter Focus Mode on `focus_root`:
+        // - SceneMember must remain 100% untouched (including IsolationLayer(7)).
+        // - Only inner_sprite & inner_light are extracted.
+        // - Picking at (0, 0) now hits inner_sprite (projected to origin), NOT outer_sprite.
+        host.enter_entity_focus(focus_root).unwrap();
+        host.step_frame().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(*world.get::<SceneMember>(outer_sprite).unwrap(), orig_members.0);
+            assert_eq!(*world.get::<SceneMember>(focus_root).unwrap(), orig_members.1);
+            assert_eq!(*world.get::<SceneMember>(inner_sprite).unwrap(), orig_members.2);
+            assert_eq!(
+                *world.get::<SceneMember>(mixed_layer_child).unwrap(),
+                orig_members.3
+            );
+
+            let filter = world.resource::<EditorVisibilityFilter>().unwrap();
+            assert!(filter.is_active());
+            assert!(filter.allows(focus_root));
+            assert!(filter.allows(inner_sprite));
+            assert!(filter.allows(inner_light));
+            assert!(!filter.allows(outer_sprite));
+            assert!(!filter.allows(outer_light));
+
+            let sprite_stats = world.resource::<SpriteExtractionStats>().unwrap();
+            assert_eq!(sprite_stats.submitted_sprites, 1);
+            let light_stats = world.resource::<Light2dExtractionStats>().unwrap();
+            assert_eq!(light_stats.submitted_lights, 1);
+
+            let cam_layers = world.resource::<EditorCamera2d>().unwrap().render_layers;
+            assert_eq!(
+                pick_entity_2d_in_layers(world, Vec2::ZERO, 0.2, cam_layers),
+                Some(inner_sprite)
+            );
+        }
+
+        // Delete `inner_sprite` while focused, then Undo: restored child must immediately
+        // re-enter `EditorVisibilityFilter` and be extracted again.
+        host.select_entity(Some(inner_sprite));
+        host.delete_selected().unwrap();
+        host.step_frame().unwrap();
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<SpriteExtractionStats>()
+                .unwrap()
+                .submitted_sprites,
+            0
+        );
+
+        host.undo().unwrap();
+        host.step_frame().unwrap();
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<SpriteExtractionStats>()
+                .unwrap()
+                .submitted_sprites,
+            1
+        );
+
+        // Exit Focus Mode: filter clears, SceneMember still untouched, outer_sprite is pickable again.
+        assert!(host.exit_entity_focus());
+        host.step_frame().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert!(!world.resource::<EditorVisibilityFilter>().unwrap().is_active());
+            assert_eq!(
+                *world.get::<SceneMember>(mixed_layer_child).unwrap(),
+                orig_members.3
+            );
+            let cam_layers = world.resource::<EditorCamera2d>().unwrap().render_layers;
+            assert_eq!(
+                pick_entity_2d_in_layers(world, Vec2::ZERO, 0.2, cam_layers),
+                Some(outer_sprite)
+            );
         }
 
         host.shutdown();

@@ -20,8 +20,8 @@ use crate::collision::components::{Collider2d, Collider3d};
 use crate::plugins::{DebugDraw, ViewportScale};
 use crate::scene::scene_2d::prefer_active_camera_2d;
 use crate::scene::{
-    Camera, Camera2d, GlobalTransform, SceneMember, Sprite, Transform, camera_is_visible,
-    entity_visible_to_layers,
+    Camera, Camera2d, EditorVisibilityFilter, GlobalTransform, LayerMask, OptRes, SceneMember,
+    Sprite, Transform, camera_is_visible, entity_visible_to_view,
 };
 
 /// Runtime configuration for collision wireframe rendering (togglable via `collision.debug_draw` CVar).
@@ -55,11 +55,12 @@ impl Default for CollisionDebugConfig {
 /// 2D colliders are projected from 2D world space into logical viewport pixels through the
 /// active visible [`Camera2d`] so wireframes align with sprites in both Edit and Play modes.
 pub fn draw_collision_debug_system(
-    (cfg, bridge_2d, bridge_3d, scale): (
+    (cfg, bridge_2d, bridge_3d, scale, visibility_filter): (
         Res<CollisionDebugConfig>,
         Res<CollisionBridge2d>,
         Res<CollisionBridge3d>,
         Res<ViewportScale>,
+        OptRes<EditorVisibilityFilter>,
     ),
     cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
     cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
@@ -89,18 +90,20 @@ pub fn draw_collision_debug_system(
         colliders_3d,
         &mut debug_draw,
         None,
+        visibility_filter.get(),
     );
 }
 
 /// Asset-aware variant of [`draw_collision_debug_system`] that resolves SVG sprite bounds and
 /// convex hulls via [`AssetServer`] for live Edit/Play wireframe rendering.
 pub fn draw_collision_debug_with_assets_system(
-    (cfg, bridge_2d, bridge_3d, scale, assets): (
+    (cfg, bridge_2d, bridge_3d, scale, assets, visibility_filter): (
         Res<CollisionDebugConfig>,
         Res<CollisionBridge2d>,
         Res<CollisionBridge3d>,
         Res<ViewportScale>,
         Res<AssetServer>,
+        OptRes<EditorVisibilityFilter>,
     ),
     cameras_2d: QueryView<(&Camera2d, &GlobalTransform, Option<&SceneMember>)>,
     cameras_3d: QueryView<(&Camera, &GlobalTransform, Option<&SceneMember>)>,
@@ -130,6 +133,7 @@ pub fn draw_collision_debug_with_assets_system(
         colliders_3d,
         &mut debug_draw,
         Some(&assets),
+        visibility_filter.get(),
     );
 }
 
@@ -156,6 +160,7 @@ fn draw_collision_debug_impl(
     )>,
     dd: &mut DebugDraw,
     assets: Option<&AssetServer>,
+    visibility_filter: Option<&EditorVisibilityFilter>,
 ) {
     if !cfg.enabled {
         return;
@@ -187,14 +192,19 @@ fn draw_collision_debug_impl(
             };
             let world_bounds = camera_2d_world_aabb(&cam, &cam_tf);
             let shapes = bridge_2d.world.shapes();
-            colliders_2d.for_each_slices(|_, (transforms, globals, cols, sprites, members)| {
+            colliders_2d.for_each_slices(|entities, (transforms, globals, cols, sprites, members)| {
                 for i in 0..cols.len() {
                     let col = &cols[i];
                     if !col.enabled {
                         continue;
                     }
                     let member = members.and_then(|ms| ms.get(i));
-                    if !entity_visible_to_layers(member, cam.render_layers) {
+                    if !entity_visible_to_view(
+                        entities[i],
+                        member,
+                        cam.render_layers,
+                        visibility_filter,
+                    ) {
                         continue;
                     }
                     let sprite = sprites.and_then(|ss| ss.get(i));
@@ -238,7 +248,7 @@ fn draw_collision_debug_impl(
 
     if cfg.draw_3d {
         // Select the active visible 3D Camera deterministically for camera-centered HalfSpace3d grids.
-        let mut active_cam_3d: Option<(Entity, u32, Vec3)> = None;
+        let mut active_cam_3d: Option<(Entity, u32, Vec3, LayerMask)> = None;
         cameras_3d.for_each_slices(|entities, (cams, gts, members)| {
             for i in 0..entities.len() {
                 let cam = &cams[i];
@@ -249,27 +259,33 @@ fn draw_collision_debug_impl(
                 let view_idx = cam.view_id.0;
                 let replace = match active_cam_3d {
                     None => true,
-                    Some((cur_e, cur_v, _)) => {
+                    Some((cur_e, cur_v, _, _)) => {
                         view_idx < cur_v || (view_idx == cur_v && entities[i] < cur_e)
                     }
                 };
                 if replace {
-                    active_cam_3d = Some((entities[i], view_idx, gts[i].translation()));
+                    active_cam_3d = Some((entities[i], view_idx, gts[i].translation(), cam.render_layers));
                 }
             }
         });
-        let cam_pos_3d = active_cam_3d.map(|(_, _, p)| p);
+        let cam_pos_3d = active_cam_3d.map(|(_, _, p, _)| p);
+        let cam_layers_3d = active_cam_3d.map_or(LayerMask::ALL, |(_, _, _, l)| l);
 
         let shapes = bridge_3d.world.shapes();
         let mut drew_any = false;
-        colliders_3d.for_each_slices(|_, (transforms, globals, cols, members)| {
+        colliders_3d.for_each_slices(|entities, (transforms, globals, cols, members)| {
             for i in 0..cols.len() {
                 let col = &cols[i];
                 if !col.enabled {
                     continue;
                 }
                 let member = members.and_then(|ms| ms.get(i));
-                if member.is_some_and(|m| !m.visible) {
+                if !entity_visible_to_view(
+                    entities[i],
+                    member,
+                    cam_layers_3d,
+                    visibility_filter,
+                ) {
                     continue;
                 }
                 let shape = match &col.shape {

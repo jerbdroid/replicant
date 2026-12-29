@@ -18,7 +18,8 @@ use super::helpers::SpriteSlice;
 use super::lighting_2d::{LightOccluder2d, entity_occluder_id_2d};
 use super::sprite::{SortOrder2d, Sprite, SpriteShape, SpriteSortKey};
 use crate::scene::manager::{
-    LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
+    EditorVisibilityFilter, LayerMask, OptRes, SceneMember, camera_is_visible,
+    entity_visible_to_view,
 };
 use crate::scene::transform::GlobalTransform;
 
@@ -153,6 +154,7 @@ fn extract_sprite_slice(
     view_rect: Rect2d,
     sprite_ppu: f32,
     assets: Option<&AssetServer>,
+    visibility_filter: Option<&EditorVisibilityFilter>,
     out: &mut SpriteExtractShard,
 ) {
     if members.is_none() && !cam.render_layers.intersects(LayerMask::DEFAULT) {
@@ -163,7 +165,7 @@ fn extract_sprite_slice(
             continue;
         }
         let member = members.map(|m| &m[idx]);
-        if !entity_visible_to_layers(member, cam.render_layers) {
+        if !entity_visible_to_view(entity, member, cam.render_layers, visibility_filter) {
             continue;
         }
 
@@ -340,6 +342,7 @@ pub fn extract_sprites_2d_system(
     )>,
     assets: Res<AssetServer>,
     pool: Res<TaskPool>,
+    visibility_filter: OptRes<EditorVisibilityFilter>,
     mut staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<SpriteExtractionStats>,
 ) {
@@ -389,6 +392,7 @@ pub fn extract_sprites_2d_system(
     let view_rect = cam.world_rect(&cam_tf);
     let sprite_ppu = cam.sprite_ppu();
     let assets_ref: Option<&AssetServer> = Some(&*assets);
+    let vis_filter = visibility_filter.get();
 
     sprites.for_each_slices(
         |entities, (transforms, sprite_slice, sort_slice, nine_slices, occ_slice, members)| {
@@ -416,6 +420,7 @@ pub fn extract_sprites_2d_system(
                         view_rect,
                         sprite_ppu,
                         assets_ref,
+                        vis_filter,
                         shard,
                     );
                 });
@@ -457,6 +462,7 @@ pub fn extract_sprites_2d_system(
                     view_rect,
                     sprite_ppu,
                     assets_ref,
+                    vis_filter,
                     &mut shard,
                 );
                 stats.tested_sprites += shard.tested;

@@ -15,7 +15,8 @@ use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d}
 use super::lighting_2d::{LightOccluder2d, entity_occluder_id_2d};
 use super::sprite::{SortOrder2d, Sprite, SpriteSortKey};
 use crate::scene::manager::{
-    LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
+    EditorVisibilityFilter, LayerMask, OptRes, SceneMember, camera_is_visible,
+    entity_visible_to_view,
 };
 use crate::scene::transform::GlobalTransform;
 
@@ -497,13 +498,14 @@ fn extract_one_svg(
     cam: &Camera2d,
     view_rect: Rect2d,
     assets: &AssetServer,
+    visibility_filter: Option<&EditorVisibilityFilter>,
     staging: &mut FrameSvg2dStaging,
     stats: &mut SvgExtractionStats,
 ) {
     if !svg.visible {
         return;
     }
-    if !entity_visible_to_layers(member, cam.render_layers) {
+    if !entity_visible_to_view(entity, member, cam.render_layers, visibility_filter) {
         return;
     }
     let Some(ref handle) = svg.asset else {
@@ -627,6 +629,7 @@ pub fn extract_svgs_2d_system(
         Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
+    visibility_filter: OptRes<EditorVisibilityFilter>,
     mut staging: ResMut<FrameSvg2dStaging>,
     mut stats: ResMut<SvgExtractionStats>,
 ) {
@@ -653,6 +656,7 @@ pub fn extract_svgs_2d_system(
     };
 
     let view_rect = cam.world_rect(&cam_tf);
+    let vis_filter = visibility_filter.get();
     let staging_ref = &mut *staging;
 
     // 1. Standalone Svg2d entities.
@@ -674,6 +678,7 @@ pub fn extract_svgs_2d_system(
                 &cam,
                 view_rect,
                 &assets,
+                vis_filter,
                 staging_ref,
                 &mut stats,
             );
@@ -720,6 +725,7 @@ pub fn extract_svgs_2d_system(
                 &cam,
                 view_rect,
                 &assets,
+                vis_filter,
                 staging_ref,
                 &mut stats,
             );

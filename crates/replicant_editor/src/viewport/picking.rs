@@ -3,8 +3,8 @@
 use cerberus::ecs::{Entity, World};
 use glam::{Vec2, Vec3};
 use replicant::{
-    AssetServer, Camera2d, GlobalTransform, LayerMask, PointLight2d, SceneMember, SortOrder2d,
-    Sprite, Transient, entity_visible_to_layers,
+    AssetServer, Camera2d, EditorVisibilityFilter, GlobalTransform, LayerMask, PointLight2d,
+    SceneMember, SortOrder2d, Sprite, Transient, entity_visible_to_view,
 };
 use replicant::scene::{Svg2d, compute_svg_to_world_affine};
 
@@ -29,6 +29,7 @@ pub fn pick_entity_2d_in_layers(
     layers: LayerMask,
 ) -> Option<Entity> {
     let assets = world.resource::<AssetServer>();
+    let vis_filter = world.resource::<EditorVisibilityFilter>();
     let sprite_ppu = world
         .resource::<EditorCamera2d>()
         .map_or(32.0, EditorCamera2d::sprite_ppu);
@@ -42,7 +43,12 @@ pub fn pick_entity_2d_in_layers(
         if world.has::<Transient>(entity) {
             continue;
         }
-        if !entity_visible_to_layers(world.get::<SceneMember>(entity), layers) {
+        if !entity_visible_to_view(
+            entity,
+            world.get::<SceneMember>(entity),
+            layers,
+            vis_filter,
+        ) {
             continue;
         }
         let Some(gtf) = world.get::<GlobalTransform>(entity) else {

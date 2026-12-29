@@ -41,12 +41,13 @@ pub use lighting::{
     SkyboxMode, SpotLight, extract_lighting_system, upload_frame_lighting_system,
 };
 pub use manager::{
-    ActivePlaySession, IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask,
-    MAX_ISOLATION_LAYERS, PlaySessionId, SceneAssignment, SceneContext, SceneEvent, SceneId,
-    SceneLoadOptions, SceneManager, SceneMember, SceneResources, SceneSimulating, SceneState,
-    SceneTime, SceneTransitionId, SceneTransitionPolicy, SceneTransitionState, SceneVisible,
-    camera_is_visible, entity_is_simulating, entity_visible_to_layers,
-    scene_manager_lifecycle_system, scene_manager_tick_time_system,
+    ActivePlaySession, EditorVisibilityFilter, IsolationLayer, IsolationPolicy, LayerAllocator,
+    LayerMask, MAX_ISOLATION_LAYERS, OptRes, PlaySessionId, SceneAssignment, SceneContext,
+    SceneEvent, SceneId, SceneLoadOptions, SceneManager, SceneMember, SceneResources,
+    SceneSimulating, SceneState, SceneTime, SceneTransitionId, SceneTransitionPolicy,
+    SceneTransitionState, SceneVisible, camera_is_visible, entity_is_simulating,
+    entity_visible_to_layers, entity_visible_to_view, scene_manager_lifecycle_system,
+    scene_manager_tick_time_system,
 };
 pub use mesh_renderer::{MeshRenderer, WorldBounds};
 pub use scene_2d::{

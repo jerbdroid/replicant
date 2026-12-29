@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteSortKey};
-use crate::scene::manager::{SceneMember, camera_is_visible, entity_visible_to_layers};
+use crate::scene::manager::{
+    EditorVisibilityFilter, OptRes, SceneMember, camera_is_visible, entity_visible_to_view,
+};
 use crate::scene::transform::GlobalTransform;
 
 /// Compact 32-bit tile cell entry matching `shaders/tilemap_chunk_2d.slang`.
@@ -505,6 +507,7 @@ pub fn extract_tilemaps_2d_system(
         Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
+    visibility_filter: OptRes<EditorVisibilityFilter>,
     mut tilemap_staging: ResMut<FrameTilemap2dStaging>,
     mut sprite_staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<TilemapExtractionStats>,
@@ -541,7 +544,7 @@ pub fn extract_tilemaps_2d_system(
             let member = members.map(|m| &m[idx]);
             if !map.visible
                 || map.chunks.is_empty()
-                || !entity_visible_to_layers(member, cam.render_layers)
+                || !entity_visible_to_view(entity, member, cam.render_layers, visibility_filter.get())
             {
                 continue;
             }

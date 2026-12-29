@@ -8,9 +8,9 @@ use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
-    AssetServer, Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d,
-    ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite, Transform, ViewportScale,
-    entity_visible_to_layers,
+    AssetServer, Camera2d, Color, DebugDraw, EditorVisibilityFilter, GlobalTransform,
+    LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite,
+    Transform, ViewportScale, entity_visible_to_view,
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
@@ -222,7 +222,13 @@ pub fn hit_test_gizmo_2d(
     let Some(gtf) = world.get::<GlobalTransform>(selected) else {
         return GizmoAxis::None;
     };
-    if !entity_visible_to_layers(world.get::<SceneMember>(selected), editor_cam.render_layers) {
+    let vis_filter = world.resource::<EditorVisibilityFilter>();
+    if !entity_visible_to_view(
+        selected,
+        world.get::<SceneMember>(selected),
+        editor_cam.render_layers,
+        vis_filter,
+    ) {
         return GizmoAxis::None;
     }
     let frame = GizmoFrame2d::from_global(gtf, tool, space);
@@ -459,13 +465,14 @@ pub fn apply_gizmo_drag_2d(
 /// and interactive TRS gizmos via [`DebugDraw`].
 #[allow(clippy::type_complexity)]
 pub fn draw_editor_2d_gizmos_system(
-    (mode, editor_mode, editor_cam, gizmo, scale, assets): (
+    (mode, editor_mode, editor_cam, gizmo, scale, assets, visibility_filter): (
         Res<ViewportMode>,
         Res<EditorMode>,
         Res<EditorCamera2d>,
         Res<EditorGizmoState>,
         Res<ViewportScale>,
         Res<AssetServer>,
+        OptRes<EditorVisibilityFilter>,
     ),
     mut debug_draw: ResMut<DebugDraw>,
     (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
@@ -489,10 +496,12 @@ pub fn draw_editor_2d_gizmos_system(
         return;
     }
 
+    let vis_filter = visibility_filter.get();
+
     // 1. Game Camera2d viewport frame previews (skipping the active transient editor camera).
     let cam_color = Color::rgba(90, 210, 240, 200);
     for (entity, gtf, cam, member) in world_cam_query.iter() {
-        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
             continue;
         }
         if gizmo.selected != Some(entity) && cam.active {
@@ -505,7 +514,7 @@ pub fn draw_editor_2d_gizmos_system(
 
     // 2. PointLight2d radius rings and spotlight cone wedges.
     for (entity, gtf, light, member) in light_query.iter() {
-        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
             continue;
         }
         let is_sel = gizmo.selected == Some(entity);
@@ -547,7 +556,7 @@ pub fn draw_editor_2d_gizmos_system(
     // 2b. LightOccluder2d segment wireframes.
     let mut resolved_segments = Vec::new();
     for (entity, gtf, occluder, member) in occluder_query.iter() {
-        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
             continue;
         }
         let sprite = sprite_query.get(entity).map(|(_, s)| s);
@@ -604,7 +613,7 @@ pub fn draw_editor_2d_gizmos_system(
     let Some((sel_gtf, sel_member)) = gtf_query.get(selected) else {
         return;
     };
-    if !entity_visible_to_layers(sel_member, editor_cam.render_layers) {
+    if !entity_visible_to_view(selected, sel_member, editor_cam.render_layers, vis_filter) {
         return;
     }
 

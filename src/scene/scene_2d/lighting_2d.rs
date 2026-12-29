@@ -19,7 +19,8 @@ use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::sprite::{Sprite, SpriteShape};
 use super::svg::compute_svg_to_world_affine;
 use crate::scene::manager::{
-    SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
+    EditorVisibilityFilter, OptRes, SceneId, SceneManager, SceneMember, camera_is_visible,
+    entity_visible_to_view,
 };
 use crate::scene::transform::GlobalTransform;
 
@@ -1221,7 +1222,11 @@ pub fn extract_lighting_2d_system(
         )>,
         QueryView<(&GlobalTransform, &Sprite, Option<&SceneMember>)>,
     ),
-    (global_ambient, scene_manager): (Res<AmbientLight2d>, Res<SceneManager>),
+    (global_ambient, scene_manager, visibility_filter): (
+        Res<AmbientLight2d>,
+        Res<SceneManager>,
+        OptRes<EditorVisibilityFilter>,
+    ),
     mut staging: ResMut<FrameLight2dStaging>,
     mut stats: ResMut<Light2dExtractionStats>,
 ) {
@@ -1255,18 +1260,19 @@ pub fn extract_lighting_2d_system(
         .unwrap_or(&*global_ambient);
 
     let view_rect = cam.world_rect(&cam_tf);
+    let vis_filter = visibility_filter.get();
     let mut max_light_radius: f32 = 0.0;
     let mut any_shadow_caster = false;
     let mut active_shadow_mask_or: u32 = 0;
 
-    lights.for_each_slices(|_, (tfs, light_slice, members)| {
+    lights.for_each_slices(|entities, (tfs, light_slice, members)| {
         for (idx, (tf, light)) in tfs.iter().zip(light_slice.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !light.enabled
                 || light.intensity <= 0.0
                 || light.radius <= 0.0
                 || light.outer_angle_rad <= 1e-4
-                || !entity_visible_to_layers(member, cam.render_layers)
+                || !entity_visible_to_view(entities[idx], member, cam.render_layers, vis_filter)
             {
                 continue;
             }
@@ -1350,7 +1356,7 @@ pub fn extract_lighting_2d_system(
 
     if gi_enabled || optics_enabled {
         let gi_cull_rect = Rect2d::new(view_rect.min - pad_world, view_rect.max + pad_world);
-        emissive_sprites.for_each_slices(|_, (tfs, sprite_slice, members)| {
+        emissive_sprites.for_each_slices(|entities, (tfs, sprite_slice, members)| {
             for (idx, (tf, sprite)) in tfs.iter().zip(sprite_slice.iter()).enumerate() {
                 if !sprite.visible {
                     continue;
@@ -1361,7 +1367,7 @@ pub fn extract_lighting_2d_system(
                     continue;
                 }
                 let member = members.map(|m| &m[idx]);
-                if !entity_visible_to_layers(member, cam.render_layers) {
+                if !entity_visible_to_view(entities[idx], member, cam.render_layers, vis_filter) {
                     continue;
                 }
                 let size = sprite.custom_size.unwrap_or(Vec2::ONE);
@@ -1466,7 +1472,7 @@ pub fn extract_lighting_2d_system(
                 let member = members.map(|m| &m[idx]);
                 if !occ.enabled
                     || (occ.shadow_layers & effective_layer_mask) == 0
-                    || !entity_visible_to_layers(member, cam.render_layers)
+                    || !entity_visible_to_view(entities[idx], member, cam.render_layers, vis_filter)
                 {
                     continue;
                 }
@@ -1524,6 +1530,7 @@ pub fn extract_svg_occluders_2d_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
     mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d, &Sprite, Option<&SceneMember>)>,
     assets: Res<AssetServer>,
+    visibility_filter: OptRes<EditorVisibilityFilter>,
     mut staging: ResMut<FrameLight2dStaging>,
     mut stats: ResMut<Light2dExtractionStats>,
 ) {
@@ -1607,7 +1614,12 @@ pub fn extract_svg_occluders_2d_system(
             }
             let member = members.map(|m| &m[idx]);
             if (occ.shadow_layers & effective_layer_mask) == 0
-                || !entity_visible_to_layers(member, cam.render_layers)
+                || !entity_visible_to_view(
+                    entities[idx],
+                    member,
+                    cam.render_layers,
+                    visibility_filter.get(),
+                )
             {
                 continue;
             }

@@ -23,7 +23,8 @@ use super::camera_2d::{Camera2d, PixelSnapMode, Rect2d, prefer_active_camera_2d}
 use super::extract_2d::{ExtractedSprite, Frame2dStaging};
 use super::sprite::{SortOrder2d, SpriteShape, SpriteSortKey};
 use crate::scene::manager::{
-    SceneManager, SceneMember, camera_is_visible, entity_is_simulating, entity_visible_to_layers,
+    EditorVisibilityFilter, OptRes, SceneManager, SceneMember, camera_is_visible,
+    entity_is_simulating, entity_visible_to_view,
 };
 use crate::scene::transform::GlobalTransform;
 use crate::time::Time;
@@ -1469,6 +1470,7 @@ pub fn extract_particles_2d_system(
         Option<&SceneMember>,
     )>,
     assets: Res<AssetServer>,
+    visibility_filter: OptRes<EditorVisibilityFilter>,
     mut staging: ResMut<Frame2dStaging>,
     mut stats: ResMut<Particle2dStats>,
 ) {
@@ -1508,7 +1510,14 @@ pub fn extract_particles_2d_system(
         for (idx, (&entity, emitter)) in entities.iter().zip(emitter_slice.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             let alive = emitter.runtime.alive;
-            if alive == 0 || !entity_visible_to_layers(member, cam.render_layers) {
+            if alive == 0
+                || !entity_visible_to_view(
+                    entity,
+                    member,
+                    cam.render_layers,
+                    visibility_filter.get(),
+                )
+            {
                 continue;
             }
 

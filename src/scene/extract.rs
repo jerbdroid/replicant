@@ -17,7 +17,8 @@ use crate::runtime::FrameControl;
 
 use super::camera::{Camera, Projection};
 use super::manager::{
-    LayerMask, SceneMember, camera_is_visible, entity_visible_to_layers,
+    EditorVisibilityFilter, LayerMask, OptRes, SceneMember, camera_is_visible,
+    entity_visible_to_view,
 };
 use super::mesh_renderer::{MeshRenderer, WorldBounds};
 use super::spatial_index::{SceneSpatialIndex, SpatialEntry};
@@ -475,6 +476,7 @@ fn extract_slice_into_shard(
     bounds_synced: bool,
     meshes: &MeshRegistry,
     view: &ActiveView,
+    visibility_filter: Option<&EditorVisibilityFilter>,
     out: &mut ExtractionShard,
 ) {
     if members.is_none() && !view.cam.render_layers.intersects(LayerMask::DEFAULT) {
@@ -491,7 +493,7 @@ fn extract_slice_into_shard(
             continue;
         }
         let member = members.map(|m| &m[slice_idx]);
-        if !entity_visible_to_layers(member, view.cam.render_layers) {
+        if !entity_visible_to_view(entity, member, view.cam.render_layers, visibility_filter) {
             continue;
         }
 
@@ -991,7 +993,11 @@ pub fn extract_scene_system(
         Option<&SceneMember>,
     )>,
     meshes: Res<MeshRegistry>,
-    (sync_state, spatial_index): (Res<WorldBoundsSyncState>, Res<SceneSpatialIndex>),
+    (sync_state, spatial_index, visibility_filter): (
+        Res<WorldBoundsSyncState>,
+        Res<SceneSpatialIndex>,
+        OptRes<EditorVisibilityFilter>,
+    ),
     pool: Res<TaskPool>,
     mut staging: ResMut<FrameInstanceStaging>,
     mut draw_lists: ResMut<FrameDrawLists>,
@@ -1057,8 +1063,10 @@ pub fn extract_scene_system(
         }
     }
 
+    let vis_filter = visibility_filter.get();
+    let vis_filter_active = vis_filter.is_some_and(EditorVisibilityFilter::is_active);
     for view in &active_views {
-        if spatial_ready && view.cam.frustum_culling {
+        if spatial_ready && view.cam.frustum_culling && !vis_filter_active {
             stats.used_hierarchical_culling = true;
             let mixed_ortho_shadow = view.is_ortho
                 && view.cam.phases.contains(DrawPhase::Shadow)
@@ -1144,6 +1152,7 @@ pub fn extract_scene_system(
                             bounds_synced,
                             meshes_ref,
                             view,
+                            vis_filter,
                             shard,
                         );
                     });
@@ -1170,6 +1179,7 @@ pub fn extract_scene_system(
                         bounds_synced,
                         meshes_ref,
                         view,
+                        vis_filter,
                         &mut shard,
                     );
                     merge_shard(

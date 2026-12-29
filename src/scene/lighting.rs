@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::camera::Camera;
 use super::manager::{
-    LayerMask, SceneId, SceneManager, SceneMember, camera_is_visible, entity_visible_to_layers,
+    EditorVisibilityFilter, LayerMask, OptRes, SceneId, SceneManager, SceneMember,
+    camera_is_visible, entity_visible_to_view,
 };
 use super::transform::GlobalTransform;
 
@@ -463,7 +464,11 @@ pub fn extract_lighting_system(
     mut dir_lights: QueryView<(&GlobalTransform, &DirectionalLight, Option<&SceneMember>)>,
     mut point_lights: QueryView<(&GlobalTransform, &PointLight, Option<&SceneMember>)>,
     mut spot_lights: QueryView<(&GlobalTransform, &SpotLight, Option<&SceneMember>)>,
-    (global_env, scene_manager): (Res<SceneEnvironment>, Res<SceneManager>),
+    (global_env, scene_manager, visibility_filter): (
+        Res<SceneEnvironment>,
+        Res<SceneManager>,
+        OptRes<EditorVisibilityFilter>,
+    ),
     mut staging: ResMut<FrameLightingStaging>,
     mut stats: ResMut<LightingExtractionStats>,
 ) {
@@ -555,14 +560,16 @@ pub fn extract_lighting_system(
     header.ibl_prefiltered_mip_count = env.ibl_prefiltered_mip_count.max(1);
     header.env_rotation_y = env.env_rotation_y;
 
+    let vis_filter = visibility_filter.get();
+
     // 1. Directional lights: pick primary (preferring the first enabled shadow caster).
     let mut chosen_dir: Option<(GlobalTransform, DirectionalLight)> = None;
-    dir_lights.for_each_slices(|_, (transforms, lights, members)| {
+    dir_lights.for_each_slices(|entities, (transforms, lights, members)| {
         for (idx, (tf, light)) in transforms.iter().zip(lights.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !light.enabled
                 || light.illuminance <= 0.0
-                || !entity_visible_to_layers(member, cam_layers)
+                || !entity_visible_to_view(entities[idx], member, cam_layers, vis_filter)
             {
                 continue;
             }
@@ -597,13 +604,13 @@ pub fn extract_lighting_system(
     }
 
     // 2. Point lights (frustum-culled against primary camera when enabled).
-    point_lights.for_each_slices(|_, (transforms, lights, members)| {
+    point_lights.for_each_slices(|entities, (transforms, lights, members)| {
         for (idx, (tf, light)) in transforms.iter().zip(lights.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !light.enabled
                 || light.intensity <= 0.0
                 || light.range <= 0.0
-                || !entity_visible_to_layers(member, cam_layers)
+                || !entity_visible_to_view(entities[idx], member, cam_layers, vis_filter)
             {
                 continue;
             }
@@ -627,13 +634,13 @@ pub fn extract_lighting_system(
     });
 
     // 3. Spot lights (frustum-culled against primary camera bounding sphere when enabled).
-    spot_lights.for_each_slices(|_, (transforms, lights, members)| {
+    spot_lights.for_each_slices(|entities, (transforms, lights, members)| {
         for (idx, (tf, light)) in transforms.iter().zip(lights.iter()).enumerate() {
             let member = members.map(|m| &m[idx]);
             if !light.enabled
                 || light.intensity <= 0.0
                 || light.range <= 0.0
-                || !entity_visible_to_layers(member, cam_layers)
+                || !entity_visible_to_view(entities[idx], member, cam_layers, vis_filter)
             {
                 continue;
             }

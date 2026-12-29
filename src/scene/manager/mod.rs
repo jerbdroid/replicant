@@ -13,9 +13,10 @@ use replicant_io::StorageDomain;
 
 pub use context::{SceneContext, SceneResources, SceneState, SceneTime};
 pub use isolation::{
-    IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask, MAX_ISOLATION_LAYERS,
-    SceneAssignment, SceneId, SceneMember, SceneSimulating, SceneVisible, camera_is_visible,
-    entity_is_simulating, entity_visible_to_layers,
+    EditorVisibilityFilter, IsolationLayer, IsolationPolicy, LayerAllocator, LayerMask,
+    MAX_ISOLATION_LAYERS, OptRes, SceneAssignment, SceneId, SceneMember, SceneSimulating,
+    SceneVisible, camera_is_visible, entity_is_simulating, entity_visible_to_layers,
+    entity_visible_to_view,
 };
 pub use lifecycle::{scene_manager_lifecycle_system, scene_manager_tick_time_system};
 
