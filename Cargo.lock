@@ -4268,6 +4268,8 @@ dependencies = [
  "replicant",
  "replicant_project",
  "replicant_publish",
+ "replicant_svg",
+ "replicant_svg_anim",
  "ron",
  "ropey",
  "serde",

@@ -10,6 +10,7 @@ pub mod inspector_panel;
 pub mod key_map;
 pub mod quick_input;
 pub mod script_editor_panel;
+pub mod svg_anim_panel;
 pub mod title_bar;
 pub mod viewport_panel;
 pub mod window_controls;
@@ -45,6 +46,7 @@ pub use quick_input::{
     QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
 };
 pub use script_editor_panel::ScriptEditorPanel;
+pub use svg_anim_panel::SvgAnimStudioPanel;
 pub use title_bar::{TitleBar, TitleBarAction, TopMenu};
 pub use viewport_panel::ViewportPanel;
 pub use workspace::EditorWorkspace;

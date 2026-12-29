@@ -6,6 +6,7 @@ pub mod host;
 pub mod lsp;
 pub mod project;
 pub mod registry;
+pub mod svg_anim;
 pub mod ui;
 pub mod viewport;
 
@@ -41,10 +42,16 @@ pub use project::{
 pub use registry::{
     AddableComponentEntry, ComponentDomain, EditorComponentDesc, EditorComponentRegistry,
 };
+pub use svg_anim::{
+    BindingHealthSummary, PickCandidate, SvgAnimCommand, SvgAnimEditorMode, SvgAnimEditorSession,
+    SvgAnimTool, SvgAnimUndoStack, SvgGizmoFrame, TimelineViewMode, VariantBarSpan,
+    compute_component_gizmo_frame, drag_pivot_in_local_space, pick_svg_components_at_doc_point,
+    point_in_svg_path_geometry,
+};
 pub use ui::{
     AssetBrowserPanel, ConsolePanel, EditorChanged, EditorWorkspace, HierarchyPanel,
     InspectorPanel, OpenScriptFile, QuickInputEvent, QuickInputMode, QuickInputPanel,
-    ScriptEditorPanel, TitleBar, TitleBarAction, ViewportPanel,
+    ScriptEditorPanel, SvgAnimStudioPanel, TitleBar, TitleBarAction, ViewportPanel,
 };
 use ui::assets::EditorAssets;
 pub use viewport::{
