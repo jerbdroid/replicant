@@ -414,11 +414,9 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Other => rgb(0x334155),
                 };
                 let rel_path = entry.rel_path.clone();
-                let rel_rename = entry.rel_path.clone();
                 let rel_rename_ctx = entry.rel_path.clone();
                 let rel_delete = entry.rel_path.clone();
                 let entry_name = entry.name.clone();
-                let entry_name_rename = entry.name.clone();
                 let entry_name_ctx = entry.name.clone();
                 let kind = entry.kind;
                 let can_manage_script = kind == AssetKind::Script
@@ -430,8 +428,9 @@ impl Render for AssetBrowserPanel {
                         .is_some_and(|e| {
                             e.eq_ignore_ascii_case("rs") || e.eq_ignore_ascii_case("wasm")
                         });
-                let can_rename_scene = kind == AssetKind::Scene && !in_scripts_root;
-                let can_rename = can_manage_script || can_rename_scene;
+                let can_manage_scene = kind == AssetKind::Scene && !in_scripts_root;
+                let can_rename = can_manage_script || can_manage_scene;
+                let can_delete = can_manage_script || can_manage_scene;
                 let is_renaming_this = self.rename_state.as_ref().is_some_and(|s| {
                     s.in_scripts_root == in_scripts_root && s.rel_path == entry.rel_path
                 });
@@ -579,7 +578,7 @@ impl Render for AssetBrowserPanel {
                                     rel_rename_ctx.clone(),
                                     entry_name_ctx.clone(),
                                     in_scripts_root,
-                                    can_rename_scene,
+                                    can_manage_scene,
                                     window,
                                     cx,
                                 );
@@ -607,33 +606,7 @@ impl Render for AssetBrowserPanel {
                             ),
                     );
 
-                    if can_rename {
-                        chip = chip.child(
-                            div()
-                                .id(("asset-script-ren", idx))
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(2.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(rgb(0x334155))
-                                .text_color(rgb(0xe2e8f0))
-                                .hover(|s| s.bg(rgb(0x3b82f6)).text_color(rgb(0xffffff)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_rename(
-                                        rel_rename.clone(),
-                                        entry_name_rename.clone(),
-                                        in_scripts_root,
-                                        can_rename_scene,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child("rename"),
-                        );
-                    }
-                    if can_manage_script {
+                    if can_delete {
                         chip = chip.child(
                             div()
                                 .id(("asset-script-rm", idx))
@@ -645,7 +618,14 @@ impl Render for AssetBrowserPanel {
                                 .bg(rgb(0x7f1d1d))
                                 .text_color(rgb(0xfecaca))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this
+                                    cx.stop_propagation();
+                                    if can_manage_scene {
+                                        if let Err(err) =
+                                            this.host.borrow_mut().delete_scene_file(&rel_delete)
+                                        {
+                                            log::error!("Failed to remove scene: {err}");
+                                        }
+                                    } else if let Err(err) = this
                                         .host
                                         .borrow_mut()
                                         .delete_script_file(&rel_delete, in_scripts_root)

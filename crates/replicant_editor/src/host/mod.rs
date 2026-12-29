@@ -1384,6 +1384,96 @@ impl EngineHost {
         Ok(new_path)
     }
 
+    /// Deletes a `.rscene.ron` scene file relative to the project's `assets/` directory,
+    /// closing any open tab referencing it and clearing `manifest.default_scene` if applicable.
+    pub fn delete_scene_file(&mut self, rel_path: &Path) -> Result<(), String> {
+        if rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return Err("Refusing to delete path outside project root".to_string());
+        }
+        let assets_root = self
+            .assets_root
+            .clone()
+            .ok_or_else(|| "No active project assets root".to_string())?;
+        let full_path = assets_root.join(rel_path);
+        self.delete_scene_file_at(&full_path)
+    }
+
+    /// Deletes a `.rscene.ron` scene file on disk given its full path, closing any open
+    /// [`EditorSceneTab`] referencing it and clearing `manifest.default_scene` if applicable.
+    pub fn delete_scene_file_at(&mut self, full_path: &Path) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot delete scenes while in Play mode".to_string());
+        }
+        let file_name = full_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        if !file_name.to_ascii_lowercase().ends_with(".rscene.ron") {
+            return Err(format!(
+                "'{}' is not a .rscene.ron scene file",
+                full_path.display()
+            ));
+        }
+        if !full_path.is_file() {
+            return Err(format!(
+                "Scene file '{}' does not exist",
+                full_path.display()
+            ));
+        }
+        let in_assets = self
+            .assets_root
+            .as_ref()
+            .is_some_and(|root| full_path.starts_with(root));
+        if !in_assets {
+            return Err("Refusing to delete scene outside active project assets".to_string());
+        }
+
+        let target_canon = canonical_or_owned(full_path);
+        let matching_scene_ids: Vec<SceneId> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                tab.path
+                    .as_deref()
+                    .is_some_and(|p| canonical_or_owned(p) == target_canon)
+                    .then_some(tab.scene_id)
+            })
+            .collect();
+        let is_default_scene = self
+            .active_project
+            .as_ref()
+            .and_then(LoadedProject::default_scene_abs_path)
+            .is_some_and(|p| canonical_or_owned(&p) == target_canon);
+
+        std::fs::remove_file(full_path)
+            .map_err(|e| format!("Failed to delete '{}': {e}", full_path.display()))?;
+
+        for scene_id in matching_scene_ids {
+            let _ = self.close_scene(scene_id);
+        }
+
+        if is_default_scene
+            && let Some(project) = self.active_project.as_mut()
+            && let Err(err) = project.set_default_scene(None)
+        {
+            log::warn!("Failed to clear default_scene in project manifest: {err}");
+        }
+
+        let msg = format!("Removed scene '{file_name}'");
+        if let Some(app) = self.app.as_mut()
+            && let Some(console) = app.world_mut().resource_mut::<Console>()
+        {
+            console.push_line(ConsoleLevel::Info, format!("[scene] {msg}"));
+        }
+        self.last_status = Some(msg);
+        self.ui_dirty = true;
+        Ok(())
+    }
+
     /// Switches the active Edit tab to `scene_id`, deactivating the previous scene and
     /// activating the target scene's [`IsolationLayer`].
     pub fn switch_to_scene(&mut self, scene_id: SceneId) -> Result<(), String> {
@@ -5931,6 +6021,62 @@ mod tests {
             host.active_project()
                 .and_then(|p| p.manifest().default_scene.as_deref()),
             Some(Path::new("scenes/intro.rscene.ron"))
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn delete_scene_file_removes_file_closes_tab_and_clears_default() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "replicant_editor_delete_scene_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let proj = LoadedProject::create(&temp_root, "DeleteSceneTest", ProjectTemplate::Empty).unwrap();
+        let mut host = EngineHost::new(EditorConfig {
+            graphics: GraphicsConfig::default(),
+            spawn_demo_scene: false,
+            initial_project: Some(proj.clone()),
+            ..EditorConfig::default()
+        })
+        .unwrap();
+
+        // Path traversal and non-scene files are rejected.
+        assert!(host.delete_scene_file(Path::new("../escape.rscene.ron")).is_err());
+        let txt_path = proj.assets_dir().join("notes.txt");
+        std::fs::write(&txt_path, "hello").unwrap();
+        assert!(host.delete_scene_file(Path::new("notes.txt")).is_err());
+        assert!(txt_path.exists());
+
+        // Deleting a non-default scene removes the file and closes its open tab.
+        let extra_path = proj.scenes_dir().join("extra.rscene.ron");
+        std::fs::write(&extra_path, "(version: 1, entities: [])").unwrap();
+        let extra_rel = extra_path.strip_prefix(proj.assets_dir()).unwrap();
+        host.open_asset_scene(extra_rel).unwrap();
+        assert!(host.tabs.iter().any(|t| t.path.as_deref() == Some(extra_path.as_path())));
+
+        host.delete_scene_file(extra_rel).unwrap();
+        assert!(!extra_path.exists());
+        assert!(!host.tabs.iter().any(|t| t.path.as_deref() == Some(extra_path.as_path())));
+
+        // Deleting the default scene clears manifest.default_scene.
+        let default_abs = proj.default_scene_abs_path().unwrap();
+        if !default_abs.exists() {
+            std::fs::write(&default_abs, "(version: 1, entities: [])").unwrap();
+        }
+        let rel_default = default_abs.strip_prefix(proj.assets_dir()).unwrap();
+        host.delete_scene_file(rel_default).unwrap();
+        assert!(!default_abs.exists());
+        assert_eq!(
+            host.active_project()
+                .and_then(|p| p.manifest().default_scene.as_deref()),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&temp_root);
