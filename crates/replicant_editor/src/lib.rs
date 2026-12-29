@@ -25,10 +25,12 @@ pub use commands::{
 };
 pub use editor::{RustHighlighter, ScriptDocument};
 pub use host::{
-    ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorMode, EditorStats,
-    EngineHost, EntityKind, HierarchyEntry, InspectedEntity, PlaySessionSnapshot,
-    ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink, ViewportFrame,
-    ViewportFrameSink, ViewportSinkKind,
+    ActiveViewportSink, AssetEntry, AssetKind, CVarSnapshot, EditorConfig, EditorFocusPresentation,
+    EditorFocusState, EditorMode, EditorStats, EngineHost, EntityKind, FocusBreadcrumbItem,
+    FocusBreadcrumbSnapshot, FocusCameraSnapshot, FocusCameraSnapshot2d, FocusCameraSnapshot3d,
+    FocusEditPolicy, FocusFrame, FocusSelectionSnapshot, FocusStack, HierarchyEntry,
+    InspectedEntity, PlaySessionSnapshot, ReadbackFrameSink, SharedSurfaceCapabilities,
+    SharedSurfaceFrameSink, ViewportFrame, ViewportFrameSink, ViewportSinkKind,
 };
 pub use project::{
     EditorLayoutPrefs, EditorSession, LoadedProject, PROJECT_MANIFEST_FILE, ProjectManifest,

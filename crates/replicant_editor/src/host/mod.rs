@@ -2,6 +2,7 @@
 //! plus Undo/Redo command dispatch, selection, hierarchy/inspector snapshots,
 //! and `.rscene.ron` scene save/load.
 
+pub mod focus;
 pub mod mode;
 pub mod viewport_sink;
 
@@ -70,6 +71,11 @@ use crate::viewport::{
     draw_editor_2d_gizmos_system, draw_editor_2d_grid_system, hit_test_gizmo_2d,
     is_primitive_sprite, pick_entity_2d_in_layers, resolve_sprite_world_size,
     sync_editor_camera_2d_system,
+};
+pub use focus::{
+    EditorFocusPresentation, EditorFocusState, FocusBreadcrumbItem, FocusBreadcrumbSnapshot,
+    FocusCameraSnapshot, FocusCameraSnapshot2d, FocusCameraSnapshot3d, FocusEditPolicy,
+    FocusFrame, FocusSelectionSnapshot, FocusStack, resolve_focus_edit_policy,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -343,6 +349,8 @@ impl Plugin for EditorHostPlugin {
             .init_resource::<PieTransitionState>()
             .init_resource::<EditorCamera2d>()
             .init_resource::<EditorGizmoState>()
+            .init_resource::<EditorFocusState>()
+            .init_resource::<EditorFocusPresentation>()
             .add_systems(
                 ScheduleLabel::Update,
                 (
@@ -528,6 +536,7 @@ struct EditorSceneTab {
     path: Option<PathBuf>,
     undo: UndoStack,
     selected: Option<Entity>,
+    focus_stack: FocusStack,
 }
 
 /// Owns a compiled Replicant [`BuiltApp`], per-scene [`EditorSceneTab`]s (each with its own
@@ -649,6 +658,7 @@ impl EngineHost {
             path: None,
             undo: UndoStack::default(),
             selected: initial_selected,
+            focus_stack: FocusStack::new(),
         };
 
         let mut host = Self {
@@ -796,6 +806,7 @@ impl EngineHost {
                 path: None,
                 undo: UndoStack::default(),
                 selected: None,
+                focus_stack: FocusStack::new(),
             }];
             self.active_tab = 0;
             self.next_untitled_index = 2;
@@ -807,6 +818,7 @@ impl EngineHost {
         self.next_script_index = 1;
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
 
         // 3. Preload any compiled .wasm modules in <project>/assets/scripts/ and default input map.
         let preloaded = self.preload_script_assets();
@@ -957,6 +969,7 @@ impl EngineHost {
                 path: None,
                 undo: UndoStack::default(),
                 selected: None,
+                focus_stack: FocusStack::new(),
             }];
             self.active_tab = 0;
             self.next_untitled_index = 2;
@@ -967,6 +980,7 @@ impl EngineHost {
         self.script_manifest_path = None;
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some("Closed project".to_string());
         self.ui_dirty = true;
         Ok(())
@@ -1208,11 +1222,13 @@ impl EngineHost {
             path: None,
             undo: UndoStack::default(),
             selected: None,
+            focus_stack: FocusStack::new(),
         });
         self.active_tab = self.tabs.len() - 1;
         self.gizmo_drag = None;
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some(format!("Added {name}"));
         Ok(new_scene)
     }
@@ -1507,6 +1523,7 @@ impl EngineHost {
         self.gizmo_drag = None;
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         let label = self.tabs[target_idx].name.clone();
         self.last_status = Some(format!("Switched to {label}"));
         Ok(())
@@ -1553,6 +1570,7 @@ impl EngineHost {
         self.gizmo_drag = None;
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some(format!("Closed {}", removed.name));
         Ok(())
     }
@@ -2675,6 +2693,245 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Entity Focus Mode (Phase 1: Focus Context, Stack & Navigation)
+    // -------------------------------------------------------------------------
+
+    /// Returns the active tab's focused entity root in Edit mode, or `None` when in full-scene
+    /// mode or during Play-In-Editor.
+    #[must_use]
+    pub fn focus_root(&self) -> Option<Entity> {
+        if !self.editor_mode().is_edit() {
+            return None;
+        }
+        self.active_tab().focus_stack.active_root()
+    }
+
+    /// Returns `true` if the active tab is currently in Entity Focus Mode (in Edit mode).
+    #[inline]
+    #[must_use]
+    pub fn is_in_focus_mode(&self) -> bool {
+        self.focus_root().is_some()
+    }
+
+    /// Returns the nesting depth of the active tab's focus stack (`0` = full scene).
+    #[inline]
+    #[must_use]
+    pub fn focus_depth(&self) -> usize {
+        if !self.editor_mode().is_edit() {
+            return 0;
+        }
+        self.active_tab().focus_stack.depth()
+    }
+
+    /// Returns the authoring policy of the active focus frame, if focused.
+    #[must_use]
+    pub fn focus_policy(&self) -> Option<&FocusEditPolicy> {
+        if !self.editor_mode().is_edit() {
+            return None;
+        }
+        self.active_tab().focus_stack.active_policy()
+    }
+
+    /// Builds a UI-ready breadcrumb trail for the active tab's focus stack.
+    #[must_use]
+    pub fn focus_breadcrumbs(&self) -> FocusBreadcrumbSnapshot {
+        let Some(app) = self.app.as_ref() else {
+            return FocusBreadcrumbSnapshot::default();
+        };
+        let studio_lighting = app
+            .world()
+            .resource::<EditorFocusPresentation>()
+            .is_some_and(|p| p.studio_lighting);
+        let tab = self.active_tab();
+        FocusBreadcrumbSnapshot::build(&tab.name, &tab.focus_stack, app.world(), studio_lighting)
+    }
+
+    fn capture_focus_camera_snapshot(&self) -> FocusCameraSnapshot {
+        match self.viewport_mode() {
+            ViewportMode::Mode2D => {
+                let snap = self
+                    .app
+                    .as_ref()
+                    .and_then(|a| a.world().resource::<EditorCamera2d>())
+                    .map_or(
+                        FocusCameraSnapshot2d {
+                            center: Vec2::ZERO,
+                            zoom: 1.0,
+                        },
+                        FocusCameraSnapshot2d::from_editor_camera,
+                    );
+                FocusCameraSnapshot::TwoD(snap)
+            }
+            ViewportMode::Mode3D => FocusCameraSnapshot::ThreeD(FocusCameraSnapshot3d::default()),
+        }
+    }
+
+    fn restore_focus_camera_snapshot(&mut self, snapshot: FocusCameraSnapshot) {
+        match snapshot {
+            FocusCameraSnapshot::TwoD(snap) => {
+                if let Some(app) = self.app.as_mut()
+                    && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+                {
+                    snap.apply_to_editor_camera(cam);
+                }
+            }
+            FocusCameraSnapshot::ThreeD(_snap) => {
+                // 3D editor camera resource integration is wired in Phase 5.
+            }
+        }
+    }
+
+    /// Synchronizes the ECS [`EditorFocusState`] mirror resource from the active tab's
+    /// authoritative [`FocusStack`].
+    fn sync_editor_focus_state(&mut self) {
+        let is_edit = self.editor_mode().is_edit();
+        let stack_clone = if is_edit {
+            Some(self.active_tab().focus_stack.clone())
+        } else {
+            None
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(focus_state) = app.world_mut().resource_mut::<EditorFocusState>()
+        {
+            match stack_clone {
+                Some(ref stack) => focus_state.sync_from_stack(stack),
+                None => focus_state.clear(),
+            }
+        }
+    }
+
+    /// Enters Entity Focus Mode on `entity` using the automatically resolved [`FocusEditPolicy`]
+    /// (`EditPrefabInstance` when inside a `PrefabInstance`, otherwise `EditScene`).
+    ///
+    /// Navigation is not a scene mutation and does not push onto [`UndoStack`].
+    pub fn enter_entity_focus(&mut self, entity: Entity) -> Result<(), String> {
+        let policy = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            resolve_focus_edit_policy(app.world(), entity)
+        };
+        self.enter_entity_focus_with_policy(entity, policy)
+    }
+
+    /// Enters Entity Focus Mode on `entity` with an explicit [`FocusEditPolicy`].
+    pub fn enter_entity_focus_with_policy(
+        &mut self,
+        entity: Entity,
+        policy: FocusEditPolicy,
+    ) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot enter Entity Focus Mode while in Play mode".to_string());
+        }
+        let edit_scene = self.edit_scene_id();
+        let current_root = self.active_tab().focus_stack.active_root();
+        if current_root == Some(entity) {
+            return Ok(());
+        }
+
+        let label = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            let world = app.world();
+            if !world.is_alive(entity) || world.has::<Transient>(entity) {
+                return Err("Cannot focus a stale or transient entity".to_string());
+            }
+            if world
+                .get::<SceneMember>(entity)
+                .is_none_or(|m| m.scene != edit_scene)
+            {
+                return Err("Entity does not belong to the active Edit scene".to_string());
+            }
+            if let Some(parent_focus_root) = current_root
+                && !is_descendant_or_self(world, parent_focus_root, entity)
+            {
+                return Err(
+                    "Nested focus target must be a descendant of the current focus root"
+                        .to_string(),
+                );
+            }
+            world
+                .get::<Name>(entity)
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_else(|| format!("Entity {}", entity.index()))
+        };
+
+        let saved_camera = self.capture_focus_camera_snapshot();
+        let saved_selection = FocusSelectionSnapshot::from_single(self.selected_entity());
+
+        self.gizmo_drag = None;
+        {
+            let tab = self.active_tab_mut();
+            tab.focus_stack.push(FocusFrame {
+                root: entity,
+                policy,
+                saved_camera,
+                saved_selection,
+            });
+            tab.selected = Some(entity);
+        }
+        self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
+        self.last_status = Some(format!("Focused on {label}"));
+        Ok(())
+    }
+
+    /// Enters Entity Focus Mode on the currently selected entity.
+    pub fn focus_selected_entity(&mut self) -> Result<(), String> {
+        let Some(entity) = self.selected_entity() else {
+            return Err("No entity selected to focus".to_string());
+        };
+        self.enter_entity_focus(entity)
+    }
+
+    /// Pops one level off the active tab's focus stack, restoring the saved camera and selection.
+    ///
+    /// Returns `true` if a focus level was popped, or `false` if already at full-scene depth.
+    pub fn exit_entity_focus(&mut self) -> bool {
+        let depth = self.focus_depth();
+        if depth == 0 {
+            return false;
+        }
+        self.pop_entity_focus_to(depth - 1)
+    }
+
+    /// Navigates the active tab's focus stack directly to `target_depth` (`0` = full scene),
+    /// restoring the camera and selection snapshot saved when entering `target_depth + 1`.
+    pub fn pop_entity_focus_to(&mut self, target_depth: usize) -> bool {
+        if !self.editor_mode().is_edit() {
+            return false;
+        }
+        let Some(restored) = self.active_tab_mut().focus_stack.pop_to_depth(target_depth) else {
+            return false;
+        };
+        self.gizmo_drag = None;
+        self.restore_focus_camera_snapshot(restored.saved_camera);
+
+        let restored_primary = restored.saved_selection.primary.filter(|&e| {
+            self.app
+                .as_ref()
+                .is_some_and(|a| a.world().is_alive(e) && !a.world().has::<Transient>(e))
+        });
+        self.active_tab_mut().selected = restored_primary;
+        self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
+        self.last_status = Some(if target_depth == 0 {
+            "Exited Entity Focus Mode".to_string()
+        } else {
+            format!("Returned to focus depth {target_depth}")
+        });
+        true
+    }
+
+    /// Exits all nested focus levels and returns to the full scene view.
+    pub fn exit_all_entity_focus(&mut self) -> bool {
+        self.pop_entity_focus_to(0)
+    }
+
     /// Handles a left-mouse-button press inside the 2D viewport:
     /// starts a gizmo drag if a handle on the selected entity is hit, otherwise picks an entity.
     pub fn begin_viewport_lmb_2d(&mut self, cursor_logical: Vec2, viewport_logical: Vec2) -> bool {
@@ -3550,9 +3807,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             tab.selected = None;
             tab.path = None;
             tab.undo.clear();
+            tab.focus_stack.clear();
         }
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some("New scene created".to_string());
     }
 
@@ -3651,9 +3910,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             tab.path = Some(path.to_path_buf());
             tab.selected = spawned.roots.first().copied();
             tab.undo.clear();
+            tab.focus_stack.clear();
         }
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some(format!(
             "Opened {} ({} entities)",
             path.display(),
@@ -6778,5 +7039,240 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn phase1_entity_focus_nested_navigation_breadcrumbs_and_camera_restore() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let player = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let weapons = host
+            .spawn_preset(EntityPreset::Empty, Some(player))
+            .unwrap()
+            .unwrap();
+        let primary = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(weapons))
+            .unwrap()
+            .unwrap();
+        let unrelated = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            world.add_component(player, Name::new("Player")).unwrap();
+            world.add_component(weapons, Name::new("Weapons")).unwrap();
+            world.add_component(primary, Name::new("Primary")).unwrap();
+        }
+        host.active_tab_mut().undo.clear();
+        assert!(!host.can_undo());
+
+        // Set outer-scene camera & selection before entering focus.
+        {
+            let cam = host
+                .app
+                .as_mut()
+                .unwrap()
+                .world_mut()
+                .resource_mut::<EditorCamera2d>()
+                .unwrap();
+            cam.center = Vec2::new(12.0, -4.0);
+            cam.zoom = 1.5;
+        }
+        host.select_entity(Some(player));
+
+        // Enter depth 1: Player.
+        host.focus_selected_entity().unwrap();
+        assert!(host.is_in_focus_mode());
+        assert_eq!(host.focus_depth(), 1);
+        assert_eq!(host.focus_root(), Some(player));
+        assert_eq!(host.focus_policy(), Some(&FocusEditPolicy::EditScene));
+        assert!(!host.can_undo(), "focus navigation must not push undo entries");
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorFocusState>()
+                .unwrap()
+                .root,
+            Some(player)
+        );
+
+        // Cannot focus an unrelated entity outside the current focus subtree.
+        assert!(host.enter_entity_focus(unrelated).is_err());
+
+        // Move camera at depth 1, then drill into depth 2 (Weapons) and depth 3 (Primary).
+        {
+            let cam = host
+                .app
+                .as_mut()
+                .unwrap()
+                .world_mut()
+                .resource_mut::<EditorCamera2d>()
+                .unwrap();
+            cam.center = Vec2::new(3.0, 2.0);
+            cam.zoom = 2.5;
+        }
+        host.select_entity(Some(weapons));
+        host.enter_entity_focus(weapons).unwrap();
+        assert_eq!(host.focus_depth(), 2);
+        assert_eq!(host.focus_root(), Some(weapons));
+
+        {
+            let cam = host
+                .app
+                .as_mut()
+                .unwrap()
+                .world_mut()
+                .resource_mut::<EditorCamera2d>()
+                .unwrap();
+            cam.center = Vec2::new(0.5, -0.5);
+            cam.zoom = 4.0;
+        }
+        host.enter_entity_focus(primary).unwrap();
+        assert_eq!(host.focus_depth(), 3);
+        assert_eq!(host.focus_root(), Some(primary));
+
+        // Verify breadcrumb snapshot at depth 3.
+        let crumbs = host.focus_breadcrumbs();
+        assert!(crumbs.is_focused());
+        assert_eq!(crumbs.items.len(), 4);
+        let labels: Vec<&str> = crumbs.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["Scene 1", "Player", "Weapons", "Primary"]);
+        assert!(crumbs.items[3].is_current);
+        assert!(!crumbs.items[0].is_current);
+
+        // Pop directly to depth 1 (Player) via breadcrumb jump: restores depth 1 camera & selection.
+        assert!(host.pop_entity_focus_to(1));
+        assert_eq!(host.focus_depth(), 1);
+        assert_eq!(host.focus_root(), Some(player));
+        assert_eq!(host.selected_entity(), Some(weapons));
+        {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            assert_eq!(cam.center, Vec2::new(3.0, 2.0));
+            assert_eq!(cam.zoom, 2.5);
+        }
+
+        // Pop final level back to full scene: restores outer-scene camera & selection.
+        assert!(host.exit_entity_focus());
+        assert!(!host.is_in_focus_mode());
+        assert_eq!(host.focus_depth(), 0);
+        assert_eq!(host.focus_root(), None);
+        assert_eq!(host.selected_entity(), Some(player));
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorFocusState>()
+                .unwrap()
+                .root,
+            None
+        );
+        {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            assert_eq!(cam.center, Vec2::new(12.0, -4.0));
+            assert_eq!(cam.zoom, 1.5);
+        }
+        assert!(!host.exit_entity_focus());
+        assert!(!host.can_undo(), "exiting focus must not push undo entries");
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn phase1_entity_focus_is_tab_owned_across_switch_close_and_new_scene() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let tab_a = host.edit_scene_id();
+        let entity_a = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        host.enter_entity_focus(entity_a).unwrap();
+        assert_eq!(host.focus_root(), Some(entity_a));
+
+        // Open a second tab: focus state clears in the ECS mirror because Tab B is unfocused.
+        let tab_b = host.add_new_scene().unwrap();
+        assert!(!host.is_in_focus_mode());
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorFocusState>()
+                .unwrap()
+                .root,
+            None
+        );
+
+        let entity_b = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        host.enter_entity_focus(entity_b).unwrap();
+        assert_eq!(host.focus_root(), Some(entity_b));
+
+        // Switch back to Tab A: Tab A's focus root is restored automatically.
+        host.switch_to_scene(tab_a).unwrap();
+        assert_eq!(host.focus_root(), Some(entity_a));
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorFocusState>()
+                .unwrap()
+                .root,
+            Some(entity_a)
+        );
+
+        // Close Tab A: Tab B becomes active and its focus state is mirrored.
+        host.close_scene(tab_a).unwrap();
+        assert_eq!(host.edit_scene_id(), tab_b);
+        assert_eq!(host.focus_root(), Some(entity_b));
+
+        // `new_scene()` clears the active tab's focus stack and ECS mirror.
+        host.new_scene();
+        assert!(!host.is_in_focus_mode());
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorFocusState>()
+                .unwrap()
+                .root,
+            None
+        );
+
+        host.shutdown();
     }
 }
