@@ -29,7 +29,8 @@ use crate::project::{
     default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::assets::{
-    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_REPLICANT_LOGO,
+    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_LOCAL, ICON_MOVE,
+    ICON_REPLICANT_LOGO, ICON_ROTATE, ICON_SCALE, ICON_SELECT, ICON_SIZE, ICON_WORLD,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
@@ -39,7 +40,9 @@ use crate::ui::quick_input::file_index::{
     parse_file_query, parse_line_col, scan_workspace_files,
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
-use crate::ui::title_bar::{FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH};
+use crate::ui::title_bar::{
+    FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH, SCENE_MENU_WIDTH,
+};
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
@@ -2276,71 +2279,89 @@ impl Render for EditorWorkspace {
                         is_edit && can_redo,
                         cx.listener(|this, _, _, cx| this.do_redo(cx)),
                     ))
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
-                        "tool-select",
-                        "Q:Sel",
-                        gizmo_tool == GizmoTool::Select,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "tool-move",
-                        "W:Mov",
-                        gizmo_tool == GizmoTool::Move,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "tool-rotate",
-                        "E:Rot",
-                        gizmo_tool == GizmoTool::Rotate,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "tool-scale",
-                        "R:Scl",
-                        gizmo_tool == GizmoTool::Scale,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "tool-size",
-                        "T:Size",
-                        gizmo_tool == GizmoTool::Size,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "gizmo-space-toggle",
-                        match gizmo_space {
-                            GizmoSpace::World => "X:World",
-                            GizmoSpace::Local => "X:Local",
+                    .when(
+                        matches!(self.center_mode, CenterViewMode::Scene | CenterViewMode::Split),
+                        |el| {
+                            let (space_icon, space_label) = match gizmo_space {
+                                GizmoSpace::World => (ICON_WORLD, "World Space"),
+                                GizmoSpace::Local => (ICON_LOCAL, "Local Space"),
+                            };
+                            el.child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
+                                .child(toolbar_icon_btn(
+                                    "tool-select",
+                                    ICON_SELECT,
+                                    "Select",
+                                    "Q",
+                                    gizmo_tool == GizmoTool::Select,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_icon_btn(
+                                    "tool-move",
+                                    ICON_MOVE,
+                                    "Move",
+                                    "W",
+                                    gizmo_tool == GizmoTool::Move,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_icon_btn(
+                                    "tool-rotate",
+                                    ICON_ROTATE,
+                                    "Rotate",
+                                    "E",
+                                    gizmo_tool == GizmoTool::Rotate,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_icon_btn(
+                                    "tool-scale",
+                                    ICON_SCALE,
+                                    "Scale",
+                                    "R",
+                                    gizmo_tool == GizmoTool::Scale,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_icon_btn(
+                                    "tool-size",
+                                    ICON_SIZE,
+                                    "Size",
+                                    "T",
+                                    gizmo_tool == GizmoTool::Size,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toolbar_icon_btn(
+                                    "gizmo-space-toggle",
+                                    space_icon,
+                                    space_label,
+                                    "X",
+                                    gizmo_space == GizmoSpace::Local,
+                                    is_edit,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.host.borrow_mut().toggle_gizmo_space();
+                                        this.save_active_project_session(cx);
+                                        cx.notify();
+                                    }),
+                                ))
                         },
-                        gizmo_space == GizmoSpace::Local,
-                        is_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().toggle_gizmo_space();
-                            this.save_active_project_session(cx);
-                            cx.notify();
-                        }),
-                    ))
+                    )
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_btn(
                         "mode-2d-btn",
@@ -3718,12 +3739,26 @@ impl EditorWorkspace {
                     cx,
                 )
                 .into_any_element(),
+            TopMenu::Scene => self
+                .render_scene_menu(
+                    px(base_left
+                        + REPLICANT_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP),
+                    has_project,
+                    is_edit,
+                    cx,
+                )
+                .into_any_element(),
             TopMenu::Editor => self
                 .render_editor_menu(
                     px(base_left
                         + REPLICANT_MENU_WIDTH
                         + MENU_BAR_GAP
                         + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + SCENE_MENU_WIDTH
                         + MENU_BAR_GAP),
                     cx,
                 )
@@ -3774,6 +3809,129 @@ impl EditorWorkspace {
                     this.save_active_project_session(cx);
                     this.session.save();
                     cx.quit();
+                }),
+            ))
+    }
+
+    fn render_scene_menu(
+        &self,
+        left_offset: gpui::Pixels,
+        has_project: bool,
+        is_edit: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let enabled = has_project && is_edit;
+        let (gizmo_tool, gizmo_space) = {
+            let h = self.host.borrow();
+            (h.gizmo_tool(), h.gizmo_space())
+        };
+        let space_label = match gizmo_space {
+            GizmoSpace::World => "World Space (Switch to Local)",
+            GizmoSpace::Local => "Local Space (Switch to World)",
+        };
+
+        div()
+            .id("scene-menu-popover")
+            .absolute()
+            .top(px(2.0))
+            .left(left_offset)
+            .w(px(240.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Transform"))
+            .child(menu_item(
+                "menu-gizmo-select",
+                if gizmo_tool == GizmoTool::Select {
+                    "Select Tool  •"
+                } else {
+                    "Select Tool"
+                },
+                Some("Q"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_gizmo_tool(GizmoTool::Select);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-gizmo-move",
+                if gizmo_tool == GizmoTool::Move {
+                    "Move Tool  •"
+                } else {
+                    "Move Tool"
+                },
+                Some("W"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_gizmo_tool(GizmoTool::Move);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-gizmo-rotate",
+                if gizmo_tool == GizmoTool::Rotate {
+                    "Rotate Tool  •"
+                } else {
+                    "Rotate Tool"
+                },
+                Some("E"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_gizmo_tool(GizmoTool::Rotate);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-gizmo-scale",
+                if gizmo_tool == GizmoTool::Scale {
+                    "Scale Tool  •"
+                } else {
+                    "Scale Tool"
+                },
+                Some("R"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_gizmo_tool(GizmoTool::Scale);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-gizmo-size",
+                if gizmo_tool == GizmoTool::Size {
+                    "Size Tool  •"
+                } else {
+                    "Size Tool"
+                },
+                Some("T"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_gizmo_tool(GizmoTool::Size);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_divider())
+            .child(menu_section_label("Coordinate Space"))
+            .child(menu_item(
+                "menu-gizmo-space",
+                space_label,
+                Some("X"),
+                enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().toggle_gizmo_space();
+                    this.save_active_project_session(cx);
+                    this.notify_all(cx);
                 }),
             ))
     }
@@ -5168,6 +5326,53 @@ fn toolbar_btn(
         el = el.cursor_pointer().on_click(on_click);
     }
     el.child(label)
+}
+
+fn toolbar_icon_btn(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    active: bool,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let icon_color = if !enabled {
+        rgb(0x475569)
+    } else if active {
+        rgb(0xffffff)
+    } else {
+        rgb(0xd8dee9)
+    };
+    let mut el = div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(22.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if !enabled {
+            rgb(0x1e2129)
+        } else if active {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x2b303b)
+        });
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if active {
+                    rgb(0x2563eb)
+                } else {
+                    rgb(0x363d4a)
+                })
+            })
+            .on_click(on_click);
+    }
+    el.tooltip(move |_window, cx| cx.new(|_| DockTooltip { label, shortcut }).into())
+        .child(svg().path(icon_path).size(px(14.0)).text_color(icon_color))
 }
 
 struct DockTooltip {

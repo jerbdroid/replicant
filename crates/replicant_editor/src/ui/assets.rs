@@ -14,6 +14,13 @@ pub const ICON_PAUSE: &str = "icons/pause.svg";
 pub const ICON_CONTINUE: &str = "icons/continue.svg";
 pub const ICON_STEP_OVER: &str = "icons/step-over.svg";
 pub const ICON_SLIDERS: &str = "icons/sliders.svg";
+pub const ICON_SELECT: &str = "icons/select.svg";
+pub const ICON_MOVE: &str = "icons/move.svg";
+pub const ICON_ROTATE: &str = "icons/rotate.svg";
+pub const ICON_SCALE: &str = "icons/scale.svg";
+pub const ICON_SIZE: &str = "icons/size.svg";
+pub const ICON_WORLD: &str = "icons/world.svg";
+pub const ICON_LOCAL: &str = "icons/local.svg";
 pub const ICON_REPLICANT_LOGO: &str = "replicant_logo.png";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
@@ -26,6 +33,13 @@ const PAUSE_SVG: &[u8] = include_bytes!("../../assets/icons/pause.svg");
 const CONTINUE_SVG: &[u8] = include_bytes!("../../assets/icons/continue.svg");
 const STEP_OVER_SVG: &[u8] = include_bytes!("../../assets/icons/step-over.svg");
 const SLIDERS_SVG: &[u8] = include_bytes!("../../assets/icons/sliders.svg");
+const SELECT_SVG: &[u8] = include_bytes!("../../assets/icons/select.svg");
+const MOVE_SVG: &[u8] = include_bytes!("../../assets/icons/move.svg");
+const ROTATE_SVG: &[u8] = include_bytes!("../../assets/icons/rotate.svg");
+const SCALE_SVG: &[u8] = include_bytes!("../../assets/icons/scale.svg");
+const SIZE_SVG: &[u8] = include_bytes!("../../assets/icons/size.svg");
+const WORLD_SVG: &[u8] = include_bytes!("../../assets/icons/world.svg");
+const LOCAL_SVG: &[u8] = include_bytes!("../../assets/icons/local.svg");
 const REPLICANT_LOGO_PNG: &[u8] = include_bytes!("../../assets/replicant_logo.png");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
@@ -39,6 +53,13 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_CONTINUE, CONTINUE_SVG),
     (ICON_STEP_OVER, STEP_OVER_SVG),
     (ICON_SLIDERS, SLIDERS_SVG),
+    (ICON_SELECT, SELECT_SVG),
+    (ICON_MOVE, MOVE_SVG),
+    (ICON_ROTATE, ROTATE_SVG),
+    (ICON_SCALE, SCALE_SVG),
+    (ICON_SIZE, SIZE_SVG),
+    (ICON_WORLD, WORLD_SVG),
+    (ICON_LOCAL, LOCAL_SVG),
 ];
 
 /// In-memory [`AssetSource`] serving compile-time embedded editor SVG icons.
