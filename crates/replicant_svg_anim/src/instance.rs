@@ -366,6 +366,24 @@ impl SvgRigRuntimeState {
         true
     }
 
+    /// Sets or clears an animation-layer tint override for `comp_id`.
+    pub fn set_component_tint_animation(
+        &mut self,
+        rig: &SvgRigAsset,
+        comp_id: ComponentId,
+        tint: Option<RgbaColor>,
+    ) -> bool {
+        let Some(c_idx) = rig.component_index(comp_id) else {
+            return false;
+        };
+        if self.tints[c_idx].animation_override != tint {
+            self.tints[c_idx].animation_override = tint;
+            self.dirty[c_idx].insert(ComponentDirtyFlags::TINT);
+            self.outputs_dirty = true;
+        }
+        true
+    }
+
     /// Sets the opacity multiplier (`[0.0, 1.0]`) for `comp_id`.
     pub fn set_component_opacity(
         &mut self,
