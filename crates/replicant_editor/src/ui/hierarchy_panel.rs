@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use cerberus::ecs::Entity;
 use gpui::{
-    AppContext, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
+    AppContext, ClickEvent, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement,
     Styled, Window, div, px, rgb,
 };
@@ -27,6 +27,8 @@ pub struct HierarchyContextMenuRequest {
     pub parent_name: Option<String>,
     /// Whether the right-clicked entity currently has a parent (enables Unparent).
     pub parent_has_parent: bool,
+    /// Whether the right-clicked entity is the active Entity Focus Mode root.
+    pub parent_is_focus_root: bool,
 }
 
 /// Drag payload carried when dragging an entity row inside the Hierarchy panel.
@@ -109,22 +111,45 @@ impl HierarchyPanel {
 
 impl Render for HierarchyPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (selected, is_edit, rows) = {
+        let (selected, focus_root, is_edit, rows) = {
             let host = self.host.borrow();
             (
                 host.selected_entity(),
+                host.focus_root(),
                 host.editor_mode().is_edit(),
                 host.hierarchy_snapshot(&self.collapsed),
             )
         };
-        let selected_has_parent = selected.is_some_and(|sel| {
-            rows.iter()
-                .find(|r| r.entity == sel)
-                .is_some_and(|r| r.parent.is_some())
+        let selected_is_focus_root = selected.is_some() && selected == focus_root;
+        let selected_can_unparent = selected.is_some_and(|sel| {
+            !selected_is_focus_root
+                && rows
+                    .iter()
+                    .find(|r| r.entity == sel)
+                    .is_some_and(|r| r.parent.is_some() && r.parent != focus_root)
         });
 
         let mut action_bar = div().flex().items_center().gap(px(4.0));
-        if selected.is_some() {
+        if is_edit && selected.is_some() && !selected_is_focus_root {
+            action_bar = action_bar.child(
+                div()
+                    .id("hier-focus-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(rgb(0x134e4a))
+                    .text_color(rgb(0x99f6e4))
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.host.borrow_mut().focus_selected_entity();
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }))
+                    .child("Focus"),
+            );
+        }
+        if selected.is_some() && !selected_is_focus_root {
             action_bar = action_bar.child(
                 div()
                     .id("hier-delete-btn")
@@ -143,7 +168,7 @@ impl Render for HierarchyPanel {
                     .child("Del"),
             );
         }
-        if selected_has_parent {
+        if selected_can_unparent {
             action_bar = action_bar.child(
                 div()
                     .id("hier-unparent-btn")
@@ -192,7 +217,8 @@ impl Render for HierarchyPanel {
                 let badge_bg = badge_bg_for_kind(entry.kind);
                 let row_name = entry.name.clone();
                 let row_name_ctx = entry.name.clone();
-                let row_has_parent = entry.parent.is_some();
+                let row_has_parent = entry.parent.is_some() && entry.parent != focus_root;
+                let row_is_focus_root = entry.is_focus_root;
                 let row_kind = entry.kind;
 
                 let mut row = div()
@@ -206,6 +232,8 @@ impl Render for HierarchyPanel {
                     .border_1()
                     .border_color(if is_selected {
                         rgb(0x3b82f6)
+                    } else if row_is_focus_root {
+                        rgb(0x0f766e)
                     } else {
                         rgb(0x1c1f26)
                     })
@@ -215,11 +243,17 @@ impl Render for HierarchyPanel {
                     .gap(px(6.0))
                     .bg(if is_selected {
                         rgb(0x2d4a7c)
+                    } else if row_is_focus_root {
+                        rgb(0x16292d)
                     } else {
                         rgb(0x1c1f26)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.host.borrow_mut().select_entity(Some(entity));
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if is_edit && event.click_count() == 2 && !row_is_focus_root {
+                            let _ = this.host.borrow_mut().enter_entity_focus(entity);
+                        } else {
+                            this.host.borrow_mut().select_entity(Some(entity));
+                        }
                         cx.emit(EditorChanged);
                         cx.notify();
                     }))
@@ -234,6 +268,7 @@ impl Render for HierarchyPanel {
                                 parent: Some(entity),
                                 parent_name: Some(row_name_ctx.clone()),
                                 parent_has_parent: row_has_parent,
+                                parent_is_focus_root: row_is_focus_root,
                             });
                             cx.notify();
                         }),
@@ -242,15 +277,17 @@ impl Render for HierarchyPanel {
                 if is_edit {
                     let host_for_can_drop = Rc::clone(&self.host);
                     let host_for_drag_over = Rc::clone(&self.host);
-                    row = row
-                        .on_drag(
+                    if !row_is_focus_root {
+                        row = row.on_drag(
                             DraggedHierarchyEntity {
                                 entity,
                                 name: row_name,
                                 kind: row_kind,
                             },
                             |payload, _pos, _window, cx| cx.new(|_| payload.clone()),
-                        )
+                        );
+                    }
+                    row = row
                         .can_drop(move |any, _window, _cx| {
                             any.downcast_ref::<DraggedHierarchyEntity>()
                                 .is_some_and(|payload| {
@@ -334,6 +371,19 @@ impl Render for HierarchyPanel {
                             .child(entry.name),
                     );
 
+                if row_is_focus_root {
+                    row = row.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x0f766e))
+                            .text_xs()
+                            .text_color(rgb(0xccfbf1))
+                            .child("ROOT"),
+                    );
+                }
+
                 list = list.child(row);
             }
 
@@ -406,6 +456,7 @@ impl Render for HierarchyPanel {
                         parent: None,
                         parent_name: None,
                         parent_has_parent: false,
+                        parent_is_focus_root: false,
                     });
                 }),
             )

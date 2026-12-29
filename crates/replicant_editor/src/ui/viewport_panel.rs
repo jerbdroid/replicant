@@ -9,8 +9,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled, Window, canvas,
-    div, img, px, rgb,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement,
+    Styled, Window, canvas, div, img, px, rgb,
 };
 use replicant::{InputEvent, WindowId};
 
@@ -289,10 +289,11 @@ impl Render for ViewportPanel {
             });
         });
 
-        let (latest_frame, editor_mode) = {
+        let (latest_frame, editor_mode, breadcrumbs) = {
             let h = self.host.borrow();
-            (h.latest_frame(), h.editor_mode())
+            (h.latest_frame(), h.editor_mode(), h.focus_breadcrumbs())
         };
+        let is_focused = editor_mode.is_edit() && breadcrumbs.is_focused();
         let bounds_slot = Rc::clone(&self.last_bounds);
 
         let bounds_probe = canvas(
@@ -357,6 +358,120 @@ impl Render for ViewportPanel {
                         .text_color(rgb(0xffffff))
                         .child(format!("PIE: {}", editor_mode.label())),
                 );
+        } else if is_focused {
+            let mut crumb_trail = div().flex().items_center().gap(px(4.0));
+            for (idx, item) in breadcrumbs.items.iter().enumerate() {
+                if idx > 0 {
+                    crumb_trail = crumb_trail.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child("›"),
+                    );
+                }
+                let depth = item.depth;
+                let item_entity = item.entity;
+                let is_current = item.is_current;
+                let label = item.label.clone();
+                crumb_trail = crumb_trail.child(
+                    div()
+                        .id(("focus-crumb", depth))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(if is_current {
+                            rgb(0x0f766e)
+                        } else {
+                            rgb(0x1e293b)
+                        })
+                        .text_xs()
+                        .font_weight(if is_current {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_current {
+                            rgb(0xf0fdfa)
+                        } else {
+                            rgb(0xcbd5e1)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if is_current {
+                                if let Some(e) = item_entity {
+                                    this.host.borrow_mut().select_entity(Some(e));
+                                }
+                            } else {
+                                this.host.borrow_mut().pop_entity_focus_to(depth);
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+
+            let mut right_controls = div().flex().items_center().gap(px(6.0));
+            if let Some(ref policy) = breadcrumbs.active_policy {
+                right_controls = right_controls.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x134e4a))
+                        .text_xs()
+                        .text_color(rgb(0x99f6e4))
+                        .child(policy.label()),
+                );
+            }
+            right_controls = right_controls.child(
+                div()
+                    .id("focus-exit-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(rgb(0x334155))
+                    .text_xs()
+                    .text_color(rgb(0xf8fafc))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.host.borrow_mut().exit_all_entity_focus();
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }))
+                    .child("✕ Exit"),
+            );
+
+            root = root.border_2().border_color(rgb(0x2dd4bf)).child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(0x111827))
+                    .border_1()
+                    .border_color(rgb(0x0f766e))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(crumb_trail)
+                    .child(right_controls),
+            );
         }
 
         root.when_some(self.last_error.clone(), |el, err| {

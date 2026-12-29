@@ -14,6 +14,7 @@ pub struct CommandContext {
     pub is_paused: bool,
     pub has_active_script: bool,
     pub has_selected_entity: bool,
+    pub is_focused: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub show_grid: bool,
@@ -35,6 +36,7 @@ pub enum CommandWhen {
     ProjectPlayMode,
     HasActiveScript,
     HasSelectedEntity,
+    InFocusMode,
     CanUndo,
     CanRedo,
 }
@@ -49,6 +51,7 @@ impl CommandWhen {
             Self::ProjectPlayMode => ctx.has_project && ctx.is_playing,
             Self::HasActiveScript => ctx.has_project && ctx.has_active_script,
             Self::HasSelectedEntity => ctx.has_project && ctx.is_edit_mode && ctx.has_selected_entity,
+            Self::InFocusMode => ctx.has_project && ctx.is_edit_mode && ctx.is_focused,
             Self::CanUndo => ctx.has_project && ctx.is_edit_mode && ctx.can_undo,
             Self::CanRedo => ctx.has_project && ctx.is_edit_mode && ctx.can_redo,
         }
@@ -116,6 +119,20 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "New Scene",
         shortcut: Some("Ctrl+T"),
         when: CommandWhen::ProjectEditMode,
+    },
+    PaletteCommand {
+        id: "scene.focus_entity",
+        category: "Scene",
+        label: "Focus Selected Entity",
+        shortcut: Some("Ctrl+E"),
+        when: CommandWhen::HasSelectedEntity,
+    },
+    PaletteCommand {
+        id: "scene.exit_focus",
+        category: "Scene",
+        label: "Exit Entity Focus Mode",
+        shortcut: Some("Esc"),
+        when: CommandWhen::InFocusMode,
     },
     PaletteCommand {
         id: "scene.rename",

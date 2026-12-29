@@ -51,7 +51,7 @@ use replicant::{
     SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
     Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
     from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
-    load_wasm_script_asset, parent_world_mat4,
+    load_wasm_script_asset, parent_relative_mat4,
     record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
     spawn_scene_with_assets, spawn_spatial,
 };
@@ -236,6 +236,8 @@ pub struct HierarchyEntry {
     pub has_children: bool,
     pub parent: Option<Entity>,
     pub kind: EntityKind,
+    /// `true` when this entity is the active Entity Focus Mode root.
+    pub is_focus_root: bool,
 }
 
 /// Snapshot of the currently selected entity for the Inspector panel.
@@ -281,6 +283,8 @@ pub struct InspectedEntity {
     pub addable_components: Vec<AddableComponentEntry>,
     /// Active editor viewport mode (2D or 3D) when this snapshot was taken.
     pub viewport_mode: ViewportMode,
+    /// `true` when this entity is pinned as the active Entity Focus Mode root.
+    pub is_focus_root: bool,
 }
 
 /// Non-send ECS resource owning the offscreen [`ActiveViewportSink`] and desired physical size.
@@ -2986,6 +2990,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let tool = self.gizmo_tool();
         let space = self.gizmo_space();
         let selected = self.selected_entity();
+        let focus_root = self.focus_root();
         let edit_scene = self.edit_scene_id();
         let Some(app) = self.app.as_mut() else {
             return false;
@@ -2994,8 +2999,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return false;
         };
 
-        // 1. Check gizmo handles on currently selected entity first.
-        if let Some(sel) = selected {
+        // 1. Check gizmo handles on currently selected entity first (disabled on active focus root).
+        if let Some(sel) = selected
+            && focus_root != Some(sel)
+        {
             let axis = hit_test_gizmo_2d(
                 app.world(),
                 &editor_cam,
@@ -3008,7 +3015,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             if axis != GizmoAxis::None
                 && let Some(initial_tf) = app.world().get::<Transform>(sel).copied()
             {
-                let parent_world_mat = parent_world_mat4(app.world(), sel);
+                let parent_world_mat =
+                    parent_relative_mat4(app.world(), sel, focus_root).unwrap_or(Mat4::IDENTITY);
                 let drag_start_world = editor_cam.screen_to_world(cursor_logical, viewport_logical);
                 if tool == GizmoTool::Size {
                     if let Some(sprite) = app.world().get::<Sprite>(sel)
@@ -3645,11 +3653,13 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         parent: Option<Entity>,
     ) -> Result<Option<Entity>, String> {
         let edit_scene = self.edit_scene_id();
+        let effective_parent = parent.or_else(|| self.focus_root());
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
         let cmd = Box::new(
-            SpawnEntityCommand::new(preset, preset.default_name(), parent).with_scene(edit_scene),
+            SpawnEntityCommand::new(preset, preset.default_name(), effective_parent)
+                .with_scene(edit_scene),
         );
         self.tabs[self.active_tab]
             .undo
@@ -3688,20 +3698,30 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let Some(entity) = self.selected_entity() else {
             return Ok(());
         };
+        if self.focus_root() == Some(entity) {
+            let msg = "Exit Entity Focus Mode to delete the focused entity".to_string();
+            self.last_status = Some(msg.clone());
+            return Err(msg);
+        }
         self.execute_command(Box::new(DeleteEntityCommand::new(entity)))?;
-        self.active_tab_mut().selected = None;
+        self.active_tab_mut().selected = self.focus_root();
         self.sync_gizmo_selection();
         self.last_status = Some("Deleted entity".to_string());
         Ok(())
     }
 
     /// Returns `true` if `child` can legally be reparented under `new_parent`
-    /// (`None` means unparent to root).
+    /// (`None` means unparent to root, or to the active `focus_root` while in Focus Mode).
     #[must_use]
     pub fn can_reparent(&self, child: Entity, new_parent: Option<Entity>) -> bool {
         if !self.editor_mode().is_edit() {
             return false;
         }
+        let focus_root = self.focus_root();
+        if focus_root == Some(child) {
+            return false;
+        }
+        let effective_parent = new_parent.or(focus_root);
         let Some(app) = self.app.as_ref() else {
             return false;
         };
@@ -3710,11 +3730,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return false;
         }
         let current_parent = world.get::<Parent>(child).map(|p| p.entity());
-        if current_parent == new_parent {
+        if current_parent == effective_parent {
             return false;
         }
-        if let Some(parent) = new_parent {
+        if let Some(parent) = effective_parent {
             if !world.is_alive(parent) || world.has::<Transient>(parent) {
+                return false;
+            }
+            if let Some(root) = focus_root
+                && !is_descendant_or_self(world, root, parent)
+            {
                 return false;
             }
             if is_descendant_or_self(world, child, parent) {
@@ -3724,8 +3749,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         true
     }
 
-    /// Reparents `child` under `new_parent` (or detaches it to root when `None`) as a single
-    /// undoable command, preserving `child`'s world-space transform when possible.
+    /// Reparents `child` under `new_parent` (or detaches it to root—or `focus_root` while in
+    /// Focus Mode—when `None`) as a single undoable command, preserving `child`'s transform
+    /// relative to the active coordinate origin when possible.
     pub fn reparent_entity(
         &mut self,
         child: Entity,
@@ -3734,13 +3760,24 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if !self.can_reparent(child, new_parent) {
             return Ok(());
         }
-        let cmd = {
+        let focus_root = self.focus_root();
+        let effective_parent = new_parent.or(focus_root);
+        let (cmd, warning) = {
             let Some(app) = self.app.as_ref() else {
                 return Err("EngineHost is shut down".to_string());
             };
-            ReparentEntityCommand::preserving_world_transform(app.world(), child, new_parent)
+            ReparentEntityCommand::preserving_relative_transform(
+                app.world(),
+                child,
+                effective_parent,
+                focus_root,
+            )
         };
-        self.execute_command(Box::new(cmd))
+        self.execute_command(Box::new(cmd))?;
+        if let Some(warn) = warning {
+            self.last_status = Some(warn);
+        }
+        Ok(())
     }
 
     pub fn unparent_selected(&mut self) -> Result<(), String> {
@@ -3987,6 +4024,26 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         };
         let world = app.world();
         let viewed_scene = self.viewed_scene_id();
+        let focus_root = self.focus_root();
+
+        if let Some(root) = focus_root {
+            if !world.is_alive(root) || world.has::<Transient>(root) {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut visited = HashSet::new();
+            Self::push_hierarchy_dfs(
+                world,
+                root,
+                0,
+                None,
+                Some(root),
+                collapsed,
+                &mut visited,
+                &mut out,
+            );
+            return out;
+        }
 
         let mut roots = Vec::new();
         for (idx, rec) in world.entity_records().iter().enumerate() {
@@ -4018,16 +4075,18 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let mut out = Vec::new();
         let mut visited = HashSet::new();
         for root in roots {
-            Self::push_hierarchy_dfs(world, root, 0, None, collapsed, &mut visited, &mut out);
+            Self::push_hierarchy_dfs(world, root, 0, None, None, collapsed, &mut visited, &mut out);
         }
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_hierarchy_dfs(
         world: &World,
         entity: Entity,
         depth: usize,
         parent: Option<Entity>,
+        focus_root: Option<Entity>,
         collapsed: &HashSet<Entity>,
         visited: &mut HashSet<Entity>,
         out: &mut Vec<HierarchyEntry>,
@@ -4072,6 +4131,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             has_children: !children.is_empty(),
             parent,
             kind,
+            is_focus_root: focus_root == Some(entity),
         });
 
         if !collapsed.contains(&entity) {
@@ -4081,6 +4141,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                     child,
                     depth + 1,
                     Some(entity),
+                    focus_root,
                     collapsed,
                     visited,
                     out,
@@ -4327,6 +4388,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
 
         let viewport_mode = self.viewport_mode();
+        let is_focus_root = self.focus_root() == Some(entity);
 
         Some(InspectedEntity {
             entity,
@@ -4351,6 +4413,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             generic_components,
             addable_components,
             viewport_mode,
+            is_focus_root,
         })
     }
 
@@ -7672,6 +7735,155 @@ mod tests {
                 Some(outer_sprite)
             );
         }
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn phase4_focus_editing_ops_spawn_reparent_unparent_delete_gizmo_and_hierarchy() {
+        use glam::{Quat, Vec3};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let outer = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let child_a = host
+            .spawn_preset(EntityPreset::Empty, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let grandchild = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(child_a))
+            .unwrap()
+            .unwrap();
+
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(focus_root).unwrap() = Transform {
+                translation: Vec3::new(30.0, -15.0, 0.0),
+                rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::new(2.0, 0.5, 1.0),
+            };
+            *world.get_mut::<Transform>(child_a).unwrap() = Transform::from_xyz(3.0, 1.0, 0.0);
+            *world.get_mut::<Transform>(grandchild).unwrap() = Transform::from_xyz(2.0, -1.0, 0.0);
+        }
+
+        host.enter_entity_focus(focus_root).unwrap();
+        host.step_frame().unwrap();
+
+        // 1. Hierarchy snapshot is scoped to focus_root (outer is excluded; focus_root is depth 0).
+        let rows = host.hierarchy_snapshot(&HashSet::new());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].entity, focus_root);
+        assert_eq!(rows[0].depth, 0);
+        assert!(rows[0].is_focus_root);
+        assert!(rows.iter().all(|r| r.entity != outer));
+
+        // 2. Inspector flags focus_root as pinned at origin, and gizmo hit-testing is suppressed on it.
+        host.select_entity(Some(focus_root));
+        assert!(host.inspect_selected().unwrap().is_focus_root);
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let cam = world.resource::<EditorCamera2d>().unwrap();
+            let center_px = cam.world_to_screen(Vec2::ZERO, Vec2::new(128.0, 128.0));
+            assert_eq!(
+                hit_test_gizmo_2d(
+                    world,
+                    cam,
+                    Vec2::new(128.0, 128.0),
+                    center_px,
+                    focus_root,
+                    GizmoTool::Move,
+                    GizmoSpace::World,
+                ),
+                GizmoAxis::None
+            );
+        }
+        assert_eq!(GizmoSpace::World.label_in_focus(true), "Focus");
+        assert_eq!(GizmoSpace::World.label_in_focus(false), "World");
+
+        // 3. Deleting focus_root is blocked while focused.
+        assert!(host.delete_selected().is_err());
+        assert!(host.app.as_ref().unwrap().world().is_alive(focus_root));
+
+        // 4. Spawning with parent=None attaches under focus_root at Transform::IDENTITY.
+        let spawned = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(world.get::<Parent>(spawned), Some(&Parent(focus_root)));
+            assert_eq!(*world.get::<Transform>(spawned).unwrap(), Transform::IDENTITY);
+        }
+        assert!(!host.inspect_selected().unwrap().is_focus_root);
+
+        // 5. Reparenting focus_root is disallowed; unparenting a direct child of focus_root is a no-op;
+        //    unparenting a grandchild moves it to focus_root while preserving its focus-space position (5, 0, 0).
+        assert!(!host.can_reparent(focus_root, None));
+        assert!(!host.can_reparent(child_a, None));
+        assert!(host.can_reparent(grandchild, None));
+
+        host.select_entity(Some(grandchild));
+        host.unparent_selected().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(world.get::<Parent>(grandchild), Some(&Parent(focus_root)));
+            let tf = world.get::<Transform>(grandchild).unwrap();
+            assert!(tf.translation.abs_diff_eq(Vec3::new(5.0, 0.0, 0.0), 1e-4));
+        }
+
+        // 6. Reparenting onto a singular intermediate parent falls back cleanly with a warning.
+        let singular_parent = host
+            .spawn_preset(EntityPreset::Empty, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        host.app
+            .as_mut()
+            .unwrap()
+            .world_mut()
+            .get_mut::<Transform>(singular_parent)
+            .unwrap()
+            .scale = Vec3::ZERO;
+        let (_, singular_warn) = ReparentEntityCommand::preserving_relative_transform(
+            host.app.as_ref().unwrap().world(),
+            grandchild,
+            Some(singular_parent),
+            Some(focus_root),
+        );
+        assert!(singular_warn.is_some());
+
+        // 7. Reparenting across a rotated non-uniformly scaled parent detects shear approximation.
+        let shear_parent = host
+            .spawn_preset(EntityPreset::Empty, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(shear_parent).unwrap() = Transform {
+                translation: Vec3::ZERO,
+                rotation: Quat::from_rotation_z(0.5),
+                scale: Vec3::new(3.0, 0.5, 1.0),
+            };
+            world.get_mut::<Transform>(grandchild).unwrap().rotation = Quat::from_rotation_z(0.9);
+        }
+        let (_, shear_warn) = ReparentEntityCommand::preserving_relative_transform(
+            host.app.as_ref().unwrap().world(),
+            grandchild,
+            Some(shear_parent),
+            Some(focus_root),
+        );
+        assert!(shear_warn.is_some());
 
         host.shutdown();
     }

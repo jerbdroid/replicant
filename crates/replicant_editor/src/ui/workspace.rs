@@ -1420,6 +1420,7 @@ impl EditorWorkspace {
             is_paused: mode == EditorMode::Paused,
             has_active_script,
             has_selected_entity: h.selected_entity().is_some(),
+            is_focused: h.is_in_focus_mode(),
             can_undo: h.can_undo(),
             can_redo: h.can_redo(),
             show_grid: h.show_grid(),
@@ -1585,6 +1586,14 @@ impl EditorWorkspace {
             "gizmo.toggle_space" => {
                 self.host.borrow_mut().toggle_gizmo_space();
                 self.save_active_project_session(cx);
+                self.notify_all(cx);
+            }
+            "scene.focus_entity" => {
+                let _ = self.host.borrow_mut().focus_selected_entity();
+                self.notify_all(cx);
+            }
+            "scene.exit_focus" => {
+                self.host.borrow_mut().exit_entity_focus();
                 self.notify_all(cx);
             }
             // Scripts
@@ -2189,6 +2198,16 @@ impl EditorWorkspace {
         let text_input_focused = self.is_text_input_focused(window, cx);
         let allow_single_key = !text_input_focused && !ctrl_or_cmd && !ks.modifiers.alt;
         match ks.key.as_str() {
+            "escape" if !text_input_focused => {
+                if self.host.borrow_mut().exit_entity_focus() {
+                    self.notify_all(cx);
+                }
+            }
+            "e" if ctrl_or_cmd && !ks.modifiers.alt && !ks.modifiers.shift && !text_input_focused => {
+                if self.host.borrow_mut().focus_selected_entity().is_ok() {
+                    self.notify_all(cx);
+                }
+            }
             "z" if ctrl_or_cmd && ks.modifiers.shift => self.do_redo(cx),
             "z" if ctrl_or_cmd => self.do_undo(cx),
             "y" if ctrl_or_cmd => self.do_redo(cx),
@@ -3690,14 +3709,42 @@ impl EditorWorkspace {
         }
 
         if let Some(target_entity) = req.parent {
+            let focus_item = if req.parent_is_focus_root {
+                menu_item(
+                    "hier-ctx-exit-focus",
+                    "Exit Focus Mode",
+                    Some("Esc"),
+                    is_edit,
+                    cx.listener(|this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        this.host.borrow_mut().exit_entity_focus();
+                        this.notify_all(cx);
+                    }),
+                )
+                .into_any_element()
+            } else {
+                menu_item(
+                    "hier-ctx-focus-entity",
+                    "Focus Entity",
+                    Some("Ctrl+E"),
+                    is_edit,
+                    cx.listener(move |this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        let _ = this.host.borrow_mut().enter_entity_focus(target_entity);
+                        this.notify_all(cx);
+                    }),
+                )
+                .into_any_element()
+            };
             menu = menu
                 .child(menu_divider())
                 .child(menu_section_label("Entity"))
+                .child(focus_item)
                 .child(menu_item(
                     "hier-ctx-unparent",
                     "Unparent",
                     None,
-                    is_edit && req.parent_has_parent,
+                    is_edit && req.parent_has_parent && !req.parent_is_focus_root,
                     cx.listener(move |this, _, _, cx| {
                         this.hierarchy_context_menu = None;
                         let _ = this.host.borrow_mut().reparent_entity(target_entity, None);
@@ -3708,7 +3755,7 @@ impl EditorWorkspace {
                     "hier-ctx-delete",
                     "Delete Entity",
                     Some("Del"),
-                    is_edit,
+                    is_edit && !req.parent_is_focus_root,
                     cx.listener(move |this, _, _, cx| {
                         this.hierarchy_context_menu = None;
                         let mut host = this.host.borrow_mut();
@@ -4088,13 +4135,15 @@ impl EditorWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let enabled = has_project && is_edit;
-        let (gizmo_tool, gizmo_space) = {
+        let (gizmo_tool, gizmo_space, is_focused) = {
             let h = self.host.borrow();
-            (h.gizmo_tool(), h.gizmo_space())
+            (h.gizmo_tool(), h.gizmo_space(), h.is_in_focus_mode())
         };
-        let space_label = match gizmo_space {
-            GizmoSpace::World => "World Space (Switch to Local)",
-            GizmoSpace::Local => "Local Space (Switch to World)",
+        let space_label = match (gizmo_space, is_focused) {
+            (GizmoSpace::World, true) => "Focus Space (Switch to Local)",
+            (GizmoSpace::Local, true) => "Local Space (Switch to Focus)",
+            (GizmoSpace::World, false) => "World Space (Switch to Local)",
+            (GizmoSpace::Local, false) => "Local Space (Switch to World)",
         };
 
         div()

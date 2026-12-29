@@ -1525,6 +1525,7 @@ impl InspectorPanel {
         entity: Entity,
         tf: Transform,
         viewport_mode: ViewportMode,
+        is_focus_root: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (rot_x_rad, rot_y_rad, rot_z_rad) = tf.rotation.to_euler(glam::EulerRot::XYZ);
@@ -1535,6 +1536,73 @@ impl InspectorPanel {
         let show_3d = self
             .transform_3d_override
             .unwrap_or(viewport_mode == ViewportMode::Mode3D);
+
+        if is_focus_root {
+            let mut card = section_card(
+                "tf-toggle",
+                "Transform",
+                collapsed,
+                Some(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x134e4a))
+                        .text_xs()
+                        .text_color(rgb(0x99f6e4))
+                        .child("Focus Origin")
+                        .into_any_element(),
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_component_collapsed("Transform", cx);
+                }),
+            );
+            if collapsed {
+                return card.into_any_element();
+            }
+            card = card
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x16292d))
+                        .border_1()
+                        .border_color(rgb(0x0f766e))
+                        .text_xs()
+                        .text_color(rgb(0xccfbf1))
+                        .child("Pinned at Focus Origin (0, 0, 0). Exit Focus Mode to edit outer placement."),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!(
+                            "Outer Pos: ({:.2}, {:.2}, {:.2})",
+                            tf.translation.x, tf.translation.y, tf.translation.z
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!(
+                            "Outer Rot: ({:.1}°, {:.1}°, {:.1}°)",
+                            rot_x_deg, rot_y_deg, rot_z_deg
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!(
+                            "Outer Scale: ({:.2}, {:.2}, {:.2})",
+                            tf.scale.x, tf.scale.y, tf.scale.z
+                        )),
+                );
+            return card.into_any_element();
+        }
 
         let mut card = section_card(
             "tf-toggle",
@@ -8188,7 +8256,13 @@ impl Render for InspectorPanel {
             );
 
             if let Some(tf) = info.transform {
-                body = body.child(self.render_transform_card(entity, tf, info.viewport_mode, cx));
+                body = body.child(self.render_transform_card(
+                    entity,
+                    tf,
+                    info.viewport_mode,
+                    info.is_focus_root,
+                    cx,
+                ));
             }
             if let Some(sprite) = info.sprite.clone() {
                 body = body.child(self.render_sprite_card(

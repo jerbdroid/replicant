@@ -9,7 +9,7 @@ use replicant::{
     AmbientLight2d, AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, Name,
     Parent, PointLight2d, SaveOptions, SceneAssignment, SceneDocument, SceneId, SceneManager,
     SceneMember, SceneTypeRegistry, SceneValue, SortOrder2d, SortingLayer, SpawnOptions, Sprite,
-    Transform, UnknownTypePolicy, compute_world_mat4, remove_parent, save_world, set_parent,
+    Transform, UnknownTypePolicy, compute_relative_mat4, remove_parent, save_world, set_parent,
     spawn_scene, spawn_scene_with_assets, spawn_spatial,
 };
 
@@ -373,31 +373,67 @@ impl ReparentEntityCommand {
         entity: Entity,
         new_parent: Option<Entity>,
     ) -> Self {
+        Self::preserving_relative_transform(world, entity, new_parent, None).0
+    }
+
+    /// Computes a `ReparentEntityCommand` preserving `entity`'s transform relative to
+    /// `origin_root` (`None` = scene space, `Some(root)` = Entity Focus Mode origin space).
+    ///
+    /// Returns `(command, warning)`:
+    /// - If the target parent has a singular (non-invertible) transform, falls back to keeping
+    ///   `entity`'s existing local [`Transform`] and returns a non-fatal warning.
+    /// - If reparenting across non-uniformly scaled rotated parents introduces shear (which TRS
+    ///   cannot represent exactly), decomposes via TRS approximation and returns a non-fatal note.
+    #[must_use]
+    pub fn preserving_relative_transform(
+        world: &World,
+        entity: Entity,
+        new_parent: Option<Entity>,
+        origin_root: Option<Entity>,
+    ) -> (Self, Option<String>) {
         let old_parent = world.get::<Parent>(entity).map(|p| p.entity());
         let mut cmd = Self::new(entity, old_parent, new_parent);
         let Some(old_tf) = world.get::<Transform>(entity).copied() else {
-            return cmd;
+            return (cmd, None);
         };
 
-        let child_world = compute_world_mat4(world, entity);
-        let parent_world = new_parent
-            .map(|p| compute_world_mat4(world, p))
-            .unwrap_or(Mat4::IDENTITY);
-        if parent_world.determinant().abs() <= 1e-8 {
-            return cmd;
+        let Ok(child_mat) = compute_relative_mat4(world, entity, origin_root) else {
+            return (cmd, None);
+        };
+        let parent_mat = match new_parent {
+            Some(p) => match compute_relative_mat4(world, p, origin_root) {
+                Ok(m) => m,
+                Err(_) => return (cmd, None),
+            },
+            None => Mat4::IDENTITY,
+        };
+        if parent_mat.determinant().abs() <= 1e-8 {
+            return (
+                cmd,
+                Some("Target parent has singular scale; kept local transform".to_string()),
+            );
         }
-        let local_mat = parent_world.inverse() * child_world;
+        let local_mat = parent_mat.inverse() * child_mat;
         let (scale, rotation, translation) = local_mat.to_scale_rotation_translation();
         if !scale.is_finite() || !rotation.is_finite() || !translation.is_finite() {
-            return cmd;
+            return (
+                cmd,
+                Some("Reparent transform could not be decomposed; kept local transform".to_string()),
+            );
         }
+        let reconstructed = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+        let warning = if !local_mat.abs_diff_eq(reconstructed, 1e-3) {
+            Some("Reparenting introduced shear; approximated as TRS transform".to_string())
+        } else {
+            None
+        };
         cmd.old_transform = Some(old_tf);
         cmd.new_transform = Some(Transform {
             translation,
             rotation,
             scale,
         });
-        cmd
+        (cmd, warning)
     }
 }
 

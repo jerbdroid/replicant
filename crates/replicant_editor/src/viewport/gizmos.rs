@@ -14,6 +14,7 @@ use replicant::{
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
+use crate::host::focus::EditorFocusState;
 use crate::host::mode::EditorMode;
 use crate::ui::color_util::light_gizmo_color;
 
@@ -55,6 +56,16 @@ impl GizmoSpace {
         match self {
             Self::World => "World",
             Self::Local => "Local",
+        }
+    }
+
+    /// Context-aware label: displays `"Focus"` instead of `"World"` while Entity Focus Mode is
+    /// active so users know handles align to the focused entity's origin axes.
+    #[must_use]
+    pub const fn label_in_focus(self, is_focused: bool) -> &'static str {
+        match (self, is_focused) {
+            (Self::World, true) => "Focus",
+            _ => self.label(),
         }
     }
 
@@ -217,6 +228,12 @@ pub fn hit_test_gizmo_2d(
     space: GizmoSpace,
 ) -> GizmoAxis {
     if tool == GizmoTool::Select || !world.is_alive(selected) {
+        return GizmoAxis::None;
+    }
+    if world
+        .resource::<EditorFocusState>()
+        .is_some_and(|f| f.root == Some(selected))
+    {
         return GizmoAxis::None;
     }
     let Some(gtf) = world.get::<GlobalTransform>(selected) else {
@@ -465,7 +482,7 @@ pub fn apply_gizmo_drag_2d(
 /// and interactive TRS gizmos via [`DebugDraw`].
 #[allow(clippy::type_complexity)]
 pub fn draw_editor_2d_gizmos_system(
-    (mode, editor_mode, editor_cam, gizmo, scale, assets, visibility_filter): (
+    (mode, editor_mode, editor_cam, gizmo, scale, assets, visibility_filter, focus_state): (
         Res<ViewportMode>,
         Res<EditorMode>,
         Res<EditorCamera2d>,
@@ -473,6 +490,7 @@ pub fn draw_editor_2d_gizmos_system(
         Res<ViewportScale>,
         Res<AssetServer>,
         OptRes<EditorVisibilityFilter>,
+        OptRes<EditorFocusState>,
     ),
     mut debug_draw: ResMut<DebugDraw>,
     (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
@@ -637,6 +655,11 @@ pub fn draw_editor_2d_gizmos_system(
     } else {
         let center_px = editor_cam.world_to_screen(sel_gtf.translation().truncate(), logical);
         draw_screen_rect(&mut debug_draw, center_px, Vec2::splat(12.0), sel_color);
+    }
+
+    // Suppress TRS drag handles on the active focus root (pinned at Focus Origin (0, 0, 0)).
+    if focus_state.get().is_some_and(|f| f.root == Some(selected)) {
+        return;
     }
 
     let frame = GizmoFrame2d::from_global(sel_gtf, gizmo.tool, gizmo.space);
