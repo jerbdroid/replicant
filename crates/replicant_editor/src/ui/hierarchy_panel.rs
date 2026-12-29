@@ -251,6 +251,21 @@ impl Render for HierarchyPanel {
                     } else {
                         rgb(0x1c1f26)
                     })
+                    .hover(move |style| {
+                        if is_selected {
+                            style
+                        } else {
+                            style.bg(rgb(0x252b38))
+                        }
+                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _window, _cx| {
+                        let mut host = this.host.borrow_mut();
+                        if *hovered {
+                            host.set_hierarchy_hover(Some(entity));
+                        } else {
+                            host.clear_hierarchy_hover_if_eq(entity);
+                        }
+                    }))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if is_edit && event.click_count() == 2 && !row_is_focus_root {
                             let _ = this.host.borrow_mut().enter_entity_focus(entity);
@@ -464,6 +479,11 @@ impl Render for HierarchyPanel {
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
+                if !*hovered {
+                    this.host.borrow_mut().set_hierarchy_hover(None);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|_, event: &MouseDownEvent, _, cx| {

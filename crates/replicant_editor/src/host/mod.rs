@@ -577,6 +577,8 @@ pub struct EngineHost {
     project_epoch: u64,
     last_status: Option<String>,
     gizmo_drag: Option<GizmoDragSession>,
+    viewport_hovered: Option<Entity>,
+    hierarchy_hovered: Option<Entity>,
     script_build_handle: Option<ScriptBuildHandle>,
     script_build_epoch: u64,
     publish_handle: Option<PublishHandle>,
@@ -696,6 +698,8 @@ impl EngineHost {
             project_epoch: 0,
             last_status: None,
             gizmo_drag: None,
+            viewport_hovered: None,
+            hierarchy_hovered: None,
             script_build_handle: None,
             script_build_epoch: 0,
             publish_handle: None,
@@ -2642,19 +2646,43 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.sync_gizmo_selection();
     }
 
+    fn sync_gizmo_hover(&mut self) {
+        let sel = self.selected_entity();
+        let hovered = if self.editor_mode().is_edit() {
+            self.hierarchy_hovered
+                .or(self.viewport_hovered)
+                .filter(|&e| Some(e) != sel)
+        } else {
+            None
+        };
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.hovered = hovered;
+        }
+    }
+
     fn sync_gizmo_selection(&mut self) {
         let sel = self.selected_entity();
+        if self.viewport_hovered == sel {
+            self.viewport_hovered = None;
+        }
+        if self.hierarchy_hovered == sel {
+            self.hierarchy_hovered = None;
+        }
+        if !self.editor_mode().is_edit() {
+            self.viewport_hovered = None;
+            self.hierarchy_hovered = None;
+        }
         if let Some(app) = self.app.as_mut()
             && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
         {
             gizmo.selected = sel;
-            if gizmo.hovered == sel {
-                gizmo.hovered = None;
-            }
         }
+        self.sync_gizmo_hover();
     }
 
-    /// Returns the entity currently hovered in the 2D editor viewport, if any.
+    /// Returns the entity currently hovered in the editor (hierarchy or 2D viewport), if any.
     #[must_use]
     pub fn hovered_entity(&self) -> Option<Entity> {
         self.app
@@ -2663,13 +2691,30 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .and_then(|g| g.hovered)
     }
 
-    /// Clears the current 2D viewport hover entity.
-    pub fn clear_viewport_hover_2d(&mut self) {
-        if let Some(app) = self.app.as_mut()
-            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
-        {
-            gizmo.hovered = None;
+    /// Sets the entity currently hovered in the Hierarchy view for viewport highlighting.
+    pub fn set_hierarchy_hover(&mut self, entity: Option<Entity>) {
+        let target = if self.editor_mode().is_edit() {
+            entity.filter(|&e| Some(e) != self.selected_entity())
+        } else {
+            None
+        };
+        self.hierarchy_hovered = target;
+        self.sync_gizmo_hover();
+    }
+
+    /// Clears the Hierarchy hover entity only if it still matches `entity`, preventing stale
+    /// GPUI leave events from clobbering a newly hovered row.
+    pub fn clear_hierarchy_hover_if_eq(&mut self, entity: Entity) {
+        if self.hierarchy_hovered == Some(entity) {
+            self.hierarchy_hovered = None;
+            self.sync_gizmo_hover();
         }
+    }
+
+    /// Clears the current 2D viewport hover entity without disturbing an active hierarchy hover.
+    pub fn clear_viewport_hover_2d(&mut self) {
+        self.viewport_hovered = None;
+        self.sync_gizmo_hover();
     }
 
     /// Updates the hovered 2D entity under `cursor_logical` for smart selection highlighting.
@@ -2694,7 +2739,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let selected = self.selected_entity();
         let focus_root = self.focus_root();
         let edit_scene = self.edit_scene_id();
-        let Some(app) = self.app.as_mut() else {
+        let Some(app) = self.app.as_ref() else {
             return None;
         };
         let Some(editor_cam) = app.world().resource::<EditorCamera2d>().cloned() else {
@@ -2714,9 +2759,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 space,
             ) != GizmoAxis::None
         {
-            if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
-                gizmo.hovered = None;
-            }
+            self.viewport_hovered = None;
+            self.hierarchy_hovered = None;
+            self.sync_gizmo_hover();
             return None;
         }
 
@@ -2729,9 +2774,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .map_or(LayerMask::ALL, |l| l.mask());
         let picked = pick_entity_2d_in_layers(app.world(), world_pos, icon_radius, edit_layers);
         let hovered = picked.filter(|&e| Some(e) != selected);
-        if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
-            gizmo.hovered = hovered;
-        }
+        self.viewport_hovered = hovered;
+        // Pointer activity inside the viewport supersedes any lingering hierarchy hover.
+        self.hierarchy_hovered = None;
+        self.sync_gizmo_hover();
         hovered
     }
 
@@ -9669,6 +9715,71 @@ mod tests {
             Some(sprite_a)
         );
         host.clear_viewport_hover_2d();
+        assert_eq!(host.hovered_entity(), None);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn hierarchy_hover_highlight_tracks_entity_handles_leave_races_and_emits_shader_packet() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (160, 120),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let sprite_a = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn sprite_a")
+            .expect("sprite_a entity");
+        let sprite_b = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn sprite_b")
+            .expect("sprite_b entity");
+        host.select_entity(Some(sprite_a));
+        host.step_frame().unwrap();
+
+        // 1. Hovering the already-selected entity in the hierarchy is suppressed.
+        host.set_hierarchy_hover(Some(sprite_a));
+        assert_eq!(host.hovered_entity(), None);
+
+        // 2. Hovering an unselected sprite highlights it in the viewport.
+        host.set_hierarchy_hover(Some(sprite_b));
+        assert_eq!(host.hovered_entity(), Some(sprite_b));
+        host.step_frame().unwrap();
+        {
+            let frame_2d = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<Frame2dDraw>()
+                .unwrap();
+            assert_eq!(
+                frame_2d.unlit_packets().len(),
+                1,
+                "hierarchy-hovered sprite should emit 1 custom shader highlight packet"
+            );
+            assert_eq!(frame_2d.unlit_packets()[0].sort_key, u64::MAX);
+        }
+
+        // 3. Leaving the viewport must NOT clobber an active hierarchy hover.
+        host.clear_viewport_hover_2d();
+        assert_eq!(host.hovered_entity(), Some(sprite_b));
+
+        // 4. Stale leave event for a different row must NOT clear the active hierarchy hover.
+        host.clear_hierarchy_hover_if_eq(sprite_a);
+        assert_eq!(host.hovered_entity(), Some(sprite_b));
+
+        // 5. Selecting the hovered entity clears the hover highlight.
+        host.select_entity(Some(sprite_b));
+        assert_eq!(host.hovered_entity(), None);
+
+        // 6. Matching leave event clears the active hierarchy hover cleanly.
+        host.set_hierarchy_hover(Some(sprite_a));
+        assert_eq!(host.hovered_entity(), Some(sprite_a));
+        host.clear_hierarchy_hover_if_eq(sprite_a);
         assert_eq!(host.hovered_entity(), None);
 
         host.shutdown();
