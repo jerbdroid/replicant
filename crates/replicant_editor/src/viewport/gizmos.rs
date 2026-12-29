@@ -9,7 +9,8 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
     AssetServer, Camera2d, Color, DebugDraw, GlobalTransform, LightOccluder2d, PointLight2d,
-    ScalingMode2d, ShadowCullMode2d, Sprite, Transform, ViewportScale,
+    ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite, Transform, ViewportScale,
+    entity_visible_to_layers,
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
@@ -221,6 +222,9 @@ pub fn hit_test_gizmo_2d(
     let Some(gtf) = world.get::<GlobalTransform>(selected) else {
         return GizmoAxis::None;
     };
+    if !entity_visible_to_layers(world.get::<SceneMember>(selected), editor_cam.render_layers) {
+        return GizmoAxis::None;
+    }
     let frame = GizmoFrame2d::from_global(gtf, tool, space);
     let origin_px = editor_cam.world_to_screen(frame.origin_world, viewport_logical);
 
@@ -465,11 +469,16 @@ pub fn draw_editor_2d_gizmos_system(
     ),
     mut debug_draw: ResMut<DebugDraw>,
     (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
-        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Camera2d)>,
-        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &PointLight2d)>,
-        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &LightOccluder2d)>,
+        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Camera2d, Option<&SceneMember>)>,
+        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
+        cerberus::ecs::QueryView<(
+            Entity,
+            &GlobalTransform,
+            &LightOccluder2d,
+            Option<&SceneMember>,
+        )>,
         cerberus::ecs::QueryView<(&GlobalTransform, &Sprite)>,
-        cerberus::ecs::QueryView<&GlobalTransform>,
+        cerberus::ecs::QueryView<(&GlobalTransform, Option<&SceneMember>)>,
     ),
 ) {
     if *mode != ViewportMode::Mode2D || !editor_mode.is_edit() {
@@ -482,7 +491,10 @@ pub fn draw_editor_2d_gizmos_system(
 
     // 1. Game Camera2d viewport frame previews (skipping the active transient editor camera).
     let cam_color = Color::rgba(90, 210, 240, 200);
-    for (entity, gtf, cam) in world_cam_query.iter() {
+    for (entity, gtf, cam, member) in world_cam_query.iter() {
+        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+            continue;
+        }
         if gizmo.selected != Some(entity) && cam.active {
             continue;
         }
@@ -492,7 +504,10 @@ pub fn draw_editor_2d_gizmos_system(
     }
 
     // 2. PointLight2d radius rings and spotlight cone wedges.
-    for (entity, gtf, light) in light_query.iter() {
+    for (entity, gtf, light, member) in light_query.iter() {
+        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+            continue;
+        }
         let is_sel = gizmo.selected == Some(entity);
         let alpha = if is_sel { 230 } else { 110 };
         let color = if !light.enabled {
@@ -531,7 +546,10 @@ pub fn draw_editor_2d_gizmos_system(
 
     // 2b. LightOccluder2d segment wireframes.
     let mut resolved_segments = Vec::new();
-    for (entity, gtf, occluder) in occluder_query.iter() {
+    for (entity, gtf, occluder, member) in occluder_query.iter() {
+        if !entity_visible_to_layers(member, editor_cam.render_layers) {
+            continue;
+        }
         let sprite = sprite_query.get(entity).map(|(_, s)| s);
         occluder.resolve_segments_with_assets(sprite, Some(&assets), &mut resolved_segments);
         if resolved_segments.is_empty() {
@@ -583,9 +601,12 @@ pub fn draw_editor_2d_gizmos_system(
     let Some(selected) = gizmo.selected else {
         return;
     };
-    let Some(sel_gtf) = gtf_query.get(selected) else {
+    let Some((sel_gtf, sel_member)) = gtf_query.get(selected) else {
         return;
     };
+    if !entity_visible_to_layers(sel_member, editor_cam.render_layers) {
+        return;
+    }
 
     let sel_color = Color::rgba(255, 196, 61, 240);
     if let Some((_, sprite)) = sprite_query.get(selected) {
@@ -1405,6 +1426,120 @@ mod tests {
             world.get::<Sprite>(entity).unwrap().custom_size.unwrap(),
             Vec2::new(3.0, 2.0),
             1e-5,
+        );
+    }
+
+    #[test]
+    fn gizmos_only_draw_for_entities_visible_to_editor_camera_layers() {
+        use cerberus::scheduler::Schedule;
+        use replicant::{IsolationLayer, SceneId};
+
+        let layer_1 = IsolationLayer::new(1).unwrap();
+        let layer_2 = IsolationLayer::new(2).unwrap();
+        let scene_1 = SceneId::new(1, 0);
+        let scene_2 = SceneId::new(2, 0);
+
+        let mut world = World::new();
+        world.insert_resource(ViewportMode::Mode2D);
+        world.insert_resource(EditorMode::Edit);
+        world.insert_resource(EditorCamera2d {
+            render_layers: layer_2.mask(),
+            ..EditorCamera2d::default()
+        });
+        world.insert_resource(EditorGizmoState::default());
+        world.insert_resource(ViewportScale {
+            viewport_physical: (800, 600),
+            scale_factor: 1.0,
+        });
+        world.insert_resource(AssetServer::new());
+        world.insert_resource(DebugDraw::default());
+
+        // Level 1 entities: inactive camera, point light, light occluder.
+        let cam_l1 = spawn_spatial(&mut world, Transform::IDENTITY);
+        let mut inactive_cam = Camera2d::default();
+        inactive_cam.active = false;
+        world.add_component(cam_l1, inactive_cam).unwrap();
+        world
+            .add_component(cam_l1, SceneMember::new(scene_1, layer_1))
+            .unwrap();
+
+        let light_l1 = spawn_spatial(&mut world, Transform::IDENTITY);
+        world
+            .add_component(light_l1, PointLight2d::default())
+            .unwrap();
+        world
+            .add_component(light_l1, SceneMember::new(scene_1, layer_1))
+            .unwrap();
+
+        let occ_l1 = spawn_spatial(&mut world, Transform::IDENTITY);
+        world
+            .add_component(occ_l1, LightOccluder2d::rect(Vec2::new(2.0, 1.0)))
+            .unwrap();
+        world
+            .add_component(occ_l1, SceneMember::new(scene_1, layer_1))
+            .unwrap();
+
+        // Level 2 entity: only an active Camera2d (which is skipped unless selected).
+        let cam_l2 = spawn_spatial(&mut world, Transform::IDENTITY);
+        world.add_component(cam_l2, Camera2d::default()).unwrap();
+        world
+            .add_component(cam_l2, SceneMember::new(scene_2, layer_2))
+            .unwrap();
+
+        let mut builder = Schedule::builder();
+        builder.add_system(draw_editor_2d_gizmos_system);
+        let mut schedule = builder.build().unwrap();
+
+        // Viewing Level 2: none of Level 1's gizmos should be drawn.
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<DebugDraw>().unwrap().segment_count(),
+            0,
+            "Level 1 gizmos must not bleed into Level 2 viewport"
+        );
+
+        // Even if a Level 1 entity is still in EditorGizmoState::selected, it must not draw or hit-test.
+        world.resource_mut::<EditorGizmoState>().unwrap().selected = Some(occ_l1);
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<DebugDraw>().unwrap().segment_count(),
+            0,
+            "Selected entity from another scene layer must not draw gizmos"
+        );
+        let editor_cam = world.resource::<EditorCamera2d>().unwrap().clone();
+        let origin_px = editor_cam.world_to_screen(Vec2::ZERO, Vec2::new(800.0, 600.0));
+        assert_eq!(
+            hit_test_gizmo_2d(
+                &world,
+                &editor_cam,
+                Vec2::new(800.0, 600.0),
+                origin_px,
+                occ_l1,
+                GizmoTool::Move,
+                GizmoSpace::World,
+            ),
+            GizmoAxis::None
+        );
+
+        // Switching the editor camera to Level 1 should draw Level 1's gizmos.
+        world.resource_mut::<EditorCamera2d>().unwrap().render_layers = layer_1.mask();
+        world.resource_mut::<EditorGizmoState>().unwrap().selected = None;
+        schedule.run(&mut world);
+        assert!(
+            world.resource::<DebugDraw>().unwrap().segment_count() > 0,
+            "Level 1 gizmos should draw when viewing Level 1"
+        );
+
+        // Marking Level 1 entities hidden (`visible: false`) should suppress their gizmos too.
+        world.insert_resource(DebugDraw::default());
+        for entity in [cam_l1, light_l1, occ_l1] {
+            world.get_mut::<SceneMember>(entity).unwrap().visible = false;
+        }
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<DebugDraw>().unwrap().segment_count(),
+            0,
+            "Hidden scene members must not draw gizmos"
         );
     }
 }
