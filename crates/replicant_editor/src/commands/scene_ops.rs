@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use cerberus::ecs::{Entity, World};
-use glam::{Mat4, Vec2};
+use glam::{Mat4, Vec2, Vec3};
 use replicant::scene::{Camera, DirectionalLight, PointLight, SpotLight};
 use replicant::{
     AmbientLight2d, AssetServer, Camera2d, Children, Color, DeserializeContext, EntityMap, Name,
@@ -487,6 +487,97 @@ impl EditorCommand for ReparentEntityCommand {
             && let Some(tf) = world.get_mut::<Transform>(self.entity)
         {
             *tf = old_tf;
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Atomically shifts `root`'s origin (pivot) by `local_delta` in `root`'s local coordinate
+/// space while counter-shifting all direct spatial [`Children`] by `-local_delta` so every
+/// child preserves its exact scene-space world transform.
+pub struct RecenterOriginCommand {
+    root: Entity,
+    before_root: Transform,
+    after_root: Transform,
+    children_before_after: Vec<(Entity, Transform, Transform)>,
+}
+
+impl RecenterOriginCommand {
+    /// Constructs a [`RecenterOriginCommand`] shifting `root`'s local origin by `local_delta`.
+    pub fn from_local_delta(
+        world: &World,
+        root: Entity,
+        local_delta: Vec3,
+    ) -> Result<Self, String> {
+        if !world.is_alive(root) {
+            return Err("Target entity is not alive".to_string());
+        }
+        let before_root = *world
+            .get::<Transform>(root)
+            .ok_or_else(|| "Target entity has no Transform component".to_string())?;
+        let parent_space_shift = before_root.rotation * (before_root.scale * local_delta);
+        let after_root = Transform {
+            translation: before_root.translation + parent_space_shift,
+            ..before_root
+        };
+
+        let mut children_before_after = Vec::new();
+        if let Some(children) = world.get::<Children>(root) {
+            for &child in children.as_slice() {
+                if world.is_alive(child)
+                    && let Some(&before_child) = world.get::<Transform>(child)
+                {
+                    let after_child = Transform {
+                        translation: before_child.translation - local_delta,
+                        ..before_child
+                    };
+                    children_before_after.push((child, before_child, after_child));
+                }
+            }
+        }
+
+        Ok(Self {
+            root,
+            before_root,
+            after_root,
+            children_before_after,
+        })
+    }
+}
+
+impl EditorCommand for RecenterOriginCommand {
+    fn description(&self) -> &str {
+        "Recenter Origin"
+    }
+
+    fn apply(&mut self, world: &mut World) -> Result<(), String> {
+        if let Some(tf) = world.get_mut::<Transform>(self.root) {
+            *tf = self.after_root;
+        } else {
+            return Err("Root entity has no Transform component".to_string());
+        }
+        for &(child, _, after_tf) in &self.children_before_after {
+            if let Some(tf) = world.get_mut::<Transform>(child) {
+                *tf = after_tf;
+            }
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if let Some(tf) = world.get_mut::<Transform>(self.root) {
+            *tf = self.before_root;
+        } else {
+            return Err("Root entity has no Transform component".to_string());
+        }
+        for &(child, before_tf, _) in &self.children_before_after {
+            if let Some(tf) = world.get_mut::<Transform>(child) {
+                *tf = before_tf;
+            }
         }
         Ok(())
     }

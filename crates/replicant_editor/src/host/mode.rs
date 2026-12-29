@@ -72,6 +72,17 @@ impl PlaySessionSnapshot {
         Ok(Self { document })
     }
 
+    /// Captures only `root` and its descendant subtree (for Play Focused Entity).
+    pub fn capture_subtree(world: &World, root: Entity) -> Result<Self, String> {
+        let reg = world
+            .resource::<SceneTypeRegistry>()
+            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+        let mut opts = SaveOptions::subtree(root);
+        opts.include_resources = false;
+        let document = save_world(world, reg, &opts).map_err(|e| e.to_string())?;
+        Ok(Self { document })
+    }
+
     /// Spawns this snapshot into a brand-new dedicated [`SceneId`] isolation layer for
     /// non-destructive Play-In-Editor execution, returning `(pie_scene_id, roots)`.
     pub fn spawn_isolated_pie(

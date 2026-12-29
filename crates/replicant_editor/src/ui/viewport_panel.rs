@@ -534,6 +534,48 @@ impl Render for ViewportPanel {
             right_controls = right_controls
                 .child(
                     div()
+                        .id("focus-recenter-origin-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x1e293b))
+                        .text_xs()
+                        .text_color(rgb(0xcbd5e1))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.host.borrow_mut().recenter_focus_origin_to_bounds();
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child("Recenter"),
+                )
+                .child(
+                    div()
+                        .id("focus-play-entity-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(rgb(0x14532d))
+                        .text_xs()
+                        .text_color(rgb(0xdcfce7))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.host.borrow_mut().enter_play_focused_entity();
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }))
+                        .child("▶ Play"),
+                )
+                .child(
+                    div()
                         .id("focus-studio-light-btn")
                         .px(px(6.0))
                         .py(px(2.0))

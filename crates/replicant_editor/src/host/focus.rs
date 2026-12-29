@@ -378,12 +378,15 @@ pub struct EditorFocusPresentation {
     pub overridden_scene: Option<SceneId>,
     /// Original scene `AmbientLight2d` saved before applying the studio-lighting override.
     pub saved_ambient_2d: Option<AmbientLight2d>,
+    /// Original global `Res<AmbientLight2d>` saved before applying the studio-lighting override
+    /// (used by the transient `EditorCamera2D`, which has no `SceneMember`).
+    pub saved_global_ambient_2d: Option<AmbientLight2d>,
 }
 
 impl EditorFocusPresentation {
-    /// Temporarily applies bright neutral studio ambient lighting to `scene_id` without
-    /// mutating the saved scene baseline (the original `AmbientLight2d` is preserved for
-    /// guaranteed restoration on exit, save, tab switch, or PIE).
+    /// Temporarily applies bright neutral studio ambient lighting to `scene_id` and the global
+    /// `AmbientLight2d` resource without mutating the saved scene baseline (the originals are
+    /// preserved for guaranteed restoration on exit, save, tab switch, or PIE).
     pub fn apply_studio_ambient(&mut self, world: &mut World, scene_id: SceneId) {
         if self.overridden_scene == Some(scene_id) && self.saved_ambient_2d.is_some() {
             return;
@@ -391,33 +394,50 @@ impl EditorFocusPresentation {
         // Restore any previously overridden scene first.
         self.restore_ambient(world);
 
-        let Some(mgr) = world.resource_mut::<SceneManager>() else {
-            return;
-        };
-        let Some(ctx) = mgr.context_mut(scene_id) else {
-            return;
-        };
-        let orig = ctx.ambient_2d;
-        self.saved_ambient_2d = Some(orig);
-        self.overridden_scene = Some(scene_id);
-        ctx.ambient_2d = AmbientLight2d {
+        let base_orig = world
+            .resource::<SceneManager>()
+            .and_then(|mgr| mgr.context(scene_id))
+            .map(|ctx| ctx.ambient_2d);
+        let global_orig = world.resource::<AmbientLight2d>().copied();
+
+        let studio = AmbientLight2d {
+            enabled: true,
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
-            ..orig
+            exposure: 1.0,
+            light_mask: u32::MAX,
+            ..base_orig.or(global_orig).unwrap_or_default()
         };
+
+        if let Some(orig) = base_orig
+            && let Some(mgr) = world.resource_mut::<SceneManager>()
+            && let Some(ctx) = mgr.context_mut(scene_id)
+        {
+            self.saved_ambient_2d = Some(orig);
+            self.overridden_scene = Some(scene_id);
+            ctx.ambient_2d = studio;
+        }
+        if let Some(orig_global) = global_orig
+            && let Some(global_res) = world.resource_mut::<AmbientLight2d>()
+        {
+            self.saved_global_ambient_2d = Some(orig_global);
+            *global_res = studio;
+        }
     }
 
-    /// Idempotently restores the saved scene `AmbientLight2d`, if currently overridden.
+    /// Idempotently restores the saved scene and global `AmbientLight2d`, if currently overridden.
     pub fn restore_ambient(&mut self, world: &mut World) {
-        let (Some(scene_id), Some(orig)) =
+        if let (Some(scene_id), Some(orig)) =
             (self.overridden_scene.take(), self.saved_ambient_2d.take())
-        else {
-            return;
-        };
-        if let Some(mgr) = world.resource_mut::<SceneManager>()
+            && let Some(mgr) = world.resource_mut::<SceneManager>()
             && let Some(ctx) = mgr.context_mut(scene_id)
         {
             ctx.ambient_2d = orig;
+        }
+        if let Some(orig_global) = self.saved_global_ambient_2d.take()
+            && let Some(global_res) = world.resource_mut::<AmbientLight2d>()
+        {
+            *global_res = orig_global;
         }
     }
 }

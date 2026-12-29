@@ -1600,6 +1600,14 @@ impl EditorWorkspace {
                 let _ = self.host.borrow_mut().duplicate_selected();
                 self.notify_all(cx);
             }
+            "scene.recenter_focus_origin" => {
+                let _ = self.host.borrow_mut().recenter_focus_origin_to_bounds();
+                self.notify_all(cx);
+            }
+            "scene.play_focused" => {
+                let _ = self.host.borrow_mut().enter_play_focused_entity();
+                self.notify_all(cx);
+            }
             // Scripts
             "scripts.build" => {
                 let _ = self.host.borrow_mut().build_scripts();

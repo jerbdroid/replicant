@@ -4,11 +4,12 @@ use cerberus::ecs::{Entity, QueryView};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Vec2, Vec3};
 use replicant::{
-    Camera2d, Color, DebugDraw, LayerMask, ScalingMode2d, SceneMember, Transform, ViewportScale,
-    camera_is_visible, entity_visible_to_layers,
+    Camera2d, Color, DebugDraw, LayerMask, OptRes, ScalingMode2d, SceneMember, Transform,
+    ViewportScale, camera_is_visible, entity_visible_to_layers,
 };
 
 use super::ViewportMode;
+use crate::host::focus::EditorFocusState;
 use crate::host::mode::EditorMode;
 
 /// Zero-sized marker tag attached to the editor's transient `Camera2d` entity.
@@ -182,11 +183,15 @@ pub fn sync_editor_camera_2d_system(
 }
 
 /// Draws an adaptive 2D world grid and X/Y origin axes via [`DebugDraw`] when in 2D edit mode.
+///
+/// Uses a subtle teal tint when Entity Focus Mode is active so focus-origin axes are visually
+/// distinct from full-scene world space.
 pub fn draw_editor_2d_grid_system(
     editor_cam: Res<EditorCamera2d>,
     mode: Res<ViewportMode>,
     editor_mode: Res<EditorMode>,
     scale: Res<ViewportScale>,
+    focus_state: OptRes<EditorFocusState>,
     mut debug_draw: ResMut<DebugDraw>,
 ) {
     if *mode != ViewportMode::Mode2D || !editor_mode.is_edit() || !editor_cam.show_grid {
@@ -215,8 +220,18 @@ pub fn draw_editor_2d_grid_system(
     let min_y = top_left.y.min(bottom_right.y);
     let max_y = top_left.y.max(bottom_right.y);
 
-    let minor_color = Color::rgba(72, 77, 92, 115);
-    let major_color = Color::rgba(97, 107, 128, 166);
+    let is_focused = focus_state.get().is_some_and(EditorFocusState::is_focused);
+    let (minor_color, major_color) = if is_focused {
+        (
+            Color::rgba(45, 95, 102, 115),
+            Color::rgba(56, 148, 152, 175),
+        )
+    } else {
+        (
+            Color::rgba(72, 77, 92, 115),
+            Color::rgba(97, 107, 128, 166),
+        )
+    };
     let x_axis_color = Color::rgba(217, 71, 82, 230);
     let y_axis_color = Color::rgba(77, 204, 107, 230);
 

@@ -142,6 +142,20 @@ const COMMANDS: &[PaletteCommand] = &[
         when: CommandWhen::HasSelectedEntity,
     },
     PaletteCommand {
+        id: "scene.recenter_focus_origin",
+        category: "Scene",
+        label: "Recenter Focused Entity Origin",
+        shortcut: None,
+        when: CommandWhen::InFocusMode,
+    },
+    PaletteCommand {
+        id: "scene.play_focused",
+        category: "Scene",
+        label: "Play Focused Entity",
+        shortcut: None,
+        when: CommandWhen::InFocusMode,
+    },
+    PaletteCommand {
         id: "scene.rename",
         category: "Scene",
         label: "Rename Active Scene",

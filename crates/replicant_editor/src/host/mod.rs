@@ -64,8 +64,8 @@ use replicant_publish::{
 
 use crate::commands::{
     DeleteEntityCommand, DuplicateOptions, DuplicateSubtreeCommand, EditorCommand, EntityPreset,
-    ReparentEntityCommand, ResizeSpriteCommand, SetComponentCommand, SetTransformCommand,
-    SpawnEntityCommand, UndoStack,
+    RecenterOriginCommand, ReparentEntityCommand, ResizeSpriteCommand, SetComponentCommand,
+    SetTransformCommand, SpawnEntityCommand, UndoStack,
 };
 use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
@@ -3810,6 +3810,87 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
     }
 
+    /// Shifts `root`'s origin (pivot) by `local_delta` in `root`'s local space while
+    /// counter-shifting direct children by `-local_delta` so every child keeps its exact
+    /// world-space placement. Undoable as a single compound command.
+    pub fn recenter_entity_origin(
+        &mut self,
+        root: Entity,
+        local_delta: glam::Vec3,
+    ) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot recenter origin while in Play mode".to_string());
+        }
+        if local_delta.length_squared() <= 1e-10 {
+            self.last_status = Some("Origin already centered".to_string());
+            return Ok(());
+        }
+        let cmd = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            RecenterOriginCommand::from_local_delta(app.world(), root, local_delta)?
+        };
+        self.execute_command(Box::new(cmd))?;
+        if let Some(app) = self.app.as_mut() {
+            invalidate_subtree_transform_caches(app.world_mut(), root);
+        }
+        self.last_status = Some("Recentered entity origin".to_string());
+        Ok(())
+    }
+
+    /// Recenters the active focus root's origin onto the geometric center of its focus-space
+    /// renderable bounds (falling back to the centroid of its direct children if no renderable
+    /// bounds exist).
+    pub fn recenter_focus_origin_to_bounds(&mut self) -> Result<(), String> {
+        let Some(root) = self.focus_root() else {
+            return Err("Not in Entity Focus Mode".to_string());
+        };
+        let delta = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            let world = app.world();
+            let sprite_ppu = world
+                .resource::<EditorCamera2d>()
+                .map_or(32.0, EditorCamera2d::sprite_ppu);
+            if let Some((min, max)) = compute_focus_subtree_bounds_2d(world, root, sprite_ppu) {
+                let center = (min + max) * 0.5;
+                glam::Vec3::new(center.x, center.y, 0.0)
+            } else if let Some(children) = world.get::<Children>(root) {
+                let mut sum = glam::Vec3::ZERO;
+                let mut count = 0u32;
+                for &ch in children.as_slice() {
+                    if let Some(tf) = world.get::<Transform>(ch) {
+                        sum += tf.translation;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    sum / (count as f32)
+                } else {
+                    glam::Vec3::ZERO
+                }
+            } else {
+                glam::Vec3::ZERO
+            }
+        };
+        self.recenter_entity_origin(root, delta)?;
+        if self.viewport_mode() == ViewportMode::Mode2D
+            && let Some(app) = self.app.as_mut()
+        {
+            let world = app.world_mut();
+            let viewport_logical = world
+                .resource::<ViewportScale>()
+                .map_or(Vec2::new(960.0, 600.0), ViewportScale::viewport_logical);
+            if let Some(mut cam) = world.remove_resource::<EditorCamera2d>() {
+                frame_editor_camera_2d_for_focus(world, root, &mut cam, viewport_logical);
+                world.insert_resource(cam);
+            }
+        }
+        Ok(())
+    }
+
     /// Captures the edit-mode scene and enters live Play-In-Editor simulation inside a
     /// dedicated [`SceneId`] isolation layer, leaving the Edit scene intact and frozen in memory.
     pub fn enter_play_mode(&mut self) -> Result<(), String> {
@@ -3817,18 +3898,56 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             return Ok(());
         }
         let edit_scene = self.edit_scene_id();
+        // Suspend any temporary Studio Lighting ambient override before snapshotting the scene.
+        self.restore_focus_presentation_ambient();
+        let snapshot = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            PlaySessionSnapshot::capture_scene(app.world(), edit_scene)?
+        };
+        self.enter_play_with_snapshot(snapshot, false, "Entered Play mode (isolated PIE layer)")
+    }
+
+    /// Launches an isolated Play-In-Editor session containing **only** the currently focused
+    /// entity's subtree centered at `Transform::IDENTITY`, leaving the outer scene untouched.
+    pub fn enter_play_focused_entity(&mut self) -> Result<(), String> {
+        if self.editor_mode().is_playing_or_paused() {
+            return Ok(());
+        }
+        let Some(root) = self.focus_root() else {
+            return Err("Enter Entity Focus Mode to play a focused entity".to_string());
+        };
+        self.restore_focus_presentation_ambient();
+        let snapshot = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            PlaySessionSnapshot::capture_subtree(app.world(), root)?
+        };
+        self.enter_play_with_snapshot(
+            snapshot,
+            true,
+            "Entered Play Focused Entity (isolated subtree PIE)",
+        )
+    }
+
+    fn enter_play_with_snapshot(
+        &mut self,
+        snapshot: PlaySessionSnapshot,
+        reset_roots_to_identity: bool,
+        status_msg: &str,
+    ) -> Result<(), String> {
+        let edit_scene = self.edit_scene_id();
         let tab_source_path = self.active_tab().path.as_ref().and_then(|abs| {
             let root = self.assets_root.as_ref()?;
             let rel = abs.strip_prefix(root).ok()?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             AssetPath::parse(&rel_str).ok()
         });
-        // Suspend any temporary Studio Lighting ambient override before snapshotting the scene.
-        self.restore_focus_presentation_ambient();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
-        let snapshot = PlaySessionSnapshot::capture_scene(app.world(), edit_scene)?;
 
         // Deactivate (pause + hide) the Edit scene non-destructively.
         if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
@@ -3847,6 +3966,14 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         // Spawn the live PIE session into its own dedicated IsolationLayer.
         let (pie_scene, pie_roots) =
             snapshot.spawn_isolated_pie(app.world_mut(), edit_scene, tab_source_path)?;
+        if reset_roots_to_identity {
+            for &r in &pie_roots {
+                if let Some(tf) = app.world_mut().get_mut::<Transform>(r) {
+                    *tf = Transform::IDENTITY;
+                }
+                invalidate_subtree_transform_caches(app.world_mut(), r);
+            }
+        }
         let session_id = PlaySessionId(self.next_play_session_id);
         self.next_play_session_id = self.next_play_session_id.wrapping_add(1).max(1);
         self.pie_scene = Some(pie_scene);
@@ -3883,7 +4010,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.sync_gizmo_selection();
         self.sync_editor_focus_state();
         self.invalidate_lighting_2d_history();
-        self.last_status = Some("Entered Play mode (isolated PIE layer)".to_string());
+        self.last_status = Some(status_msg.to_string());
         Ok(())
     }
 
@@ -8789,6 +8916,23 @@ mod tests {
 
         // 3. Save scene DURING Focus Mode with Studio Lighting active: must be byte-identical!
         host.step_frame().unwrap();
+        {
+            let staging = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<replicant::FrameLight2dStaging>()
+                .unwrap();
+            assert!(staging.active);
+            assert!(
+                (staging.ambient_rgb[0] - 1.0).abs() < 1e-4
+                    && (staging.ambient_rgb[1] - 1.0).abs() < 1e-4
+                    && (staging.ambient_rgb[2] - 1.0).abs() < 1e-4,
+                "Studio Lighting must actually reach FrameLight2dStaging::ambient_rgb (got {:?})",
+                staging.ambient_rgb
+            );
+        }
         host.save_scene_to_path(&path_during).unwrap();
         let ron_during = std::fs::read_to_string(&path_during).unwrap();
         assert_eq!(
@@ -9158,5 +9302,115 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn phase8_focus_recenter_origin_preserves_world_positions_and_play_focused_entity() {
+        use glam::{Quat, Vec3};
+        use replicant::{SpriteExtractionStats, compute_world_mat4};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let outer_sprite = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .unwrap()
+            .unwrap();
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let child_a = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let child_b = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(outer_sprite).unwrap() = Transform::from_xyz(0.0, 0.0, 0.0);
+            *world.get_mut::<Transform>(focus_root).unwrap() = Transform {
+                translation: Vec3::new(10.0, 5.0, 0.0),
+                rotation: Quat::from_rotation_z(0.75),
+                scale: Vec3::new(2.0, 0.5, 1.0),
+            };
+            *world.get_mut::<Transform>(child_a).unwrap() = Transform::from_xyz(4.0, 2.0, 0.0);
+            *world.get_mut::<Transform>(child_b).unwrap() = Transform::from_xyz(8.0, 6.0, 0.0);
+        }
+
+        // Snapshot true world matrices of both children BEFORE recentering.
+        let (world_a_before, world_b_before, root_tf_before) = {
+            let world = host.app.as_ref().unwrap().world();
+            (
+                compute_world_mat4(world, child_a),
+                compute_world_mat4(world, child_b),
+                *world.get::<Transform>(focus_root).unwrap(),
+            )
+        };
+
+        // Enter Focus Mode and recenter origin onto the children's centroid (6, 4, 0).
+        host.enter_entity_focus(focus_root).unwrap();
+        host.recenter_focus_origin_to_bounds().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            // Children keep their EXACT scene-space world matrices!
+            assert!(compute_world_mat4(world, child_a).abs_diff_eq(world_a_before, 1e-4));
+            assert!(compute_world_mat4(world, child_b).abs_diff_eq(world_b_before, 1e-4));
+            // In focus space, children are now symmetric around (0, 0): (-2, -2) and (+2, +2).
+            assert!(
+                world
+                    .get::<Transform>(child_a)
+                    .unwrap()
+                    .translation
+                    .abs_diff_eq(Vec3::new(-2.0, -2.0, 0.0), 1e-4)
+            );
+            assert!(
+                world
+                    .get::<Transform>(child_b)
+                    .unwrap()
+                    .translation
+                    .abs_diff_eq(Vec3::new(2.0, 2.0, 0.0), 1e-4)
+            );
+        }
+
+        // Single undo restores both root and all direct children atomically.
+        host.undo().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(*world.get::<Transform>(focus_root).unwrap(), root_tf_before);
+            assert!(
+                world
+                    .get::<Transform>(child_a)
+                    .unwrap()
+                    .translation
+                    .abs_diff_eq(Vec3::new(4.0, 2.0, 0.0), 1e-4)
+            );
+        }
+
+        // Redo recentering so both children sit symmetrically at (-2,-2) and (+2,+2), then
+        // Play Focused Entity launches isolated PIE with ONLY the focused subtree (3 entities, 2 sprites).
+        host.redo().unwrap();
+        host.enter_play_focused_entity().unwrap();
+        host.step_frame().unwrap();
+        {
+            assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 3);
+            let world = host.app.as_ref().unwrap().world();
+            let stats = world.resource::<SpriteExtractionStats>().unwrap();
+            assert_eq!(
+                stats.submitted_sprites, 2,
+                "Play Focused Entity must only spawn the focused subtree (excluding outer_sprite)"
+            );
+        }
+        host.stop_play_mode().unwrap();
+        assert_eq!(host.focus_root(), Some(focus_root));
+
+        host.shutdown();
     }
 }
