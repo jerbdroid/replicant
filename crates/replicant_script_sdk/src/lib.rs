@@ -14,6 +14,7 @@ pub mod collision;
 pub mod query;
 pub mod schema;
 pub(crate) mod storage;
+pub mod svg_anim;
 pub mod types;
 pub mod value;
 pub mod wasm_abi;
@@ -39,6 +40,9 @@ pub use replicant_script_macros::{
 pub use schema::{
     HasPropertySchema, PropertyFieldDesc, PropertyKind, PropertySchema, ScriptComponent,
     ScriptComponentDomain, ScriptModuleManifest, ScriptTypeKind, ScriptTypeManifest,
+};
+pub use svg_anim::{
+    SVG_ANIM_COMMAND_CHANNEL, SVG_ANIM_EVENT_CHANNEL, ScriptSvgAnimCommand, ScriptSvgAnimEvent,
 };
 pub use types::{
     SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
@@ -67,6 +71,9 @@ pub mod prelude {
     };
     pub use crate::query::{Mut, With, Without};
     pub use crate::schema::{HasPropertySchema, ScriptComponent, ScriptComponentDomain};
+    pub use crate::svg_anim::{
+        SVG_ANIM_COMMAND_CHANNEL, SVG_ANIM_EVENT_CHANNEL, ScriptSvgAnimCommand, ScriptSvgAnimEvent,
+    };
     pub use crate::types::{
         SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
         SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, ScriptEntity,

@@ -561,6 +561,9 @@ impl Plugin for Sprite2dPlugin {
             server.register_loader(ParticleEffect2dLoader);
             server.register_loader(SvgAssetLoader::default());
         }
+        if !app.is_plugin_added::<crate::scene::SvgAnim2dPlugin>() {
+            app.add_plugins(crate::scene::SvgAnim2dPlugin);
+        }
     }
 
     fn finish(&self, app: &mut App) -> Result<(), AppError> {
