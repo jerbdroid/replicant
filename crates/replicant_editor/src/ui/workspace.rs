@@ -48,7 +48,8 @@ use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
     QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, ScriptFileRenamed, TitleBar, TitleBarAction, TopMenu, ViewportPanel,
+    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, TitleBar, TitleBarAction,
+    TopMenu, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -242,6 +243,7 @@ pub struct EditorWorkspace {
     active_resize: Option<ResizeDrag>,
     active_menu: ActiveMenu,
     hierarchy_context_menu: Option<HierarchyContextMenuRequest>,
+    scripts_context_menu: Option<ScriptsContextMenuRequest>,
     new_project_modal: Option<NewProjectModalState>,
     modal_cursor_blink: CursorBlink,
     delete_project_modal: Option<DeleteProjectModalState>,
@@ -332,6 +334,14 @@ impl EditorWorkspace {
             |this, _, req: &HierarchyContextMenuRequest, cx| {
                 this.close_menus(cx);
                 this.hierarchy_context_menu = Some(req.clone());
+                cx.notify();
+            },
+        );
+        let sub_a_ctx = cx.subscribe(
+            &asset_browser,
+            |this, _, req: &ScriptsContextMenuRequest, cx| {
+                this.close_menus(cx);
+                this.scripts_context_menu = Some(*req);
                 cx.notify();
             },
         );
@@ -507,6 +517,7 @@ impl EditorWorkspace {
             active_resize: None,
             active_menu: ActiveMenu::None,
             hierarchy_context_menu: None,
+            scripts_context_menu: None,
             new_project_modal: None,
             modal_cursor_blink: CursorBlink::new(),
             delete_project_modal: None,
@@ -521,6 +532,7 @@ impl EditorWorkspace {
                 sub_v,
                 sub_s,
                 sub_a,
+                sub_a_ctx,
                 sub_open,
                 sub_open_inp,
                 sub_ren_a,
@@ -555,6 +567,7 @@ impl EditorWorkspace {
         if menu != ActiveMenu::None {
             self.prune_missing_recents();
             self.hierarchy_context_menu = None;
+            self.scripts_context_menu = None;
         }
         self.active_menu = menu;
         let active_top_menu = match menu {
@@ -570,7 +583,8 @@ impl EditorWorkspace {
     }
 
     fn close_menus(&mut self, cx: &mut Context<Self>) {
-        let had_ctx = self.hierarchy_context_menu.take().is_some();
+        let had_ctx = self.hierarchy_context_menu.take().is_some()
+            | self.scripts_context_menu.take().is_some();
         if self.active_menu != ActiveMenu::None {
             self.set_active_menu(ActiveMenu::None, cx);
         } else if had_ctx {
@@ -1502,9 +1516,14 @@ impl EditorWorkspace {
             }
             // Play-in-Editor
             "play.start" => {
-                if let Err(err) = self.host.borrow_mut().enter_play_mode() {
+                let mut host = self.host.borrow_mut();
+                if let Err(err) = host.build_scripts() {
+                    log::error!("Failed to start script build before Play: {err}");
+                }
+                if let Err(err) = host.enter_play_mode() {
                     log::error!("Enter play mode failed: {err}");
                 }
+                drop(host);
                 self.notify_all(cx);
             }
             "play.toggle_pause" => {
@@ -2088,7 +2107,10 @@ impl EditorWorkspace {
                 cx.notify();
                 return;
             }
-            if self.active_menu != ActiveMenu::None || self.hierarchy_context_menu.is_some() {
+            if self.active_menu != ActiveMenu::None
+                || self.hierarchy_context_menu.is_some()
+                || self.scripts_context_menu.is_some()
+            {
                 self.close_menus(cx);
                 return;
             }
@@ -2431,40 +2453,7 @@ impl Render for EditorWorkspace {
                             window.focus(&fh, cx);
                             cx.notify();
                         }),
-                    ))
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
-                    .child(toolbar_btn(
-                        "new-ecs-script-btn",
-                        "+ ECS Script",
-                        false,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            let res = this.host.borrow_mut().create_ecs_system_script();
-                            if let Err(err) = res {
-                                log::error!("Failed to create global ECS script: {err}");
-                            } else {
-                                this.open_pending_created_script(cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child({
-                        let building = self.host.borrow().is_building_scripts();
-                        toolbar_btn(
-                            "build-scripts-btn",
-                            if building {
-                                "Building..."
-                            } else {
-                                "Build Scripts"
-                            },
-                            building,
-                            !building,
-                            cx.listener(|this, _, _, cx| {
-                                let _ = this.host.borrow_mut().build_scripts();
-                                cx.notify();
-                            }),
-                        )
-                    }),
+                    )),
             )
             .child(
                 div()
@@ -3091,6 +3080,13 @@ impl Render for EditorWorkspace {
                 &req,
                 viewport_mode,
                 is_edit,
+                window,
+                cx,
+            ));
+        } else if let Some(req) = self.scripts_context_menu {
+            root = root.child(self.render_scripts_context_menu(
+                &req,
+                has_project,
                 window,
                 cx,
             ));
@@ -3733,6 +3729,92 @@ impl EditorWorkspace {
             .child(menu)
     }
 
+    fn render_scripts_context_menu(
+        &self,
+        req: &ScriptsContextMenuRequest,
+        has_project: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const MENU_WIDTH: f32 = 220.0;
+        const ESTIMATED_HEIGHT: f32 = 100.0;
+        const MARGIN: f32 = 8.0;
+
+        let win_size = window.viewport_size();
+        let win_w = f32::from(win_size.width);
+        let win_h = f32::from(win_size.height);
+        let left = f32::from(req.position.x).clamp(MARGIN, (win_w - MENU_WIDTH - MARGIN).max(MARGIN));
+        let top = f32::from(req.position.y).clamp(
+            TITLE_BAR_HEIGHT + 2.0,
+            (win_h - ESTIMATED_HEIGHT - MARGIN).max(TITLE_BAR_HEIGHT + 2.0),
+        );
+
+        let menu = div()
+            .id("scripts-context-menu")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(MENU_WIDTH))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Scripts"))
+            .child(menu_item(
+                "scripts-ctx-new-ecs",
+                "New ECS Script",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let res = this.host.borrow_mut().create_ecs_system_script();
+                    match res {
+                        Ok(_) => this.open_pending_created_script(cx),
+                        Err(err) => log::error!("Failed to create global ECS script: {err}"),
+                    }
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "scripts-ctx-new-behavior",
+                "New Behavior Script",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let res = this.host.borrow_mut().create_entity_behavior_script();
+                    match res {
+                        Ok(_) => this.open_pending_created_script(cx),
+                        Err(err) => log::error!("Create behavior script failed: {err}"),
+                    }
+                    this.notify_all(cx);
+                }),
+            ));
+
+        div()
+            .id("scripts-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                }),
+            )
+            .child(menu)
+    }
+
     fn render_menu_bar_dropdown(
         &self,
         top_menu: TopMenu,
@@ -4302,6 +4384,36 @@ impl EditorWorkspace {
                 }),
             ))
             .child(menu_item(
+                "menu-new-ecs-script",
+                "New ECS Script",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let res = this.host.borrow_mut().create_ecs_system_script();
+                    match res {
+                        Ok(_) => this.open_pending_created_script(cx),
+                        Err(err) => log::error!("Failed to create global ECS script: {err}"),
+                    }
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-new-behavior-script",
+                "New Behavior Script",
+                None,
+                has_project,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let res = this.host.borrow_mut().create_entity_behavior_script();
+                    match res {
+                        Ok(_) => this.open_pending_created_script(cx),
+                        Err(err) => log::error!("Create behavior script failed: {err}"),
+                    }
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
                 "menu-build-scripts",
                 "Build Scripts",
                 Some("Ctrl+B"),
@@ -4781,6 +4893,9 @@ impl EditorWorkspace {
         };
         // Save the active scene before packing assets so published output includes latest edits.
         self.do_save(cx);
+        if let Err(err) = self.host.borrow_mut().build_scripts() {
+            log::error!("Failed to start script build before Publish: {err}");
+        }
         let options = PublishOptions {
             output_dir: Some(modal.output_dir),
             bundle_mode_override: Some(modal.bundle_mode),

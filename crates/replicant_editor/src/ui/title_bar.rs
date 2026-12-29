@@ -430,7 +430,11 @@ impl Render for TitleBar {
                         if is_edit { ICON_PLAY } else { ICON_STOP },
                         cx.listener(|this, _, _, cx| {
                             let res = if this.host.borrow().editor_mode().is_edit() {
-                                this.host.borrow_mut().enter_play_mode()
+                                let mut host = this.host.borrow_mut();
+                                if let Err(err) = host.build_scripts() {
+                                    log::error!("Failed to start script build before Play: {err}");
+                                }
+                                host.enter_play_mode()
                             } else {
                                 this.host.borrow_mut().stop_play_mode()
                             };

@@ -9,8 +9,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
-    rgb,
+    PathPromptOptions, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Window, div, px, rgb,
 };
 
 use crate::host::{AssetKind, EngineHost};
@@ -43,10 +43,17 @@ pub struct AssetBrowserPanel {
     rename_state: Option<RenameState>,
 }
 
+/// GPUI event emitted when right-clicking inside the Scripts view of the Asset Browser panel.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptsContextMenuRequest {
+    pub position: Point<Pixels>,
+}
+
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
 impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
 impl EventEmitter<OpenInputMapFile> for AssetBrowserPanel {}
 impl EventEmitter<ScriptFileRenamed> for AssetBrowserPanel {}
+impl EventEmitter<ScriptsContextMenuRequest> for AssetBrowserPanel {}
 
 impl AssetBrowserPanel {
     pub fn new(host: Rc<RefCell<EngineHost>>, cx: &mut Context<Self>) -> Self {
@@ -675,6 +682,17 @@ impl Render for AssetBrowserPanel {
                     .text_xs()
                     .text_color(rgb(0xfecaca))
                     .child(err),
+            );
+        }
+        if has_root && in_scripts_root {
+            root = root.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ScriptsContextMenuRequest {
+                        position: event.position,
+                    });
+                }),
             );
         }
         root.child(grid)

@@ -37,7 +37,7 @@ pub struct ScriptFileRenamed {
 }
 
 pub use action_map_editor_panel::ActionMapEditorPanel;
-pub use asset_browser::AssetBrowserPanel;
+pub use asset_browser::{AssetBrowserPanel, ScriptsContextMenuRequest};
 pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::{HierarchyContextMenuRequest, HierarchyPanel};
 pub use inspector_panel::InspectorPanel;
