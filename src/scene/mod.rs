@@ -30,9 +30,11 @@ pub use extract::{
 };
 pub use gltf_spawn::{SpawnGltfOptions, SpawnedGltfScene, spawn_gltf_scene};
 pub use hierarchy::{
-    Children, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent, compute_world_mat4, is_descendant_or_self,
-    parent_world_mat4, propagate_transforms_system, remove_parent, set_parent,
-    set_parent_cross_scene, spawn_spatial, try_set_parent,
+    Children, HierarchyTransformError, PARALLEL_TRANSFORM_CHUNK_SIZE, Parent,
+    compute_relative_mat4, compute_world_mat4, invalidate_subtree_transform_caches,
+    is_descendant_or_self, parent_relative_mat4, parent_world_mat4, propagate_transforms_system,
+    remove_parent, set_parent, set_parent_cross_scene, spawn_spatial, try_set_parent,
+    walk_subtree_relative, walk_subtree_relative_with,
 };
 pub use lighting::{
     DirectionalLight, FrameLightingStaging, LightingExtractionStats, PointLight, SceneEnvironment,

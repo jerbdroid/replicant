@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Mutex;
 
 use cerberus::ecs::{Entity, Has, QueryView, StaleEntityError, World};
@@ -240,6 +241,276 @@ pub fn parent_world_mat4(world: &World, entity: Entity) -> Mat4 {
         .unwrap_or(Mat4::IDENTITY)
 }
 
+/// Errors returned by origin-relative hierarchy transform queries ([`compute_relative_mat4`] and
+/// [`parent_relative_mat4`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HierarchyTransformError {
+    /// The requested `origin_root` is not alive in the world.
+    OriginRootNotAlive(Entity),
+    /// The target `entity` is not alive in the world.
+    EntityNotAlive(Entity),
+    /// `entity` is neither `origin_root` nor a descendant of `origin_root`.
+    EntityOutsideOriginSubtree { entity: Entity, origin_root: Entity },
+    /// `entity`'s [`Parent`] component points to a dead/stale entity.
+    BrokenParentLink { entity: Entity, parent: Entity },
+    /// A cycle was encountered while walking [`Parent`] links.
+    ParentCycle(Entity),
+    /// A parent matrix inversion was requested, but the matrix is singular/non-invertible.
+    NonInvertibleParentTransform(Entity),
+}
+
+impl fmt::Display for HierarchyTransformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OriginRootNotAlive(root) => write!(f, "origin root {root:?} is not alive"),
+            Self::EntityNotAlive(entity) => write!(f, "entity {entity:?} is not alive"),
+            Self::EntityOutsideOriginSubtree {
+                entity,
+                origin_root,
+            } => write!(
+                f,
+                "entity {entity:?} is outside origin root {origin_root:?}'s subtree"
+            ),
+            Self::BrokenParentLink { entity, parent } => {
+                write!(f, "entity {entity:?} has dead parent {parent:?}")
+            }
+            Self::ParentCycle(entity) => {
+                write!(f, "parent cycle detected while walking from {entity:?}")
+            }
+            Self::NonInvertibleParentTransform(entity) => {
+                write!(f, "parent transform for {entity:?} is non-invertible")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HierarchyTransformError {}
+
+/// Shared top-down DFS traversal contract for origin-relative subtree projection.
+///
+/// Pins `root` to [`Mat4::IDENTITY`] and composes each descendant's local [`Transform`]
+/// top-down (`parent_mat * local.to_mat4()`), avoiding matrix inversion entirely.
+///
+/// Non-conventional spatial configurations follow one deterministic contract:
+/// - **Non-spatial `root`** (has `Children`, no `Transform`): treated as `Mat4::IDENTITY`.
+/// - **Non-spatial intermediate descendant** (has `Children`, no `Transform`): passes
+///   `parent_mat` through unchanged to its children.
+/// - **Descendant without `Transform`** (including one with only `GlobalTransform`): visited
+///   with `parent_mat`.
+/// - **Entity with `Transform` and no `GlobalTransform`**: composes `Transform` for children;
+///   callers decide whether to write `GlobalTransform`.
+/// - **Cycles**: guarded by `visited`.
+pub fn walk_subtree_relative_with<FGetTf, FGetChildren, FVisit>(
+    root: Entity,
+    mut get_transform: FGetTf,
+    mut get_children: FGetChildren,
+    mut visit: FVisit,
+    stack: &mut Vec<(Entity, Mat4)>,
+    visited: &mut HashSet<Entity>,
+) where
+    FGetTf: FnMut(Entity) -> Option<Transform>,
+    FGetChildren: FnMut(Entity, &mut Vec<Entity>),
+    FVisit: FnMut(Entity, Mat4),
+{
+    stack.clear();
+    visited.clear();
+
+    if !visited.insert(root) {
+        return;
+    }
+
+    // Focus root is always pinned to identity in origin-relative space.
+    visit(root, Mat4::IDENTITY);
+
+    let mut child_buf = Vec::new();
+    get_children(root, &mut child_buf);
+    for &child in child_buf.iter().rev() {
+        stack.push((child, Mat4::IDENTITY));
+    }
+
+    while let Some((entity, parent_mat)) = stack.pop() {
+        if !visited.insert(entity) {
+            continue;
+        }
+        let mat = match get_transform(entity) {
+            Some(tf) => parent_mat * tf.to_mat4(),
+            None => parent_mat,
+        };
+        visit(entity, mat);
+
+        child_buf.clear();
+        get_children(entity, &mut child_buf);
+        for &child in child_buf.iter().rev() {
+            stack.push((child, mat));
+        }
+    }
+}
+
+/// Traverses `root` and all live [`Children`] descendants in `world`, invoking `visit(entity, mat)`
+/// with each entity's 4×4 matrix relative to `root` (`root` pinned to [`Mat4::IDENTITY`]).
+pub fn walk_subtree_relative<F>(world: &World, root: Entity, visit: F)
+where
+    F: FnMut(Entity, Mat4),
+{
+    if !world.is_alive(root) {
+        return;
+    }
+    let mut stack = Vec::new();
+    let mut visited = HashSet::new();
+    walk_subtree_relative_with(
+        root,
+        |e| world.get::<Transform>(e).copied(),
+        |e, out| {
+            if let Some(children) = world.get::<Children>(e) {
+                for &child in children.as_slice() {
+                    if world.is_alive(child) {
+                        out.push(child);
+                    }
+                }
+            }
+        },
+        visit,
+        &mut stack,
+        &mut visited,
+    );
+}
+
+/// Computes `entity`'s 4×4 matrix relative to `origin_root` (treating `origin_root` itself as
+/// [`Mat4::IDENTITY`]). When `origin_root` is `None`, computes the scene-space world matrix.
+///
+/// Unlike [`compute_world_mat4`], returns a typed [`HierarchyTransformError`] when `entity` or
+/// `origin_root` is dead, when `entity` does not belong to `origin_root`'s subtree, or when a
+/// broken parent link or cycle is detected.
+pub fn compute_relative_mat4(
+    world: &World,
+    entity: Entity,
+    origin_root: Option<Entity>,
+) -> Result<Mat4, HierarchyTransformError> {
+    if let Some(root) = origin_root
+        && !world.is_alive(root)
+    {
+        return Err(HierarchyTransformError::OriginRootNotAlive(root));
+    }
+    if !world.is_alive(entity) {
+        return Err(HierarchyTransformError::EntityNotAlive(entity));
+    }
+    if origin_root == Some(entity) {
+        return Ok(Mat4::IDENTITY);
+    }
+
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = entity;
+    let mut reached_origin = origin_root.is_none();
+
+    loop {
+        if !visited.insert(current) {
+            return Err(HierarchyTransformError::ParentCycle(current));
+        }
+        chain.push(current);
+
+        match world.get::<Parent>(current) {
+            Some(p) => {
+                let parent = p.entity();
+                if !world.is_alive(parent) {
+                    return Err(HierarchyTransformError::BrokenParentLink {
+                        entity: current,
+                        parent,
+                    });
+                }
+                if origin_root == Some(parent) {
+                    reached_origin = true;
+                    break;
+                }
+                current = parent;
+            }
+            None => break,
+        }
+    }
+
+    if !reached_origin {
+        return Err(HierarchyTransformError::EntityOutsideOriginSubtree {
+            entity,
+            origin_root: origin_root.expect("origin_root must be Some when !reached_origin"),
+        });
+    }
+
+    let mut mat = Mat4::IDENTITY;
+    for e in chain.into_iter().rev() {
+        if let Some(tf) = world.get::<Transform>(e) {
+            mat *= tf.to_mat4();
+        } else if origin_root.is_none()
+            && let Some(gt) = world.get::<GlobalTransform>(e)
+        {
+            mat = gt.to_mat4();
+        }
+    }
+    Ok(mat)
+}
+
+/// Returns `entity`'s parent 4×4 matrix relative to `origin_root` (or [`Mat4::IDENTITY`] when
+/// `entity == origin_root`, or when `origin_root` is `None` and `entity` has no [`Parent`]).
+pub fn parent_relative_mat4(
+    world: &World,
+    entity: Entity,
+    origin_root: Option<Entity>,
+) -> Result<Mat4, HierarchyTransformError> {
+    if let Some(root) = origin_root
+        && !world.is_alive(root)
+    {
+        return Err(HierarchyTransformError::OriginRootNotAlive(root));
+    }
+    if !world.is_alive(entity) {
+        return Err(HierarchyTransformError::EntityNotAlive(entity));
+    }
+    if origin_root == Some(entity) {
+        return Ok(Mat4::IDENTITY);
+    }
+
+    match world.get::<Parent>(entity) {
+        Some(p) => {
+            let parent = p.entity();
+            if !world.is_alive(parent) {
+                return Err(HierarchyTransformError::BrokenParentLink { entity, parent });
+            }
+            compute_relative_mat4(world, parent, origin_root)
+        }
+        None => match origin_root {
+            Some(root) => Err(HierarchyTransformError::EntityOutsideOriginSubtree {
+                entity,
+                origin_root: root,
+            }),
+            None => Ok(Mat4::IDENTITY),
+        },
+    }
+}
+
+/// Invalidates [`TransformCache`] across `root` and all of its live [`Children`] descendants so
+/// the next [`propagate_transforms_system`] pass recomputes authoritative scene-space
+/// [`GlobalTransform`]s (and bumps change ticks for downstream bounds/spatial systems).
+pub fn invalidate_subtree_transform_caches(world: &mut World, root: Entity) {
+    if !world.is_alive(root) {
+        return;
+    }
+    let mut stack = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(entity) = stack.pop() {
+        if !visited.insert(entity) || !world.is_alive(entity) {
+            continue;
+        }
+        if let Some(cache) = world.get_mut::<TransformCache>(entity) {
+            cache.invalidate();
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            for &child in children.as_slice() {
+                if world.is_alive(child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
 /// Worker-eligible system that propagates local [`Transform`]s through [`Parent`]/[`Children`]
 /// hierarchies into world-space [`GlobalTransform`]s.
 ///
@@ -459,5 +730,198 @@ mod tests {
                 .get::<Children>(grandchild)
                 .is_none_or(|c| !c.as_slice().contains(&root))
         );
+    }
+
+    #[test]
+    fn compute_relative_mat4_handles_rotated_non_uniform_and_singular_roots() {
+        use glam::{Quat, Vec3};
+
+        let mut world = World::new();
+        let outer = spawn_spatial(
+            &mut world,
+            Transform {
+                translation: Vec3::new(100.0, -50.0, 0.0),
+                rotation: Quat::from_rotation_z(0.7),
+                scale: Vec3::new(2.0, 0.5, 1.0),
+            },
+        );
+        let focus_root = spawn_spatial(
+            &mut world,
+            Transform {
+                translation: Vec3::new(10.0, 5.0, 0.0),
+                rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::new(3.0, 0.25, 1.0),
+            },
+        );
+        let child_tf = Transform {
+            translation: Vec3::new(2.0, 3.0, 0.0),
+            rotation: Quat::from_rotation_z(0.3),
+            scale: Vec3::new(1.5, 2.0, 1.0),
+        };
+        let child = spawn_spatial(&mut world, child_tf);
+        let grandchild_tf = Transform::from_xyz(-1.0, 4.0, 0.0);
+        let grandchild = spawn_spatial(&mut world, grandchild_tf);
+
+        set_parent(&mut world, focus_root, outer).unwrap();
+        set_parent(&mut world, child, focus_root).unwrap();
+        set_parent(&mut world, grandchild, child).unwrap();
+
+        // Focus root itself is identity in its own origin space.
+        assert_eq!(
+            compute_relative_mat4(&world, focus_root, Some(focus_root)).unwrap(),
+            Mat4::IDENTITY
+        );
+        assert_eq!(
+            parent_relative_mat4(&world, child, Some(focus_root)).unwrap(),
+            Mat4::IDENTITY
+        );
+
+        let expected_child = child_tf.to_mat4();
+        let actual_child = compute_relative_mat4(&world, child, Some(focus_root)).unwrap();
+        assert!(actual_child.abs_diff_eq(expected_child, 1e-5));
+
+        let expected_grandchild = child_tf.to_mat4() * grandchild_tf.to_mat4();
+        let actual_grandchild =
+            compute_relative_mat4(&world, grandchild, Some(focus_root)).unwrap();
+        assert!(actual_grandchild.abs_diff_eq(expected_grandchild, 1e-5));
+        assert!(
+            parent_relative_mat4(&world, grandchild, Some(focus_root))
+                .unwrap()
+                .abs_diff_eq(expected_child, 1e-5)
+        );
+
+        // Singular scale (0.0) on focus_root still produces exact finite child matrices.
+        world.get_mut::<Transform>(focus_root).unwrap().scale = Vec3::ZERO;
+        let singular_child = compute_relative_mat4(&world, child, Some(focus_root)).unwrap();
+        assert!(singular_child.is_finite());
+        assert!(singular_child.abs_diff_eq(expected_child, 1e-5));
+    }
+
+    #[test]
+    fn compute_relative_mat4_returns_typed_errors_for_invalid_relationships() {
+        let mut world = World::new();
+        let root = spawn_spatial(&mut world, Transform::IDENTITY);
+        let outside = spawn_spatial(&mut world, Transform::IDENTITY);
+        let dead = spawn_spatial(&mut world, Transform::IDENTITY);
+        assert!(world.destroy(dead));
+
+        assert_eq!(
+            compute_relative_mat4(&world, outside, Some(root)),
+            Err(HierarchyTransformError::EntityOutsideOriginSubtree {
+                entity: outside,
+                origin_root: root,
+            })
+        );
+        assert_eq!(
+            parent_relative_mat4(&world, outside, Some(root)),
+            Err(HierarchyTransformError::EntityOutsideOriginSubtree {
+                entity: outside,
+                origin_root: root,
+            })
+        );
+        assert_eq!(
+            compute_relative_mat4(&world, dead, Some(root)),
+            Err(HierarchyTransformError::EntityNotAlive(dead))
+        );
+        assert_eq!(
+            compute_relative_mat4(&world, root, Some(dead)),
+            Err(HierarchyTransformError::OriginRootNotAlive(dead))
+        );
+
+        // Broken parent link: child points to a despawned parent.
+        let orphan_parent = spawn_spatial(&mut world, Transform::IDENTITY);
+        let broken_child = spawn_spatial(&mut world, Transform::IDENTITY);
+        set_parent(&mut world, broken_child, orphan_parent).unwrap();
+        assert!(world.destroy(orphan_parent));
+        assert_eq!(
+            compute_relative_mat4(&world, broken_child, None),
+            Err(HierarchyTransformError::BrokenParentLink {
+                entity: broken_child,
+                parent: orphan_parent,
+            })
+        );
+    }
+
+    #[test]
+    fn walk_subtree_relative_handles_non_spatial_nodes_and_transform_only_entities() {
+        use glam::Vec3;
+
+        let mut world = World::new();
+        // Non-spatial focus root (no Transform / GlobalTransform).
+        let group_root = world.spawn();
+        // Entity with Transform only (no GlobalTransform).
+        let tf_only = world.spawn();
+        world
+            .add_component(tf_only, Transform::from_xyz(3.0, 4.0, 0.0))
+            .unwrap();
+        // Non-spatial intermediate node.
+        let mid_group = world.spawn();
+        // Spatial leaf under mid_group.
+        let leaf = spawn_spatial(&mut world, Transform::from_xyz(1.0, -2.0, 0.0));
+        // GlobalTransform-only leaf (no Transform).
+        let gtf_only = world.spawn();
+        world
+            .add_component(gtf_only, GlobalTransform::IDENTITY)
+            .unwrap();
+
+        set_parent(&mut world, tf_only, group_root).unwrap();
+        set_parent(&mut world, mid_group, tf_only).unwrap();
+        set_parent(&mut world, leaf, mid_group).unwrap();
+        set_parent(&mut world, gtf_only, mid_group).unwrap();
+
+        let mut visited = std::collections::HashMap::new();
+        walk_subtree_relative(&world, group_root, |e, mat| {
+            visited.insert(e, mat);
+        });
+
+        assert_eq!(visited.get(&group_root), Some(&Mat4::IDENTITY));
+        assert!(
+            visited
+                .get(&tf_only)
+                .unwrap()
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(3.0, 4.0, 0.0), 1e-5)
+        );
+        assert!(
+            visited
+                .get(&mid_group)
+                .unwrap()
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(3.0, 4.0, 0.0), 1e-5)
+        );
+        assert!(
+            visited
+                .get(&leaf)
+                .unwrap()
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(4.0, 2.0, 0.0), 1e-5)
+        );
+        assert!(
+            visited
+                .get(&gtf_only)
+                .unwrap()
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(3.0, 4.0, 0.0), 1e-5)
+        );
+    }
+
+    #[test]
+    fn invalidate_subtree_transform_caches_marks_root_and_descendants_dirty() {
+        let mut world = World::new();
+        let root = spawn_spatial(&mut world, Transform::from_xyz(1.0, 0.0, 0.0));
+        let child = spawn_spatial(&mut world, Transform::from_xyz(2.0, 0.0, 0.0));
+        set_parent(&mut world, child, root).unwrap();
+
+        assert!(world.get::<TransformCache>(root).unwrap().is_valid());
+        assert!(world.get::<TransformCache>(child).unwrap().is_valid());
+
+        invalidate_subtree_transform_caches(&mut world, root);
+
+        assert!(!world.get::<TransformCache>(root).unwrap().is_valid());
+        assert!(!world.get::<TransformCache>(child).unwrap().is_valid());
     }
 }

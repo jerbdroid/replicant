@@ -5,10 +5,17 @@
 //! entering or exiting focus never alters entity identity, ownership, parent links,
 //! `SceneMember` state, or authored `Transform` components.
 
-use cerberus::ecs::{Entity, World};
-use glam::{Quat, Vec2, Vec3};
-use replicant::{AmbientLight2d, AssetPath, Name, Parent, PrefabInstance};
+use std::collections::HashSet;
 
+use cerberus::ecs::{Entity, QueryView, World};
+use cerberus::scheduler::{Local, Res};
+use glam::{Mat4, Quat, Vec2, Vec3};
+use replicant::{
+    AmbientLight2d, AssetPath, Children, GlobalTransform, Name, Parent, PrefabInstance, SystemSet,
+    Transform, walk_subtree_relative_with,
+};
+
+use crate::host::mode::EditorMode;
 use crate::viewport::EditorCamera2d;
 
 /// Authoring and persistence policy active for a [`FocusFrame`].
@@ -367,6 +374,61 @@ pub struct EditorFocusPresentation {
     pub studio_lighting: bool,
     /// Original scene `AmbientLight2d` saved before applying the studio-lighting override.
     pub saved_ambient_2d: Option<AmbientLight2d>,
+}
+
+/// Editor-only [`replicant::ScheduleLabel::PostUpdate`] system set for Entity Focus Mode
+/// transform projection.
+///
+/// Ordered strictly `.after(PostUpdateSet::TransformPropagate)` and
+/// `.before(PostUpdateSet::BoundsAndSpatial)` so downstream world bounds, spatial indexing,
+/// collision debug wireframes, gizmos, and render extraction consume consistent focus-space
+/// [`GlobalTransform`]s with no second propagation pass overwriting them before extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EditorPostUpdateSet {
+    FocusProject,
+}
+
+impl SystemSet for EditorPostUpdateSet {}
+
+/// Projects the focused entity's subtree into origin-relative Focus Space (`G'_E = I`,
+/// `G'_D = G'_P * T_D`) during Edit mode without mutating any entity's authored [`Transform`].
+///
+/// Uses the shared [`walk_subtree_relative_with`] traversal contract so non-spatial roots,
+/// non-spatial intermediate nodes, `GlobalTransform`-only leaves, `Transform`-only nodes,
+/// singular ancestor scales, and parent cycles are handled identically to
+/// [`replicant::compute_relative_mat4`].
+pub fn apply_entity_focus_space_system(
+    editor_mode: Res<EditorMode>,
+    focus_state: Res<EditorFocusState>,
+    locals: QueryView<&Transform>,
+    mut globals: QueryView<&mut GlobalTransform>,
+    children: QueryView<&Children>,
+    mut stack: Local<Vec<(Entity, Mat4)>>,
+    mut visited: Local<HashSet<Entity>>,
+) {
+    if !editor_mode.is_edit() {
+        return;
+    }
+    let Some(root) = focus_state.root else {
+        return;
+    };
+
+    walk_subtree_relative_with(
+        root,
+        |e| locals.get_ref(e).copied(),
+        |e, out| {
+            if let Some(child_list) = children.get_ref(e) {
+                out.extend_from_slice(child_list.as_slice());
+            }
+        },
+        |e, mat| {
+            if let Some(gtf) = globals.get(e) {
+                *gtf = GlobalTransform::from_mat4(mat);
+            }
+        },
+        &mut stack,
+        &mut visited,
+    );
 }
 
 #[cfg(test)]

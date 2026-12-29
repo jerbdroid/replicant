@@ -41,15 +41,16 @@ use replicant::{
     TYPE_NAME_COLLIDER_3D,
     DefaultPlugins, EntityMap, FileSystem, FrameControl, GamepadPoller, GraphicsPlugin, InputEvent,
     InputState,
-    IntoSystemConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats, LightOccluder2d,
-    Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
+    IntoSystemConfigs, IntoSystemSetConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats,
+    LightOccluder2d, Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
     Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
     SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
     SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
     SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
     Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
-    from_scene_value, is_descendant_or_self, load_wasm_script_asset, parent_world_mat4,
+    from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
+    load_wasm_script_asset, parent_world_mat4,
     record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
     spawn_scene_with_assets, spawn_spatial,
 };
@@ -73,9 +74,10 @@ use crate::viewport::{
     sync_editor_camera_2d_system,
 };
 pub use focus::{
-    EditorFocusPresentation, EditorFocusState, FocusBreadcrumbItem, FocusBreadcrumbSnapshot,
-    FocusCameraSnapshot, FocusCameraSnapshot2d, FocusCameraSnapshot3d, FocusEditPolicy,
-    FocusFrame, FocusSelectionSnapshot, FocusStack, resolve_focus_edit_policy,
+    EditorFocusPresentation, EditorFocusState, EditorPostUpdateSet, FocusBreadcrumbItem,
+    FocusBreadcrumbSnapshot, FocusCameraSnapshot, FocusCameraSnapshot2d, FocusCameraSnapshot3d,
+    FocusEditPolicy, FocusFrame, FocusSelectionSnapshot, FocusStack,
+    apply_entity_focus_space_system, resolve_focus_edit_policy,
 };
 pub use mode::{EditorMode, PlaySessionSnapshot};
 pub use viewport_sink::{
@@ -351,17 +353,21 @@ impl Plugin for EditorHostPlugin {
             .init_resource::<EditorGizmoState>()
             .init_resource::<EditorFocusState>()
             .init_resource::<EditorFocusPresentation>()
-            .add_systems(
-                ScheduleLabel::Update,
-                (
-                    sync_editor_camera_2d_system,
-                    draw_editor_2d_grid_system,
-                    draw_editor_2d_gizmos_system,
-                ),
+            .add_systems(ScheduleLabel::Update, sync_editor_camera_2d_system)
+            .configure_sets(
+                ScheduleLabel::PostUpdate,
+                EditorPostUpdateSet::FocusProject
+                    .after(PostUpdateSet::TransformPropagate)
+                    .before(PostUpdateSet::BoundsAndSpatial),
             )
             .add_systems(
                 ScheduleLabel::PostUpdate,
-                pie_scene_transition_sync_system.after(PostUpdateSet::SceneSpawn),
+                (
+                    pie_scene_transition_sync_system.after(PostUpdateSet::SceneSpawn),
+                    apply_entity_focus_space_system.in_set(EditorPostUpdateSet::FocusProject),
+                    draw_editor_2d_grid_system.after(PostUpdateSet::BoundsAndSpatial),
+                    draw_editor_2d_gizmos_system.after(PostUpdateSet::BoundsAndSpatial),
+                ),
             )
             .add_systems(
                 ScheduleLabel::Render,
@@ -2783,7 +2789,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     }
 
     /// Synchronizes the ECS [`EditorFocusState`] mirror resource from the active tab's
-    /// authoritative [`FocusStack`].
+    /// authoritative [`FocusStack`], invalidating `TransformCache` on any previously projected
+    /// subtree whenever the active focus root changes so `propagate_transforms_system` restores
+    /// authoritative scene-space `GlobalTransform`s on the next tick.
     fn sync_editor_focus_state(&mut self) {
         let is_edit = self.editor_mode().is_edit();
         let stack_clone = if is_edit {
@@ -2791,12 +2799,26 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         } else {
             None
         };
-        if let Some(app) = self.app.as_mut()
-            && let Some(focus_state) = app.world_mut().resource_mut::<EditorFocusState>()
-        {
+        let next_root = stack_clone.as_ref().and_then(FocusStack::active_root);
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+        let world = app.world_mut();
+        let prev_root = world.resource::<EditorFocusState>().and_then(|s| s.root);
+
+        if let Some(focus_state) = world.resource_mut::<EditorFocusState>() {
             match stack_clone {
                 Some(ref stack) => focus_state.sync_from_stack(stack),
                 None => focus_state.clear(),
+            }
+        }
+
+        if prev_root != next_root {
+            if let Some(old_root) = prev_root {
+                invalidate_subtree_transform_caches(world, old_root);
+            }
+            if let Some(new_root) = next_root {
+                invalidate_subtree_transform_caches(world, new_root);
             }
         }
     }
@@ -3260,6 +3282,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.gamepad_poller.request_rescan();
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.invalidate_lighting_2d_history();
         self.last_status = Some("Entered Play mode (isolated PIE layer)".to_string());
         Ok(())
@@ -3387,6 +3410,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.gamepad_poller.on_focus_changed(false);
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
+        self.sync_editor_focus_state();
         self.last_status = Some("Stopped Play mode (Edit scene restored)".to_string());
         Ok(())
     }
@@ -7272,6 +7296,198 @@ mod tests {
                 .root,
             None
         );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn phase2_focus_space_projection_repeated_enter_exit_and_singular_root() {
+        use glam::{Quat, Vec3};
+        use replicant::{GlobalTransform, compute_relative_mat4};
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (64, 64),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let outer = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, Some(outer))
+            .unwrap()
+            .unwrap();
+        let child = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let grandchild = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(child))
+            .unwrap()
+            .unwrap();
+        let singular_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let singular_child = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(singular_root))
+            .unwrap()
+            .unwrap();
+
+        let outer_tf = Transform {
+            translation: Vec3::new(25.0, -10.0, 0.0),
+            rotation: Quat::from_rotation_z(0.5),
+            scale: Vec3::new(2.0, 0.75, 1.0),
+        };
+        let focus_root_tf = Transform {
+            translation: Vec3::new(4.0, 6.0, 0.0),
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::new(1.5, 0.5, 1.0),
+        };
+        let child_tf = Transform {
+            translation: Vec3::new(2.0, -3.0, 0.0),
+            rotation: Quat::from_rotation_z(0.25),
+            scale: Vec3::new(1.25, 2.0, 1.0),
+        };
+        let grandchild_tf = Transform::from_xyz(1.0, 2.0, 0.0);
+        let singular_root_tf = Transform {
+            translation: Vec3::new(50.0, 50.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ZERO,
+        };
+        let singular_child_tf = Transform::from_xyz(3.0, -4.0, 0.0);
+
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(outer).unwrap() = outer_tf;
+            *world.get_mut::<Transform>(focus_root).unwrap() = focus_root_tf;
+            *world.get_mut::<Transform>(child).unwrap() = child_tf;
+            *world.get_mut::<Transform>(grandchild).unwrap() = grandchild_tf;
+            *world.get_mut::<Transform>(singular_root).unwrap() = singular_root_tf;
+            *world.get_mut::<Transform>(singular_child).unwrap() = singular_child_tf;
+        }
+
+        // Step once in normal Scene Space and snapshot authoritative world GlobalTransforms.
+        host.step_frame().unwrap();
+        let (scene_root_gtf, scene_child_gtf, scene_grandchild_gtf) = {
+            let world = host.app.as_ref().unwrap().world();
+            (
+                world.get::<GlobalTransform>(focus_root).unwrap().to_mat4(),
+                world.get::<GlobalTransform>(child).unwrap().to_mat4(),
+                world.get::<GlobalTransform>(grandchild).unwrap().to_mat4(),
+            )
+        };
+        assert!(!scene_root_gtf.abs_diff_eq(Mat4::IDENTITY, 1e-4));
+
+        // Repeat enter -> drill deeper -> exit -> exit twice to verify repeated cycle stability.
+        for _ in 0..2 {
+            host.enter_entity_focus(focus_root).unwrap();
+            host.step_frame().unwrap();
+
+            {
+                let world = host.app.as_ref().unwrap().world();
+                // Focus root is projected to identity while authored Transform & Parent stay untouched.
+                assert!(
+                    world
+                        .get::<GlobalTransform>(focus_root)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(Mat4::IDENTITY, 1e-5)
+                );
+                assert_eq!(*world.get::<Transform>(focus_root).unwrap(), focus_root_tf);
+                assert_eq!(world.get::<Parent>(focus_root), Some(&Parent(outer)));
+
+                let expected_child =
+                    compute_relative_mat4(world, child, Some(focus_root)).unwrap();
+                let expected_grandchild =
+                    compute_relative_mat4(world, grandchild, Some(focus_root)).unwrap();
+                assert!(
+                    world
+                        .get::<GlobalTransform>(child)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(expected_child, 1e-5)
+                );
+                assert!(
+                    world
+                        .get::<GlobalTransform>(grandchild)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(expected_grandchild, 1e-5)
+                );
+            }
+
+            // Drill into child: child becomes identity, grandchild becomes grandchild_tf.
+            host.enter_entity_focus(child).unwrap();
+            host.step_frame().unwrap();
+            {
+                let world = host.app.as_ref().unwrap().world();
+                assert!(
+                    world
+                        .get::<GlobalTransform>(child)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(Mat4::IDENTITY, 1e-5)
+                );
+                assert!(
+                    world
+                        .get::<GlobalTransform>(grandchild)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(grandchild_tf.to_mat4(), 1e-5)
+                );
+            }
+
+            // Exit back to full scene: Scene-Space GlobalTransforms must be restored exactly.
+            assert!(host.exit_all_entity_focus());
+            host.step_frame().unwrap();
+            {
+                let world = host.app.as_ref().unwrap().world();
+                assert!(
+                    world
+                        .get::<GlobalTransform>(focus_root)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(scene_root_gtf, 1e-5)
+                );
+                assert!(
+                    world
+                        .get::<GlobalTransform>(child)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(scene_child_gtf, 1e-5)
+                );
+                assert!(
+                    world
+                        .get::<GlobalTransform>(grandchild)
+                        .unwrap()
+                        .to_mat4()
+                        .abs_diff_eq(scene_grandchild_gtf, 1e-5)
+                );
+            }
+        }
+
+        // Singular (zero-scale) focus root projects cleanly without NaN/Inf.
+        host.enter_entity_focus(singular_root).unwrap();
+        host.step_frame().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let root_mat = world
+                .get::<GlobalTransform>(singular_root)
+                .unwrap()
+                .to_mat4();
+            let child_mat = world
+                .get::<GlobalTransform>(singular_child)
+                .unwrap()
+                .to_mat4();
+            assert!(root_mat.is_finite());
+            assert!(root_mat.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+            assert!(child_mat.is_finite());
+            assert!(child_mat.abs_diff_eq(singular_child_tf.to_mat4(), 1e-5));
+        }
 
         host.shutdown();
     }
