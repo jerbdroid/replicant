@@ -6,6 +6,7 @@
 pub mod launcher;
 pub mod packer;
 pub mod runner;
+pub mod svg_anim;
 
 use std::fmt;
 
@@ -14,6 +15,7 @@ pub use runner::{
     PublishDiagnostic, PublishDiagnosticLevel, PublishHandle, PublishOptions, PublishResult,
     PublishRunner, PublishStage,
 };
+pub use svg_anim::{SvgAnimCompileStats, compile_svg_anim_assets_dir};
 
 /// Error returned during game publishing.
 #[derive(Debug)]

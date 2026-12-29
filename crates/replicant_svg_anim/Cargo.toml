@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 glam.workspace = true
+postcard.workspace = true
 replicant_svg.workspace = true
 ron.workspace = true
 serde.workspace = true

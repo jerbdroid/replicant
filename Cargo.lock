@@ -4358,6 +4358,7 @@ dependencies = [
  "replicant_io",
  "replicant_player",
  "replicant_project",
+ "replicant_svg_anim",
  "serde",
  "serde_json",
 ]
@@ -4429,6 +4430,7 @@ name = "replicant_svg_anim"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "postcard",
  "replicant_svg",
  "ron",
  "serde",

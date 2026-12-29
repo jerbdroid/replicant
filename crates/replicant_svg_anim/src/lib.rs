@@ -1,18 +1,15 @@
-//! Pure-Rust 2D SVG animation rig and pose evaluation engine for Replicant.
-//!
-//! - **Phase 1 (Rig Foundation):** Stable IDs, `SvgRigAsset` (`.svgrig.ron`), SVG convention
-//!   auto-discovery, structural validation, generation-keyed `ResolvedRigCache`, node-local
-//!   pivot math (`W_i * M * W_i^-1`), multi-source visibility, validated slots, deterministic skins.
-//! - **Phase 2 (Pose & Playback Core):** `SvgAnimClip` (`.svganim.ron`), per-segment
-//!   `Step`/`Linear`/`Bezier` sampling, shortest-arc/continuous rotation, canonical seconds
-//!   playback & multi-loop event generation, `SvgPose`, Override/Additive/discrete-priority
-//!   layer blending, post-blend `SvgPoseConstraint` hook, and unified headless preview API.
+//! Pure-Rust 2D SVG animation rig, pose evaluation, state machine, IK/constraints,
+//! onion skinning, and compiled `.postcard` asset pipeline for Replicant.
 
 pub mod binding;
 pub mod clip;
+pub mod compiled;
+pub mod constraints;
 pub mod evaluator;
+pub mod graph;
 pub mod ids;
 pub mod instance;
+pub mod onion_skin;
 pub mod playback;
 pub mod pose;
 pub mod rig;
@@ -27,12 +24,27 @@ pub use clip::{
     evaluate_cubic_bezier_easing, lerp_angle_shortest, lerp_rgba_linear, sample_color, sample_f32,
     sample_rotation, sample_stepped, sample_vec2, shortest_angle_delta,
 };
+pub use compiled::{
+    COMPILED_FORMAT_VERSION, COMPILED_MAGIC, CompiledAssetError, CompiledSvgClip, CompiledSvgGraph,
+    CompiledSvgRig, compile_clip_to_postcard, compile_graph_to_postcard, compile_rig_to_postcard,
+    decode_compiled_clip, decode_compiled_graph, decode_compiled_rig, fnv1a_64,
+};
+pub use constraints::{
+    AimConstraint, TwoBoneIkConstraint, TwoBoneIkSolution, solve_two_bone_ik_2d,
+};
 pub use evaluator::{
     LayerBlendMode, PreviewOutput, SvgAnimLayer, SvgLayerTransition, SvgPoseEvaluator,
     apply_pose_to_runtime_state, evaluate_preview,
 };
-pub use ids::{AttachmentId, ClipId, ComponentId, SkinId, SlotId, SocketId, VariantId};
+pub use graph::{
+    AnimCondition, AnimParamValue, GRAPH_SCHEMA_VERSION, GraphIoError, SvgAnimGraph,
+    SvgGraphController, SvgGraphLayer, SvgGraphState, SvgGraphTransition,
+};
+pub use ids::{
+    AttachmentId, ClipId, ComponentId, GraphStateId, SkinId, SlotId, SocketId, VariantId,
+};
 pub use instance::{ComponentDirtyFlags, ResolvedNodeOutput, SvgRigRuntimeState};
+pub use onion_skin::{OnionSkinConfig, OnionSkinEvaluator, OnionSkinPass};
 pub use playback::{
     DiscreteSwitchPolicy, EventFilter, FiredAnimEvent, SeekMode, SvgPlaybackState,
     advance_playback, seek_playback,

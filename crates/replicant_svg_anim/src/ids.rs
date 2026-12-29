@@ -69,3 +69,8 @@ define_id!(
     /// Permanent identifier for an animation clip.
     ClipId
 );
+
+define_id!(
+    /// Permanent identifier for a state inside an [`crate::SvgAnimGraph`].
+    GraphStateId
+);

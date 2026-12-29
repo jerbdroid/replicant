@@ -11,5 +11,6 @@ path = "src/main.rs"
 replicant_io.workspace = true
 replicant_player.workspace = true
 replicant_project.workspace = true
+replicant_svg_anim.workspace = true
 serde.workspace = true
 serde_json.workspace = true
