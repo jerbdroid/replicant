@@ -39,7 +39,7 @@ use crate::ui::quick_input::file_index::{
     parse_file_query, parse_line_col, scan_workspace_files,
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
-use crate::ui::title_bar::{MENU_BAR_GAP, REPLICANT_MENU_WIDTH};
+use crate::ui::title_bar::{FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH};
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
@@ -3718,6 +3718,16 @@ impl EditorWorkspace {
                     cx,
                 )
                 .into_any_element(),
+            TopMenu::Editor => self
+                .render_editor_menu(
+                    px(base_left
+                        + REPLICANT_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP),
+                    cx,
+                )
+                .into_any_element(),
         };
 
         div()
@@ -3764,6 +3774,157 @@ impl EditorWorkspace {
                     this.save_active_project_session(cx);
                     this.session.save();
                     cx.quit();
+                }),
+            ))
+    }
+
+    fn render_editor_menu(
+        &self,
+        left_offset: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (has_active_script, is_formatting, format_on_save) = {
+            let ed = self.script_editor.read(cx);
+            (
+                ed.has_open_tabs(),
+                ed.is_formatting(),
+                ed.format_on_save(),
+            )
+        };
+
+        div()
+            .id("editor-menu-popover")
+            .absolute()
+            .top(px(2.0))
+            .left(left_offset)
+            .w(px(260.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Navigation"))
+            .child(menu_item(
+                "menu-editor-find",
+                "Find in Script",
+                Some("Ctrl+F"),
+                has_active_script,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    let search_open = this.script_editor.read(cx).is_search_open();
+                    if search_open {
+                        cx.update_entity(&this.script_editor, |ed, cx| {
+                            ed.close_search(Some(window), cx);
+                        });
+                    } else {
+                        if this.center_mode == CenterViewMode::Scene {
+                            this.center_mode = CenterViewMode::Split;
+                        }
+                        cx.update_entity(&this.script_editor, |ed, cx| {
+                            ed.open_search(false, Some(window), cx);
+                        });
+                        let focus = this.script_editor.read(cx).search_focus_handle().clone();
+                        window.focus(&focus, cx);
+                    }
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-editor-hover",
+                "Show Hover Information",
+                Some("Ctrl+K"),
+                has_active_script,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    if this.center_mode == CenterViewMode::Scene {
+                        this.center_mode = CenterViewMode::Split;
+                    }
+                    cx.update_entity(&this.script_editor, |ed, cx| {
+                        ed.trigger_hover();
+                        cx.notify();
+                    });
+                    let focus = this.script_editor.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-editor-definition",
+                "Go to Definition",
+                Some("F12"),
+                has_active_script,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    if this.center_mode == CenterViewMode::Scene {
+                        this.center_mode = CenterViewMode::Split;
+                    }
+                    cx.update_entity(&this.script_editor, |ed, cx| {
+                        ed.trigger_definition();
+                        cx.notify();
+                    });
+                    let focus = this.script_editor.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_divider())
+            .child(menu_section_label("Formatting & Build"))
+            .child(menu_item(
+                "menu-editor-format",
+                if is_formatting {
+                    "Formatting Document..."
+                } else {
+                    "Format Document"
+                },
+                Some("Shift+Alt+F"),
+                has_active_script && !is_formatting,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    cx.update_entity(&this.script_editor, |ed, cx| {
+                        ed.format_active(cx);
+                    });
+                    let focus = this.script_editor.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-editor-format-on-save",
+                "Format on Save",
+                Some(if format_on_save {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    let next = !this.session.format_on_save;
+                    this.session.format_on_save = next;
+                    this.session.save();
+                    cx.update_entity(&this.script_editor, |ed, cx| {
+                        ed.set_format_on_save(next);
+                        cx.notify();
+                    });
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-editor-save-and-build",
+                "Save and Build Script",
+                Some("Ctrl+S"),
+                has_active_script,
+                cx.listener(|this, _, window, cx| {
+                    this.close_menus(cx);
+                    cx.update_entity(&this.script_editor, |ed, cx| {
+                        ed.save_active_and_build(cx);
+                    });
+                    let focus = this.script_editor.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
+                    this.notify_all(cx);
                 }),
             ))
     }

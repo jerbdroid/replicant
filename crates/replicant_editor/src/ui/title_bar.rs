@@ -22,6 +22,7 @@ use crate::ui::window_controls::{TITLE_BAR_HEIGHT, window_controls};
 /// Width constants used to keep inline menu triggers and dropdown anchors aligned.
 pub const REPLICANT_MENU_WIDTH: f32 = 72.0;
 pub const FILE_MENU_WIDTH: f32 = 40.0;
+pub const EDITOR_MENU_WIDTH: f32 = 52.0;
 pub const MENU_BAR_GAP: f32 = 2.0;
 
 /// Top-level menu entries shown when the hamburger menu expands inline.
@@ -29,6 +30,7 @@ pub const MENU_BAR_GAP: f32 = 2.0;
 pub enum TopMenu {
     Replicant,
     File,
+    Editor,
 }
 
 /// Events emitted by [`TitleBar`] for workspace-level menus anchored below the bar.
@@ -249,6 +251,14 @@ impl Render for TitleBar {
                     FILE_MENU_WIDTH,
                     TopMenu::File,
                     active_menu == TopMenu::File,
+                    cx,
+                ))
+                .child(top_menu_button(
+                    "title-menu-editor",
+                    "Editor",
+                    EDITOR_MENU_WIDTH,
+                    TopMenu::Editor,
+                    active_menu == TopMenu::Editor,
                     cx,
                 ))
         } else {

@@ -215,6 +215,14 @@ impl ScriptEditorPanel {
         self.format_on_save = enabled;
     }
 
+    pub fn is_search_open(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn is_formatting(&self) -> bool {
+        self.pending_format.is_some()
+    }
+
     fn ensure_lsp_started(&mut self, file_path: &Path, cx: &mut Context<Self>) {
         if self.lsp_attempted {
             return;
@@ -464,7 +472,7 @@ impl ScriptEditorPanel {
         self.active_completion_req = client.request_completion(tab.doc.path(), pos, trigger_char);
     }
 
-    fn trigger_hover(&mut self) {
+    pub fn trigger_hover(&mut self) {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
@@ -491,7 +499,7 @@ impl ScriptEditorPanel {
         self.active_hover_req = client.request_hover(tab.doc.path(), pos);
     }
 
-    fn trigger_definition(&mut self) {
+    pub fn trigger_definition(&mut self) {
         if self.pending_lsp_sync.take().is_some() {
             self.flush_active_tab_to_lsp();
         }
@@ -521,6 +529,7 @@ impl ScriptEditorPanel {
     /// Formats the active script tab asynchronously (LSP `textDocument/formatting` when
     /// `rust-analyzer` is ready, falling back to `rustfmt` on a background thread).
     pub fn format_active(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_completion();
         self.trigger_format(false, cx);
     }
 
@@ -2562,10 +2571,6 @@ impl Render for ScriptEditorPanel {
 
         let right_controls = if let Some(tab) = self.tabs.get(self.active_tab) {
             let (line, col) = tab.doc.cursor_line_col();
-            let dirty = tab.doc.is_dirty();
-            let is_formatting = self.pending_format.is_some();
-            let format_on_save = self.format_on_save;
-            let search_open = self.search.is_some();
             div()
                 .flex()
                 .items_center()
@@ -2575,141 +2580,6 @@ impl Render for ScriptEditorPanel {
                         .text_xs()
                         .text_color(rgb(0x94a3b8))
                         .child(format!("Ln {}, Col {}", line + 1, col + 1)),
-                )
-                .child(
-                    div()
-                        .id("script-find-btn")
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if search_open {
-                            rgb(0x1e3a5f)
-                        } else {
-                            rgb(0x2b303b)
-                        })
-                        .text_color(if search_open {
-                            rgb(0x93c5fd)
-                        } else {
-                            rgb(0xcbd5e1)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.search.is_some() {
-                                this.close_search(Some(window), cx);
-                            } else {
-                                this.open_search(false, Some(window), cx);
-                            }
-                        }))
-                        .child("Find"),
-                )
-                .child(
-                    div()
-                        .id("script-hover-btn")
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(rgb(0x2b303b))
-                        .text_color(rgb(0xcbd5e1))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_hover();
-                            cx.notify();
-                        }))
-                        .child("Hover"),
-                )
-                .child(
-                    div()
-                        .id("script-def-btn")
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(rgb(0x2b303b))
-                        .text_color(rgb(0xcbd5e1))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_definition();
-                            cx.notify();
-                        }))
-                        .child("F12:Def"),
-                )
-                .child(
-                    div()
-                        .id("script-format-btn")
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if is_formatting {
-                            rgb(0x1e3a5f)
-                        } else {
-                            rgb(0x2b303b)
-                        })
-                        .text_color(if is_formatting {
-                            rgb(0x93c5fd)
-                        } else {
-                            rgb(0xcbd5e1)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismiss_completion();
-                            this.format_active(cx);
-                        }))
-                        .child(if is_formatting {
-                            "Formatting..."
-                        } else {
-                            "Format"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("script-format-on-save-btn")
-                        .px(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if format_on_save {
-                            rgb(0x1e3a34)
-                        } else {
-                            rgb(0x2b303b)
-                        })
-                        .text_color(if format_on_save {
-                            rgb(0x6ee7b7)
-                        } else {
-                            rgb(0x94a3b8)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.format_on_save = !this.format_on_save;
-                            cx.emit(EditorChanged);
-                            cx.notify();
-                        }))
-                        .child(if format_on_save {
-                            "Fmt:On"
-                        } else {
-                            "Fmt:Off"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("script-save-btn")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if dirty { rgb(0x2563eb) } else { rgb(0x2b303b) })
-                        .text_color(rgb(0xffffff))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_active_and_build(cx);
-                        }))
-                        .child(if dirty {
-                            "Save* & Build"
-                        } else {
-                            "Save & Build"
-                        }),
                 )
         } else {
             div()
