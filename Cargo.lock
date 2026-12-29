@@ -4219,6 +4219,7 @@ dependencies = [
  "replicant_script_sdk",
  "replicant_scripting",
  "replicant_svg",
+ "replicant_svg_anim",
  "replicant_text",
  "ron",
  "serde",
@@ -4419,6 +4420,16 @@ dependencies = [
  "lyon_tessellation",
  "serde",
  "usvg",
+]
+
+[[package]]
+name = "replicant_svg_anim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "replicant_svg",
+ "ron",
+ "serde",
 ]
 
 [[package]]

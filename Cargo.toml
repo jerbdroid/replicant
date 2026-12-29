@@ -19,6 +19,7 @@ members = [
     "crates/replicant_script_sdk",
     "crates/replicant_scripting",
     "crates/replicant_svg",
+    "crates/replicant_svg_anim",
     "crates/replicant_text",
 ]
 resolver = "3"
@@ -68,6 +69,7 @@ replicant_rhi = { path = "crates/replicant_rhi" }
 replicant_script_sdk = { path = "crates/replicant_script_sdk" }
 replicant_scripting = { path = "crates/replicant_scripting" }
 replicant_svg = { path = "crates/replicant_svg" }
+replicant_svg_anim = { path = "crates/replicant_svg_anim" }
 replicant_text = { path = "crates/replicant_text" }
 
 [package]
@@ -99,4 +101,5 @@ replicant_rhi.workspace = true
 replicant_script_sdk.workspace = true
 replicant_scripting = { workspace = true, default-features = false }
 replicant_svg.workspace = true
+replicant_svg_anim.workspace = true
 replicant_text.workspace = true

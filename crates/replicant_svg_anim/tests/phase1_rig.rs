@@ -1,0 +1,583 @@
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_6};
+
+use glam::{Affine2, Vec2};
+use replicant_svg::{
+    SvgDocument, SvgLoadLimits, SvgNode, SvgNodeKind, SvgPathGeometry, SvgRect, parse_svg,
+};
+use replicant_svg_anim::{
+    ComponentId, RIG_SCHEMA_VERSION, RgbaColor, RigBindingDiagnostic, RigIoError,
+    RigValidationDiagnostic, SkinId, SlotId, SocketId, SvgComponentVisibility, SvgNodeBinding,
+    SvgRigAsset, SvgRigComponent, SvgRigRuntimeState, SvgSkin, SvgSlot, SvgSlotVariant, SvgSocket,
+    Transform2D, VariantId, compose_local_animation_transform, conjugate_to_document_delta,
+    invert_affine2_checked, validate_rig, validate_rig_with_document,
+};
+
+fn assert_vec2_approx(actual: Vec2, expected: Vec2, eps: f32) {
+    assert!(
+        (actual - expected).length() <= eps,
+        "expected {expected:?}, got {actual:?} (diff={})",
+        (actual - expected).length()
+    );
+}
+
+fn dummy_path_kind() -> SvgNodeKind {
+    SvgNodeKind::Path(SvgPathGeometry {
+        contours: Vec::new(),
+        fill_rule: replicant_svg::SvgFillRule::NonZero,
+        paint_order: replicant_svg::SvgPaintOrder::FillAndStroke,
+        fill: None,
+        stroke: None,
+    })
+}
+
+fn dummy_group_kind() -> SvgNodeKind {
+    SvgNodeKind::Group {
+        has_isolation: false,
+        clip_path: None,
+    }
+}
+
+fn make_doc(nodes: Vec<SvgNode>) -> SvgDocument {
+    let mut node_id_map = HashMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        if let Some(ref id) = n.id
+            && !id.is_empty()
+        {
+            node_id_map.entry(id.clone()).or_insert(idx as u32);
+        }
+    }
+    SvgDocument {
+        view_box: SvgRect::from_xywh(0.0, 0.0, 100.0, 100.0),
+        content_bounds: SvgRect::from_xywh(0.0, 0.0, 100.0, 100.0),
+        nodes,
+        node_id_map,
+        paints: Vec::new(),
+        diagnostics: Vec::new(),
+    }
+}
+
+fn make_node(
+    id: Option<&str>,
+    parent: Option<u32>,
+    rest_transform: Affine2,
+    kind: SvgNodeKind,
+) -> SvgNode {
+    SvgNode {
+        id: id.map(str::to_string),
+        parent,
+        rest_transform,
+        local_bounds: SvgRect::from_xywh(0.0, 0.0, 10.0, 10.0),
+        opacity: 1.0,
+        visible: true,
+        kind,
+    }
+}
+
+#[test]
+fn ron_roundtrip_and_schema_version_check() {
+    let mut rig = SvgRigAsset::new("Hero", "assets/hero.svg");
+    rig.components.push(SvgRigComponent {
+        id: ComponentId::new(1),
+        label: "Torso".into(),
+        binding: SvgNodeBinding::BySvgId("g_torso".into()),
+        parent: None,
+        pivot: Vec2::new(5.0, 10.0),
+        default_visible: true,
+        tags: vec!["body".into()],
+    });
+    rig.components.push(SvgRigComponent {
+        id: ComponentId::new(2),
+        label: "Sword".into(),
+        binding: SvgNodeBinding::BySvgId("g_sword".into()),
+        parent: Some(ComponentId::new(1)),
+        pivot: Vec2::new(0.0, 2.0),
+        default_visible: true,
+        tags: vec!["weapon".into()],
+    });
+    rig.slots.push(SvgSlot {
+        id: SlotId::new(1),
+        name: "Weapon".into(),
+        variants: vec![SvgSlotVariant {
+            id: VariantId::new(1),
+            name: "Sword".into(),
+            components: vec![ComponentId::new(2)],
+        }],
+        default_variant: Some(VariantId::new(1)),
+    });
+    rig.skins.push(SvgSkin {
+        id: SkinId::new(1),
+        name: "Default".into(),
+        slot_selections: vec![(SlotId::new(1), Some(VariantId::new(1)))],
+        component_visibility: vec![(ComponentId::new(1), true)],
+        component_tints: vec![(ComponentId::new(1), RgbaColor::new(1.0, 0.9, 0.9, 1.0))],
+    });
+    rig.sockets.push(SvgSocket {
+        id: SocketId::new(1),
+        name: "HandSocket".into(),
+        component: ComponentId::new(1),
+        local_offset: Transform2D::from_translation(Vec2::new(4.0, 6.0)),
+    });
+
+    assert!(validate_rig(&rig).is_empty());
+
+    let ron_str = rig.to_ron_string().expect("serialize rig");
+    let decoded = SvgRigAsset::from_ron_str(&ron_str).expect("deserialize rig");
+    assert_eq!(decoded, rig);
+
+    // Future schema version must be rejected.
+    let bad_version = ron_str.replace(
+        &format!("schema_version: {RIG_SCHEMA_VERSION}"),
+        "schema_version: 99",
+    );
+    assert_eq!(
+        SvgRigAsset::from_ron_str(&bad_version),
+        Err(RigIoError::UnsupportedSchemaVersion {
+            actual: 99,
+            max_supported: RIG_SCHEMA_VERSION,
+        })
+    );
+}
+
+#[test]
+fn auto_discovery_from_real_svg_conventions() {
+    let svg_src = br##"
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <g id="torso" transform="translate(10, 20)">
+        <rect x="0" y="0" width="20" height="30" fill="#cccccc" />
+        <g id="arm_l" transform="translate(20, 5)">
+          <rect x="0" y="0" width="10" height="20" fill="#888888" />
+        </g>
+        <circle id="pivot:arm_l" cx="20" cy="5" r="1" fill="#ff0000" />
+        <g id="slot:weapon/sword">
+          <rect x="0" y="0" width="4" height="25" fill="#00ff00" />
+        </g>
+        <g id="slot:weapon/bow">
+          <rect x="0" y="0" width="8" height="25" fill="#0000ff" />
+        </g>
+      </g>
+    </svg>
+    "##;
+
+    let doc = parse_svg(svg_src, &SvgLoadLimits::default()).expect("parse svg");
+    let rig = SvgRigAsset::from_svg_document("Character", "character.svg", &doc);
+
+    assert!(validate_rig_with_document(&rig, &doc).is_empty());
+
+    // `pivot:arm_l` is at (20, 5) in torso space, which is (0, 0) in arm_l local space.
+    let arm = rig.component_by_label("arm_l").expect("arm_l component");
+    assert_vec2_approx(arm.pivot, Vec2::new(0.0, 0.0), 1e-3);
+
+    // Helper pivot node is hidden by default.
+    let helper = rig
+        .component_by_label("pivot:arm_l")
+        .expect("pivot helper component");
+    assert!(!helper.default_visible);
+
+    // `slot:weapon/sword` and `slot:weapon/bow` auto-grouped into a mutually exclusive slot.
+    let weapon_slot = rig.slot_by_name("weapon").expect("weapon slot");
+    assert_eq!(weapon_slot.variants.len(), 2);
+    assert_eq!(weapon_slot.variants[0].name, "sword");
+    assert_eq!(weapon_slot.variants[1].name, "bow");
+    assert_eq!(weapon_slot.default_variant, Some(weapon_slot.variants[0].id));
+}
+
+#[test]
+fn nested_pivot_transforms_preserve_authored_and_avoid_double_parent() {
+    // Parent node: translated (10, 20), rotated 30 deg, scaled (2, 1.5).
+    let w_parent = Affine2::from_scale_angle_translation(
+        Vec2::new(2.0, 1.5),
+        FRAC_PI_6, // 30 deg
+        Vec2::new(10.0, 20.0),
+    );
+    // Child node local rest transform relative to parent.
+    let l_child = Affine2::from_scale_angle_translation(
+        Vec2::new(0.8, 1.2),
+        -0.35,
+        Vec2::new(5.0, -3.0),
+    );
+    let w_child = w_parent * l_child;
+
+    let pivot_p = Vec2::new(3.0, 4.0);
+    let pivot_c = Vec2::new(1.0, 2.0);
+
+    let anim_p = Transform2D::new(Vec2::new(2.0, -1.0), FRAC_PI_2, Vec2::new(-1.0, 2.0));
+    let anim_c = Transform2D::new(Vec2::new(-0.5, 3.0), 0.75, Vec2::new(1.5, 0.5));
+
+    let m_p = compose_local_animation_transform(pivot_p, anim_p);
+    let m_c = compose_local_animation_transform(pivot_c, anim_c);
+
+    // Pivot invariance check when translation is zero: pivot stays fixed.
+    let m_rot_only = compose_local_animation_transform(
+        pivot_p,
+        Transform2D::new(Vec2::ZERO, FRAC_PI_2, Vec2::new(2.0, -1.0)),
+    );
+    assert_vec2_approx(m_rot_only.transform_point2(pivot_p), pivot_p, 1e-5);
+
+    let delta_p = conjugate_to_document_delta(w_parent, invert_affine2_checked(w_parent), m_p);
+    let delta_c = conjugate_to_document_delta(w_child, invert_affine2_checked(w_child), m_c);
+
+    // Simulate `eval_node_hierarchy_and_bounds`: tf[child] = tf[parent] * local_delta[child].
+    let tf_child = delta_p * delta_c;
+
+    // Arbitrary vertex in child-local space, baked into document space as `w_child * p_local`.
+    let p_local = Vec2::new(7.0, -4.0);
+    let p_doc_baked = w_child.transform_point2(p_local);
+
+    let actual_world = tf_child.transform_point2(p_doc_baked);
+    let expected_world = (w_parent * m_p * l_child * m_c).transform_point2(p_local);
+
+    assert_vec2_approx(actual_world, expected_world, 1e-4);
+}
+
+#[test]
+fn hot_reload_rebinds_indices_preserves_state_and_reports_diagnostics() {
+    let doc_gen1 = make_doc(vec![
+        make_node(Some("root"), None, Affine2::IDENTITY, dummy_group_kind()),
+        make_node(
+            Some("arm"),
+            Some(0),
+            Affine2::from_translation(Vec2::new(10.0, 0.0)),
+            dummy_group_kind(),
+        ),
+        make_node(
+            Some("sword"),
+            Some(1),
+            Affine2::IDENTITY,
+            dummy_path_kind(),
+        ),
+    ]);
+
+    let mut rig = SvgRigAsset::new("Knight", "knight.svg");
+    rig.components = vec![
+        SvgRigComponent {
+            id: ComponentId::new(1),
+            label: "Root".into(),
+            binding: SvgNodeBinding::BySvgId("root".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: ComponentId::new(2),
+            label: "Arm".into(),
+            binding: SvgNodeBinding::BySvgId("arm".into()),
+            parent: Some(ComponentId::new(1)),
+            pivot: Vec2::new(2.0, 3.0),
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: ComponentId::new(3),
+            label: "Sword".into(),
+            binding: SvgNodeBinding::BySvgId("sword".into()),
+            parent: Some(ComponentId::new(2)),
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+    ];
+
+    let mut state = SvgRigRuntimeState::new(&rig);
+    assert!(state.sync_svg_generation(&rig, &doc_gen1, 1));
+    assert!(!state.sync_svg_generation(&rig, &doc_gen1, 1));
+    assert!(state.binding_cache().is_healthy());
+    assert_eq!(state.binding_cache().node_index(1), Some(1));
+    assert_eq!(state.binding_cache().node_index(2), Some(2));
+
+    // Apply runtime transform and visibility override before hot reload.
+    state.set_component_transform(&rig, ComponentId::new(2), Transform2D::from_rotation(0.5));
+    state.set_component_visible_runtime(&rig, ComponentId::new(3), Some(false));
+
+    // Gen 2: reorder nodes, turn `arm` into a leaf path (with child Sword), duplicate `sword`,
+    // and make `root` have a singular rest transform.
+    let doc_gen2 = make_doc(vec![
+        make_node(Some("extra"), None, Affine2::IDENTITY, dummy_path_kind()),
+        make_node(
+            Some("sword"),
+            None,
+            Affine2::IDENTITY,
+            dummy_path_kind(),
+        ),
+        make_node(
+            Some("sword"),
+            None,
+            Affine2::IDENTITY,
+            dummy_path_kind(),
+        ),
+        make_node(
+            Some("root"),
+            None,
+            Affine2::from_scale(Vec2::ZERO),
+            dummy_group_kind(),
+        ),
+        make_node(
+            Some("arm"),
+            Some(3),
+            Affine2::IDENTITY,
+            dummy_path_kind(),
+        ),
+    ]);
+
+    assert!(state.sync_svg_generation(&rig, &doc_gen2, 2));
+    // `arm` moved from index 1 -> 4, `root` moved from 0 -> 3, `sword` failed closed due to duplicate ID.
+    assert_eq!(state.binding_cache().node_index(0), Some(3));
+    assert_eq!(state.binding_cache().node_index(1), Some(4));
+    assert_eq!(state.binding_cache().node_index(2), None);
+
+    let diags = state.binding_diagnostics();
+    assert!(diags.contains(&RigBindingDiagnostic::SingularRestTransform {
+        component: ComponentId::new(1),
+        node_index: 3,
+    }));
+    assert!(diags.contains(&RigBindingDiagnostic::GroupBecameLeafPath {
+        component: ComponentId::new(2),
+        node_index: 4,
+    }));
+    assert!(diags.contains(&RigBindingDiagnostic::DuplicateSvgId {
+        component: ComponentId::new(3),
+        svg_id: "sword".into(),
+        occurrences: 2,
+    }));
+
+    // Singular root falls back to Affine2::IDENTITY cleanly.
+    let outputs = state.resolve_to_outputs(&rig);
+    assert_eq!(outputs.len(), 2); // `sword` is unbound so omitted.
+    assert_eq!(outputs[0].node_index, 3);
+    assert_eq!(outputs[0].transform, Affine2::IDENTITY);
+    // Steady-state dirty check: immediately clean after resolve.
+    assert!(!state.is_dirty());
+}
+
+#[test]
+fn multi_source_visibility_slots_and_deterministic_skins() {
+    // Direct multi-source precedence unit check.
+    let mut v = SvgComponentVisibility::new(false);
+    assert!(!v.resolve());
+    v.skin_visible = Some(true);
+    assert!(v.resolve());
+    v.runtime_override = Some(false);
+    assert!(!v.resolve());
+    v.animation_override = Some(true);
+    assert!(v.resolve());
+    v.editor_override = Some(false);
+    assert!(!v.resolve());
+    assert!(v.resolve_runtime()); // Editor override never mutates runtime resolution.
+
+    // Full rig with 2-component variant + 1-component variant + independent cape + 2 skins.
+    let doc = make_doc(vec![
+        make_node(Some("sword_blade"), None, Affine2::IDENTITY, dummy_path_kind()),
+        make_node(Some("sword_hilt"), None, Affine2::IDENTITY, dummy_path_kind()),
+        make_node(Some("bow"), None, Affine2::IDENTITY, dummy_path_kind()),
+        make_node(Some("cape"), None, Affine2::IDENTITY, dummy_path_kind()),
+    ]);
+
+    let c_blade = ComponentId::new(1);
+    let c_hilt = ComponentId::new(2);
+    let c_bow = ComponentId::new(3);
+    let c_cape = ComponentId::new(4);
+
+    let s_weapon = SlotId::new(1);
+    let v_sword = VariantId::new(1);
+    let v_bow = VariantId::new(2);
+
+    let skin_archer = SkinId::new(1);
+    let skin_tinted = SkinId::new(2);
+
+    let mut rig = SvgRigAsset::new("Fighter", "fighter.svg");
+    rig.components = vec![
+        SvgRigComponent {
+            id: c_blade,
+            label: "SwordBlade".into(),
+            binding: SvgNodeBinding::BySvgId("sword_blade".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_hilt,
+            label: "SwordHilt".into(),
+            binding: SvgNodeBinding::BySvgId("sword_hilt".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_bow,
+            label: "Bow".into(),
+            binding: SvgNodeBinding::BySvgId("bow".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_cape,
+            label: "Cape".into(),
+            binding: SvgNodeBinding::BySvgId("cape".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+    ];
+    rig.slots.push(SvgSlot {
+        id: s_weapon,
+        name: "Weapon".into(),
+        variants: vec![
+            SvgSlotVariant {
+                id: v_sword,
+                name: "Sword".into(),
+                components: vec![c_blade, c_hilt],
+            },
+            SvgSlotVariant {
+                id: v_bow,
+                name: "Bow".into(),
+                components: vec![c_bow],
+            },
+        ],
+        default_variant: Some(v_sword),
+    });
+    rig.skins.push(SvgSkin {
+        id: skin_archer,
+        name: "Archer".into(),
+        slot_selections: vec![(s_weapon, Some(v_bow))],
+        component_visibility: vec![(c_cape, false)],
+        component_tints: Vec::new(),
+    });
+    rig.skins.push(SvgSkin {
+        id: skin_tinted,
+        name: "TintedDefault".into(),
+        slot_selections: Vec::new(), // Unspecified -> must reset to rig default (v_sword)!
+        component_visibility: Vec::new(), // Unspecified -> cape must reset to true!
+        component_tints: vec![(c_cape, RgbaColor::new(1.0, 0.2, 0.2, 1.0))],
+    });
+
+    assert!(validate_rig_with_document(&rig, &doc).is_empty());
+
+    let mut state = SvgRigRuntimeState::new(&rig);
+    state.sync_svg_generation(&rig, &doc, 1);
+
+    // Default state: Sword (blade + hilt) visible, Bow hidden, Cape visible.
+    let vis_map = |s: &mut SvgRigRuntimeState| -> [bool; 4] {
+        let out = s.resolve_to_outputs(&rig);
+        [out[0].visible, out[1].visible, out[2].visible, out[3].visible]
+    };
+    assert_eq!(vis_map(&mut state), [true, true, false, true]);
+
+    // Apply Archer skin: Bow visible, Sword hidden, Cape hidden.
+    state.apply_skin(&rig, Some(skin_archer));
+    assert_eq!(vis_map(&mut state), [false, false, true, false]);
+
+    // Switch to TintedDefault skin: MUST deterministically reset slot & cape to rig defaults!
+    state.apply_skin(&rig, Some(skin_tinted));
+    assert_eq!(vis_map(&mut state), [true, true, false, true]);
+    assert_eq!(
+        state.cached_outputs()[3].tint,
+        RgbaColor::new(1.0, 0.2, 0.2, 1.0)
+    );
+
+    // Runtime override: explicitly hide entire Weapon slot (`Some(None)`).
+    state.set_slot_runtime_override(&rig, s_weapon, Some(None));
+    assert_eq!(vis_map(&mut state), [false, false, false, true]);
+
+    // Editor Solo on Cape: non-destructive; clearing restores exact runtime state.
+    state.set_slot_runtime_override(&rig, s_weapon, Some(Some(v_bow)));
+    assert_eq!(vis_map(&mut state), [false, false, true, true]);
+    state.set_editor_solo(&rig, &[c_cape]);
+    assert_eq!(vis_map(&mut state), [false, false, false, true]);
+    state.clear_editor_overrides();
+    assert_eq!(vis_map(&mut state), [false, false, true, true]);
+}
+
+#[test]
+fn rig_validation_catches_slot_skin_and_hierarchy_errors() {
+    let doc = make_doc(vec![
+        make_node(Some("outer"), None, Affine2::IDENTITY, dummy_group_kind()),
+        make_node(Some("inner"), Some(0), Affine2::IDENTITY, dummy_path_kind()),
+    ]);
+
+    let c1 = ComponentId::new(1);
+    let c2 = ComponentId::new(2);
+    let c_missing = ComponentId::new(99);
+
+    let mut rig = SvgRigAsset::new("Broken", "broken.svg");
+    rig.components = vec![
+        SvgRigComponent {
+            id: c1,
+            label: "Outer".into(),
+            binding: SvgNodeBinding::BySvgId("outer".into()),
+            parent: Some(c2), // Cycle with c2!
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c2,
+            label: "Inner".into(),
+            binding: SvgNodeBinding::BySvgId("inner".into()),
+            parent: Some(c1),
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+    ];
+    rig.slots = vec![
+        SvgSlot {
+            id: SlotId::new(1),
+            name: "OuterSlot".into(),
+            variants: vec![SvgSlotVariant {
+                id: VariantId::new(1),
+                name: "A".into(),
+                components: vec![c1],
+            }],
+            default_variant: Some(VariantId::new(42)), // Invalid default
+        },
+        SvgSlot {
+            id: SlotId::new(2),
+            name: "InnerSlot".into(),
+            variants: vec![SvgSlotVariant {
+                id: VariantId::new(1),
+                name: "B".into(),
+                components: vec![c2, c1, c_missing], // c1 in multiple slots + missing c99 + nested under c1
+            }],
+            default_variant: None,
+        },
+    ];
+    rig.sockets.push(SvgSocket {
+        id: SocketId::new(1),
+        name: "BadSocket".into(),
+        component: c_missing,
+        local_offset: Transform2D::IDENTITY,
+    });
+
+    let diags = validate_rig_with_document(&rig, &doc);
+    assert!(diags.contains(&RigValidationDiagnostic::ComponentParentCycle { component: c1 }));
+    assert!(diags.contains(&RigValidationDiagnostic::InvalidDefaultVariant {
+        slot: SlotId::new(1),
+        variant: VariantId::new(42),
+    }));
+    assert!(diags.contains(&RigValidationDiagnostic::ComponentInMultipleSlots {
+        component: c1,
+        first_slot: SlotId::new(1),
+        second_slot: SlotId::new(2),
+    }));
+    assert!(diags.contains(&RigValidationDiagnostic::MissingSlotVariantComponent {
+        slot: SlotId::new(2),
+        variant: VariantId::new(1),
+        component: c_missing,
+    }));
+    assert!(diags.contains(&RigValidationDiagnostic::NestedSlotConflict {
+        outer_slot: SlotId::new(1),
+        inner_slot: SlotId::new(2),
+        outer_component: c1,
+        inner_component: c2,
+    }));
+    assert!(diags.contains(&RigValidationDiagnostic::SocketMissingComponent {
+        socket: SocketId::new(1),
+        component: c_missing,
+    }));
+}

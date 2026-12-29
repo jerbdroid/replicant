@@ -1,0 +1,10 @@
+[package]
+name = "replicant_svg_anim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+replicant_svg.workspace = true
+ron.workspace = true
+serde.workspace = true
