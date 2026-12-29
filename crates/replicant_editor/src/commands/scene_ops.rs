@@ -243,6 +243,136 @@ impl EditorCommand for SpawnEntityCommand {
     }
 }
 
+/// Spawns a [`replicant::PrefabInstance`] from a `.rprefab.ron` asset path into `scene`
+/// (optionally parented under `parent`) as a single undoable command.
+pub struct SpawnPrefabCommand {
+    prefab_path: String,
+    parent: Option<Entity>,
+    scene: SceneId,
+    reset_root_to_identity: bool,
+    spawned: Option<Entity>,
+}
+
+impl SpawnPrefabCommand {
+    #[must_use]
+    pub fn new(
+        prefab_path: impl Into<String>,
+        parent: Option<Entity>,
+        scene: SceneId,
+        reset_root_to_identity: bool,
+    ) -> Self {
+        Self {
+            prefab_path: prefab_path.into(),
+            parent,
+            scene,
+            reset_root_to_identity,
+            spawned: None,
+        }
+    }
+
+    #[must_use]
+    pub fn spawned_entity(&self) -> Option<Entity> {
+        self.spawned
+    }
+}
+
+impl EditorCommand for SpawnPrefabCommand {
+    fn description(&self) -> &str {
+        "Spawn Prefab"
+    }
+
+    fn apply(&mut self, world: &mut World) -> Result<(), String> {
+        let reg = world
+            .resource::<SceneTypeRegistry>()
+            .cloned()
+            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+        let doc = SceneDocument {
+            version: replicant::SCENE_FORMAT_VERSION,
+            resources: std::collections::BTreeMap::new(),
+            entities: vec![replicant::SerializedEntity {
+                id: replicant::SceneEntityId::new(1),
+                parent: None,
+                prefab: Some(replicant::PrefabRef {
+                    path: self.prefab_path.clone(),
+                    overrides: Vec::new(),
+                }),
+                components: std::collections::BTreeMap::new(),
+            }],
+        };
+
+        let mut opts = SpawnOptions::default().with_unknown_policy(UnknownTypePolicy::Ignore);
+        opts.load_resources = false;
+        if let Some(mgr) = world.resource::<SceneManager>()
+            && let Some(ctx) = mgr.context(self.scene)
+        {
+            opts = opts.with_scene_assignment(SceneAssignment::new(
+                self.scene,
+                ctx.layer,
+                ctx.should_simulate(),
+                ctx.should_render(),
+            ));
+        }
+        if let Some(parent) = self.parent
+            && world.is_alive(parent)
+        {
+            opts = opts.with_parent(parent);
+        }
+
+        let spawned = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+            let fs = world.resource::<replicant::FileSystem>();
+            let deps = crate::host::preload_scene_prefabs_sync(
+                &doc.entities,
+                &mut asset_server,
+                fs,
+                None,
+            );
+            let res = match deps {
+                Ok(ref d) => spawn_scene_with_assets(
+                    world,
+                    &reg,
+                    &doc,
+                    &opts,
+                    &asset_server,
+                    Some(d),
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            world.insert_resource(asset_server);
+            res?
+        } else {
+            return Err("AssetServer missing".to_string());
+        };
+
+        let root = *spawned
+            .roots
+            .first()
+            .ok_or_else(|| "Prefab did not spawn a root entity".to_string())?;
+        if self.reset_root_to_identity
+            && let Some(tf) = world.get_mut::<Transform>(root)
+        {
+            *tf = Transform::IDENTITY;
+        }
+        replicant::invalidate_subtree_transform_caches(world, root);
+        self.spawned = Some(root);
+        Ok(())
+    }
+
+    fn undo(&mut self, world: &mut World) -> Result<(), String> {
+        if let Some(root) = self.spawned.take()
+            && world.is_alive(root)
+        {
+            destroy_subtree(world, root);
+        }
+        Ok(())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 /// Deletes an entity and its `Children` subtree, snapshotting it via [`SceneDocument`] for undo.
 pub struct DeleteEntityCommand {
     target: Entity,

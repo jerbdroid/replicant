@@ -14,7 +14,7 @@ pub use scene_ops::{
     DeleteEntityCommand, EntityPreset, RecenterOriginCommand, ReparentEntityCommand,
     ResizeSpriteCommand, SetAmbientLight2dCommand, SetCamera2dCommand, SetComponentCommand,
     SetComponentValueCommand, SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
-    SetSpriteCommand, SetTransformCommand, SpawnEntityCommand,
+    SetSpriteCommand, SetTransformCommand, SpawnEntityCommand, SpawnPrefabCommand,
 };
 
 /// Reversible mutation applied to the editor's ECS [`World`].

@@ -416,6 +416,7 @@ impl Render for AssetBrowserPanel {
                 let rel_path = entry.rel_path.clone();
                 let rel_rename_ctx = entry.rel_path.clone();
                 let rel_delete = entry.rel_path.clone();
+                let rel_edit_prefab = entry.rel_path.clone();
                 let entry_name = entry.name.clone();
                 let entry_name_ctx = entry.name.clone();
                 let kind = entry.kind;
@@ -516,6 +517,15 @@ impl Render for AssetBrowserPanel {
                                 cx.emit(EditorChanged);
                                 cx.notify();
                             }
+                            AssetKind::Prefab => {
+                                if let Err(err) =
+                                    this.host.borrow_mut().spawn_prefab_from_asset(&rel_path)
+                                {
+                                    log::error!("Failed to spawn prefab asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
                             AssetKind::InputMap => {
                                 if let Some(full_path) =
                                     this.host.borrow().resolve_asset_path(&rel_path)
@@ -605,6 +615,33 @@ impl Render for AssetBrowserPanel {
                                     .child(entry_name),
                             ),
                     );
+
+                    if kind == AssetKind::Prefab && !in_scripts_root {
+                        chip = chip.child(
+                            div()
+                                .id(("asset-prefab-edit", idx))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(0x4c1d95))
+                                .text_color(rgb(0xe9d5ff))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Err(err) = this
+                                        .host
+                                        .borrow_mut()
+                                        .open_asset_prefab(&rel_edit_prefab)
+                                    {
+                                        log::error!("Failed to open prefab source: {err}");
+                                    }
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }))
+                                .child("Edit"),
+                        );
+                    }
 
                     if can_delete {
                         chip = chip.child(

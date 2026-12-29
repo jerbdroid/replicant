@@ -65,7 +65,7 @@ use replicant_publish::{
 use crate::commands::{
     DeleteEntityCommand, DuplicateOptions, DuplicateSubtreeCommand, EditorCommand, EntityPreset,
     RecenterOriginCommand, ReparentEntityCommand, ResizeSpriteCommand, SetComponentCommand,
-    SetTransformCommand, SpawnEntityCommand, UndoStack,
+    SetTransformCommand, SpawnEntityCommand, SpawnPrefabCommand, UndoStack,
 };
 use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
@@ -3509,6 +3509,47 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 .ok_or_else(|| "Entity is not a PrefabInstance".to_string())?
         };
         self.open_prefab_source(&source_path)
+    }
+
+    /// Opens a `.rprefab.ron` asset from the Asset Browser (`rel_path` relative to `assets/`)
+    /// in a dedicated isolated tab under [`FocusEditPolicy::EditPrefabSource`].
+    pub fn open_asset_prefab(&mut self, rel_path: &Path) -> Result<SceneId, String> {
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        let asset_path = AssetPath::assets(&rel_str).map_err(|e| e.to_string())?;
+        self.open_prefab_source(&asset_path)
+    }
+
+    /// Instantiates a `.rprefab.ron` asset (`rel_path` relative to `assets/`) into the active
+    /// Edit scene as an undoable [`SpawnPrefabCommand`]. When in Entity Focus Mode, attaches the
+    /// instance under the active `focus_root` at `Transform::IDENTITY`.
+    pub fn spawn_prefab_from_asset(&mut self, rel_path: &Path) -> Result<Entity, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot spawn prefabs while in Play mode".to_string());
+        }
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        let asset_path = AssetPath::assets(&rel_str).map_err(|e| e.to_string())?;
+        let edit_scene = self.edit_scene_id();
+        let focus_root = self.focus_root();
+        let mut cmd = SpawnPrefabCommand::new(
+            asset_path.to_string(),
+            focus_root,
+            edit_scene,
+            focus_root.is_some(),
+        );
+        {
+            let Some(app) = self.app.as_mut() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            cmd.apply(app.world_mut())?;
+        }
+        let root = cmd
+            .spawned_entity()
+            .ok_or_else(|| "SpawnPrefabCommand did not produce a root entity".to_string())?;
+        self.tabs[self.active_tab].undo.push_applied(Box::new(cmd));
+        self.active_tab_mut().selected = Some(root);
+        self.reconcile_focus_state();
+        self.last_status = Some(format!("Spawned prefab {asset_path}"));
+        Ok(root)
     }
 
     /// Saves the currently focused [`FocusEditPolicy::EditPrefabSource`] root back to its
@@ -9297,6 +9338,33 @@ mod tests {
                 "PIE must render sprites through the prefab-owned Camera2d (got {submitted})"
             );
             host.stop_play_mode().unwrap();
+
+            // Spawning the prefab from the Asset Browser instantiates a new PrefabInstance (undoable)
+            // and also works inside Entity Focus Mode.
+            let spawned_prefab = host
+                .spawn_prefab_from_asset(Path::new("prefabs/player.rprefab.ron"))
+                .expect("spawn_prefab_from_asset should succeed");
+            assert!(
+                host.app
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .has::<PrefabInstance>(spawned_prefab)
+            );
+            assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 6);
+            host.undo().unwrap();
+            assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 3);
+            host.redo().unwrap();
+            assert_eq!(host.hierarchy_snapshot(&HashSet::new()).len(), 6);
+
+            // Opening the prefab asset directly opens an EditPrefabSource tab.
+            let _src_scene = host
+                .open_asset_prefab(Path::new("prefabs/player.rprefab.ron"))
+                .expect("open_asset_prefab should open prefab source");
+            assert!(matches!(
+                host.focus_policy(),
+                Some(FocusEditPolicy::EditPrefabSource { .. })
+            ));
 
             host.shutdown();
         }
