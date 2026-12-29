@@ -1596,6 +1596,10 @@ impl EditorWorkspace {
                 self.host.borrow_mut().exit_entity_focus();
                 self.notify_all(cx);
             }
+            "scene.duplicate_entity" => {
+                let _ = self.host.borrow_mut().duplicate_selected();
+                self.notify_all(cx);
+            }
             // Scripts
             "scripts.build" => {
                 let _ = self.host.borrow_mut().build_scripts();
@@ -2205,6 +2209,11 @@ impl EditorWorkspace {
             }
             "e" if ctrl_or_cmd && !ks.modifiers.alt && !ks.modifiers.shift && !text_input_focused => {
                 if self.host.borrow_mut().focus_selected_entity().is_ok() {
+                    self.notify_all(cx);
+                }
+            }
+            "d" if ctrl_or_cmd && !ks.modifiers.alt && !ks.modifiers.shift && !text_input_focused => {
+                if self.host.borrow_mut().duplicate_selected().is_ok() {
                     self.notify_all(cx);
                 }
             }
@@ -3740,6 +3749,20 @@ impl EditorWorkspace {
                 .child(menu_divider())
                 .child(menu_section_label("Entity"))
                 .child(focus_item)
+                .child(menu_item(
+                    "hier-ctx-duplicate",
+                    "Duplicate Subtree",
+                    Some("Ctrl+D"),
+                    is_edit && !req.parent_is_focus_root,
+                    cx.listener(move |this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        let _ = this
+                            .host
+                            .borrow_mut()
+                            .duplicate_entity(target_entity, Default::default());
+                        this.notify_all(cx);
+                    }),
+                ))
                 .child(menu_item(
                     "hier-ctx-unparent",
                     "Unparent",

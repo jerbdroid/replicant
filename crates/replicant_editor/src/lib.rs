@@ -19,7 +19,8 @@ use gpui::{
 };
 
 pub use commands::{
-    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, SetCamera2dCommand,
+    DeleteEntityCommand, DuplicateOptions, DuplicateSubtreeCommand, EditorCommand, EntityPreset,
+    ExternalEntityRefPolicy, PrefabDuplicatePolicy, ReparentEntityCommand, SetCamera2dCommand,
     SetComponentCommand, SetComponentValueCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
     SetSpriteCommand, SetTransformCommand, SpawnEntityCommand, UndoStack,
 };

@@ -135,6 +135,13 @@ const COMMANDS: &[PaletteCommand] = &[
         when: CommandWhen::InFocusMode,
     },
     PaletteCommand {
+        id: "scene.duplicate_entity",
+        category: "Scene",
+        label: "Duplicate Selected Subtree",
+        shortcut: Some("Ctrl+D"),
+        when: CommandWhen::HasSelectedEntity,
+    },
+    PaletteCommand {
         id: "scene.rename",
         category: "Scene",
         label: "Rename Active Scene",

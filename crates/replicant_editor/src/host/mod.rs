@@ -62,8 +62,9 @@ use replicant_publish::{
 };
 
 use crate::commands::{
-    DeleteEntityCommand, EditorCommand, EntityPreset, ReparentEntityCommand, ResizeSpriteCommand,
-    SetComponentCommand, SetTransformCommand, SpawnEntityCommand, UndoStack,
+    DeleteEntityCommand, DuplicateOptions, DuplicateSubtreeCommand, EditorCommand, EntityPreset,
+    ReparentEntityCommand, ResizeSpriteCommand, SetComponentCommand, SetTransformCommand,
+    SpawnEntityCommand, UndoStack,
 };
 use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
@@ -3836,6 +3837,53 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.sync_gizmo_selection();
         self.last_status = Some("Deleted entity".to_string());
         Ok(())
+    }
+
+    /// Duplicates `entity` and its complete `Children` subtree as a single undoable
+    /// [`DuplicateSubtreeCommand`], remapping internal entity references and honoring `options`.
+    pub fn duplicate_entity(
+        &mut self,
+        entity: Entity,
+        mut options: DuplicateOptions,
+    ) -> Result<Entity, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot duplicate entities while in Play mode".to_string());
+        }
+        if self.focus_root() == Some(entity) {
+            let msg = "Exit Entity Focus Mode to duplicate the focused root entity".to_string();
+            self.last_status = Some(msg.clone());
+            return Err(msg);
+        }
+        if options.scene.is_none() {
+            options.scene = Some(self.edit_scene_id());
+        }
+        let mut cmd = DuplicateSubtreeCommand::new(entity, options);
+        {
+            let Some(app) = self.app.as_mut() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            cmd.apply(app.world_mut())?;
+        }
+        let dup_root = cmd
+            .duplicated_root()
+            .ok_or_else(|| "DuplicateSubtreeCommand did not produce a root entity".to_string())?;
+        // Push already-applied command onto undo stack without double-applying:
+        // undo/redo works cleanly because `cmd` tracks `duplicated_root` and `source_root`.
+        let cmd_box: Box<dyn EditorCommand> = Box::new(cmd);
+        self.tabs[self.active_tab].undo.push_applied(cmd_box);
+        self.active_tab_mut().selected = Some(dup_root);
+        self.reconcile_focus_state();
+        self.last_status = Some("Duplicated subtree".to_string());
+        Ok(dup_root)
+    }
+
+    /// Duplicates the currently selected entity and its subtree as an independent sibling copy.
+    pub fn duplicate_selected(&mut self) -> Result<Option<Entity>, String> {
+        let Some(entity) = self.selected_entity() else {
+            return Ok(None);
+        };
+        let dup = self.duplicate_entity(entity, DuplicateOptions::default())?;
+        Ok(Some(dup))
     }
 
     /// Returns `true` if `child` can legally be reparented under `new_parent`
@@ -8242,5 +8290,67 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase6_focus_duplicate_subtree_undo_redo_and_visibility() {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let focus_root = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let weapon = host
+            .spawn_preset(EntityPreset::Empty, Some(focus_root))
+            .unwrap()
+            .unwrap();
+        let barrel = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(weapon))
+            .unwrap()
+            .unwrap();
+
+        host.enter_entity_focus(focus_root).unwrap();
+
+        // Duplicating focus_root while focused is rejected.
+        host.select_entity(Some(focus_root));
+        assert!(host.duplicate_selected().is_err());
+
+        // Duplicating a descendant inside Focus Mode creates a visible sibling under focus_root.
+        host.select_entity(Some(weapon));
+        let dup_weapon = host.duplicate_selected().unwrap().unwrap();
+        assert_ne!(dup_weapon, weapon);
+        assert_eq!(host.selected_entity(), Some(dup_weapon));
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(world.get::<Parent>(dup_weapon), Some(&Parent(focus_root)));
+            let dup_children = world.get::<Children>(dup_weapon).unwrap();
+            assert_eq!(dup_children.len(), 1);
+            let dup_barrel = dup_children.as_slice()[0];
+            assert_ne!(dup_barrel, barrel);
+            let filter = world.resource::<EditorVisibilityFilter>().unwrap();
+            assert!(filter.allows(dup_weapon));
+            assert!(filter.allows(dup_barrel));
+        }
+
+        // Undo removes duplicated subtree; Redo restores it into the focused subtree & visibility filter.
+        host.undo().unwrap();
+        assert!(!host.app.as_ref().unwrap().world().is_alive(dup_weapon));
+
+        host.redo().unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let focus_children = world.get::<Children>(focus_root).unwrap();
+            assert_eq!(focus_children.len(), 2);
+            let redone_weapon = focus_children.as_slice()[1];
+            let filter = world.resource::<EditorVisibilityFilter>().unwrap();
+            assert!(filter.allows(redone_weapon));
+        }
+
+        host.shutdown();
     }
 }

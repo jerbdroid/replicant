@@ -1,11 +1,15 @@
 //! Undo/Redo command pattern for editor scene mutations.
 
+pub mod duplicate;
 pub mod scene_ops;
 
 use std::any::Any;
 
 use cerberus::ecs::World;
 
+pub use duplicate::{
+    DuplicateOptions, DuplicateSubtreeCommand, ExternalEntityRefPolicy, PrefabDuplicatePolicy,
+};
 pub use scene_ops::{
     DeleteEntityCommand, EntityPreset, ReparentEntityCommand, ResizeSpriteCommand,
     SetAmbientLight2dCommand, SetCamera2dCommand, SetComponentCommand, SetComponentValueCommand,
@@ -83,6 +87,16 @@ impl UndoStack {
         }
         self.undo_stack.push(cmd);
         Ok(())
+    }
+
+    /// Records a command that has already been applied to `world` onto the undo stack.
+    pub fn push_applied(&mut self, cmd: Box<dyn EditorCommand>) {
+        self.redo_stack.clear();
+        self.dirty = true;
+        if self.undo_stack.len() >= self.max_depth {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(cmd);
     }
 
     /// Reverts the most recent command, moving it onto the redo stack.
