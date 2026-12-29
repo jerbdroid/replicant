@@ -22,6 +22,7 @@ use crate::ui::window_controls::{TITLE_BAR_HEIGHT, window_controls};
 /// Width constants used to keep inline menu triggers and dropdown anchors aligned.
 pub const REPLICANT_MENU_WIDTH: f32 = 72.0;
 pub const FILE_MENU_WIDTH: f32 = 40.0;
+pub const VIEW_MENU_WIDTH: f32 = 46.0;
 pub const SCENE_MENU_WIDTH: f32 = 52.0;
 pub const EDITOR_MENU_WIDTH: f32 = 52.0;
 pub const MENU_BAR_GAP: f32 = 2.0;
@@ -31,6 +32,7 @@ pub const MENU_BAR_GAP: f32 = 2.0;
 pub enum TopMenu {
     Replicant,
     File,
+    View,
     Scene,
     Editor,
 }
@@ -253,6 +255,14 @@ impl Render for TitleBar {
                     FILE_MENU_WIDTH,
                     TopMenu::File,
                     active_menu == TopMenu::File,
+                    cx,
+                ))
+                .child(top_menu_button(
+                    "title-menu-view",
+                    "View",
+                    VIEW_MENU_WIDTH,
+                    TopMenu::View,
+                    active_menu == TopMenu::View,
                     cx,
                 ))
                 .child(top_menu_button(

@@ -29,8 +29,9 @@ use crate::project::{
     default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::assets::{
-    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_LOCAL, ICON_MOVE,
-    ICON_REPLICANT_LOGO, ICON_ROTATE, ICON_SCALE, ICON_SELECT, ICON_SIZE, ICON_WORLD,
+    ICON_ASSETS, ICON_CONSOLE, ICON_HIERARCHY, ICON_INSPECTOR, ICON_LOCAL, ICON_MODE_2D,
+    ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO, ICON_ROTATE, ICON_SCALE, ICON_SELECT, ICON_SIZE,
+    ICON_WORLD,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
@@ -41,7 +42,7 @@ use crate::ui::quick_input::file_index::{
 };
 use crate::ui::window_controls::TITLE_BAR_HEIGHT;
 use crate::ui::title_bar::{
-    FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH, SCENE_MENU_WIDTH,
+    FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH, SCENE_MENU_WIDTH, VIEW_MENU_WIDTH,
 };
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
@@ -2364,26 +2365,6 @@ impl Render for EditorWorkspace {
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_btn(
-                        "mode-2d-btn",
-                        "2D",
-                        is_2d,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
-                            this.notify_all(cx);
-                        }),
-                    ))
-                    .child(toolbar_btn(
-                        "mode-3d-btn",
-                        "3D",
-                        !is_2d,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
-                            this.notify_all(cx);
-                        }),
-                    ))
-                    .child(toolbar_btn(
                         "grid-toggle-btn",
                         if show_grid { "Grid" } else { "NoGrid" },
                         show_grid,
@@ -2487,17 +2468,32 @@ impl Render for EditorWorkspace {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x9aa4b2))
-                    .child(format!(
-                        "{} | {}x{} | ({:.1}, {:.1}) {:.2}x | F{}",
-                        stats.mode.label(),
-                        stats.viewport_size.0,
-                        stats.viewport_size.1,
-                        stats.camera_center.x,
-                        stats.camera_center.y,
-                        stats.camera_zoom,
-                        stats.frame_count,
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(toolbar_icon_btn(
+                        "mode-2d-btn",
+                        ICON_MODE_2D,
+                        "2D Mode",
+                        "",
+                        is_2d,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(toolbar_icon_btn(
+                        "mode-3d-btn",
+                        ICON_MODE_3D,
+                        "3D Mode",
+                        "",
+                        !is_2d,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
+                            this.notify_all(cx);
+                        }),
                     )),
             );
 
@@ -2521,10 +2517,11 @@ impl Render for EditorWorkspace {
             // Left cluster: left-pane dock selector + status text
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .min_w_0()
                     .child(dock_icon_btn(
                         "dock-left-hierarchy",
                         ICON_HIERARCHY,
@@ -2538,24 +2535,46 @@ impl Render for EditorWorkspace {
                     .child(status_bar_divider())
                     .child(
                         div()
+                            .min_w_0()
                             .text_color(if status_text.is_some() {
                                 rgb(0xcbd5e1)
                             } else {
                                 rgb(0x64748b)
                             })
                             .overflow_hidden()
+                            .whitespace_nowrap()
                             .child(status_text.unwrap_or_else(|| {
                                 "LMB: Pick/Gizmo | RMB/MMB: Pan | Scroll: Zoom | Q/W/E/R: Tools | F: Focus"
                                     .to_string()
                             })),
                     ),
             )
+            // Center cluster: viewport statistics
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .text_color(rgb(0x9aa4b2))
+                    .whitespace_nowrap()
+                    .child(format!(
+                        "{} | {}x{} | ({:.1}, {:.1}) {:.2}x | F{}",
+                        stats.mode.label(),
+                        stats.viewport_size.0,
+                        stats.viewport_size.1,
+                        stats.camera_center.x,
+                        stats.camera_center.y,
+                        stats.camera_zoom,
+                        stats.frame_count,
+                    )),
+            )
             // Right cluster: sink info + center-bottom dock icons + right dock icons
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .flex_shrink_0()
+                    .justify_end()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -3739,12 +3758,24 @@ impl EditorWorkspace {
                     cx,
                 )
                 .into_any_element(),
+            TopMenu::View => self
+                .render_view_menu(
+                    px(base_left
+                        + REPLICANT_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP),
+                    cx,
+                )
+                .into_any_element(),
             TopMenu::Scene => self
                 .render_scene_menu(
                     px(base_left
                         + REPLICANT_MENU_WIDTH
                         + MENU_BAR_GAP
                         + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + VIEW_MENU_WIDTH
                         + MENU_BAR_GAP),
                     has_project,
                     is_edit,
@@ -3757,6 +3788,8 @@ impl EditorWorkspace {
                         + REPLICANT_MENU_WIDTH
                         + MENU_BAR_GAP
                         + FILE_MENU_WIDTH
+                        + MENU_BAR_GAP
+                        + VIEW_MENU_WIDTH
                         + MENU_BAR_GAP
                         + SCENE_MENU_WIDTH
                         + MENU_BAR_GAP),
@@ -3809,6 +3842,52 @@ impl EditorWorkspace {
                     this.save_active_project_session(cx);
                     this.session.save();
                     cx.quit();
+                }),
+            ))
+    }
+
+    fn render_view_menu(
+        &self,
+        left_offset: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_2d = self.host.borrow().viewport_mode() == ViewportMode::Mode2D;
+
+        div()
+            .id("view-menu-popover")
+            .absolute()
+            .top(px(2.0))
+            .left(left_offset)
+            .w(px(220.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Viewport Mode"))
+            .child(menu_item(
+                "menu-view-mode-2d",
+                if is_2d { "2D Mode  •" } else { "2D Mode" },
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode2D);
+                    this.notify_all(cx);
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-mode-3d",
+                if !is_2d { "3D Mode  •" } else { "3D Mode" },
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().set_viewport_mode(ViewportMode::Mode3D);
+                    this.notify_all(cx);
                 }),
             ))
     }
@@ -5394,7 +5473,9 @@ impl Render for DockTooltip {
             .gap(px(6.0))
             .text_xs()
             .child(div().text_color(rgb(0xe5e9f0)).child(self.label))
-            .child(div().text_color(rgb(0x7a8494)).child(self.shortcut))
+            .when(!self.shortcut.is_empty(), |d| {
+                d.child(div().text_color(rgb(0x7a8494)).child(self.shortcut))
+            })
     }
 }
 

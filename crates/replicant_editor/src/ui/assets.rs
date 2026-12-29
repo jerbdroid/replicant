@@ -21,6 +21,8 @@ pub const ICON_SCALE: &str = "icons/scale.svg";
 pub const ICON_SIZE: &str = "icons/size.svg";
 pub const ICON_WORLD: &str = "icons/world.svg";
 pub const ICON_LOCAL: &str = "icons/local.svg";
+pub const ICON_MODE_2D: &str = "icons/mode-2d.svg";
+pub const ICON_MODE_3D: &str = "icons/mode-3d.svg";
 pub const ICON_REPLICANT_LOGO: &str = "replicant_logo.png";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
@@ -40,6 +42,8 @@ const SCALE_SVG: &[u8] = include_bytes!("../../assets/icons/scale.svg");
 const SIZE_SVG: &[u8] = include_bytes!("../../assets/icons/size.svg");
 const WORLD_SVG: &[u8] = include_bytes!("../../assets/icons/world.svg");
 const LOCAL_SVG: &[u8] = include_bytes!("../../assets/icons/local.svg");
+const MODE_2D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-2d.svg");
+const MODE_3D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-3d.svg");
 const REPLICANT_LOGO_PNG: &[u8] = include_bytes!("../../assets/replicant_logo.png");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
@@ -60,6 +64,8 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_SIZE, SIZE_SVG),
     (ICON_WORLD, WORLD_SVG),
     (ICON_LOCAL, LOCAL_SVG),
+    (ICON_MODE_2D, MODE_2D_SVG),
+    (ICON_MODE_3D, MODE_3D_SVG),
 ];
 
 /// In-memory [`AssetSource`] serving compile-time embedded editor SVG icons.
