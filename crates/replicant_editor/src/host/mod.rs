@@ -44,16 +44,17 @@ use replicant::{
     InputState,
     IntoSystemConfigs, IntoSystemSetConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats,
     LightOccluder2d, Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
-    Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, RenderSet,
-    SaveOptions, SceneAssignment, SceneDocument, SceneEvent, SceneId, SceneManager, SceneMember,
-    SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
+    Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, PrefabAsset,
+    PrefabDocument, PrefabInstance, RenderSet,
+    SaveOptions, SceneAssignment, SceneDocument, SceneEntityId, SceneEvent, SceneId, SceneManager,
+    SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
     SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
-    Transform, Transient, UnknownTypePolicy, ViewportRenderPlugin, ViewportScale, WindowPlugin,
-    from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
-    load_wasm_script_asset, parent_relative_mat4,
-    record_2d_viewport_graph, save_world_to_ron, scene_manager_lifecycle_system, spawn_scene,
-    spawn_scene_with_assets, spawn_spatial,
+    Transform, Transient, UnknownTypePolicy, UntypedHandle, ViewportRenderPlugin, ViewportScale,
+    WindowPlugin, from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
+    load_wasm_script_asset, parent_relative_mat4, record_2d_viewport_graph, save_prefab,
+    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
+    spawn_spatial,
 };
 
 use replicant_publish::{
@@ -240,6 +241,8 @@ pub struct HierarchyEntry {
     pub kind: EntityKind,
     /// `true` when this entity is the active Entity Focus Mode root.
     pub is_focus_root: bool,
+    /// `true` when this entity owns a [`PrefabInstance`] component.
+    pub is_prefab_instance: bool,
 }
 
 /// Snapshot of the currently selected entity for the Inspector panel.
@@ -2918,21 +2921,24 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             let _ = self.pop_entity_focus_to(target_depth);
         }
 
-        // Re-resolve any `EditPrefabInstance` policy whose `prefab_root` lost `PrefabInstance`.
+        // Re-resolve scene/instance policies in case `PrefabInstance` was attached, detached,
+        // or restored via Undo/Redo.
         if let Some(app) = self.app.as_ref() {
             let world = app.world();
             let tab = &mut self.tabs[self.active_tab];
             let mut updated_policies = Vec::new();
             for (idx, frame) in tab.focus_stack.frames().iter().enumerate() {
-                if let FocusEditPolicy::EditPrefabInstance { prefab_root } = frame.policy
-                    && (!world.is_alive(prefab_root)
-                        || !world.has::<replicant::PrefabInstance>(prefab_root))
-                {
-                    updated_policies.push((idx, resolve_focus_edit_policy(world, frame.root)));
+                if matches!(
+                    frame.policy,
+                    FocusEditPolicy::EditScene | FocusEditPolicy::EditPrefabInstance { .. }
+                ) {
+                    let resolved = resolve_focus_edit_policy(world, frame.root);
+                    if resolved != frame.policy {
+                        updated_policies.push((idx, resolved));
+                    }
                 }
             }
             if !updated_policies.is_empty() {
-                // Rebuild stack frames with refreshed policies.
                 let mut frames = tab.focus_stack.frames().to_vec();
                 for (idx, pol) in updated_policies {
                     frames[idx].policy = pol;
@@ -3107,6 +3113,438 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     /// Exits all nested focus levels and returns to the full scene view.
     pub fn exit_all_entity_focus(&mut self) -> bool {
         self.pop_entity_focus_to(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Prefab Authoring Integration (Phase 7: Source vs. Instance Policies)
+    // -------------------------------------------------------------------------
+
+    fn resolve_asset_disk_path(&self, asset_path: &AssetPath) -> Result<PathBuf, String> {
+        let root = self
+            .assets_root
+            .as_ref()
+            .ok_or_else(|| "No assets directory is mounted for prefab authoring".to_string())?;
+        Ok(root.join(asset_path.path().as_str()))
+    }
+
+    fn collect_subtree_node_map(
+        world: &World,
+        root: Entity,
+        doc: &PrefabDocument,
+    ) -> HashMap<Vec<SceneEntityId>, Entity> {
+        let mut live_order = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            if !visited.insert(e) || !world.is_alive(e) || world.has::<Transient>(e) {
+                continue;
+            }
+            live_order.push(e);
+            if let Some(children) = world.get::<Children>(e) {
+                for &ch in children.as_slice().iter().rev() {
+                    if world.is_alive(ch) && !world.has::<Transient>(ch) {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+        let mut node_map = HashMap::new();
+        for (ser, &live) in doc.entities.iter().zip(live_order.iter()) {
+            node_map.insert(vec![ser.id], live);
+        }
+        node_map
+    }
+
+    /// Extracts `entity`'s subtree into a reusable `.rprefab.ron` asset at `rel_asset_path`
+    /// (relative to `assets_root`) and binds `entity` as a live [`PrefabInstance`] via an
+    /// undoable command.
+    pub fn create_prefab_from_entity(
+        &mut self,
+        entity: Entity,
+        rel_asset_path: &str,
+    ) -> Result<AssetPath, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot create prefabs while in Play mode".to_string());
+        }
+        let mut rel = rel_asset_path.trim().replace('\\', "/");
+        if rel.is_empty() {
+            return Err("Prefab asset path cannot be empty".to_string());
+        }
+        if !rel.to_ascii_lowercase().ends_with(".rprefab.ron") {
+            rel.push_str(".rprefab.ron");
+        }
+        let asset_path = AssetPath::assets(&rel).map_err(|e| e.to_string())?;
+        let disk_path = self.resolve_asset_disk_path(&asset_path)?;
+
+        let (doc, ron, node_map, handle, prev_inst) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            let world = app.world_mut();
+            if !world.is_alive(entity) || world.has::<Transient>(entity) {
+                return Err("Cannot create prefab from stale or transient entity".to_string());
+            }
+            let reg = world
+                .resource::<SceneTypeRegistry>()
+                .cloned()
+                .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+            let prev_inst = world
+                .remove_component::<PrefabInstance>(entity)
+                .ok()
+                .flatten();
+            let doc = save_prefab(world, &reg, entity).map_err(|e| e.to_string());
+            if let Some(ref prev) = prev_inst {
+                let _ = world.add_component(entity, prev.clone());
+            }
+            let doc = doc?;
+            let ron = doc.to_ron_pretty().map_err(|e| e.to_string())?;
+            let node_map = Self::collect_subtree_node_map(world, entity, &doc);
+            let assets = world
+                .resource_mut::<AssetServer>()
+                .ok_or_else(|| "AssetServer missing".to_string())?;
+            assets.register_asset::<PrefabAsset>();
+            let handle = assets.add(PrefabAsset {
+                path: asset_path.clone(),
+                document: doc.clone(),
+                dependencies: HashMap::new(),
+            });
+            (doc, ron, node_map, handle, prev_inst)
+        };
+
+        if let Some(parent) = disk_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&disk_path, ron).map_err(|e| e.to_string())?;
+
+        let new_inst = PrefabInstance {
+            handle,
+            source_path: asset_path.clone(),
+            node_map,
+            root_overrides: std::collections::BTreeMap::new(),
+            overrides: Vec::new(),
+            applied_components: HashMap::new(),
+        };
+        let _ = doc;
+        self.execute_command(Box::new(
+            SetComponentCommand::new(entity, prev_inst, Some(new_inst))
+                .with_label("Create Prefab"),
+        ))?;
+        self.last_status = Some(format!("Created prefab {}", asset_path));
+        Ok(asset_path)
+    }
+
+    /// Detaches `prefab_root` from its [`PrefabAsset`] source as an undoable operation so it
+    /// becomes a normal independent scene hierarchy.
+    pub fn make_prefab_independent(&mut self, prefab_root: Entity) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot detach prefabs while in Play mode".to_string());
+        }
+        let existing = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            app.world()
+                .get::<PrefabInstance>(prefab_root)
+                .cloned()
+                .ok_or_else(|| "Entity is not a PrefabInstance".to_string())?
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::new(prefab_root, Some(existing), None)
+                .with_label("Make Prefab Independent"),
+        ))?;
+        self.last_status = Some("Detached prefab instance".to_string());
+        Ok(())
+    }
+
+    /// Explicitly applies the live subtree state of `prefab_root` back to its `.rprefab.ron`
+    /// source file and clears instance overrides.
+    pub fn apply_prefab_overrides(&mut self, prefab_root: Entity) -> Result<AssetPath, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot apply prefab overrides while in Play mode".to_string());
+        }
+        let existing = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            app.world()
+                .get::<PrefabInstance>(prefab_root)
+                .cloned()
+                .ok_or_else(|| "Entity is not a PrefabInstance".to_string())?
+        };
+        let source_path = existing.source_path.clone();
+        let disk_path = self.resolve_asset_disk_path(&source_path)?;
+
+        let (doc, ron, node_map, handle) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            let world = app.world_mut();
+            let reg = world
+                .resource::<SceneTypeRegistry>()
+                .cloned()
+                .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+            // Temporarily remove outer `PrefabInstance` so `save_prefab` serializes live
+            // components while preserving any nested `PrefabInstance` boundaries intact.
+            let removed = world
+                .remove_component::<PrefabInstance>(prefab_root)
+                .ok()
+                .flatten();
+            let doc_res = save_prefab(world, &reg, prefab_root).map_err(|e| e.to_string());
+            if let Some(prev) = removed {
+                let _ = world.add_component(prefab_root, prev);
+            }
+            let doc = doc_res?;
+            let ron = doc.to_ron_pretty().map_err(|e| e.to_string())?;
+            let node_map = Self::collect_subtree_node_map(world, prefab_root, &doc);
+            let assets = world
+                .resource_mut::<AssetServer>()
+                .ok_or_else(|| "AssetServer missing".to_string())?;
+            assets.register_asset::<PrefabAsset>();
+            let handle = assets.add(PrefabAsset {
+                path: source_path.clone(),
+                document: doc.clone(),
+                dependencies: HashMap::new(),
+            });
+            (doc, ron, node_map, handle)
+        };
+
+        if let Some(parent) = disk_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&disk_path, ron).map_err(|e| e.to_string())?;
+
+        let updated_inst = PrefabInstance {
+            handle,
+            source_path: source_path.clone(),
+            node_map,
+            root_overrides: std::collections::BTreeMap::new(),
+            overrides: Vec::new(),
+            applied_components: HashMap::new(),
+        };
+        let _ = doc;
+        if let Some(app) = self.app.as_mut() {
+            let _ = app
+                .world_mut()
+                .add_component(prefab_root, updated_inst);
+        }
+        self.last_status = Some(format!("Applied overrides to {source_path}"));
+        Ok(source_path)
+    }
+
+    /// Reverts component values on `prefab_root`'s subtree back to its authoritative
+    /// `.rprefab.ron` source asset while preserving `prefab_root`'s outer-scene `Transform`.
+    pub fn revert_prefab_overrides(&mut self, prefab_root: Entity) -> Result<(), String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot revert prefab overrides while in Play mode".to_string());
+        }
+        let existing = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            app.world()
+                .get::<PrefabInstance>(prefab_root)
+                .cloned()
+                .ok_or_else(|| "Entity is not a PrefabInstance".to_string())?
+        };
+        let disk_path = self.resolve_asset_disk_path(&existing.source_path)?;
+        let ron = std::fs::read_to_string(&disk_path).map_err(|e| e.to_string())?;
+        let doc = PrefabDocument::from_ron(&ron).map_err(|e| e.to_string())?;
+
+        let Some(app) = self.app.as_mut() else {
+            return Err("EngineHost is shut down".to_string());
+        };
+        let world = app.world_mut();
+        let reg = world
+            .resource::<SceneTypeRegistry>()
+            .cloned()
+            .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+
+        let preserved_root_tf = world.get::<Transform>(prefab_root).copied();
+
+        let mut entity_map = EntityMap::new();
+        for ser in &doc.entities {
+            if let Some(&live) = existing.node_map.get(&vec![ser.id])
+                && world.is_alive(live)
+            {
+                entity_map.insert(ser.id, live);
+            }
+        }
+
+        let asset_server = world.remove_resource::<AssetServer>();
+        let ctx = match asset_server.as_ref() {
+            Some(server) => replicant::DeserializeContext::with_assets(&entity_map, server, None, None),
+            None => replicant::DeserializeContext::new(&entity_map),
+        };
+        for ser in &doc.entities {
+            let Some(live) = entity_map.get_entity(ser.id) else {
+                continue;
+            };
+            for (type_name, val) in &ser.components {
+                if live == prefab_root && type_name == TYPE_NAME_TRANSFORM {
+                    continue;
+                }
+                if let Some(comp_reg) = reg.component_by_name(type_name) {
+                    let _ = (comp_reg.deserialize)(world, live, val, &ctx);
+                }
+            }
+        }
+        if let Some(server) = asset_server {
+            world.insert_resource(server);
+        }
+        if let Some(tf) = preserved_root_tf
+            && let Some(cur) = world.get_mut::<Transform>(prefab_root)
+        {
+            *cur = tf;
+        }
+        if let Some(inst) = world.get_mut::<PrefabInstance>(prefab_root) {
+            inst.root_overrides.clear();
+            inst.overrides.clear();
+        }
+        invalidate_subtree_transform_caches(world, prefab_root);
+        self.reconcile_focus_state();
+        self.last_status = Some(format!("Reverted overrides from {}", existing.source_path));
+        Ok(())
+    }
+
+    /// Opens a reusable `.rprefab.ron` source asset in a dedicated isolated tab and enters
+    /// Focus Mode with [`FocusEditPolicy::EditPrefabSource`].
+    pub fn open_prefab_source(&mut self, source_path: &AssetPath) -> Result<SceneId, String> {
+        if !self.editor_mode().is_edit() {
+            return Err("Cannot open prefab source while in Play mode".to_string());
+        }
+        let disk_path = self.resolve_asset_disk_path(source_path)?;
+        let ron = std::fs::read_to_string(&disk_path).map_err(|e| e.to_string())?;
+        let prefab_doc = PrefabDocument::from_ron(&ron).map_err(|e| e.to_string())?;
+        let scene_doc = SceneDocument {
+            version: prefab_doc.version,
+            resources: std::collections::BTreeMap::new(),
+            entities: prefab_doc.entities,
+        };
+
+        let tab_scene = self.add_new_scene()?;
+        let root_entity = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            let world = app.world_mut();
+            let reg = world
+                .resource::<SceneTypeRegistry>()
+                .cloned()
+                .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+            let layer = world
+                .resource::<SceneManager>()
+                .and_then(|m| m.layer_of(tab_scene))
+                .unwrap_or_default();
+            let mut opts = SpawnOptions::default()
+                .with_unknown_policy(UnknownTypePolicy::Ignore)
+                .with_scene_assignment(SceneAssignment::new(tab_scene, layer, true, true));
+            opts.load_resources = false;
+            let spawned = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+                let fs = world.resource::<FileSystem>();
+                let prefab_deps = preload_scene_prefabs_sync(
+                    &scene_doc.entities,
+                    &mut asset_server,
+                    fs,
+                    self.assets_root.as_deref(),
+                );
+                let res = match prefab_deps {
+                    Ok(ref deps) => spawn_scene_with_assets(
+                        world,
+                        &reg,
+                        &scene_doc,
+                        &opts,
+                        &asset_server,
+                        Some(deps),
+                        None,
+                    )
+                    .map_err(|e| e.to_string()),
+                    Err(err) => Err(err),
+                };
+                world.insert_resource(asset_server);
+                res?
+            } else {
+                spawn_scene(world, &reg, &scene_doc, &opts).map_err(|e| e.to_string())?
+            };
+            *spawned
+                .roots
+                .first()
+                .ok_or_else(|| "Prefab document contains no root entity".to_string())?
+        };
+
+        let label = disk_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source_path.to_string());
+        self.active_tab_mut().name = format!("Prefab: {label}");
+        self.enter_entity_focus_with_policy(
+            root_entity,
+            FocusEditPolicy::EditPrefabSource {
+                source_path: source_path.clone(),
+            },
+        )?;
+        self.last_status = Some(format!("Opened prefab source {source_path}"));
+        Ok(tab_scene)
+    }
+
+    /// Opens the `.rprefab.ron` source asset for `entity` (must have [`PrefabInstance`]).
+    pub fn open_prefab_source_for_entity(&mut self, entity: Entity) -> Result<SceneId, String> {
+        let source_path = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            app.world()
+                .get::<PrefabInstance>(entity)
+                .map(|p| p.source_path.clone())
+                .ok_or_else(|| "Entity is not a PrefabInstance".to_string())?
+        };
+        self.open_prefab_source(&source_path)
+    }
+
+    /// Saves the currently focused [`FocusEditPolicy::EditPrefabSource`] root back to its
+    /// `.rprefab.ron` file on disk.
+    pub fn save_focused_prefab_source(&mut self) -> Result<AssetPath, String> {
+        let (root, source_path) = match (self.focus_root(), self.focus_policy().cloned()) {
+            (Some(r), Some(FocusEditPolicy::EditPrefabSource { source_path })) => (r, source_path),
+            _ => {
+                return Err(
+                    "Active focus mode is not editing a prefab source".to_string(),
+                );
+            }
+        };
+        let disk_path = self.resolve_asset_disk_path(&source_path)?;
+        let ron = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost is shut down".to_string())?;
+            let world = app.world();
+            let reg = world
+                .resource::<SceneTypeRegistry>()
+                .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
+            save_prefab(world, reg, root)
+                .and_then(|d| d.to_ron_pretty())
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(parent) = disk_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&disk_path, ron).map_err(|e| e.to_string())?;
+        self.active_tab_mut().undo.mark_saved();
+        self.last_status = Some(format!("Saved prefab {source_path}"));
+        Ok(source_path)
     }
 
     /// Handles a left-mouse-button press inside the 2D viewport:
@@ -4119,10 +4557,28 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let ron = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let doc = SceneDocument::from_ron(&ron).map_err(|e| e.to_string())?;
         let old_scene = self.edit_scene_id();
+        let assets_root = self.assets_root.clone();
         let Some(app) = self.app.as_mut() else {
             return Err("EngineHost is shut down".to_string());
         };
         let world = app.world_mut();
+
+        // Preload any `PrefabRef` dependencies synchronously BEFORE unloading `old_scene`,
+        // so a missing or malformed prefab never destroys the currently open scene.
+        let prefab_deps = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+            let fs = world.resource::<FileSystem>();
+            let res = preload_scene_prefabs_sync(
+                &doc.entities,
+                &mut asset_server,
+                fs,
+                assets_root.as_deref(),
+            );
+            world.insert_resource(asset_server);
+            Some(res?)
+        } else {
+            None
+        };
+
         if let Some(mgr) = world.resource_mut::<SceneManager>() {
             mgr.unload(old_scene);
         }
@@ -4154,7 +4610,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .with_scene_assignment(SceneAssignment::new(new_scene, new_layer, true, true));
         opts.load_resources = false;
         let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
-            let res = spawn_scene_with_assets(world, &reg, &doc, &opts, &asset_server, None, None);
+            let res = spawn_scene_with_assets(
+                world,
+                &reg,
+                &doc,
+                &opts,
+                &asset_server,
+                prefab_deps.as_ref(),
+                None,
+            );
             world.insert_resource(asset_server);
             res.map_err(|e| e.to_string())?
         } else {
@@ -4313,6 +4777,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             parent,
             kind,
             is_focus_root: focus_root == Some(entity),
+            is_prefab_instance: world.has::<PrefabInstance>(entity),
         });
 
         if !collapsed.contains(&entity) {
@@ -5545,6 +6010,101 @@ fn clamp_script_field_value(value: &mut ScriptValue, kind: &PropertyKind) {
         }
         _ => {}
     }
+}
+
+/// Synchronously preloads all transitive [`PrefabAsset`]s referenced by `entities` into
+/// `asset_server` so synchronous scene spawning (`open_scene_from_path`, PIE snapshot spawn,
+/// `DeleteEntityCommand::undo`, `open_prefab_source`) resolves [`PrefabRef`]s immediately
+/// without failing on unloaded async handles.
+pub(crate) fn preload_scene_prefabs_sync(
+    entities: &[replicant::SerializedEntity],
+    asset_server: &mut AssetServer,
+    fs: Option<&FileSystem>,
+    assets_root: Option<&Path>,
+) -> Result<HashMap<AssetPath, UntypedHandle>, String> {
+    let mut loaded: HashMap<AssetPath, UntypedHandle> = HashMap::new();
+    let mut visiting: HashSet<AssetPath> = HashSet::new();
+
+    fn load_one(
+        raw_path: &str,
+        asset_server: &mut AssetServer,
+        fs: Option<&FileSystem>,
+        assets_root: Option<&Path>,
+        loaded: &mut HashMap<AssetPath, UntypedHandle>,
+        visiting: &mut HashSet<AssetPath>,
+    ) -> Result<(AssetPath, UntypedHandle), String> {
+        let asset_path = AssetPath::parse(raw_path).map_err(|e| {
+            format!("invalid prefab asset path '{raw_path}': {e}")
+        })?;
+        if let Some(existing) = loaded.get(&asset_path) {
+            return Ok((asset_path, existing.clone()));
+        }
+        if !visiting.insert(asset_path.clone()) {
+            return Err(format!("cyclic prefab dependency detected at '{asset_path}'"));
+        }
+
+        let bytes = if let Some(root) = assets_root
+            && asset_path.domain() == StorageDomain::Assets
+        {
+            let disk = root.join(asset_path.path().as_str());
+            std::fs::read(&disk).map_err(|e| {
+                format!("failed to read prefab '{}' ({}): {e}", asset_path, disk.display())
+            })?
+        } else if let Some(fs) = fs {
+            fs.read_blocking(asset_path.domain(), asset_path.path())
+                .map_err(|e| format!("failed to read prefab '{asset_path}' from VFS: {e}"))?
+        } else {
+            return Err(format!(
+                "cannot read prefab '{asset_path}': neither assets_root nor FileSystem is available"
+            ));
+        };
+
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("prefab '{asset_path}' is not valid UTF-8: {e}"))?;
+        let doc = PrefabDocument::from_ron(text)
+            .map_err(|e| format!("failed to parse prefab '{asset_path}': {e}"))?;
+
+        let mut dependencies = HashMap::new();
+        for se in &doc.entities {
+            if let Some(ref prefab_ref) = se.prefab {
+                let (dep_path, dep_handle) = load_one(
+                    &prefab_ref.path,
+                    asset_server,
+                    fs,
+                    assets_root,
+                    loaded,
+                    visiting,
+                )?;
+                dependencies.insert(dep_path, dep_handle);
+            }
+        }
+
+        asset_server.register_asset::<PrefabAsset>();
+        let handle = asset_server.add(PrefabAsset {
+            path: asset_path.clone(),
+            document: doc,
+            dependencies,
+        });
+        let untyped = handle.untyped();
+        visiting.remove(&asset_path);
+        loaded.insert(asset_path.clone(), untyped.clone());
+        Ok((asset_path, untyped))
+    }
+
+    for se in entities {
+        if let Some(ref prefab_ref) = se.prefab {
+            let _ = load_one(
+                &prefab_ref.path,
+                asset_server,
+                fs,
+                assets_root,
+                &mut loaded,
+                &mut visiting,
+            )?;
+        }
+    }
+
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -8352,5 +8912,251 @@ mod tests {
         }
 
         host.shutdown();
+    }
+
+    #[test]
+    fn phase7_focus_prefab_instance_source_apply_revert_detach_and_nested_boundaries() {
+        use glam::Vec3;
+
+        let tmp_assets = std::env::temp_dir().join(format!(
+            "replicant_phase7_prefab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        std::fs::create_dir_all(&tmp_assets).unwrap();
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (128, 128),
+            spawn_demo_scene: false,
+            assets_root: Some(tmp_assets.clone()),
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Build House -> Door (inner prefab candidate).
+        let house = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        let door = host
+            .spawn_preset(EntityPreset::Sprite2d, Some(house))
+            .unwrap()
+            .unwrap();
+        let outer_house_tf = Transform::from_xyz(12.0, 5.0, 0.0);
+        let base_door_tf = Transform::from_xyz(1.0, 2.0, 0.0);
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            *world.get_mut::<Transform>(house).unwrap() = outer_house_tf;
+            *world.get_mut::<Transform>(door).unwrap() = base_door_tf;
+        }
+
+        // 1. Create Prefab From Subtree for House.
+        let house_path = host
+            .create_prefab_from_entity(house, "prefabs/house")
+            .unwrap();
+        let house_disk = tmp_assets.join("prefabs/house.rprefab.ron");
+        assert!(house_disk.is_file());
+        let ron_initial = std::fs::read_to_string(&house_disk).unwrap();
+
+        // 2. Focus House: resolves EditPrefabInstance { prefab_root: house }.
+        host.enter_entity_focus(house).unwrap();
+        assert_eq!(
+            host.focus_policy(),
+            Some(&FocusEditPolicy::EditPrefabInstance { prefab_root: house })
+        );
+
+        // 3. Edit Door inside Instance Editing: source file MUST NOT change implicitly.
+        let edited_door_tf = Transform::from_xyz(9.0, -3.0, 0.0);
+        host.execute_command(Box::new(SetTransformCommand::new(
+            door,
+            base_door_tf,
+            edited_door_tf,
+        )))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&house_disk).unwrap(),
+            ron_initial,
+            "Instance editing must never implicitly mutate prefab source asset"
+        );
+
+        // 4. Revert Overrides: restores Door to base_door_tf while preserving House's outer transform.
+        host.revert_prefab_overrides(house).unwrap();
+        {
+            let world = host.app.as_ref().unwrap().world();
+            assert_eq!(*world.get::<Transform>(door).unwrap(), base_door_tf);
+            assert_eq!(*world.get::<Transform>(house).unwrap(), outer_house_tf);
+        }
+
+        // 5. Edit Door again and explicitly Apply Overrides: source file IS updated.
+        host.execute_command(Box::new(SetTransformCommand::new(
+            door,
+            base_door_tf,
+            edited_door_tf,
+        )))
+        .unwrap();
+        host.apply_prefab_overrides(house).unwrap();
+        let ron_applied = std::fs::read_to_string(&house_disk).unwrap();
+        assert_ne!(ron_applied, ron_initial);
+
+        // 6. Nested prefab boundary: make Door its own nested prefab, focus Door, then Make Independent.
+        let _door_path = host
+            .create_prefab_from_entity(door, "prefabs/door")
+            .unwrap();
+        host.enter_entity_focus(door).unwrap();
+        assert_eq!(
+            host.focus_policy(),
+            Some(&FocusEditPolicy::EditPrefabInstance { prefab_root: door })
+        );
+
+        host.make_prefab_independent(door).unwrap();
+        assert_eq!(
+            host.focus_policy(),
+            Some(&FocusEditPolicy::EditPrefabInstance { prefab_root: house }),
+            "Detaching inner prefab must fall back to enclosing outer prefab boundary"
+        );
+
+        // Undo detachment: policy reconciles back to inner prefab instance!
+        host.undo().unwrap();
+        assert_eq!(
+            host.focus_policy(),
+            Some(&FocusEditPolicy::EditPrefabInstance { prefab_root: door })
+        );
+
+        // 7. Open Prefab Source in isolated tab and Save Prefab Source.
+        let _src_tab = host.open_prefab_source(&house_path).unwrap();
+        assert_eq!(
+            host.focus_policy(),
+            Some(&FocusEditPolicy::EditPrefabSource {
+                source_path: house_path.clone()
+            })
+        );
+        let spawned_in_src = host
+            .spawn_preset(EntityPreset::Empty, None)
+            .unwrap()
+            .unwrap();
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            world
+                .add_component(spawned_in_src, Name::new("Chimney"))
+                .unwrap();
+            *world.get_mut::<Transform>(spawned_in_src).unwrap() =
+                Transform::from_translation(Vec3::new(0.0, 5.0, 0.0));
+        }
+        host.save_focused_prefab_source().unwrap();
+        let ron_saved_src = std::fs::read_to_string(&house_disk).unwrap();
+        assert!(ron_saved_src.contains("Chimney"));
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn phase7_scene_with_prefab_reopens_cleanly_in_fresh_host_and_enters_pie() {
+        let tmp_assets = std::env::temp_dir().join(format!(
+            "replicant_phase7_reopen_prefab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        std::fs::create_dir_all(tmp_assets.join("scenes")).unwrap();
+
+        let scene_path = tmp_assets.join("scenes/level1.rscene.ron");
+
+        // Session 1: create Player -> Child, convert Player to prefab, save level1.rscene.ron.
+        {
+            let mut host = EngineHost::new(EditorConfig {
+                initial_viewport_size: (128, 128),
+                spawn_demo_scene: false,
+                assets_root: Some(tmp_assets.clone()),
+                ..EditorConfig::default()
+            })
+            .expect("Session 1 EngineHost::new should succeed");
+
+            let player = host
+                .spawn_preset(EntityPreset::Sprite2d, None)
+                .unwrap()
+                .unwrap();
+            let weapon = host
+                .spawn_preset(EntityPreset::Sprite2d, Some(player))
+                .unwrap()
+                .unwrap();
+            let cam_ent = host
+                .spawn_preset(EntityPreset::Camera2d, Some(player))
+                .unwrap()
+                .unwrap();
+            {
+                let edit_layer = host
+                    .app
+                    .as_ref()
+                    .unwrap()
+                    .world()
+                    .resource::<SceneManager>()
+                    .and_then(|m| m.layer_of(host.edit_scene_id()))
+                    .unwrap();
+                let world = host.app.as_mut().unwrap().world_mut();
+                world.add_component(player, Name::new("player")).unwrap();
+                world.add_component(weapon, Name::new("weapon")).unwrap();
+                world.add_component(cam_ent, Name::new("cam")).unwrap();
+                let cam = world.get_mut::<Camera2d>(cam_ent).unwrap();
+                cam.active = true;
+                cam.render_layers = edit_layer.mask();
+            }
+
+            host.create_prefab_from_entity(player, "prefabs/player")
+                .unwrap();
+            // Prefab file must normalize the transient scene IsolationLayer back to LayerMask::DEFAULT (1).
+            let prefab_ron =
+                std::fs::read_to_string(tmp_assets.join("prefabs/player.rprefab.ron")).unwrap();
+            assert!(
+                prefab_ron.contains("\"render_layers\": 1"),
+                "saved prefab must normalize Camera2d render_layers to 1, got:\n{prefab_ron}"
+            );
+
+            host.save_scene_to_path(&scene_path).unwrap();
+            host.shutdown();
+        }
+
+        // Session 2 (cold start, empty AssetServer): reopen level1.rscene.ron and enter PIE.
+        {
+            let mut host = EngineHost::new(EditorConfig {
+                initial_viewport_size: (128, 128),
+                spawn_demo_scene: false,
+                assets_root: Some(tmp_assets.clone()),
+                ..EditorConfig::default()
+            })
+            .expect("Session 2 EngineHost::new should succeed");
+
+            host.open_scene_from_path(&scene_path)
+                .expect("Reopening a saved scene containing PrefabRef must succeed on cold start");
+
+            let rows = host.hierarchy_snapshot(&HashSet::new());
+            assert_eq!(rows.len(), 3, "Player prefab root, Weapon, and Camera2d must all spawn");
+            assert_eq!(rows[0].name, "player");
+            assert!(rows[0].is_prefab_instance);
+            assert_eq!(rows[1].name, "weapon");
+            assert_eq!(rows[2].name, "cam");
+
+            // Entering PIE on a scene with a prefab-owned Camera2d must remap its render_layers
+            // to the PIE isolation layer and actually extract & render the sprites (not black!).
+            host.enter_play_mode()
+                .expect("PIE must succeed on a scene containing PrefabRef");
+            host.step_frame().unwrap();
+            let submitted = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<replicant::SpriteExtractionStats>()
+                .unwrap()
+                .submitted_sprites;
+            assert!(
+                submitted >= 2,
+                "PIE must render sprites through the prefab-owned Camera2d (got {submitted})"
+            );
+            host.stop_play_mode().unwrap();
+
+            host.shutdown();
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_assets);
     }
 }

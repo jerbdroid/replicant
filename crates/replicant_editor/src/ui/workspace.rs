@@ -3787,7 +3787,92 @@ impl EditorWorkspace {
                         drop(host);
                         this.notify_all(cx);
                     }),
+                ))
+                .child(menu_divider())
+                .child(menu_section_label("Prefab"));
+
+            if req.parent_is_prefab_instance {
+                menu = menu
+                    .child(menu_item(
+                        "hier-ctx-open-prefab-src",
+                        "Open Prefab Source",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.hierarchy_context_menu = None;
+                            let _ = this
+                                .host
+                                .borrow_mut()
+                                .open_prefab_source_for_entity(target_entity);
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-apply-prefab",
+                        "Apply Overrides",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.hierarchy_context_menu = None;
+                            let _ = this
+                                .host
+                                .borrow_mut()
+                                .apply_prefab_overrides(target_entity);
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-revert-prefab",
+                        "Revert Overrides",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.hierarchy_context_menu = None;
+                            let _ = this
+                                .host
+                                .borrow_mut()
+                                .revert_prefab_overrides(target_entity);
+                            this.notify_all(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "hier-ctx-make-independent",
+                        "Make Independent",
+                        None,
+                        is_edit,
+                        cx.listener(move |this, _, _, cx| {
+                            this.hierarchy_context_menu = None;
+                            let _ = this
+                                .host
+                                .borrow_mut()
+                                .make_prefab_independent(target_entity);
+                            this.notify_all(cx);
+                        }),
+                    ));
+            } else {
+                let default_rel = format!(
+                    "prefabs/{}.rprefab.ron",
+                    req.parent_name
+                        .as_deref()
+                        .unwrap_or("Entity")
+                        .trim()
+                        .replace(' ', "_")
+                );
+                menu = menu.child(menu_item(
+                    "hier-ctx-create-prefab",
+                    "Create Prefab From Subtree",
+                    None,
+                    is_edit,
+                    cx.listener(move |this, _, _, cx| {
+                        this.hierarchy_context_menu = None;
+                        let _ = this
+                            .host
+                            .borrow_mut()
+                            .create_prefab_from_entity(target_entity, &default_rel);
+                        this.notify_all(cx);
+                    }),
                 ));
+            }
         }
 
         div()

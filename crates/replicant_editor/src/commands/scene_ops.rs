@@ -313,10 +313,29 @@ impl EditorCommand for DeleteEntityCommand {
         {
             opts = opts.with_parent(parent);
         }
-        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
-            let res = spawn_scene_with_assets(world, &reg, doc, &opts, &asset_server, None, None);
+        let spawned = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+            let fs = world.resource::<replicant::FileSystem>();
+            let deps = crate::host::preload_scene_prefabs_sync(
+                &doc.entities,
+                &mut asset_server,
+                fs,
+                None,
+            );
+            let res = match deps {
+                Ok(ref d) => spawn_scene_with_assets(
+                    world,
+                    &reg,
+                    doc,
+                    &opts,
+                    &asset_server,
+                    Some(d),
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
             world.insert_resource(asset_server);
-            res.map_err(|e| e.to_string())?
+            res?
         } else {
             spawn_scene(world, &reg, doc, &opts).map_err(|e| e.to_string())?
         };

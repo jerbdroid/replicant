@@ -29,6 +29,8 @@ pub struct HierarchyContextMenuRequest {
     pub parent_has_parent: bool,
     /// Whether the right-clicked entity is the active Entity Focus Mode root.
     pub parent_is_focus_root: bool,
+    /// Whether the right-clicked entity owns a `PrefabInstance`.
+    pub parent_is_prefab_instance: bool,
 }
 
 /// Drag payload carried when dragging an entity row inside the Hierarchy panel.
@@ -219,6 +221,7 @@ impl Render for HierarchyPanel {
                 let row_name_ctx = entry.name.clone();
                 let row_has_parent = entry.parent.is_some() && entry.parent != focus_root;
                 let row_is_focus_root = entry.is_focus_root;
+                let row_is_prefab = entry.is_prefab_instance;
                 let row_kind = entry.kind;
 
                 let mut row = div()
@@ -269,6 +272,7 @@ impl Render for HierarchyPanel {
                                 parent_name: Some(row_name_ctx.clone()),
                                 parent_has_parent: row_has_parent,
                                 parent_is_focus_root: row_is_focus_root,
+                                parent_is_prefab_instance: row_is_prefab,
                             });
                             cx.notify();
                         }),
@@ -371,6 +375,19 @@ impl Render for HierarchyPanel {
                             .child(entry.name),
                     );
 
+                if row_is_prefab {
+                    row = row.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x4c1d95))
+                            .text_xs()
+                            .text_color(rgb(0xe9d5ff))
+                            .child("PFB"),
+                    );
+                }
+
                 if row_is_focus_root {
                     row = row.child(
                         div()
@@ -457,6 +474,7 @@ impl Render for HierarchyPanel {
                         parent_name: None,
                         parent_has_parent: false,
                         parent_is_focus_root: false,
+                        parent_is_prefab_instance: false,
                     });
                 }),
             )

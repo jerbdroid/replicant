@@ -198,15 +198,20 @@ pub fn save_world(
 
     let ser_ctx = SerializeContext::new(&entity_map);
 
-    // When saving a specific managed scene, normalize its transient IsolationLayer bit back to
-    // LayerMask::DEFAULT on cameras so serialized .rscene.ron files are layer-agnostic while
-    // preserving any explicitly authored custom/shared render-layer bits.
+    // When saving a managed scene or a subtree from a managed scene, normalize its transient
+    // IsolationLayer bit back to LayerMask::DEFAULT on cameras so serialized `.rscene.ron` and
+    // `.rprefab.ron` files are layer-agnostic while preserving any explicitly authored custom
+    // or shared render-layer bits.
     let saved_scene_layer = match options.scope {
         SaveScope::Scene(scene_id) => world
             .resource::<SceneManager>()
             .and_then(|m| m.layer_of(scene_id))
             .filter(|&layer| layer != IsolationLayer::DEFAULT),
-        _ => None,
+        SaveScope::Subtree(root) => world
+            .get::<SceneMember>(root)
+            .map(|m| m.layer)
+            .filter(|&layer| layer != IsolationLayer::DEFAULT),
+        SaveScope::WholeWorld => None,
     };
 
     let mut entities = Vec::with_capacity(final_order.len());
@@ -546,11 +551,33 @@ fn collect_prefab_owned_descendants(world: &World) -> HashSet<Entity> {
     owned
 }
 
+/// Collects descendants owned by any [`PrefabInstance`] residing *within* `subtree_root`
+/// (ignoring enclosing `PrefabInstance` ancestors above `subtree_root` so saving a child
+/// subtree inside an existing prefab instance succeeds cleanly).
+fn collect_prefab_owned_descendants_within(world: &World, subtree_root: Entity) -> HashSet<Entity> {
+    let mut owned = HashSet::new();
+    for (idx, rec) in world.entity_records().iter().enumerate() {
+        if !rec.alive {
+            continue;
+        }
+        let root = Entity::new(idx as u32, rec.generation);
+        if let Some(inst) = world.get::<PrefabInstance>(root)
+            && crate::scene::hierarchy::is_descendant_or_self(world, subtree_root, root)
+        {
+            for &member in inst.node_map.values() {
+                if member != root {
+                    owned.insert(member);
+                }
+            }
+        }
+    }
+    owned
+}
+
 fn collect_ordered_entities(
     world: &World,
     options: &SaveOptions,
 ) -> Result<Vec<Entity>, SceneError> {
-    let prefab_owned = collect_prefab_owned_descendants(world);
     let mut ordered = Vec::new();
     let mut visited = HashSet::new();
 
@@ -559,6 +586,7 @@ fn collect_ordered_entities(
             if !world.is_alive(root) {
                 return Err(SceneError::StaleEntity(root));
             }
+            let prefab_owned = collect_prefab_owned_descendants_within(world, root);
             dfs_collect(
                 world,
                 root,
@@ -570,6 +598,7 @@ fn collect_ordered_entities(
             );
         }
         SaveScope::Scene(scene_id) => {
+            let prefab_owned = collect_prefab_owned_descendants(world);
             let mut alive = Vec::new();
             for (idx, rec) in world.entity_records().iter().enumerate() {
                 if !rec.alive {
@@ -635,6 +664,7 @@ fn collect_ordered_entities(
             }
         }
         SaveScope::WholeWorld => {
+            let prefab_owned = collect_prefab_owned_descendants(world);
             let mut alive = Vec::new();
             for (idx, rec) in world.entity_records().iter().enumerate() {
                 if !rec.alive {

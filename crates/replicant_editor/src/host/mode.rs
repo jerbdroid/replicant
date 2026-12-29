@@ -115,27 +115,47 @@ impl PlaySessionSnapshot {
             .with_scene_assignment(SceneAssignment::new(pie_scene, pie_layer, true, true));
         opts.load_resources = false;
 
-        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
-            let res = spawn_scene_with_assets(
-                world,
-                &reg,
-                &self.document,
-                &opts,
-                &asset_server,
-                None,
+        let spawned = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+            let fs = world.resource::<replicant::FileSystem>();
+            let deps = super::preload_scene_prefabs_sync(
+                &self.document.entities,
+                &mut asset_server,
+                fs,
                 None,
             );
+            let res = match deps {
+                Ok(ref d) => spawn_scene_with_assets(
+                    world,
+                    &reg,
+                    &self.document,
+                    &opts,
+                    &asset_server,
+                    Some(d),
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
             world.insert_resource(asset_server);
-            res.map_err(|e| e.to_string())?
+            res?
         } else {
             spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?
         };
 
-        // Remap cameras targeting the source Edit layer so they render the isolated PIE layer.
+        // Remap cameras targeting the source Edit layer (including descendants expanded from
+        // `PrefabRef`s) so they render the isolated PIE layer.
         if let Some(src_layer) = src_layer
             && src_layer != pie_layer
         {
-            for (_, entity) in spawned.entity_map.iter() {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack: Vec<Entity> = spawned.entity_map.iter().map(|(_, e)| e).collect();
+            while let Some(entity) = stack.pop() {
+                if !world.is_alive(entity) || !seen.insert(entity) {
+                    continue;
+                }
+                if let Some(children) = world.get::<replicant::Children>(entity) {
+                    stack.extend(children.as_slice().iter().copied());
+                }
                 if let Some(cam) = world.get_mut::<replicant::Camera>(entity)
                     && cam.render_layers.contains(src_layer)
                 {
@@ -168,18 +188,29 @@ impl PlaySessionSnapshot {
             .cloned()
             .ok_or_else(|| "SceneTypeRegistry missing".to_string())?;
         let opts = SpawnOptions::replace().with_unknown_policy(UnknownTypePolicy::Ignore);
-        let spawned = if let Some(asset_server) = world.remove_resource::<AssetServer>() {
-            let res = spawn_scene_with_assets(
-                world,
-                &reg,
-                &self.document,
-                &opts,
-                &asset_server,
-                None,
+        let spawned = if let Some(mut asset_server) = world.remove_resource::<AssetServer>() {
+            let fs = world.resource::<replicant::FileSystem>();
+            let deps = super::preload_scene_prefabs_sync(
+                &self.document.entities,
+                &mut asset_server,
+                fs,
                 None,
             );
+            let res = match deps {
+                Ok(ref d) => spawn_scene_with_assets(
+                    world,
+                    &reg,
+                    &self.document,
+                    &opts,
+                    &asset_server,
+                    Some(d),
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
             world.insert_resource(asset_server);
-            res.map_err(|e| e.to_string())?
+            res?
         } else {
             spawn_scene(world, &reg, &self.document, &opts).map_err(|e| e.to_string())?
         };

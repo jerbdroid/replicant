@@ -14,7 +14,7 @@ use gpui::{
 };
 use replicant::{InputEvent, WindowId};
 
-use crate::host::{EditorMode, EngineHost, ViewportFrame};
+use crate::host::{EditorMode, EngineHost, FocusEditPolicy, ViewportFrame};
 use crate::ui::EditorChanged;
 use crate::ui::key_map::{gpui_keystroke_to_key_code, gpui_mouse_button_to_platform};
 
@@ -427,6 +427,108 @@ impl Render for ViewportPanel {
                         .text_color(rgb(0x99f6e4))
                         .child(policy.label()),
                 );
+                match policy {
+                    FocusEditPolicy::EditPrefabInstance { prefab_root } => {
+                        let prefab_root = *prefab_root;
+                        right_controls = right_controls
+                            .child(
+                                div()
+                                    .id("focus-prefab-apply")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x1e3a5f))
+                                    .text_xs()
+                                    .text_color(rgb(0xbfdbfe))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .host
+                                            .borrow_mut()
+                                            .apply_prefab_overrides(prefab_root);
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("Apply"),
+                            )
+                            .child(
+                                div()
+                                    .id("focus-prefab-revert")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x334155))
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .host
+                                            .borrow_mut()
+                                            .revert_prefab_overrides(prefab_root);
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("Revert"),
+                            )
+                            .child(
+                                div()
+                                    .id("focus-prefab-detach")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x3b2f4a))
+                                    .text_xs()
+                                    .text_color(rgb(0xe9d5ff))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .host
+                                            .borrow_mut()
+                                            .make_prefab_independent(prefab_root);
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("Make Independent"),
+                            );
+                    }
+                    FocusEditPolicy::EditPrefabSource { .. } => {
+                        right_controls = right_controls.child(
+                            div()
+                                .id("focus-prefab-save")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .bg(rgb(0x14532d))
+                                .text_xs()
+                                .text_color(rgb(0xdcfce7))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.host.borrow_mut().save_focused_prefab_source();
+                                    cx.emit(EditorChanged);
+                                    cx.notify();
+                                }))
+                                .child("Save Prefab"),
+                        );
+                    }
+                    FocusEditPolicy::EditScene | FocusEditPolicy::EditDetachedCopy => {}
+                }
             }
             let studio_on = breadcrumbs.studio_lighting;
             right_controls = right_controls
