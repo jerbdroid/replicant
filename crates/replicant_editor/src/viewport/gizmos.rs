@@ -185,12 +185,14 @@ fn sprite_size_handles_world(gtf: &GlobalTransform, sprite: &Sprite) -> [(GizmoA
     ]
 }
 
-/// ECS resource tracking active gizmo tool, coordinate space, selection mirror, and drag/hover handle.
+/// ECS resource tracking active gizmo tool, coordinate space, selection mirror, hovered entity,
+/// and drag/hover handle.
 #[derive(Debug, Clone, Default)]
 pub struct EditorGizmoState {
     pub tool: GizmoTool,
     pub space: GizmoSpace,
     pub selected: Option<Entity>,
+    pub hovered: Option<Entity>,
     pub active_axis: GizmoAxis,
 }
 
@@ -622,6 +624,19 @@ pub fn draw_editor_2d_gizmos_system(
                 }
             }
         }
+    }
+
+    // 2c. Fallback hover indicator for non-sprite entities (regular 2D sprites and SVG-backed
+    // sprites use custom pixel/vector-accurate highlight shaders instead of a bounding box).
+    if let Some(hovered) = gizmo.hovered
+        && gizmo.selected != Some(hovered)
+        && sprite_query.get(hovered).is_none()
+        && let Some((hov_gtf, hov_member)) = gtf_query.get(hovered)
+        && entity_visible_to_view(hovered, hov_member, editor_cam.render_layers, vis_filter)
+    {
+        let hover_color = Color::rgba(56, 189, 248, 220);
+        let center_px = editor_cam.world_to_screen(hov_gtf.translation().truncate(), logical);
+        draw_screen_circle(&mut debug_draw, center_px, 14.0, 24, hover_color);
     }
 
     // 3. Selected entity bounding box + TRS gizmo.

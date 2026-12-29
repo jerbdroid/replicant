@@ -181,6 +181,20 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         env_var: "REPLICANT_SHADER_SPRITE_2D_FS_MRT",
     },
     ShaderEntry {
+        source_rel: "shaders/sprite_2d_highlight.slang",
+        entry_point: "vs_main",
+        stage: "vertex",
+        out_file: "sprite_2d_highlight.vs_main.spv",
+        env_var: "REPLICANT_SHADER_SPRITE_2D_HIGHLIGHT_VS",
+    },
+    ShaderEntry {
+        source_rel: "shaders/sprite_2d_highlight.slang",
+        entry_point: "fs_main",
+        stage: "fragment",
+        out_file: "sprite_2d_highlight.fs_main.spv",
+        env_var: "REPLICANT_SHADER_SPRITE_2D_HIGHLIGHT_FS",
+    },
+    ShaderEntry {
         source_rel: "shaders/tilemap_chunk_2d.slang",
         entry_point: "vs_main",
         stage: "vertex",
@@ -319,6 +333,13 @@ const BUILTIN_SHADERS: &[ShaderEntry<'_>] = &[
         stage: "fragment",
         out_file: "svg_2d.fs_main_mrt.spv",
         env_var: "REPLICANT_SHADER_SVG_2D_FS_MRT",
+    },
+    ShaderEntry {
+        source_rel: "shaders/svg_2d.slang",
+        entry_point: "fs_main_highlight",
+        stage: "fragment",
+        out_file: "svg_2d.fs_main_highlight.spv",
+        env_var: "REPLICANT_SHADER_SVG_2D_FS_HIGHLIGHT",
     },
 ];
 

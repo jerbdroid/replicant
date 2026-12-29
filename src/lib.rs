@@ -79,7 +79,7 @@ pub use gfx::{
     ShaderProgramDesc, ShaderProgramId, SlangShaderPackage, SlangTarget, SPRITE_2D_HEADER_BYTES,
     SPRITE_FLAG_FLIP_X, SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SHAPE_HARD_EDGE, SPRITE_FLAG_SHAPE_MASK,
     SPRITE_FLAG_SHAPE_SHIFT, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket,
-    Sprite2dRenderer, SpriteFilter, SpriteShapeKind, SubmeshRange,
+    Sprite2dRenderer, SpriteFilter, SpriteHighlightStyle, SpriteShapeKind, SubmeshRange,
     SurfaceFrameStatus, TextureCompressionCaps, TextureDesc, TextureFormat, TextureHandle,
     TextureId, TextureRegistry, TextureSubresourceData, TextureUsage, Tilemap2dBatch,
     Tilemap2dRenderer, UpscaleFilter, VertexAttributeDesc, VertexBufferLayoutDesc, VertexFormat,

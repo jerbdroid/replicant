@@ -406,7 +406,7 @@ pub fn compute_svg_to_world_affine(
     (world_2d * svg_to_local, src)
 }
 
-fn eval_node_hierarchy_and_bounds(
+pub fn eval_node_hierarchy_and_bounds(
     asset: &SvgAsset,
     overrides: &SvgNodeOverrides,
     out_nodes: &mut Vec<GpuSvgNodeResolved>,

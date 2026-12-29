@@ -698,16 +698,46 @@ fn is_srgb_format(format: TextureFormat) -> bool {
     )
 }
 
+/// Visual styling parameters for shader-based smart selection highlighting of 2D sprites.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteHighlightStyle {
+    /// RGBA sRGB color of the silhouette outline around active sprite pixels.
+    pub outline_color: Color,
+    /// RGBA sRGB tint overlaid strictly on active (non-transparent) sprite pixels.
+    pub fill_color: Color,
+    /// Screen-space thickness of the silhouette outline in pixels.
+    pub outline_width_px: f32,
+    /// Minimum effective alpha (`texel.a * shape_coverage * tint.a`) considered an active pixel.
+    pub alpha_threshold: f32,
+}
+
+impl Default for SpriteHighlightStyle {
+    fn default() -> Self {
+        Self {
+            outline_color: Color::rgba(56, 189, 248, 235),
+            fill_color: Color::rgba(56, 189, 248, 52),
+            outline_width_px: 2.0,
+            alpha_threshold: 0.1,
+        }
+    }
+}
+
+/// Default initial highlight instance capacity per ring-buffered frame slot.
+const DEFAULT_INITIAL_HIGHLIGHT_CAPACITY: usize = 16;
+
 /// Ring-buffered 2D bindless mega-batching sprite renderer.
 ///
 /// Owns one graphics pipeline per [`BlendMode2d`], nearest & linear clamp samplers,
-/// and a per-frame-in-flight [`RingStorageBuffer`].
+/// a dedicated pixel-accurate highlight pipeline, and per-frame-in-flight [`RingStorageBuffer`]s.
 pub struct Sprite2dRenderer {
     pipelines: [PipelineId; BlendMode2d::COUNT],
     pipelines_mrt: [PipelineId; BlendMode2d::COUNT],
     vs_module: ShaderModuleId,
     fs_module: ShaderModuleId,
     fs_mrt_module: ShaderModuleId,
+    highlight_pipeline: PipelineId,
+    highlight_vs_module: ShaderModuleId,
+    highlight_fs_module: ShaderModuleId,
     upscale_pipeline: PipelineId,
     upscale_vs_module: ShaderModuleId,
     upscale_fs_module: ShaderModuleId,
@@ -717,6 +747,7 @@ pub struct Sprite2dRenderer {
     linear_sampler_bindless: BindlessSamplerIndex,
     output_is_srgb: bool,
     ring: RingStorageBuffer,
+    highlight_ring: RingStorageBuffer,
     staging_bytes: Vec<u8>,
 }
 
@@ -759,6 +790,25 @@ impl Sprite2dRenderer {
             pipelines_mrt[i] = engine.create_graphics_pipeline(&mrt_desc)?;
         }
 
+        let highlight_vs_module =
+            engine.create_shader_asset(&builtin_shaders::sprite_2d_highlight_vs())?;
+        let highlight_fs_module =
+            engine.create_shader_asset(&builtin_shaders::sprite_2d_highlight_fs())?;
+        let mut hl_desc = GraphicsPipelineDesc::new(highlight_vs_module);
+        hl_desc.label = Some("sprite_2d_highlight".to_string());
+        hl_desc.fragment_shader = Some(highlight_fs_module);
+        hl_desc.topology = PrimitiveTopology::TriangleList;
+        hl_desc.cull_mode = CullMode::None;
+        hl_desc.front_face = FrontFace::CounterClockwise;
+        hl_desc.polygon_mode = PolygonMode::Fill;
+        hl_desc.depth_stencil = None;
+        hl_desc.color_targets = vec![ColorTargetState {
+            format: target_format,
+            blend: Some(BlendMode2d::Alpha.blend_state()),
+        }];
+        hl_desc.push_constant_bytes = builtin_shaders::SPRITE_2D_HIGHLIGHT_PUSH_CONSTANT_BYTES;
+        let highlight_pipeline = engine.create_graphics_pipeline(&hl_desc)?;
+
         let upscale_vs_module =
             engine.create_shader_asset(&builtin_shaders::pixel_upscale_2d_vs())?;
         let upscale_fs_module =
@@ -787,12 +837,20 @@ impl Sprite2dRenderer {
             SPRITE_2D_HEADER_BYTES + DEFAULT_INITIAL_SPRITE_CAPACITY * GpuSpriteInstance::STRIDE;
         let ring = RingStorageBuffer::new(engine, initial_bytes, "sprite_2d_buf")?;
 
+        let highlight_initial_bytes =
+            SPRITE_2D_HEADER_BYTES + DEFAULT_INITIAL_HIGHLIGHT_CAPACITY * GpuSpriteInstance::STRIDE;
+        let highlight_ring =
+            RingStorageBuffer::new(engine, highlight_initial_bytes, "sprite_2d_highlight_buf")?;
+
         Ok(Self {
             pipelines,
             pipelines_mrt,
             vs_module,
             fs_module,
             fs_mrt_module,
+            highlight_pipeline,
+            highlight_vs_module,
+            highlight_fs_module,
             upscale_pipeline,
             upscale_vs_module,
             upscale_fs_module,
@@ -802,6 +860,7 @@ impl Sprite2dRenderer {
             linear_sampler_bindless,
             output_is_srgb: is_srgb_format(target_format),
             ring,
+            highlight_ring,
             staging_bytes: Vec::with_capacity(initial_bytes),
         })
     }
@@ -969,9 +1028,84 @@ impl Sprite2dRenderer {
         Ok(())
     }
 
+    /// Uploads `view_proj` and `instances` into the dedicated highlight ring buffer and emits
+    /// a post-composite unlit draw packet using the custom pixel-accurate silhouette + tint
+    /// highlight shader (`shaders/sprite_2d_highlight.slang`).
+    ///
+    /// No-op when `instances` is empty.
+    pub fn upload_and_emit_highlights(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        instances: &[GpuSpriteInstance],
+        style: SpriteHighlightStyle,
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        if instances.is_empty() {
+            return Ok(());
+        }
+
+        let total_bytes = SPRITE_2D_HEADER_BYTES + instances.len() * GpuSpriteInstance::STRIDE;
+        self.staging_bytes.clear();
+        self.staging_bytes.reserve(total_bytes);
+
+        for col in view_proj.to_cols_array_2d() {
+            for v in col {
+                self.staging_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(self.staging_bytes.len(), SPRITE_2D_HEADER_BYTES);
+
+        for inst in instances {
+            inst.write_le_bytes(&mut self.staging_bytes);
+        }
+
+        let buf_bindless = self.highlight_ring.write_next(engine, &self.staging_bytes)?;
+        let pc_flags = if self.output_is_srgb {
+            PC_FLAG_OUTPUT_LINEAR
+        } else {
+            0
+        };
+        let header_byte_offset: u32 = 0;
+        let instance_base_byte_offset: u32 = SPRITE_2D_HEADER_BYTES as u32;
+        let base_instance: u32 = 0;
+
+        let mut pc = [0u8; 48];
+        pc[0..4].copy_from_slice(&buf_bindless.raw().to_le_bytes());
+        pc[4..8].copy_from_slice(&header_byte_offset.to_le_bytes());
+        pc[8..12].copy_from_slice(&instance_base_byte_offset.to_le_bytes());
+        pc[12..16].copy_from_slice(&base_instance.to_le_bytes());
+        pc[16..20].copy_from_slice(&pc_flags.to_le_bytes());
+        pc[20..24].copy_from_slice(&style.outline_width_px.max(0.5).to_le_bytes());
+        // Offsets 24..32 are stamped with (viewport_width, viewport_height) by record_2d_packets_pass.
+        pc[32..36].copy_from_slice(&style.outline_color.pack_rgba8().to_le_bytes());
+        pc[36..40].copy_from_slice(&style.fill_color.pack_rgba8().to_le_bytes());
+        pc[40..44].copy_from_slice(&style.alpha_threshold.clamp(0.001, 1.0).to_le_bytes());
+
+        out.push_unlit(Draw2dPacket {
+            kind: Draw2dKind::Sprite,
+            sort_key: u64::MAX,
+            pipeline: self.highlight_pipeline,
+            resources: Draw2dResources::Sprite {
+                instance_buf: buf_bindless,
+            },
+            push_constants: PushConstantBytes::new(&pc),
+            viewport_pc_offset: Some(24),
+            scissor: None,
+            draw: Draw2dCommand::VertexPulled {
+                vertex_count: 6,
+                first_vertex: 0,
+                instance_count: instances.len() as u32,
+            },
+        });
+
+        Ok(())
+    }
+
     /// Retires all GPU resources owned by this renderer.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
         self.ring.retire(engine)?;
+        self.highlight_ring.retire(engine)?;
         engine.retire_sampler(self.nearest_sampler)?;
         engine.retire_sampler(self.linear_sampler)?;
         for pipeline in self.pipelines {
@@ -980,10 +1114,13 @@ impl Sprite2dRenderer {
         for pipeline in self.pipelines_mrt {
             engine.retire_graphics_pipeline(pipeline)?;
         }
+        engine.retire_graphics_pipeline(self.highlight_pipeline)?;
         engine.retire_graphics_pipeline(self.upscale_pipeline)?;
         engine.retire_shader_module(self.vs_module)?;
         engine.retire_shader_module(self.fs_module)?;
         engine.retire_shader_module(self.fs_mrt_module)?;
+        engine.retire_shader_module(self.highlight_vs_module)?;
+        engine.retire_shader_module(self.highlight_fs_module)?;
         engine.retire_shader_module(self.upscale_vs_module)?;
         engine.retire_shader_module(self.upscale_fs_module)?;
         Ok(())
@@ -1565,6 +1702,71 @@ mod tests {
         record_2d_unlit_pass(&mut graph, target, (64, 64), &frame_2d);
         let compiled = graph.compile();
         assert_eq!(compiled.pass_count(), 2);
+        let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
+        transient.release(&mut engine.device).unwrap();
+
+        renderer.retire(&mut engine).unwrap();
+        engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn sprite_2d_highlight_shader_uploads_and_records_pass_on_headless_gpu() {
+        let Ok(mut engine) = GraphicsEngine::new(GraphicsConfig {
+            application_name: "sprite_2d_highlight_test".to_string(),
+            enable_validation: false,
+            ..GraphicsConfig::default()
+        }) else {
+            return;
+        };
+
+        let mut renderer = Sprite2dRenderer::new(&mut engine, TextureFormat::Rgba8Unorm).unwrap();
+        let sampler = renderer.nearest_sampler_bindless();
+        let style = SpriteHighlightStyle::default();
+
+        // Empty slice is a no-op.
+        let mut frame_2d = Frame2dDraw::new();
+        renderer
+            .upload_and_emit_highlights(&mut engine, Mat4::IDENTITY, &[], style, &mut frame_2d)
+            .unwrap();
+        assert!(frame_2d.unlit_packets().is_empty());
+
+        // Highlight an SDF circle sprite and verify unlit packet emission + graph encoding.
+        let instance = GpuSpriteInstance::from_world_matrix(
+            Mat4::IDENTITY,
+            Vec2::new(1.5, 1.5),
+            Vec2::splat(0.5),
+            [0.0, 0.0],
+            [1.0, 1.0],
+            Color::WHITE,
+            0,
+            None,
+            sampler,
+        )
+        .with_circle(false);
+
+        renderer
+            .upload_and_emit_highlights(
+                &mut engine,
+                Mat4::IDENTITY,
+                &[instance],
+                style,
+                &mut frame_2d,
+            )
+            .unwrap();
+        assert_eq!(frame_2d.unlit_packets().len(), 1);
+        assert_eq!(frame_2d.unlit_packets()[0].sort_key, u64::MAX);
+        assert_eq!(frame_2d.unlit_packets()[0].push_constants.len(), 48);
+
+        let mut graph = RenderGraph::new();
+        let target = graph.create_color_target("target", 64, 64, TextureFormat::Rgba8Unorm);
+        record_2d_pass(
+            &mut graph,
+            target,
+            (64, 64),
+            &frame_2d,
+            LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+        );
+        let compiled = graph.compile();
         let (_cmd, transient) = compiled.encode(&mut engine.device).unwrap();
         transient.release(&mut engine.device).unwrap();
 

@@ -40,7 +40,8 @@ pub use sprite::{SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteSortKey};
 pub use svg::{
     DEFAULT_UNITS_PER_SVG_UNIT, ExtractedSvg, FrameSvg2dStaging, Svg2d, SvgAspectMode,
     SvgBoundsMode, SvgExtractionStats, SvgNodeOverride, SvgNodeOverrides,
-    clear_frame_svg_2d_system, compute_svg_to_world_affine, extract_svgs_2d_system,
+    clear_frame_svg_2d_system, compute_svg_to_world_affine, eval_node_hierarchy_and_bounds,
+    extract_svgs_2d_system,
 };
 pub use tilemap::{
     ExtractedTileChunk, FrameTilemap2dStaging, PackedTile, TileChunk, Tilemap,

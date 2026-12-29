@@ -1,5 +1,6 @@
 pub mod camera;
 pub mod gizmos;
+pub mod highlight;
 pub mod picking;
 
 use glam::Vec2;
@@ -12,6 +13,9 @@ pub use gizmos::{
     EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace, GizmoTool, MIN_SPRITE_SIZE,
     apply_gizmo_drag_2d, apply_sprite_size_drag_2d, draw_editor_2d_gizmos_system,
     hit_test_gizmo_2d, is_primitive_sprite,
+};
+pub use highlight::{
+    build_hover_sprite_highlight_instances, upload_editor_hover_highlight_2d_system,
 };
 pub use picking::{pick_entity_2d, pick_entity_2d_in_layers};
 

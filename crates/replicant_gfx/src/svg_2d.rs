@@ -12,9 +12,9 @@ use replicant_rhi::{
     PushConstantBytes, RhiError, RhiResult, ScissorRect, ShaderModuleId, StoreOp, TextureFormat,
     Viewport,
 };
+pub use replicant_svg::{GpuSvgInstance, GpuSvgNodeResolved};
 use replicant_svg::{
-    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgGradientTransform, GpuSvgInstance,
-    GpuSvgNodeResolved, GpuSvgPaint, GpuSvgVertex,
+    DecodedSvgGeometry, GpuSvgGradientStop, GpuSvgGradientTransform, GpuSvgPaint, GpuSvgVertex,
 };
 
 use crate::GraphicsEngine;
@@ -23,7 +23,7 @@ use crate::material::builtin_shaders;
 use crate::ring_buffer::RingStorageBuffer;
 use crate::sprite_2d::{
     BlendMode2d, Draw2dCommand, Draw2dKind, Draw2dPacket, Draw2dResources, Frame2dDraw,
-    SPRITE_2D_HEADER_BYTES,
+    SPRITE_2D_HEADER_BYTES, SpriteHighlightStyle,
 };
 
 /// Instance flag: binary hard-edge cutoff on both Loop-Blinn curves and straight-edge fringes
@@ -38,6 +38,9 @@ const PC_FLAG_PREMULTIPLY_ALPHA: u32 = 1 << 1;
 
 /// Default initial SVG instance capacity per ring-buffered frame slot.
 const DEFAULT_INITIAL_SVG_INSTANCE_CAPACITY: usize = 256;
+
+/// Default initial SVG highlight instance capacity per ring-buffered frame slot.
+const DEFAULT_INITIAL_SVG_HIGHLIGHT_CAPACITY: usize = 8;
 
 /// 56-byte push-constant layout matching `Svg2dPushConstants` in `shaders/svg_2d.slang`.
 #[repr(C)]
@@ -493,20 +496,26 @@ fn is_srgb_format(format: TextureFormat) -> bool {
 pub struct Svg2dRenderer {
     pipelines: [PipelineId; BlendMode2d::COUNT],
     pipelines_mrt: [PipelineId; BlendMode2d::COUNT],
+    highlight_pipeline: PipelineId,
     vs_module: ShaderModuleId,
     fs_module: ShaderModuleId,
     fs_mrt_module: ShaderModuleId,
+    fs_highlight_module: ShaderModuleId,
     output_is_srgb: bool,
     ring: RingStorageBuffer,
+    highlight_ring: RingStorageBuffer,
     staging_bytes: Vec<u8>,
 }
 
 impl Svg2dRenderer {
-    /// Creates all 4 single-RT + 4 MRT blend-mode pipelines and the per-frame ring buffer.
+    /// Creates all 4 single-RT + 4 MRT blend-mode pipelines, the vector highlight pipeline,
+    /// and the per-frame ring buffers.
     pub fn new(engine: &mut GraphicsEngine, target_format: TextureFormat) -> RhiResult<Self> {
         let vs_module = engine.create_shader_asset(&builtin_shaders::svg_2d_vs())?;
         let fs_module = engine.create_shader_asset(&builtin_shaders::svg_2d_fs())?;
         let fs_mrt_module = engine.create_shader_asset(&builtin_shaders::svg_2d_fs_mrt())?;
+        let fs_highlight_module =
+            engine.create_shader_asset(&builtin_shaders::svg_2d_fs_highlight())?;
 
         let mut pipelines = [PipelineId::new(0, 0); BlendMode2d::COUNT];
         let mut pipelines_mrt = [PipelineId::new(0, 0); BlendMode2d::COUNT];
@@ -539,18 +548,41 @@ impl Svg2dRenderer {
             pipelines_mrt[i] = engine.create_graphics_pipeline(&mrt_desc)?;
         }
 
+        let mut hl_desc = GraphicsPipelineDesc::new(vs_module);
+        hl_desc.label = Some("svg_2d_highlight".to_string());
+        hl_desc.fragment_shader = Some(fs_highlight_module);
+        hl_desc.topology = PrimitiveTopology::TriangleList;
+        hl_desc.cull_mode = CullMode::None;
+        hl_desc.front_face = FrontFace::CounterClockwise;
+        hl_desc.polygon_mode = PolygonMode::Fill;
+        hl_desc.depth_stencil = None;
+        hl_desc.color_targets = vec![ColorTargetState {
+            format: target_format,
+            blend: Some(BlendMode2d::Alpha.blend_state()),
+        }];
+        hl_desc.push_constant_bytes = builtin_shaders::SVG_2D_PUSH_CONSTANT_BYTES;
+        let highlight_pipeline = engine.create_graphics_pipeline(&hl_desc)?;
+
         let initial_bytes = SPRITE_2D_HEADER_BYTES
             + DEFAULT_INITIAL_SVG_INSTANCE_CAPACITY * GpuSvgInstance::STRIDE;
         let ring = RingStorageBuffer::new(engine, initial_bytes, "svg_2d_buf")?;
 
+        let highlight_initial_bytes = SPRITE_2D_HEADER_BYTES
+            + DEFAULT_INITIAL_SVG_HIGHLIGHT_CAPACITY * GpuSvgInstance::STRIDE;
+        let highlight_ring =
+            RingStorageBuffer::new(engine, highlight_initial_bytes, "svg_2d_highlight_buf")?;
+
         Ok(Self {
             pipelines,
             pipelines_mrt,
+            highlight_pipeline,
             vs_module,
             fs_module,
             fs_mrt_module,
+            fs_highlight_module,
             output_is_srgb: is_srgb_format(target_format),
             ring,
+            highlight_ring,
             staging_bytes: Vec::with_capacity(initial_bytes),
         })
     }
@@ -782,18 +814,116 @@ impl Svg2dRenderer {
         Ok(packets)
     }
 
+    /// Uploads a single hovered SVG instance into the dedicated highlight ring buffer and
+    /// emits a post-composite unlit draw packet using `shaders/svg_2d.slang::fs_main_highlight`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_and_emit_highlight(
+        &mut self,
+        engine: &mut GraphicsEngine,
+        view_proj: Mat4,
+        asset: SvgAssetGpu,
+        instance: GpuSvgInstance,
+        node_overrides: &[GpuSvgNodeResolved],
+        style: SpriteHighlightStyle,
+        out: &mut Frame2dDraw,
+    ) -> RhiResult<()> {
+        if asset.index_count == 0 {
+            return Ok(());
+        }
+
+        let instance_base_offset = SPRITE_2D_HEADER_BYTES as u32;
+        let node_base_offset = instance_base_offset + GpuSvgInstance::STRIDE as u32;
+        let total_bytes =
+            node_base_offset as usize + node_overrides.len() * GpuSvgNodeResolved::STRIDE;
+
+        self.staging_bytes.clear();
+        self.staging_bytes.reserve(total_bytes);
+
+        for col in view_proj.to_cols_array_2d() {
+            for v in col {
+                self.staging_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(self.staging_bytes.len(), SPRITE_2D_HEADER_BYTES);
+
+        write_svg_instance_le(&instance, &mut self.staging_bytes);
+        debug_assert_eq!(self.staging_bytes.len(), node_base_offset as usize);
+
+        for node in node_overrides {
+            write_svg_node_resolved_le(node, &mut self.staging_bytes);
+        }
+
+        let instance_buf = self
+            .highlight_ring
+            .write_next(engine, &self.staging_bytes)?;
+        let pc_flags = if self.output_is_srgb {
+            PC_FLAG_OUTPUT_LINEAR
+        } else {
+            0
+        };
+
+        let pc = Svg2dPushConstants {
+            instance_buf: instance_buf.raw(),
+            vertex_buf: asset.vertex_buf_bindless.raw(),
+            index_buf: asset.index_buf_bindless.raw(),
+            paint_buf: asset.paint_buf_bindless.raw(),
+            gradient_stop_buf: asset
+                .gradient_stop_buf_bindless
+                .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                .raw(),
+            gradient_xform_buf: asset
+                .gradient_xform_buf_bindless
+                .unwrap_or(BindlessStorageBufferIndex::INVALID)
+                .raw(),
+            header_byte_offset: 0,
+            instance_base_offset,
+            node_base_offset,
+            base_instance: 0,
+            pc_flags,
+            _pad0: style.outline_color.pack_rgba8(),
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+        };
+
+        out.push_unlit(Draw2dPacket {
+            kind: Draw2dKind::Svg,
+            sort_key: u64::MAX,
+            pipeline: self.highlight_pipeline,
+            resources: Draw2dResources::Svg {
+                asset_generation: asset.generation,
+                instance_buf,
+                vertex_buf: asset.vertex_buf_bindless,
+                index_buf: asset.index_buf_bindless,
+                paint_buf: asset.paint_buf_bindless,
+            },
+            push_constants: PushConstantBytes::new(&pc.to_le_bytes()),
+            viewport_pc_offset: Some(Svg2dPushConstants::VIEWPORT_OFFSET),
+            scissor: None,
+            draw: Draw2dCommand::VertexPulled {
+                vertex_count: asset.index_count,
+                first_vertex: 0,
+                instance_count: 1,
+            },
+        });
+
+        Ok(())
+    }
+
     /// Retires all GPU resources owned by this renderer.
     pub fn retire(self, engine: &mut GraphicsEngine) -> RhiResult<()> {
         self.ring.retire(engine)?;
+        self.highlight_ring.retire(engine)?;
         for pipeline in self.pipelines {
             engine.retire_graphics_pipeline(pipeline)?;
         }
         for pipeline in self.pipelines_mrt {
             engine.retire_graphics_pipeline(pipeline)?;
         }
+        engine.retire_graphics_pipeline(self.highlight_pipeline)?;
         engine.retire_shader_module(self.vs_module)?;
         engine.retire_shader_module(self.fs_module)?;
         engine.retire_shader_module(self.fs_mrt_module)?;
+        engine.retire_shader_module(self.fs_highlight_module)?;
         Ok(())
     }
 }

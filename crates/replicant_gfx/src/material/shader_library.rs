@@ -118,6 +118,9 @@ pub mod builtin_shaders {
     /// Size in bytes of `Sprite2dPushConstants` in `shaders/sprite_2d.slang`.
     pub const SPRITE_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
+    /// Size in bytes of `Sprite2dHighlightPushConstants` in `shaders/sprite_2d_highlight.slang`.
+    pub const SPRITE_2D_HIGHLIGHT_PUSH_CONSTANT_BYTES: u32 = 48;
+
     /// Size in bytes of `TilemapChunkPushConstants` in `shaders/tilemap_chunk_2d.slang`.
     pub const TILEMAP_CHUNK_2D_PUSH_CONSTANT_BYTES: u32 = 32;
 
@@ -169,6 +172,10 @@ pub mod builtin_shaders {
     const SPRITE_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS"));
     const SPRITE_2D_FS_MRT_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_FS_MRT"));
+    const SPRITE_2D_HIGHLIGHT_VS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_HIGHLIGHT_VS"));
+    const SPRITE_2D_HIGHLIGHT_FS_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_SPRITE_2D_HIGHLIGHT_FS"));
     const TILEMAP_CHUNK_2D_VS_SPIRV: &[u8] =
         include_bytes!(env!("REPLICANT_SHADER_TILEMAP_CHUNK_2D_VS"));
     const TILEMAP_CHUNK_2D_FS_SPIRV: &[u8] =
@@ -195,6 +202,8 @@ pub mod builtin_shaders {
     const SVG_2D_VS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_VS"));
     const SVG_2D_FS_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_FS"));
     const SVG_2D_FS_MRT_SPIRV: &[u8] = include_bytes!(env!("REPLICANT_SHADER_SVG_2D_FS_MRT"));
+    const SVG_2D_FS_HIGHLIGHT_SPIRV: &[u8] =
+        include_bytes!(env!("REPLICANT_SHADER_SVG_2D_FS_HIGHLIGHT"));
 
     /// Built-in unlit instanced mesh vertex shader (`shaders/mesh_unlit.slang::vs_main`).
     #[must_use]
@@ -557,6 +566,38 @@ pub mod builtin_shaders {
         )
     }
 
+    /// Built-in 2D smart selection highlight vertex shader
+    /// (`shaders/sprite_2d_highlight.slang::vs_main`).
+    #[must_use]
+    pub fn sprite_2d_highlight_vs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "sprite_2d_highlight_vs",
+            "vs_main",
+            ShaderStage::Vertex,
+            SPRITE_2D_HIGHLIGHT_VS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SPRITE_2D_HIGHLIGHT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D smart selection highlight fragment shader
+    /// (`shaders/sprite_2d_highlight.slang::fs_main`).
+    #[must_use]
+    pub fn sprite_2d_highlight_fs() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "sprite_2d_highlight_fs",
+            "fs_main",
+            ShaderStage::Fragment,
+            SPRITE_2D_HIGHLIGHT_FS_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SPRITE_2D_HIGHLIGHT_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
     /// Built-in 2D chunked tilemap vertex shader (`shaders/tilemap_chunk_2d.slang::vs_main`).
     #[must_use]
     pub fn tilemap_chunk_2d_vs() -> ShaderAsset {
@@ -852,6 +893,22 @@ pub mod builtin_shaders {
             "fs_main_mrt",
             ShaderStage::Fragment,
             SVG_2D_FS_MRT_SPIRV,
+            ShaderReflectionLayout {
+                push_constant_bytes: SVG_2D_PUSH_CONSTANT_BYTES,
+                bind_group_count: 1,
+            },
+        )
+    }
+
+    /// Built-in 2D real-time SVG smart selection highlight fragment shader
+    /// (`shaders/svg_2d.slang::fs_main_highlight`).
+    #[must_use]
+    pub fn svg_2d_fs_highlight() -> ShaderAsset {
+        ShaderAsset::from_spirv(
+            "svg_2d_fs_highlight",
+            "fs_main_highlight",
+            ShaderStage::Fragment,
+            SVG_2D_FS_HIGHLIGHT_SPIRV,
             ShaderReflectionLayout {
                 push_constant_bytes: SVG_2D_PUSH_CONSTANT_BYTES,
                 bind_group_count: 1,

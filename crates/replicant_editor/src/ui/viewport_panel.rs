@@ -198,21 +198,25 @@ impl ViewportPanel {
         self.pie_last_cursor = None;
         if self.lmb_dragging {
             let (cursor, size) = self.cursor_and_size(event.position);
-            if self
-                .host
-                .borrow_mut()
-                .update_viewport_lmb_drag_2d(cursor, size)
-            {
+            let mut host = self.host.borrow_mut();
+            host.clear_viewport_hover_2d();
+            if host.update_viewport_lmb_drag_2d(cursor, size) {
                 cx.emit(EditorChanged);
                 cx.notify();
             }
-        }
-        if let Some(prev) = self.pan_last_pos {
+        } else if let Some(prev) = self.pan_last_pos {
             let dx: f32 = (event.position.x - prev.x).into();
             let dy: f32 = (event.position.y - prev.y).into();
             self.pan_last_pos = Some(event.position);
-            self.host.borrow_mut().pan_2d(Vec2::new(dx, dy));
+            let mut host = self.host.borrow_mut();
+            host.clear_viewport_hover_2d();
+            host.pan_2d(Vec2::new(dx, dy));
             cx.notify();
+        } else {
+            let (cursor, size) = self.cursor_and_size(event.position);
+            self.host
+                .borrow_mut()
+                .update_viewport_hover_2d(cursor, size);
         }
     }
 
@@ -248,9 +252,9 @@ impl ViewportPanel {
         let factor = 1.12_f32.powf(delta_y);
         let (cursor_local, viewport_size) = self.cursor_and_size(event.position);
 
-        self.host
-            .borrow_mut()
-            .zoom_2d(factor, cursor_local, viewport_size);
+        let mut host = self.host.borrow_mut();
+        host.zoom_2d(factor, cursor_local, viewport_size);
+        host.update_viewport_hover_2d(cursor_local, viewport_size);
         cx.notify();
     }
 }
@@ -308,12 +312,18 @@ impl Render for ViewportPanel {
         .left(px(0.0));
 
         let mut root = div()
+            .id("editor-viewport-panel")
             .relative()
             .flex_1()
             .size_full()
             .overflow_hidden()
             .bg(rgb(0x181a20))
             .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered: &bool, _window, _cx| {
+                if !*hovered {
+                    this.host.borrow_mut().clear_viewport_hover_2d();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

@@ -74,7 +74,7 @@ use crate::viewport::{
     GizmoTool, ViewportMode, apply_gizmo_drag_2d, apply_sprite_size_drag_2d,
     draw_editor_2d_gizmos_system, draw_editor_2d_grid_system, hit_test_gizmo_2d,
     is_primitive_sprite, pick_entity_2d_in_layers, resolve_sprite_world_size,
-    sync_editor_camera_2d_system,
+    sync_editor_camera_2d_system, upload_editor_hover_highlight_2d_system,
 };
 pub use focus::{
     EditorFocusPresentation, EditorFocusState, EditorPostUpdateSet, FocusBreadcrumbItem,
@@ -382,9 +382,12 @@ impl Plugin for EditorHostPlugin {
             )
             .add_systems(
                 ScheduleLabel::Render,
-                render_editor_offscreen_viewport_system
-                    .in_set(RenderSet::Submit)
-                    .weight(500),
+                (
+                    upload_editor_hover_highlight_2d_system.in_set(RenderSet::Upload),
+                    render_editor_offscreen_viewport_system
+                        .in_set(RenderSet::Submit)
+                        .weight(500),
+                ),
             );
     }
 
@@ -2645,7 +2648,91 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
         {
             gizmo.selected = sel;
+            if gizmo.hovered == sel {
+                gizmo.hovered = None;
+            }
         }
+    }
+
+    /// Returns the entity currently hovered in the 2D editor viewport, if any.
+    #[must_use]
+    pub fn hovered_entity(&self) -> Option<Entity> {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorGizmoState>())
+            .and_then(|g| g.hovered)
+    }
+
+    /// Clears the current 2D viewport hover entity.
+    pub fn clear_viewport_hover_2d(&mut self) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>()
+        {
+            gizmo.hovered = None;
+        }
+    }
+
+    /// Updates the hovered 2D entity under `cursor_logical` for smart selection highlighting.
+    ///
+    /// Suppresses hover while not in 2D Edit mode, while dragging a gizmo, when the cursor is
+    /// over a handle of the currently selected entity's gizmo, or when the topmost entity under
+    /// the cursor is already the selected entity.
+    pub fn update_viewport_hover_2d(
+        &mut self,
+        cursor_logical: Vec2,
+        viewport_logical: Vec2,
+    ) -> Option<Entity> {
+        if self.viewport_mode() != ViewportMode::Mode2D
+            || !self.editor_mode().is_edit()
+            || self.gizmo_drag.is_some()
+        {
+            self.clear_viewport_hover_2d();
+            return None;
+        }
+        let tool = self.gizmo_tool();
+        let space = self.gizmo_space();
+        let selected = self.selected_entity();
+        let focus_root = self.focus_root();
+        let edit_scene = self.edit_scene_id();
+        let Some(app) = self.app.as_mut() else {
+            return None;
+        };
+        let Some(editor_cam) = app.world().resource::<EditorCamera2d>().cloned() else {
+            return None;
+        };
+
+        // Do not highlight a background sprite when the cursor is over a gizmo handle.
+        if let Some(sel) = selected
+            && focus_root != Some(sel)
+            && hit_test_gizmo_2d(
+                app.world(),
+                &editor_cam,
+                viewport_logical,
+                cursor_logical,
+                sel,
+                tool,
+                space,
+            ) != GizmoAxis::None
+        {
+            if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
+                gizmo.hovered = None;
+            }
+            return None;
+        }
+
+        let world_pos = editor_cam.screen_to_world(cursor_logical, viewport_logical);
+        let icon_radius = (14.0 / editor_cam.pixels_per_unit()).clamp(0.15, 2.0);
+        let edit_layers = app
+            .world()
+            .resource::<SceneManager>()
+            .and_then(|m| m.layer_of(edit_scene))
+            .map_or(LayerMask::ALL, |l| l.mask());
+        let picked = pick_entity_2d_in_layers(app.world(), world_pos, icon_radius, edit_layers);
+        let hovered = picked.filter(|&e| Some(e) != selected);
+        if let Some(gizmo) = app.world_mut().resource_mut::<EditorGizmoState>() {
+            gizmo.hovered = hovered;
+        }
+        hovered
     }
 
     #[must_use]
@@ -9480,5 +9567,198 @@ mod tests {
         assert_eq!(host.focus_root(), Some(focus_root));
 
         host.shutdown();
+    }
+
+    #[test]
+    fn smart_selection_hover_highlight_tracks_sprites_suppresses_selected_and_emits_shader_packet()
+    {
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (160, 120),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        // Spawn two sprites: one at origin (selected) and one to the right (unselected).
+        let sprite_a = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn sprite_a")
+            .expect("sprite_a entity");
+        let sprite_b = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn sprite_b")
+            .expect("sprite_b entity");
+        let tf_b = Transform::from_xyz(3.0, 0.0, 0.0);
+        host.execute_command(Box::new(SetTransformCommand::new(
+            sprite_b,
+            Transform::IDENTITY,
+            tf_b,
+        )))
+        .unwrap();
+        host.select_entity(Some(sprite_a));
+        host.step_frame().unwrap();
+
+        let viewport = Vec2::new(160.0, 120.0);
+        let (pos_a_px, pos_b_px, empty_px) = {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            (
+                cam.world_to_screen(Vec2::ZERO, viewport),
+                cam.world_to_screen(Vec2::new(3.0, 0.0), viewport),
+                cam.world_to_screen(Vec2::new(-10.0, 10.0), viewport),
+            )
+        };
+
+        // 1. Hovering over the already-selected sprite suppresses hover highlight.
+        assert_eq!(host.update_viewport_hover_2d(pos_a_px, viewport), None);
+        assert_eq!(host.hovered_entity(), None);
+
+        // 2. Hovering over the unselected sprite sets hovered_entity and emits an unlit
+        //    highlight shader packet during step_frame().
+        assert_eq!(
+            host.update_viewport_hover_2d(pos_b_px, viewport),
+            Some(sprite_b)
+        );
+        assert_eq!(host.hovered_entity(), Some(sprite_b));
+        host.step_frame().unwrap();
+        {
+            let frame_2d = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<Frame2dDraw>()
+                .unwrap();
+            assert_eq!(
+                frame_2d.unlit_packets().len(),
+                1,
+                "hovered sprite should emit 1 custom shader highlight packet"
+            );
+            assert_eq!(frame_2d.unlit_packets()[0].sort_key, u64::MAX);
+        }
+
+        // 3. Selecting the hovered sprite clears hover immediately.
+        host.select_entity(Some(sprite_b));
+        assert_eq!(host.hovered_entity(), None);
+
+        // 4. Hovering empty space clears hover and emits no highlight packet.
+        assert_eq!(host.update_viewport_hover_2d(empty_px, viewport), None);
+        host.step_frame().unwrap();
+        {
+            let frame_2d = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<Frame2dDraw>()
+                .unwrap();
+            assert!(
+                frame_2d.unlit_packets().is_empty(),
+                "no highlight packet should be emitted when nothing is hovered"
+            );
+        }
+
+        // 5. clear_viewport_hover_2d clears an active hover cleanly.
+        assert_eq!(
+            host.update_viewport_hover_2d(pos_a_px, viewport),
+            Some(sprite_a)
+        );
+        host.clear_viewport_hover_2d();
+        assert_eq!(host.hovered_entity(), None);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn smart_selection_hover_highlight_supports_svg_backed_sprites() {
+        let tmp_assets = std::env::temp_dir().join("replicant_editor_svg_hover_test_assets");
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        std::fs::create_dir_all(&tmp_assets).expect("create temp assets dir");
+        let svg_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="40" fill="#ff5500"/>
+        </svg>"##;
+        std::fs::write(tmp_assets.join("badge.svg"), svg_doc).expect("write badge.svg");
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (160, 120),
+            assets_root: Some(tmp_assets.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new should succeed");
+
+        let svg_sprite = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn svg_sprite")
+            .expect("svg_sprite entity");
+        host.set_sprite_texture(svg_sprite, Some("badge.svg"))
+            .expect("assign badge.svg to sprite");
+        host.select_entity(None);
+
+        // Step frames until the async SvgAsset finishes uploading to GPU.
+        for _ in 0..30 {
+            host.step_frame().unwrap();
+            let loaded = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .get::<Sprite>(svg_sprite)
+                .and_then(|s| s.svg.as_ref())
+                .is_some_and(|h| {
+                    host.app
+                        .as_ref()
+                        .unwrap()
+                        .world()
+                        .resource::<AssetServer>()
+                        .is_some_and(|srv| srv.get::<replicant::assets::SvgAsset>(h.id()).is_some())
+                });
+            if loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let viewport = Vec2::new(160.0, 120.0);
+        let center_px = {
+            let cam = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<EditorCamera2d>()
+                .unwrap();
+            cam.world_to_screen(Vec2::ZERO, viewport)
+        };
+
+        assert_eq!(
+            host.update_viewport_hover_2d(center_px, viewport),
+            Some(svg_sprite)
+        );
+        host.step_frame().unwrap();
+        {
+            let frame_2d = host
+                .app
+                .as_ref()
+                .unwrap()
+                .world()
+                .resource::<Frame2dDraw>()
+                .unwrap();
+            let has_svg_highlight = frame_2d.unlit_packets().iter().any(|p| {
+                p.kind == replicant::gfx::Draw2dKind::Svg && p.sort_key == u64::MAX
+            });
+            assert!(
+                has_svg_highlight,
+                "hovered SVG-backed sprite should emit a Draw2dKind::Svg highlight packet"
+            );
+        }
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
     }
 }

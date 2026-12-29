@@ -89,6 +89,10 @@ impl Sprite2dGpuState {
         })
     }
 
+    pub fn sprite_renderer_mut(&mut self) -> &mut Sprite2dRenderer {
+        &mut self.renderer
+    }
+
     pub fn svg_renderer_mut(&mut self) -> &mut Svg2dRenderer {
         &mut self.svg_renderer
     }

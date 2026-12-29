@@ -441,3 +441,52 @@ FragmentOutputMrt fs_main_mrt(VertexOutput input) {
     res.light_layers = uint2(input.light_layers, input.occluder_id);
     return res;
 }
+
+// Smart Selection Highlight fragment shader for vector SVGs (`Sprite::svg` and `Svg2d`).
+// Uses `svg_pc._pad0` as packed RGBA8 sRGB outline highlight color and `input.aa_fringe_px`
+// as the screen-space outline thickness in pixels.
+[shader("fragment")]
+float4 fs_main_highlight(VertexOutput input) : SV_Target0 {
+    float4 paint_rgba = eval_svg_paint(input);
+    if (paint_rgba.a <= 0.01) {
+        discard;
+    }
+
+    float outline_w = max(input.aa_fringe_px, 1.0);
+    float inside = 0.0;
+    float outline = 0.0;
+
+    if (input.prim_kind == PRIM_INTERIOR) {
+        inside = 1.0;
+    } else if (input.prim_kind == PRIM_AA_FRINGE) {
+        outline = smoothstep(0.0, 0.35, saturate(input.fringe_coverage));
+    } else if (input.prim_kind == PRIM_CURVE_CONVEX || input.prim_kind == PRIM_CURVE_CONCAVE) {
+        float f = input.curve_uv.x * input.curve_uv.x - input.curve_uv.y;
+        float s = (input.prim_kind == PRIM_CURVE_CONVEX) ? 1.0 : -1.0;
+        float2 du = float2(ddx_fine(input.curve_uv.x), ddy_fine(input.curve_uv.x));
+        float2 dv = float2(ddx_fine(input.curve_uv.y), ddy_fine(input.curve_uv.y));
+        float2 grad = 2.0 * input.curve_uv.x * du - dv;
+        float grad_len = max(length(grad), 1e-6);
+        float dist_px = s * (f / grad_len);
+        inside = saturate(0.5 - dist_px);
+        float outer = saturate(0.5 - (dist_px - outline_w));
+        outline = saturate(outer - inside);
+    }
+
+    float4 outline_col = unpack_rgba8(svg_pc._pad0);
+    float4 fill_col = float4(outline_col.rgb, outline_col.a * 0.22);
+    if ((svg_pc.pc_flags & PC_FLAG_OUTPUT_LINEAR) != 0u) {
+        outline_col.rgb = srgb_to_linear(outline_col.rgb);
+        fill_col.rgb = srgb_to_linear(fill_col.rgb);
+    }
+
+    float oa = outline_col.a * outline;
+    float fa = fill_col.a * inside;
+    float out_a = oa + fa * (1.0 - oa);
+    if (out_a <= 0.001) {
+        discard;
+    }
+
+    float3 out_rgb = (outline_col.rgb * oa + fill_col.rgb * fa * (1.0 - oa)) / out_a;
+    return float4(out_rgb, out_a);
+}

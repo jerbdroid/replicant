@@ -99,13 +99,15 @@ pub use sprite_2d::{
     Frame2dDrawStats, GpuSpriteInstance, SPRITE_2D_HEADER_BYTES, SPRITE_FLAG_FLIP_X,
     SPRITE_FLAG_FLIP_Y, SPRITE_FLAG_SHAPE_HARD_EDGE, SPRITE_FLAG_SHAPE_MASK,
     SPRITE_FLAG_SHAPE_SHIFT, SPRITE_FLAG_SOLID, Sprite2dBatch, Sprite2dDrawPacket,
-    Sprite2dRenderer, SpriteFilter, SpriteShapeKind, UpscaleFilter, VirtualCanvasTarget,
+    Sprite2dRenderer, SpriteFilter, SpriteHighlightStyle, SpriteShapeKind, UpscaleFilter,
+    VirtualCanvasTarget,
     record_2d_lit_pass, record_2d_lit_pass_mrt, record_2d_pass, record_2d_unlit_pass,
     record_pixel_upscale_pass,
 };
 pub use svg_2d::{
-    SVG_INST_FLAG_HARD_EDGE, Svg2dBatch, Svg2dBatchKey, Svg2dPushConstants, Svg2dRenderer,
-    Svg2dStandalonePacket, SvgAssetGpu, coalesce_svg_batches, record_standalone_svg_pass,
+    GpuSvgInstance, GpuSvgNodeResolved, SVG_INST_FLAG_HARD_EDGE, Svg2dBatch, Svg2dBatchKey,
+    Svg2dPushConstants, Svg2dRenderer, Svg2dStandalonePacket, SvgAssetGpu, coalesce_svg_batches,
+    record_standalone_svg_pass,
 };
 pub use tilemap_2d::{GpuTileChunkDesc, Tilemap2dBatch, Tilemap2dRenderer};
 pub use texture::{
