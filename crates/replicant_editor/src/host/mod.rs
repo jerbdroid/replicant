@@ -5307,17 +5307,24 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             })
             .map(|asset| asset.diagnostics.iter().map(|d| format!("{d:?}")).collect())
             .unwrap_or_default();
-        let sprite_occluder_segments: Option<Vec<[Vec2; 2]>> = sprite.as_ref().map(|s| {
-            let mut segs = Vec::new();
-            LightOccluder2d::default()
-                .with_match_sprite(true)
-                .resolve_segments_with_assets(
-                    Some(s),
-                    world.resource::<AssetServer>(),
-                    &mut segs,
-                );
-            segs
-        });
+        let svg_2d = world.get::<replicant::Svg2d>(entity);
+        let svg_overrides_ref = world.get::<SvgNodeOverrides>(entity);
+        let sprite_occluder_segments: Option<Vec<[Vec2; 2]>> =
+            if sprite.is_some() || svg_2d.is_some() {
+                let mut segs = Vec::new();
+                LightOccluder2d::default()
+                    .with_match_sprite(true)
+                    .resolve_segments_with_assets_and_overrides(
+                        sprite.as_ref(),
+                        svg_2d,
+                        svg_overrides_ref,
+                        world.resource::<AssetServer>(),
+                        &mut segs,
+                    );
+                Some(segs)
+            } else {
+                None
+            };
         let sort_order = world.get::<SortOrder2d>(entity).copied();
         let camera_2d = world.get::<Camera2d>(entity).cloned();
         let point_light_2d = world.get::<PointLight2d>(entity).copied();

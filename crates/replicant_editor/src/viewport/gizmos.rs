@@ -10,7 +10,7 @@ use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_
 use replicant::{
     AssetServer, Camera2d, Color, DebugDraw, EditorVisibilityFilter, GlobalTransform,
     LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite,
-    Transform, ViewportScale, entity_visible_to_view,
+    Svg2d, SvgNodeOverrides, Transform, ViewportScale, entity_visible_to_view,
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
@@ -502,6 +502,8 @@ pub fn draw_editor_2d_gizmos_system(
             Entity,
             &GlobalTransform,
             &LightOccluder2d,
+            Option<&Svg2d>,
+            Option<&SvgNodeOverrides>,
             Option<&SceneMember>,
         )>,
         cerberus::ecs::QueryView<(&GlobalTransform, &Sprite)>,
@@ -575,12 +577,18 @@ pub fn draw_editor_2d_gizmos_system(
 
     // 2b. LightOccluder2d segment wireframes.
     let mut resolved_segments = Vec::new();
-    for (entity, gtf, occluder, member) in occluder_query.iter() {
+    for (entity, gtf, occluder, svg, overrides, member) in occluder_query.iter() {
         if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
             continue;
         }
         let sprite = sprite_query.get(entity).map(|(_, s)| s);
-        occluder.resolve_segments_with_assets(sprite, Some(&assets), &mut resolved_segments);
+        occluder.resolve_segments_with_assets_and_overrides(
+            sprite,
+            svg,
+            overrides,
+            Some(&assets),
+            &mut resolved_segments,
+        );
         if resolved_segments.is_empty() {
             continue;
         }

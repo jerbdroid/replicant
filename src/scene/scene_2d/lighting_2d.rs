@@ -1048,27 +1048,48 @@ impl LightOccluder2d {
         assets: Option<&AssetServer>,
         out: &mut Vec<[Vec2; 2]>,
     ) {
+        self.resolve_segments_with_assets_and_overrides(sprite, None, None, assets, out);
+    }
+
+    /// Resolves effective local-space segments using `assets` and optional animated
+    /// [`SvgNodeOverrides`] for both `Sprite::svg` and standalone [`Svg2d`] entities.
+    pub fn resolve_segments_with_assets_and_overrides(
+        &self,
+        sprite: Option<&Sprite>,
+        svg: Option<&Svg2d>,
+        overrides: Option<&SvgNodeOverrides>,
+        assets: Option<&AssetServer>,
+        out: &mut Vec<[Vec2; 2]>,
+    ) {
         out.clear();
-        if self.match_sprite
-            && let Some(sprite) = sprite
-        {
-            if let Some(ref svg_handle) = sprite.svg
-                && let Some(asset) = assets.and_then(|s| s.get::<SvgAsset>(svg_handle.id()))
-            {
-                let svg_view = sprite.to_svg_2d_view();
-                let (svg_to_local, _) = compute_svg_to_world_affine(&svg_view, asset, Mat4::IDENTITY);
-                let derived = Self::from_svg_occluder_data(&asset.occluder_data, svg_to_local);
+        if self.match_sprite {
+            let svg_owned;
+            let svg_view: Option<&Svg2d> = if let Some(s) = svg.filter(|s| s.asset.is_some()) {
+                Some(s)
+            } else if let Some(sp) = sprite.filter(|sp| sp.svg.is_some()) {
+                svg_owned = sp.to_svg_2d_view();
+                Some(&svg_owned)
+            } else {
+                None
+            };
+
+            if let Some(svg_view) = svg_view {
+                if let Some(ref svg_handle) = svg_view.asset
+                    && let Some(asset) = assets.and_then(|s| s.get::<SvgAsset>(svg_handle.id()))
+                {
+                    let (svg_to_local, _) =
+                        compute_svg_to_world_affine(svg_view, asset, Mat4::IDENTITY);
+                    Self::resolve_svg_segments_with_overrides(asset, svg_to_local, overrides, out);
+                }
+                return;
+            }
+            if let Some(sprite) = sprite {
+                let derived = Self::from_sprite(sprite);
                 out.extend_from_slice(&derived.segments);
                 return;
             }
-            if sprite.svg.is_some() {
-                return;
-            }
-            let derived = Self::from_sprite(sprite);
-            out.extend_from_slice(&derived.segments);
-        } else {
-            out.extend_from_slice(&self.segments);
         }
+        out.extend_from_slice(&self.segments);
     }
 
     fn push_polygon_segments(points: &[Vec2], out: &mut Vec<[Vec2; 2]>) {
