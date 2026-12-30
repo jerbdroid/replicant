@@ -25,7 +25,7 @@ use replicant_script_sdk::{
 };
 use replicant_scripting::ScriptHost;
 
-use crate::collision::bridge::{CollisionBridge2d, CollisionBridge3d, entity_owner_id};
+use crate::collision::bridge::{CollisionBridge2d, CollisionBridge3d};
 use crate::collision::components::{CollisionEvent2d, CollisionEvent3d};
 
 /// Zero-clone host collision backend temporarily borrowing `CollisionBridge2d` and
@@ -59,7 +59,7 @@ impl EngineCollisionScriptHost {
                     let se = host.get_or_assign_entity(e);
                     entity_to_script.insert(e, se);
                     script_to_entity.insert(se, e);
-                    script_to_owner.insert(se, entity_owner_id(e));
+                    script_to_owner.insert(se, rec.owner_id);
                     script_to_isolation.insert(se, rec.isolation);
                 }
             }
@@ -70,7 +70,7 @@ impl EngineCollisionScriptHost {
                     let se = host.get_or_assign_entity(e);
                     entity_to_script.insert(e, se);
                     script_to_entity.insert(se, e);
-                    script_to_owner.insert(se, entity_owner_id(e));
+                    script_to_owner.insert(se, rec.owner_id);
                     script_to_isolation.insert(se, rec.isolation);
                 }
             }

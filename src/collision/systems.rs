@@ -21,7 +21,8 @@ use crate::collision::components::{
     Collider2d, Collider3d, CollisionEvent2d, CollisionEvent3d, PreviousTransform,
 };
 use crate::scene::{
-    GlobalTransform, IsolationLayer, SceneMember, Sprite, Transform, entity_is_simulating,
+    GlobalTransform, IsolationLayer, Parent, SceneMember, Sprite, SvgSocketAttachment, Transform,
+    entity_is_simulating,
 };
 
 /// Snapshots `Transform` into `PreviousTransform` at the start of each `FixedUpdate` tick.
@@ -44,9 +45,10 @@ pub fn sync_colliders_2d_system(
         Option<&Sprite>,
         Option<&SceneMember>,
     )>,
+    socket_parents: QueryView<(&Parent, &SvgSocketAttachment)>,
     mut bridge: ResMut<CollisionBridge2d>,
 ) {
-    sync_colliders_2d_impl(query, &mut bridge, None);
+    sync_colliders_2d_impl(query, socket_parents, &mut bridge, None);
 }
 
 /// Asset-aware variant of [`sync_colliders_2d_system`] that resolves SVG sprite bounds and
@@ -59,10 +61,11 @@ pub fn sync_colliders_2d_with_assets_system(
         Option<&Sprite>,
         Option<&SceneMember>,
     )>,
+    socket_parents: QueryView<(&Parent, &SvgSocketAttachment)>,
     mut bridge: ResMut<CollisionBridge2d>,
     assets: Res<AssetServer>,
 ) {
-    sync_colliders_2d_impl(query, &mut bridge, Some(&assets));
+    sync_colliders_2d_impl(query, socket_parents, &mut bridge, Some(&assets));
 }
 
 fn sync_colliders_2d_impl(
@@ -73,6 +76,7 @@ fn sync_colliders_2d_impl(
         Option<&Sprite>,
         Option<&SceneMember>,
     )>,
+    mut socket_parents: QueryView<(&Parent, &SvgSocketAttachment)>,
     bridge: &mut CollisionBridge2d,
     assets: Option<&AssetServer>,
 ) {
@@ -102,6 +106,14 @@ fn sync_colliders_2d_impl(
             let (shape, local_pose) =
                 col.resolve_shape_and_pose_with_assets(sprite, assets, world_scale);
 
+            // Socket-attached child colliders inherit their parent entity's `owner_id` so
+            // sibling socket colliders and the parent rig entity automatically exclude each
+            // other from self-collisions while still colliding with other characters.
+            let owner_entity = socket_parents
+                .get(entity)
+                .map_or(entity, |(parent, _)| parent.entity());
+            let owner_id = entity_owner_id(owner_entity);
+
             if let Some(handle) = bridge.primary_handle(entity) {
                 bridge.world.set_pose(handle, world_pose);
                 bridge.world.set_local_pose(handle, local_pose);
@@ -110,6 +122,7 @@ fn sync_colliders_2d_impl(
                 bridge.world.set_filter(handle, col.filter);
                 bridge.world.set_isolation(handle, isolation);
                 bridge.world.set_one_way(handle, col.one_way);
+                bridge.world.set_owner_id(handle, owner_id);
             } else {
                 let desc = ColliderDesc2d {
                     shape,
@@ -121,7 +134,7 @@ fn sync_colliders_2d_impl(
                     isolation,
                     one_way: col.one_way,
                     surface_tag: col.surface_tag,
-                    owner_id: entity_owner_id(entity),
+                    owner_id,
                     enabled: col.enabled,
                 };
                 let handle = bridge.world.insert_collider(desc);

@@ -1029,3 +1029,98 @@ fn svg_socket_collider_tracks_world_pose_visibility_and_serializes() {
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn socketed_colliders_inherit_parent_owner_id_and_ignore_self_collisions_only() {
+    use replicant::collision::{
+        Collider2d, CollisionBridge2d, CollisionPlugin, entity_owner_id,
+    };
+    use replicant::scene::spawn_svg_socket_collider;
+    use replicant_collision::{QueryFilter, Shape2d};
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin)
+            .add(CollisionPlugin),
+    );
+    let mut built = app.build().unwrap();
+
+    // Character A: parent body collider + two overlapping socketed children (arm sensor & shield solid).
+    let char_a = spawn_spatial(built.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+    built
+        .world_mut()
+        .add_component(char_a, Collider2d::kinematic(Shape2d::circle(1.0)))
+        .unwrap();
+
+    let a_arm = spawn_svg_socket_collider(
+        built.world_mut(),
+        char_a,
+        SvgSocketAttachment::new(SocketId::new(1)),
+        Collider2d::sensor(Shape2d::circle(0.5)),
+    )
+    .unwrap();
+    let a_shield = spawn_svg_socket_collider(
+        built.world_mut(),
+        char_a,
+        SvgSocketAttachment::new(SocketId::new(2)),
+        Collider2d::kinematic(Shape2d::circle(0.5)),
+    )
+    .unwrap();
+
+    // Character B: identical setup, positioned at the exact same spot so A and B overlap.
+    let char_b = spawn_spatial(built.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+    built
+        .world_mut()
+        .add_component(char_b, Collider2d::kinematic(Shape2d::circle(1.0)))
+        .unwrap();
+    let b_arm = spawn_svg_socket_collider(
+        built.world_mut(),
+        char_b,
+        SvgSocketAttachment::new(SocketId::new(1)),
+        Collider2d::sensor(Shape2d::circle(0.5)),
+    )
+    .unwrap();
+
+    built.run_startup().unwrap();
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+
+    let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+    let h_char_a = bridge.primary_handle(char_a).unwrap();
+    let h_a_arm = bridge.primary_handle(a_arm).unwrap();
+    let h_a_shield = bridge.primary_handle(a_shield).unwrap();
+    let h_char_b = bridge.primary_handle(char_b).unwrap();
+    let h_b_arm = bridge.primary_handle(b_arm).unwrap();
+
+    // 1. Socketed children inherit their parent's owner_id.
+    let owner_a = entity_owner_id(char_a);
+    let owner_b = entity_owner_id(char_b);
+    assert_eq!(bridge.world.get(h_char_a).unwrap().owner_id, owner_a);
+    assert_eq!(bridge.world.get(h_a_arm).unwrap().owner_id, owner_a);
+    assert_eq!(bridge.world.get(h_a_shield).unwrap().owner_id, owner_a);
+    assert_eq!(bridge.world.get(h_char_b).unwrap().owner_id, owner_b);
+    assert_eq!(bridge.world.get(h_b_arm).unwrap().owner_id, owner_b);
+    assert_ne!(owner_a, owner_b);
+
+    // 2. Character A's arm sensor must NOT overlap Character A's body or shield,
+    //    but MUST overlap Character B's body and arm.
+    let mut hits = Vec::new();
+    bridge.world.overlap_shape(
+        &Shape2d::circle(0.5),
+        replicant_collision::Pose2d::IDENTITY,
+        QueryFilter::ALL.excluding_owner(owner_a),
+        &mut hits,
+    );
+    assert!(!hits.contains(&h_char_a), "must ignore own parent collider");
+    assert!(!hits.contains(&h_a_arm), "must ignore self");
+    assert!(!hits.contains(&h_a_shield), "must ignore sibling socket collider");
+    assert!(hits.contains(&h_char_b), "must collide with other character's body");
+    assert!(hits.contains(&h_b_arm), "must collide with other character's socketed arm");
+
+    built.shutdown().unwrap();
+}

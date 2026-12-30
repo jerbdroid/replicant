@@ -565,6 +565,15 @@ impl CollisionWorld3d {
         }
     }
 
+    pub fn set_owner_id(&mut self, handle: ColliderHandle, owner_id: u64) -> bool {
+        if let Some(rec) = self.get_mut_internal(handle) {
+            rec.owner_id = owner_id;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_isolation(&mut self, handle: ColliderHandle, isolation: IsolationId) -> bool {
         if let Some(rec) = self.get_mut_internal(handle) {
             rec.isolation = isolation;
