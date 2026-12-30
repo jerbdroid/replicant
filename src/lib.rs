@@ -41,7 +41,8 @@ pub use app::{
 };
 pub use assets::{
     Asset, AssetDependency, AssetError, AssetEvent, AssetExecutionMode, AssetGraph, AssetId,
-    AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets, DecodedTextureAsset,
+    AssetLoadProgress, AssetLoader, AssetPath, AssetServer, AssetServerConfig, Assets,
+    DecodedTextureAsset,
     DecodedTextureSubresource, GpuUploadContext, GraphNode, Handle, LoadContext, LoadState,
     LoadedDependencies, TextureAsset, TextureAssetLoader, TextureLoaderConfig, UntypedAssetId,
     UntypedHandle, WeakHandle, asset_cpu_commit_system, asset_gpu_commit_system,

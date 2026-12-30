@@ -34,7 +34,7 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
-    AppError, AssetPath,
+    AppError, AssetLoadProgress, AssetPath,
     AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
     SpriteColliderFit,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
@@ -563,6 +563,7 @@ pub struct EditorStats {
     pub camera_zoom: f32,
     pub mode: ViewportMode,
     pub sink_name: &'static str,
+    pub asset_progress: AssetLoadProgress,
 }
 
 impl Default for EditorStats {
@@ -574,6 +575,7 @@ impl Default for EditorStats {
             camera_zoom: 1.0,
             mode: ViewportMode::Mode2D,
             sink_name: "Readback",
+            asset_progress: AssetLoadProgress::default(),
         }
     }
 }
@@ -2775,6 +2777,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.set_show_colliders_in_play(!self.show_colliders_in_play());
     }
 
+    /// Returns `true` if any managed asset is currently queued, reading I/O,
+    /// waiting on dependencies, decoding, or awaiting GPU upload commit.
+    #[must_use]
+    pub fn is_assets_loading(&self) -> bool {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().resource::<AssetServer>())
+            .is_some_and(|server| server.load_progress().is_loading())
+    }
+
     #[must_use]
     pub fn stats(&self) -> EditorStats {
         let Some(app) = self.app.as_ref() else {
@@ -2790,6 +2802,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let (camera_center, camera_zoom) = world
             .resource::<EditorCamera2d>()
             .map_or((Vec2::ZERO, 1.0), |c| (c.center, c.zoom));
+        let asset_progress = world
+            .resource::<AssetServer>()
+            .map_or_else(AssetLoadProgress::default, AssetServer::load_progress);
         EditorStats {
             frame_count,
             viewport_size,
@@ -2797,6 +2812,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             camera_zoom,
             mode: self.viewport_mode(),
             sink_name,
+            asset_progress,
         }
     }
 

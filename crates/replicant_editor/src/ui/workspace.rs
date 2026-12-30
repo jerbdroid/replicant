@@ -282,6 +282,7 @@ pub struct EditorWorkspace {
     delete_project_modal: Option<DeleteProjectModalState>,
     publish_modal: Option<PublishModalState>,
     project_error: Option<String>,
+    last_asset_loading: bool,
     _subscriptions: Vec<Subscription>,
     _build_poll_task: Task<()>,
 }
@@ -533,6 +534,11 @@ impl EditorWorkspace {
                         if this.host.borrow_mut().take_ui_dirty() {
                             changed = true;
                         }
+                        let asset_loading = this.host.borrow().is_assets_loading();
+                        if asset_loading || this.last_asset_loading {
+                            this.last_asset_loading = asset_loading;
+                            changed = true;
+                        }
                         if changed {
                             this.notify_all(cx);
                         }
@@ -593,6 +599,7 @@ impl EditorWorkspace {
             delete_project_modal: None,
             publish_modal: None,
             project_error: startup_error,
+            last_asset_loading: false,
             _subscriptions: vec![
                 sub_t,
                 sub_ta,
@@ -2895,7 +2902,7 @@ impl Render for EditorWorkspace {
                         stats.frame_count,
                     )),
             )
-            // Right cluster: sink info + center-bottom dock icons + right dock icons
+            // Right cluster: asset loading status + sink info + center-bottom dock icons + right dock icons
             .child(
                 div()
                     .flex_1()
@@ -2904,6 +2911,45 @@ impl Render for EditorWorkspace {
                     .items_center()
                     .justify_end()
                     .gap(px(4.0))
+                    .when(stats.asset_progress.is_loading(), |el| {
+                        let progress = stats.asset_progress;
+                        let bar_width = 64.0_f32;
+                        let fill_width = (bar_width * progress.fraction()).max(6.0);
+                        el.child(
+                            div()
+                                .id("status-asset-loading")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(6.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0x93c5fd))
+                                        .whitespace_nowrap()
+                                        .child(format!(
+                                            "Loading {}/{}",
+                                            progress.completed, progress.total
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(bar_width))
+                                        .h(px(4.0))
+                                        .bg(rgb(0x2e3340))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_width))
+                                                .bg(rgb(0x38bdf8))
+                                                .rounded_full(),
+                                        ),
+                                ),
+                        )
+                        .child(status_bar_divider())
+                    })
                     .child(
                         div()
                             .px(px(4.0))

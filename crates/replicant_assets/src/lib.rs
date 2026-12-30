@@ -28,7 +28,7 @@ pub use asset::{
 pub use error::AssetError;
 pub use graph::{AssetGraph, GraphNode};
 pub use handle::{AssetId, AssetPath, Handle, UntypedAssetId, UntypedHandle, WeakHandle};
-pub use server::{AssetExecutionMode, AssetServer, AssetServerConfig};
+pub use server::{AssetExecutionMode, AssetLoadProgress, AssetServer, AssetServerConfig};
 #[cfg(feature = "hot-reload")]
 pub use shader_hot_reload::{
     DecodedSlangShader, SlangShaderAsset, SlangShaderEntryConfig, SlangShaderLoader, find_slangc,
@@ -1028,5 +1028,82 @@ float4 fs_main() : SV_Target {
         pipelines.invalidate_all(&mut engine).unwrap();
         shaders.retire_all(&mut engine).unwrap();
         engine.wait_idle().unwrap();
+    }
+
+    #[test]
+    fn load_progress_tracks_batch_and_resets_when_idle() {
+        let backend = Arc::new(MemoryBackend::new());
+        backend.insert_file(VfsPath::new("a.txt").unwrap(), b"alpha".to_vec());
+        backend.insert_file(VfsPath::new("b.txt").unwrap(), b"beta".to_vec());
+        backend.insert_file(VfsPath::new("c.txt").unwrap(), b"gamma".to_vec());
+        let fs = FileSystem::new();
+        fs.mount(StorageDomain::Assets, 0, backend);
+
+        let mut server = AssetServer::with_config(AssetServerConfig {
+            execution_mode: AssetExecutionMode::Inline,
+            max_uploads_per_frame: 1,
+        });
+        server.register_loader(TextLoader);
+
+        // Idle initially.
+        let p0 = server.load_progress();
+        assert!(!p0.is_loading());
+        assert_eq!(p0.pending, 0);
+        assert_eq!(p0.completed, 0);
+        assert_eq!(p0.total, 0);
+        assert_eq!(p0.fraction(), 1.0);
+
+        // Queue two assets; visible immediately before update().
+        let _ha = server.load_str::<TextAsset>("a.txt").unwrap();
+        let _hb = server.load_str::<TextAsset>("b.txt").unwrap();
+        let p1 = server.load_progress();
+        assert!(p1.is_loading());
+        assert_eq!(p1.pending, 2);
+        assert_eq!(p1.completed, 0);
+        assert_eq!(p1.total, 2);
+
+        // Drain commands and complete I/O + inline decode (no GPU commit yet).
+        let mut io_events = IoEvents::default();
+        server.update(&fs, &[]);
+        let _ = fs.poll_completions(&mut io_events);
+        server.update(&fs, &io_events.completions);
+
+        let p2 = server.load_progress();
+        assert!(p2.is_loading());
+        assert_eq!(p2.pending, 2);
+        assert_eq!(p2.completed, 0);
+        assert_eq!(p2.total, 2);
+
+        // Commit 1 of 2 (max_uploads_per_frame = 1).
+        let mut ctx = GpuUploadContext::cpu_only();
+        server.commit_gpu(&fs, &mut ctx);
+        let p3 = server.load_progress();
+        assert!(p3.is_loading());
+        assert_eq!(p3.pending, 1);
+        assert_eq!(p3.completed, 1);
+        assert_eq!(p3.total, 2);
+        assert!((p3.fraction() - 0.5).abs() < f32::EPSILON);
+
+        // Queue a third asset mid-batch.
+        let _hc = server.load_str::<TextAsset>("c.txt").unwrap();
+        let p4 = server.load_progress();
+        assert_eq!(p4.pending, 2);
+        assert_eq!(p4.completed, 1);
+        assert_eq!(p4.total, 3);
+
+        // Finish remaining two assets.
+        server.commit_gpu(&fs, &mut ctx);
+        server.update(&fs, &[]);
+        io_events.completions.clear();
+        let _ = fs.poll_completions(&mut io_events);
+        server.update(&fs, &io_events.completions);
+        server.commit_gpu(&fs, &mut ctx);
+
+        // Idle again and batch counters reset.
+        let p_done = server.load_progress();
+        assert!(!p_done.is_loading());
+        assert_eq!(p_done.pending, 0);
+        assert_eq!(p_done.completed, 0);
+        assert_eq!(p_done.total, 0);
     }
 }

@@ -216,6 +216,39 @@ impl Drop for DecodeWorker {
     }
 }
 
+/// Snapshot of aggregate asset loading progress across all asset types in [`AssetServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssetLoadProgress {
+    /// Number of assets currently queued, reading I/O, waiting on dependencies,
+    /// decoding on a worker thread, or awaiting GPU upload commit.
+    pub pending: usize,
+    /// Number of assets completed (loaded or failed) during the current active loading batch.
+    /// Resets to `0` once `pending` returns to `0`.
+    pub completed: usize,
+    /// Total number of assets in the current active loading batch (`completed + pending`).
+    pub total: usize,
+}
+
+impl AssetLoadProgress {
+    /// Returns `true` when at least one asset is currently loading or awaiting GPU commit.
+    #[inline]
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// Returns completion progress in `[0.0, 1.0]`. Returns `1.0` when idle (`total == 0`).
+    #[inline]
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            1.0
+        } else {
+            (self.completed as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// Thread-safe (`Send + Sync`) unified asset manager with handle-based ref-counting,
 /// dependency graph tracking, off-thread CPU decoding, and budgeted main-thread GPU commits.
 pub struct AssetServer {
@@ -230,6 +263,7 @@ pub struct AssetServer {
     pending_tasks: HashMap<UntypedAssetId, PendingTask>,
     in_flight_io: HashMap<IoHandle, UntypedAssetId>,
     next_task_seq: u64,
+    batch_completed: usize,
     decoded_ready: Arc<Mutex<Vec<DecodedResult>>>,
     worker: Option<DecodeWorker>,
 }
@@ -302,6 +336,7 @@ impl AssetServer {
             pending_tasks: HashMap::new(),
             in_flight_io: HashMap::new(),
             next_task_seq: 1,
+            batch_completed: 0,
             decoded_ready,
             worker,
         }
@@ -427,6 +462,7 @@ impl AssetServer {
         self.in_flight_io.clear();
         self.pending_tasks.clear();
         self.asset_paths.clear();
+        self.batch_completed = 0;
         self.graph = AssetGraph::new();
         self.decoded_ready
             .lock()
@@ -568,6 +604,45 @@ impl AssetServer {
         &self.graph
     }
 
+    /// Returns a lightweight snapshot of aggregate asset loading progress across all asset types.
+    ///
+    /// Safe to poll from UI/status bars. Counts queued commands, active I/O reads, dependency
+    /// waits, off-thread decodes, and decoded payloads awaiting main-thread GPU upload commit.
+    #[must_use]
+    pub fn load_progress(&self) -> AssetLoadProgress {
+        let pending_cmds = self.pending_command_count();
+        let pending = self.pending_tasks.len() + pending_cmds;
+        if pending == 0 {
+            return AssetLoadProgress::default();
+        }
+        let completed = self.batch_completed;
+        AssetLoadProgress {
+            pending,
+            completed,
+            total: completed + pending,
+        }
+    }
+
+    fn pending_command_count(&self) -> usize {
+        let shared = self.shared.lock().expect("asset shared mutex poisoned");
+        shared
+            .pending_commands
+            .iter()
+            .filter(|cmd| match cmd {
+                ServerCommand::Load { id, .. } | ServerCommand::Reload { id, .. } => {
+                    !self.pending_tasks.contains_key(id)
+                }
+                ServerCommand::Cancel { .. } => false,
+            })
+            .count()
+    }
+
+    fn maybe_reset_batch_completed(&mut self) {
+        if self.pending_tasks.is_empty() && self.pending_command_count() == 0 {
+            self.batch_completed = 0;
+        }
+    }
+
     /// Drains accumulated [`AssetEvent<T>`]s for asset type `T`.
     pub fn drain_events<T: Asset>(&mut self) -> Vec<AssetEvent<T>> {
         self.assets_mut::<T>()
@@ -587,6 +662,7 @@ impl AssetServer {
         }
 
         self.advance_waiting_typed_deps(fs);
+        self.maybe_reset_batch_completed();
     }
 
     /// Main-thread commit pass: uploads ready decoded payloads up to `max_uploads_per_frame`
@@ -642,10 +718,12 @@ impl AssetServer {
                     }
                 }
             }
+            self.batch_completed = self.batch_completed.saturating_add(1);
         }
 
         // 2. Garbage-collect all assets whose strong ref-count reached 0 (including cascading drops).
         self.collect_garbage(fs, ctx);
+        self.maybe_reset_batch_completed();
     }
 
     /// Retires all resident assets across all registered types and clears internal state.
@@ -653,6 +731,7 @@ impl AssetServer {
         self.pending_tasks.clear();
         self.in_flight_io.clear();
         self.asset_paths.clear();
+        self.batch_completed = 0;
         self.graph = AssetGraph::new();
         {
             let mut shared = self.shared.lock().expect("asset shared mutex poisoned");
@@ -804,6 +883,7 @@ impl AssetServer {
             Ok(IoPayload::Bytes(b)) => b.clone(),
             Ok(_) => {
                 self.pending_tasks.remove(&id);
+                self.batch_completed = self.batch_completed.saturating_add(1);
                 self.set_state_erased(
                     id,
                     LoadState::Failed(AssetError::Decode(
@@ -814,6 +894,7 @@ impl AssetServer {
             }
             Err(io_err) => {
                 self.pending_tasks.remove(&id);
+                self.batch_completed = self.batch_completed.saturating_add(1);
                 self.set_state_erased(id, LoadState::Failed(AssetError::Io(io_err.clone())));
                 return;
             }
@@ -844,6 +925,7 @@ impl AssetServer {
             Ok(deps) => deps,
             Err(err) => {
                 self.pending_tasks.remove(&id);
+                self.batch_completed = self.batch_completed.saturating_add(1);
                 self.set_state_erased(id, LoadState::Failed(err));
                 return;
             }
@@ -901,6 +983,7 @@ impl AssetServer {
         {
             let cycle_strs: Vec<String> = cycle.into_iter().map(|n| n.to_string()).collect();
             self.pending_tasks.remove(&id);
+            self.batch_completed = self.batch_completed.saturating_add(1);
             self.set_state_erased(id, LoadState::Failed(AssetError::DependencyCycle(cycle_strs)));
             // Drain any newly queued commands cleanly on next update; handles dropped here will GC.
             return;
@@ -1036,6 +1119,7 @@ impl AssetServer {
             if let Some((dep_path, err)) = failed_dep {
                 self.cancel_pending_io(fs, id);
                 self.pending_tasks.remove(&id);
+                self.batch_completed = self.batch_completed.saturating_add(1);
                 self.set_state_erased(
                     id,
                     LoadState::Failed(AssetError::DependencyFailed {
