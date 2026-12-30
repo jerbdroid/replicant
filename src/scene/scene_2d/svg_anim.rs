@@ -29,7 +29,7 @@ use replicant_assets::{
     Asset, AssetError, AssetId, AssetLoader, AssetServer, GpuUploadContext, Handle, LoadContext,
     LoadedDependencies, SvgAsset,
 };
-use replicant_gfx::Color;
+use replicant_gfx::{AssetEpoch, Color};
 use replicant_script_sdk::{ScriptSvgAnimCommand, ScriptSvgAnimEvent};
 use replicant_svg::SvgRect;
 use replicant_svg_anim::{
@@ -380,6 +380,7 @@ pub struct SvgRigInstance {
     initialized: bool,
     last_svg_id: Option<AssetId<SvgAsset>>,
     last_rig_id: Option<AssetId<SvgRig>>,
+    last_rig_epoch: Option<AssetEpoch>,
 }
 
 impl Default for SvgRigInstance {
@@ -393,6 +394,7 @@ impl Default for SvgRigInstance {
             initialized: false,
             last_svg_id: None,
             last_rig_id: None,
+            last_rig_epoch: None,
         }
     }
 }
@@ -411,6 +413,7 @@ impl SvgRigInstance {
             initialized: false,
             last_svg_id: None,
             last_rig_id: Some(rig_id),
+            last_rig_epoch: None,
         }
     }
 
@@ -427,6 +430,7 @@ impl SvgRigInstance {
             initialized: true,
             last_svg_id: None,
             last_rig_id: None,
+            last_rig_epoch: None,
         }
     }
 
@@ -478,6 +482,9 @@ pub struct SvgAnimator {
     /// When `true`, advances playback even in non-simulating scenes (for Editor Inspector preview).
     pub preview_playing: bool,
     last_graph_id: Option<AssetId<SvgGraph>>,
+    last_graph_epoch: Option<AssetEpoch>,
+    last_rig_epoch: Option<AssetEpoch>,
+    last_clip_epochs: HashMap<ClipId, AssetEpoch>,
 }
 
 impl Default for SvgAnimator {
@@ -502,11 +509,15 @@ impl SvgAnimator {
             paused: false,
             preview_playing: false,
             last_graph_id: None,
+            last_graph_epoch: None,
+            last_rig_epoch: None,
+            last_clip_epochs: HashMap::new(),
         }
     }
 
     pub fn register_clip_handle(&mut self, id: ClipId, handle: Handle<SvgClip>) {
         self.clip_handles.insert(id, handle);
+        self.last_clip_epochs.remove(&id);
     }
 
     pub fn register_inline_clip(&mut self, clip: SvgAnimClip) {
@@ -516,6 +527,7 @@ impl SvgAnimator {
     /// Assigns or clears the managed [`SvgGraph`] asset, resetting the runtime controller.
     pub fn set_graph(&mut self, handle: Option<Handle<SvgGraph>>) {
         self.last_graph_id = handle.as_ref().map(Handle::id);
+        self.last_graph_epoch = None;
         self.graph = handle;
         self.graph_controller = None;
     }
@@ -820,8 +832,10 @@ pub fn resolve_svg_rig_bindings_system(
             let inst = &mut instances[i];
 
             let current_rig_id = inst.rig.as_ref().map(Handle::id);
-            if inst.last_rig_id != current_rig_id {
+            let current_rig_epoch = current_rig_id.and_then(|id| assets.epoch::<SvgRig>(id));
+            if inst.last_rig_id != current_rig_id || inst.last_rig_epoch != current_rig_epoch {
                 inst.last_rig_id = current_rig_id;
+                inst.last_rig_epoch = current_rig_epoch;
                 inst.initialized = false;
                 inst.state.invalidate_bindings();
             }
@@ -939,10 +953,59 @@ pub fn advance_and_evaluate_svg_anim_system(
                 0.0
             };
 
+            let current_rig_epoch = inst
+                .rig
+                .as_ref()
+                .and_then(|h| assets.epoch::<SvgRig>(h.id()));
+            if anim.last_rig_epoch != current_rig_epoch {
+                anim.last_rig_epoch = current_rig_epoch;
+                for layer in &mut anim.layers {
+                    layer.rebuild_mask(rig_asset);
+                }
+                if let Some(ref mut ctrl) = anim.graph_controller {
+                    for layer in &mut ctrl.layers {
+                        layer.rebuild_mask(rig_asset);
+                    }
+                }
+            }
+
             let current_graph_id = anim.graph.as_ref().map(Handle::id);
-            if anim.last_graph_id != current_graph_id {
+            let current_graph_epoch = current_graph_id.and_then(|id| assets.epoch::<SvgGraph>(id));
+            if anim.last_graph_id != current_graph_id
+                || anim.last_graph_epoch != current_graph_epoch
+            {
                 anim.last_graph_id = current_graph_id;
+                anim.last_graph_epoch = current_graph_epoch;
                 anim.graph_controller = None;
+            }
+
+            // Detect in-place hot-reloads of managed SvgClip assets so finished non-looping
+            // playbacks can re-evaluate against updated clip durations/tracks cleanly.
+            for (&clip_id, handle) in &anim.clip_handles {
+                if let Some(epoch) = assets.epoch::<SvgClip>(handle.id()) {
+                    let changed = anim
+                        .last_clip_epochs
+                        .insert(clip_id, epoch)
+                        .is_some_and(|prev| prev != epoch);
+                    if changed {
+                        for layer in &mut anim.layers {
+                            if let Some(ref mut pb) = layer.playback
+                                && pb.clip == clip_id
+                            {
+                                pb.completed = false;
+                            }
+                        }
+                        if let Some(ref mut ctrl) = anim.graph_controller {
+                            for layer in &mut ctrl.layers {
+                                if let Some(ref mut pb) = layer.playback
+                                    && pb.clip == clip_id
+                                {
+                                    pb.completed = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             let graph_ref: Option<&SvgAnimGraph> = if let Some(ref inline_g) = anim.inline_graph {

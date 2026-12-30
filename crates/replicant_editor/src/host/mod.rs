@@ -52,7 +52,8 @@ use replicant::{
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
     SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, SvgAnim2dPlugin,
     SvgAnimator, SvgClip, SvgGraph, SvgNodeOverrides, SvgRig, SvgRigInstance, TextureAsset,
-    Transform, Transient, UnknownTypePolicy, UntypedHandle, ViewportRenderPlugin, ViewportScale,
+    Transform, Transient, UnknownTypePolicy, UntypedHandle, VfsPath, VfsUri, ViewportRenderPlugin,
+    ViewportScale,
     WindowPlugin, from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
     load_wasm_script_asset, parent_relative_mat4, record_2d_viewport_graph, save_prefab,
     save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
@@ -686,6 +687,7 @@ impl EngineHost {
         if let Some(ref root) = initial_assets_root
             && let Some(fs) = built.world().resource::<FileSystem>()
             && let Ok(backend) = NativeFsBackend::new_read_only(root)
+                .and_then(|b| b.with_watch(Duration::from_millis(250)))
         {
             assets_mount_id = Some(fs.mount(StorageDomain::Assets, 0, Arc::new(backend)));
         }
@@ -855,12 +857,14 @@ impl EngineHost {
                 if let Some(server) = world.resource_mut::<AssetServer>() {
                     server.clear_for_remount(&fs);
                 }
-                let backend = NativeFsBackend::new_read_only(&assets_dir).map_err(|e| {
-                    format!(
-                        "Failed to mount project assets '{}': {e}",
-                        assets_dir.display()
-                    )
-                })?;
+                let backend = NativeFsBackend::new_read_only(&assets_dir)
+                    .and_then(|b| b.with_watch(Duration::from_millis(250)))
+                    .map_err(|e| {
+                        format!(
+                            "Failed to mount project assets '{}': {e}",
+                            assets_dir.display()
+                        )
+                    })?;
                 self.assets_mount_id = Some(fs.mount(StorageDomain::Assets, 0, Arc::new(backend)));
                 world.insert_resource(fs);
             }
@@ -1749,6 +1753,48 @@ impl EngineHost {
     #[must_use]
     pub fn resolve_asset_path(&self, rel_path: &Path) -> Option<PathBuf> {
         self.assets_root.as_ref().map(|root| root.join(rel_path))
+    }
+
+    /// Notifies [`AssetServer`] that one or more files under `assets_root` changed on disk
+    /// (for example after saving `.svgrig.ron` / `.svganim.ron` in the Animation Studio),
+    /// queuing immediate in-place reloads for any loaded assets referencing them.
+    ///
+    /// Returns the total number of loaded asset reload jobs queued.
+    pub fn notify_asset_files_changed(&mut self, paths: &[PathBuf]) -> usize {
+        let Some(ref assets_root) = self.assets_root else {
+            return 0;
+        };
+        let Some(app) = self.app.as_ref() else {
+            return 0;
+        };
+        let Some(server) = app.world().resource::<AssetServer>() else {
+            return 0;
+        };
+
+        let canonical_root = std::fs::canonicalize(assets_root).ok();
+        let mut total_reloaded = 0usize;
+
+        for path in paths {
+            let rel = path.strip_prefix(assets_root).ok().map(Path::to_path_buf).or_else(|| {
+                let canon_root = canonical_root.as_ref()?;
+                let canon_path = std::fs::canonicalize(path).ok()?;
+                canon_path.strip_prefix(canon_root).ok().map(Path::to_path_buf)
+            });
+            let Some(rel) = rel else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if let Ok(vfs_path) = VfsPath::new(rel_str) {
+                let uri = VfsUri::new(StorageDomain::Assets, vfs_path);
+                let affected = server.notify_file_changed(&uri);
+                total_reloaded += affected.len();
+            }
+        }
+
+        if total_reloaded > 0 {
+            self.ui_dirty = true;
+        }
+        total_reloaded
     }
 
     /// Resolves a path relative to the active project's `scripts/` directory into an absolute path.
@@ -10445,6 +10491,210 @@ mod tests {
                 "hovered SVG-backed sprite should emit a Draw2dKind::Svg highlight packet"
             );
         }
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn svg_anim_hot_reload_reflects_in_edit_preview_and_play_mode() {
+        use replicant_svg_anim::{
+            ComponentId, RotationMode, SvgAnimClip, SvgAnimTrack, SvgKeyframe, SvgNodeBinding,
+            SvgRigAsset, SvgRigComponent, SvgTrackData, SvgTrackTarget,
+        };
+
+        let tmp_assets = std::env::temp_dir().join("replicant_editor_svg_anim_hot_reload_test");
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        let tex_dir = tmp_assets.join("textures");
+        std::fs::create_dir_all(&tex_dir).expect("create temp textures dir");
+
+        let svg_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <g id="torso"><rect x="10" y="10" width="20" height="30" fill="#cccccc"/></g>
+            <g id="arm"><rect x="30" y="10" width="20" height="10" fill="#888888"/></g>
+        </svg>"##;
+        let svg_path = tex_dir.join("Froind.svg");
+        let rig_path = tex_dir.join("Froind.svgrig.ron");
+        let clip_path = tex_dir.join("Froind.Wave.svganim.ron");
+        std::fs::write(&svg_path, svg_doc).expect("write Froind.svg");
+
+        let mut rig = SvgRigAsset::new("Froind", "Froind.svg");
+        rig.components.push(SvgRigComponent {
+            id: ComponentId::new(1),
+            label: "torso".into(),
+            binding: SvgNodeBinding::BySvgId("torso".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        });
+        rig.components.push(SvgRigComponent {
+            id: ComponentId::new(2),
+            label: "arm".into(),
+            binding: SvgNodeBinding::BySvgId("arm".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        });
+        std::fs::write(&rig_path, rig.to_ron_string().unwrap()).expect("write rig");
+
+        let mut clip_v1 = SvgAnimClip::new(ClipId::new(1), "Wave", 1.0, 24);
+        clip_v1.tracks.push(SvgAnimTrack {
+            target: SvgTrackTarget::Component(ComponentId::new(2)),
+            data: SvgTrackData::Rotation {
+                mode: RotationMode::ShortestArc,
+                keys: vec![
+                    SvgKeyframe::linear(0.0, 0.0),
+                    SvgKeyframe::linear(1.0, 0.4),
+                ],
+            },
+        });
+        std::fs::write(&clip_path, clip_v1.to_ron_string().unwrap()).expect("write clip v1");
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (160, 120),
+            assets_root: Some(tmp_assets.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new");
+
+        let entity = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn")
+            .expect("entity");
+        host.set_sprite_texture(entity, Some("textures/Froind.svg"))
+            .expect("assign svg");
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            world.add_component(entity, SvgRigInstance::default()).unwrap();
+            world.add_component(entity, SvgAnimator::new()).unwrap();
+            world.add_component(entity, SvgNodeOverrides::new()).unwrap();
+        }
+        host.set_svg_rig_asset(entity, Some("textures/Froind.svgrig.ron"))
+            .expect("set rig");
+        host.add_svg_animator_clip(entity, "textures/Froind.Wave.svganim.ron")
+            .expect("add clip");
+        host.set_svg_animator_playback(entity, Some(ClipId::new(1)), true, 1.0, false)
+            .expect("set playback");
+        host.scrub_svg_animator_preview(entity, 0.5);
+
+        // Wait for async asset load to settle.
+        for _ in 0..40 {
+            host.step_frame().unwrap();
+            let ready = {
+                let world = host.app.as_ref().unwrap().world();
+                let a = world.get::<SvgAnimator>(entity).unwrap();
+                a.evaluator.final_pose().components.len() == 2
+                    && (a.evaluator.final_pose().components[1].transform.rotation - 0.2).abs()
+                        < 1e-3
+            };
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Verify v1 pose in Scene Edit at t=0.5 (arm=0.2, torso=0.0).
+        {
+            let world = host.app.as_ref().unwrap().world();
+            let pose = world
+                .get::<SvgAnimator>(entity)
+                .unwrap()
+                .evaluator
+                .final_pose();
+            assert!((pose.components[1].transform.rotation - 0.2).abs() < 1e-3);
+            assert!((pose.components[0].transform.rotation - 0.0).abs() < 1e-3);
+        }
+
+        // Modify clip on disk (change arm movement and add torso movement) and notify host.
+        let mut clip_v2 = SvgAnimClip::new(ClipId::new(1), "Wave", 1.0, 24);
+        clip_v2.tracks.push(SvgAnimTrack {
+            target: SvgTrackTarget::Component(ComponentId::new(2)),
+            data: SvgTrackData::Rotation {
+                mode: RotationMode::ShortestArc,
+                keys: vec![
+                    SvgKeyframe::linear(0.0, 0.0),
+                    SvgKeyframe::linear(1.0, 1.6),
+                ],
+            },
+        });
+        clip_v2.tracks.push(SvgAnimTrack {
+            target: SvgTrackTarget::Component(ComponentId::new(1)),
+            data: SvgTrackData::Rotation {
+                mode: RotationMode::ShortestArc,
+                keys: vec![
+                    SvgKeyframe::linear(0.0, 0.0),
+                    SvgKeyframe::linear(1.0, 0.8),
+                ],
+            },
+        });
+        std::fs::write(&clip_path, clip_v2.to_ron_string().unwrap()).expect("write clip v2");
+
+        let reloaded = host.notify_asset_files_changed(&[rig_path.clone(), clip_path.clone()]);
+        assert!(
+            reloaded >= 1,
+            "expected notify_asset_files_changed to queue reload for modified clip/rig"
+        );
+        // Simulate staying in Animation Studio for >250ms before returning to Scene view so that
+        // BOTH the explicit save notification AND NativeFsBackend::with_watch fire in the same frame!
+        std::thread::sleep(Duration::from_millis(350));
+
+        // Wait for hot-reload to commit and reflect in Scene Edit preview.
+        let mut edit_updated = false;
+        for _ in 0..40 {
+            host.step_frame().unwrap();
+            let world = host.app.as_ref().unwrap().world();
+            let pose = world
+                .get::<SvgAnimator>(entity)
+                .unwrap()
+                .evaluator
+                .final_pose();
+            if pose.components.len() == 2
+                && (pose.components[1].transform.rotation - 0.8).abs() < 1e-3
+                && (pose.components[0].transform.rotation - 0.4).abs() < 1e-3
+            {
+                edit_updated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            edit_updated,
+            "modified animation clip must reflect immediately in Scene Edit mode"
+        );
+
+        // Enter Play Mode (PIE) and verify the PIE entity also evaluates the updated clip!
+        host.enter_play_mode().expect("enter_play_mode");
+        let pie_scene = host.pie_scene_id().expect("pie_scene_id");
+        let mut pie_has_new_torso_movement = false;
+        for _ in 0..30 {
+            host.step_frame().unwrap();
+            let world = host.app.as_ref().unwrap().world();
+            for e in host.hierarchy_snapshot(&HashSet::new()).into_iter().map(|r| r.entity) {
+                if world
+                    .get::<SceneMember>(e)
+                    .is_some_and(|m| m.scene == pie_scene)
+                    && let Some(anim) = world.get::<SvgAnimator>(e)
+                {
+                    let pose = anim.evaluator.final_pose();
+                    if pose.components.len() == 2
+                        && pose.components[0].transform.rotation.abs() > 1e-3
+                    {
+                        pie_has_new_torso_movement = true;
+                        break;
+                    }
+                }
+            }
+            if pie_has_new_torso_movement {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pie_has_new_torso_movement,
+            "added component movement in hot-reloaded clip must reflect in Play Mode (PIE)"
+        );
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_assets);

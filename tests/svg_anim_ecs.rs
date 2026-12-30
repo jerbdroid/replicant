@@ -678,3 +678,160 @@ fn inline_preview_advances_while_simulation_time_is_paused_in_edit_mode() {
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn hot_reloading_svg_clip_and_rig_reflects_immediately_in_pose_and_overrides() {
+    use replicant::{VfsPath, VfsUri};
+
+    let (rig_v1, clip_v1) = build_sample_rig_and_clip();
+    let rig_v1_ron = rig_v1.to_ron_string().unwrap();
+    let clip_v1_ron = clip_v1.to_ron_string().unwrap();
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin),
+    );
+    let mut built = app.build().unwrap();
+
+    let backend = Arc::new(
+        MemoryBackend::new()
+            .with_file("textures/froind.svgrig.ron", rig_v1_ron.into_bytes())
+            .unwrap()
+            .with_file("textures/froind.wave.svganim.ron", clip_v1_ron.into_bytes())
+            .unwrap(),
+    );
+    built
+        .world()
+        .resource::<FileSystem>()
+        .unwrap()
+        .mount(StorageDomain::Assets, 0, backend.clone());
+
+    let (rig_h, clip_h) = {
+        let server = built.world().resource::<AssetServer>().unwrap();
+        (
+            server
+                .load_str::<SvgRig>("textures/froind.svgrig.ron")
+                .unwrap(),
+            server
+                .load_str::<SvgClip>("textures/froind.wave.svganim.ron")
+                .unwrap(),
+        )
+    };
+
+    let e = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    built
+        .world_mut()
+        .add_component(e, SvgRigInstance::from_handle(rig_h.clone()))
+        .unwrap();
+    let mut anim = SvgAnimator::new();
+    anim.register_clip_handle(ClipId::new(1), clip_h.clone());
+    anim.play(ClipId::new(1), true);
+    anim.paused = true;
+    anim.seek_base_layer(0.5);
+    built.world_mut().add_component(e, anim).unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgNodeOverrides::new())
+        .unwrap();
+
+    built.run_startup().unwrap();
+    for _ in 0..3 {
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+    }
+
+    // Initial pose at t=0.5: component 1 (index 0) is rotated, component 2 (index 1) has rotation 0.0.
+    let initial_comp1_rot = {
+        let a = built.world().get::<SvgAnimator>(e).unwrap();
+        let pose = a.evaluator.final_pose();
+        assert_eq!(pose.components.len(), 3);
+        assert!((pose.components[1].transform.rotation - 0.0).abs() < 1e-3);
+        pose.components[0].transform.rotation
+    };
+
+    // Modify clip: change component 1 rotation 0.0->2.0 (at t=0.5 -> 1.0) and add component 2 movement 0.0->1.0 (at t=0.5 -> 0.5).
+    let mut clip_v2 = clip_v1.clone();
+    clip_v2.tracks.clear();
+    clip_v2.tracks.push(SvgAnimTrack {
+        target: SvgTrackTarget::Component(ComponentId::new(1)),
+        data: SvgTrackData::Rotation {
+            mode: RotationMode::ShortestArc,
+            keys: vec![
+                SvgKeyframe::linear(0.0, 0.0),
+                SvgKeyframe::linear(1.0, 2.0),
+            ],
+        },
+    });
+    clip_v2.tracks.push(SvgAnimTrack {
+        target: SvgTrackTarget::Component(ComponentId::new(2)),
+        data: SvgTrackData::Rotation {
+            mode: RotationMode::ShortestArc,
+            keys: vec![
+                SvgKeyframe::linear(0.0, 0.0),
+                SvgKeyframe::linear(1.0, 1.0),
+            ],
+        },
+    });
+    let clip_v2_ron = clip_v2.to_ron_string().unwrap();
+
+    // Also modify rig: add a fourth component to ensure in-place SvgRig reload re-initializes SvgRigInstance.
+    let mut rig_v2 = rig_v1.clone();
+    rig_v2.components.push(SvgRigComponent {
+        id: ComponentId::new(4),
+        label: "Head".into(),
+        binding: SvgNodeBinding::BySvgId("head".into()),
+        parent: None,
+        pivot: Vec2::ZERO,
+        default_visible: true,
+        tags: Vec::new(),
+    });
+    let rig_v2_ron = rig_v2.to_ron_string().unwrap();
+
+    backend.insert_file(
+        VfsPath::new("textures/froind.wave.svganim.ron").unwrap(),
+        clip_v2_ron.into_bytes(),
+    );
+    backend.insert_file(
+        VfsPath::new("textures/froind.svgrig.ron").unwrap(),
+        rig_v2_ron.into_bytes(),
+    );
+
+    {
+        let server = built.world().resource::<AssetServer>().unwrap();
+        let reloaded_clip = server.notify_file_changed(&VfsUri::new(
+            StorageDomain::Assets,
+            VfsPath::new("textures/froind.wave.svganim.ron").unwrap(),
+        ));
+        let reloaded_rig = server.notify_file_changed(&VfsUri::new(
+            StorageDomain::Assets,
+            VfsPath::new("textures/froind.svgrig.ron").unwrap(),
+        ));
+        assert_eq!(reloaded_clip.len(), 1);
+        assert_eq!(reloaded_rig.len(), 1);
+    }
+
+    for _ in 0..3 {
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+    }
+
+    // Updated pose must immediately reflect modified comp 1 (1.0 rad), added comp 2 (0.5 rad), and 4th rig component.
+    let a = built.world().get::<SvgAnimator>(e).unwrap();
+    let pose = a.evaluator.final_pose();
+    assert_eq!(pose.components.len(), 4);
+    assert!(
+        (pose.components[0].transform.rotation - 1.0).abs() < 1e-3,
+        "expected modified comp 1 rotation ~1.0 (was {initial_comp1_rot}), got {}",
+        pose.components[0].transform.rotation
+    );
+    assert!(
+        (pose.components[1].transform.rotation - 0.5).abs() < 1e-3,
+        "expected added comp 2 rotation ~0.5, got {}",
+        pose.components[1].transform.rotation
+    );
+
+    built.shutdown().unwrap();
+}

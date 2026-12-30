@@ -163,6 +163,7 @@ impl SharedLoadState {
 }
 
 struct PendingTask {
+    seq: u64,
     path: AssetPath,
     priority: IoPriority,
     loader: Arc<dyn ErasedAssetLoader>,
@@ -186,6 +187,7 @@ enum PendingStage {
 
 struct DecodeJob {
     id: UntypedAssetId,
+    seq: u64,
     path: AssetPath,
     root_bytes: Vec<u8>,
     deps: LoadedDependencies,
@@ -194,6 +196,7 @@ struct DecodeJob {
 
 struct DecodedResult {
     id: UntypedAssetId,
+    seq: u64,
     result: Result<Box<dyn Any + Send>, AssetError>,
 }
 
@@ -226,6 +229,7 @@ pub struct AssetServer {
     asset_paths: HashMap<UntypedAssetId, AssetPath>,
     pending_tasks: HashMap<UntypedAssetId, PendingTask>,
     in_flight_io: HashMap<IoHandle, UntypedAssetId>,
+    next_task_seq: u64,
     decoded_ready: Arc<Mutex<Vec<DecodedResult>>>,
     worker: Option<DecodeWorker>,
 }
@@ -270,7 +274,11 @@ impl AssetServer {
                         ready_clone
                             .lock()
                             .expect("asset decoded_ready mutex poisoned")
-                            .push(DecodedResult { id: job.id, result });
+                            .push(DecodedResult {
+                                id: job.id,
+                                seq: job.seq,
+                                result,
+                            });
                     }
                 })
                 .expect("failed to spawn replicant-asset-decode worker thread");
@@ -293,6 +301,7 @@ impl AssetServer {
             asset_paths: HashMap::new(),
             pending_tasks: HashMap::new(),
             in_flight_io: HashMap::new(),
+            next_task_seq: 1,
             decoded_ready,
             worker,
         }
@@ -595,15 +604,23 @@ impl AssetServer {
         };
 
         for item in ready_batch {
-            let cancelled = self
-                .pending_tasks
-                .get(&item.id)
-                .is_some_and(|t| t.cancelled);
-            self.pending_tasks.remove(&item.id);
-
-            if cancelled {
-                self.set_state_erased(item.id, LoadState::Failed(AssetError::Cancelled));
-                continue;
+            let task_match = self.pending_tasks.get(&item.id).map(|t| (t.seq, t.cancelled));
+            match task_match {
+                Some((seq, _)) if seq != item.seq => {
+                    // Superseded by a newer reload task; ignore stale decode result.
+                    continue;
+                }
+                None => {
+                    // Task was already cancelled/cleared; ignore stale decode result.
+                    continue;
+                }
+                Some((_, cancelled)) => {
+                    self.pending_tasks.remove(&item.id);
+                    if cancelled {
+                        self.set_state_erased(item.id, LoadState::Failed(AssetError::Cancelled));
+                        continue;
+                    }
+                }
             }
 
             // Skip if all strong handles were dropped while decoding in the background.
@@ -686,8 +703,8 @@ impl AssetServer {
                 }
                 ServerCommand::Cancel { id } => {
                     self.cancel_pending_io(fs, id);
-                    if let Some(task) = self.pending_tasks.get_mut(&id) {
-                        task.cancelled = true;
+                    if self.pending_tasks.remove(&id).is_some() {
+                        self.set_state_erased(id, LoadState::Failed(AssetError::Cancelled));
                     }
                 }
             }
@@ -718,10 +735,13 @@ impl AssetServer {
         let root_handle = fs.submit(
             IoRequest::read_all(path.domain(), path.path().clone()).with_priority(priority),
         );
+        let seq = self.next_task_seq;
+        self.next_task_seq = self.next_task_seq.wrapping_add(1).max(1);
         self.in_flight_io.insert(root_handle, id);
         self.pending_tasks.insert(
             id,
             PendingTask {
+                seq,
                 path,
                 priority,
                 loader,
@@ -752,9 +772,13 @@ impl AssetServer {
             return;
         };
         match &task.stage {
-            PendingStage::WaitingRoot { root_handle } => fs.cancel(*root_handle),
+            PendingStage::WaitingRoot { root_handle } => {
+                self.in_flight_io.remove(root_handle);
+                fs.cancel(*root_handle);
+            }
             PendingStage::WaitingDeps(state) => {
                 for &handle in state.pending_raw.keys() {
+                    self.in_flight_io.remove(&handle);
                     fs.cancel(handle);
                 }
             }
@@ -808,11 +832,11 @@ impl AssetServer {
     }
 
     fn handle_root_bytes(&mut self, fs: &FileSystem, id: UntypedAssetId, bytes: Vec<u8>) {
-        let (path, priority, loader) = {
+        let (seq, path, priority, loader) = {
             let Some(task) = self.pending_tasks.get(&id) else {
                 return;
             };
-            (task.path.clone(), task.priority, Arc::clone(&task.loader))
+            (task.seq, task.path.clone(), task.priority, Arc::clone(&task.loader))
         };
 
         let ctx = LoadContext::new(path.clone());
@@ -835,6 +859,7 @@ impl AssetServer {
             self.set_state_erased(id, LoadState::Decoding);
             self.dispatch_decode(DecodeJob {
                 id,
+                seq,
                 path,
                 root_bytes: bytes,
                 deps: LoadedDependencies::new(),
@@ -919,6 +944,7 @@ impl AssetServer {
                 self.set_state_erased(id, LoadState::Decoding);
                 self.dispatch_decode(DecodeJob {
                     id,
+                    seq,
                     path,
                     root_bytes: bytes,
                     deps: loaded_deps,
@@ -956,6 +982,7 @@ impl AssetServer {
                 }
                 ready_job = Some(DecodeJob {
                     id,
+                    seq: task.seq,
                     path: task.path.clone(),
                     root_bytes: std::mem::take(&mut state.root_bytes),
                     deps,
@@ -1040,6 +1067,7 @@ impl AssetServer {
                     }
                     ready_job = Some(DecodeJob {
                         id,
+                        seq: task.seq,
                         path: task.path.clone(),
                         root_bytes: std::mem::take(&mut state.root_bytes),
                         deps,
@@ -1064,7 +1092,11 @@ impl AssetServer {
                 self.decoded_ready
                     .lock()
                     .expect("asset decoded_ready mutex poisoned")
-                    .push(DecodedResult { id: job.id, result });
+                    .push(DecodedResult {
+                        id: job.id,
+                        seq: job.seq,
+                        result,
+                    });
             }
             AssetExecutionMode::Background => {
                 if let Some(worker) = &self.worker

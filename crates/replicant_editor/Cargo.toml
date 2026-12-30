@@ -11,7 +11,7 @@ gpui_platform.workspace = true
 image.workspace = true
 log.workspace = true
 lsp-types.workspace = true
-replicant.workspace = true
+replicant = { workspace = true, features = ["hot-reload"] }
 replicant_project.workspace = true
 replicant_publish.workspace = true
 replicant_svg.workspace = true

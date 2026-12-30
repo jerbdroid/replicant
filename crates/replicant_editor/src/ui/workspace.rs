@@ -48,7 +48,8 @@ use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
     OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimStudioPanel,
+    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimAssetsSaved,
+    SvgAnimStudioPanel,
     SvgComponentInspectorPanel, SvgComponentsPanel, SvgDopesheetPanel,
     TitleBar, TitleBarAction, TopMenu, ViewportPanel,
 };
@@ -442,6 +443,17 @@ impl EditorWorkspace {
                 this.notify_all(cx);
             }
         });
+        let sub_save_svg =
+            cx.subscribe(&svg_anim_studio, |this, _, event: &SvgAnimAssetsSaved, cx| {
+                let reloaded = this.host.borrow_mut().notify_asset_files_changed(&event.0);
+                if reloaded > 0 {
+                    log::info!(
+                        "Hot-reloaded {reloaded} SVG animation asset(s) after saving in Animation Studio"
+                    );
+                }
+                this.refresh_workspace_files(cx);
+                this.notify_all(cx);
+            });
         let sub_ren_a = cx.subscribe(&asset_browser, |this, _, ev: &ScriptFileRenamed, cx| {
             let old_path = ev.old_path.clone();
             let new_path = ev.new_path.clone();
@@ -583,6 +595,7 @@ impl EditorWorkspace {
                 sub_open,
                 sub_open_inp,
                 sub_open_svg,
+                sub_save_svg,
                 sub_ren_a,
                 sub_ren_s,
                 sub_inp,
@@ -1251,6 +1264,12 @@ impl EditorWorkspace {
     }
 
     fn do_save(&mut self, cx: &mut Context<Self>) {
+        if self.center_mode == CenterViewMode::SvgAnim {
+            cx.update_entity(&self.svg_anim_studio, |ed, cx| {
+                ed.save_rig_and_clips(cx);
+            });
+            return;
+        }
         let Some(path) = self.host.borrow().default_scene_path() else {
             log::warn!("Cannot save scene: no project is open");
             return;

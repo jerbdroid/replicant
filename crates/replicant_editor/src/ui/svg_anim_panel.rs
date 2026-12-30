@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use glam::{Affine2, Vec2};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Bounds, ClipboardItem, ClipboardKind, Context, Entity, FocusHandle, FontWeight, Hsla,
+    AppContext, Bounds, ClipboardItem, ClipboardKind, Context, Entity, EventEmitter, FocusHandle,
+    FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Render, Rgba,
     ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, canvas, div, point, px, rgb,
@@ -31,6 +32,7 @@ use crate::svg_anim::{
     SvgAnimEditorMode, SvgAnimEditorSession, SvgAnimTool, TimelineViewMode,
     compute_component_gizmo_frame, drag_pivot_in_local_space, pick_svg_components_at_doc_point,
 };
+use crate::ui::SvgAnimAssetsSaved;
 use crate::ui::assets::{
     ICON_EYE, ICON_EYE_OFF, ICON_LOCK, ICON_MOVE, ICON_PIVOT, ICON_ROTATE, ICON_SCALE, ICON_SELECT,
     ICON_SOLO, ICON_UNLOCK,
@@ -196,6 +198,8 @@ pub struct SvgAnimStudioPanel {
     embedded_docks: bool,
     _playback_task: Option<Task<()>>,
 }
+
+impl EventEmitter<SvgAnimAssetsSaved> for SvgAnimStudioPanel {}
 
 impl SvgAnimStudioPanel {
     #[must_use]
@@ -716,7 +720,7 @@ impl SvgAnimStudioPanel {
         cx.notify();
     }
 
-    fn save_rig_and_clips(&mut self, cx: &mut Context<Self>) {
+    pub fn save_rig_and_clips(&mut self, cx: &mut Context<Self>) {
         let Some(ref rig_path) = self.rig_path else {
             self.status_message = Some("Open an SVG file first before saving".into());
             cx.notify();
@@ -729,6 +733,7 @@ impl SvgAnimStudioPanel {
                     cx.notify();
                     return;
                 }
+                let mut saved_paths = vec![rig_path.clone()];
                 let mut saved_clips = 0usize;
                 if let Some(dir) = rig_path.parent() {
                     let rig_stem = rig_path
@@ -743,10 +748,12 @@ impl SvgAnimStudioPanel {
                                 dir.join(format!("{rig_stem}.{safe_clip}.svganim.ron"));
                             if fs::write(&clip_path, clip_ron).is_ok() {
                                 saved_clips += 1;
+                                saved_paths.push(clip_path);
                             }
                         }
                     }
                 }
+                cx.emit(SvgAnimAssetsSaved(saved_paths));
                 self.status_message = Some(format!(
                     "Saved {} (+ {} clip(s))",
                     rig_path
@@ -4625,9 +4632,16 @@ impl Render for SvgAnimStudioPanel {
             .size_full()
             .bg(rgb(0x111217))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let mods = &ev.keystroke.modifiers;
                 if this.active_rename.is_some() {
                     cx.stop_propagation();
                     this.handle_inline_rename_key(ev, cx);
+                } else if (mods.control || mods.platform)
+                    && !mods.alt
+                    && ev.keystroke.key.eq_ignore_ascii_case("s")
+                {
+                    cx.stop_propagation();
+                    this.save_rig_and_clips(cx);
                 } else if ev.keystroke.key.as_str() == "f2"
                     && let Some(cid) = this.session.selected_component
                 {

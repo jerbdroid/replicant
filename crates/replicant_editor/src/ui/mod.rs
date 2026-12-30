@@ -34,6 +34,10 @@ pub struct OpenInputMapFile(pub PathBuf);
 #[derive(Debug, Clone)]
 pub struct OpenSvgAnimFile(pub PathBuf);
 
+/// GPUI event emitted when SVG Animation Studio saves `.svgrig.ron` / `.svganim.ron` files to disk.
+#[derive(Debug, Clone)]
+pub struct SvgAnimAssetsSaved(pub Vec<PathBuf>);
+
 /// GPUI event emitted when a script file is renamed on disk.
 #[derive(Debug, Clone)]
 pub struct ScriptFileRenamed {
