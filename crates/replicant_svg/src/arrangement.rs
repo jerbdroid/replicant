@@ -477,8 +477,127 @@ fn intersect_line_quad(
     }
 }
 
-/// Finds all intersections between two quadratic Bézier segments using `f64`
-/// convex-hull / AABB subdivision with Newton-Raphson polishing, plus coincident-curve detection.
+/// Evaluates a degree-4 polynomial `c4*x^4 + c3*x^3 + c2*x^2 + c1*x + c0`.
+#[inline]
+fn eval_poly4(c: [f64; 5], x: f64) -> f64 {
+    (((c[4] * x + c[3]) * x + c[2]) * x + c[1]) * x + c[0]
+}
+
+/// Evaluates the derivative of a degree-4 polynomial `4*c4*x^3 + 3*c3*x^2 + 2*c2*x + c1`.
+#[inline]
+fn eval_poly4_deriv(c: [f64; 5], x: f64) -> f64 {
+    ((4.0 * c[4] * x + 3.0 * c[3]) * x + 2.0 * c[2]) * x + c[1]
+}
+
+/// Bisects a continuous monotone function `f` on `[a, b]` where `f(a)` and `f(b)` have opposite signs.
+fn bisect_root(mut a: f64, mut b: f64, mut fa: f64, f: impl Fn(f64) -> f64) -> f64 {
+    for _ in 0..56 {
+        let mid = 0.5 * (a + b);
+        let fm = f(mid);
+        if fm == 0.0 {
+            return mid;
+        }
+        if (fa < 0.0) == (fm < 0.0) {
+            a = mid;
+            fa = fm;
+        } else {
+            b = mid;
+        }
+    }
+    0.5 * (a + b)
+}
+
+/// Finds all real roots (and near-zero tangential extrema) of a quartic polynomial
+/// `c4*u^4 + c3*u^3 + c2*u^2 + c1*u + c0 = 0` in `[lo, hi]`.
+fn solve_quartic_in_interval(c: [f64; 5], lo: f64, hi: f64) -> ([f64; 8], usize) {
+    let mut out = [0.0_f64; 8];
+    let mut count = 0usize;
+
+    // 1. Find real roots of P''(u) = 12*c4*u^2 + 6*c3*u + 2*c2 in (lo, hi).
+    let (d2_roots, d2_n) = solve_scalar_quadratic(12.0 * c[4], 6.0 * c[3], 2.0 * c[2]);
+    let mut d2_pts = [0.0_f64; 4];
+    let mut d2_len = 0usize;
+    d2_pts[d2_len] = lo;
+    d2_len += 1;
+    for &r in &d2_roots[..d2_n] {
+        if r > lo && r < hi {
+            d2_pts[d2_len] = r;
+            d2_len += 1;
+        }
+    }
+    d2_pts[d2_len] = hi;
+    d2_len += 1;
+    d2_pts[..d2_len].sort_by(|a, b| a.total_cmp(b));
+
+    // 2. Find real roots of P'(u) = 0 on each monotone interval of P'(u).
+    let mut d1_pts = [0.0_f64; 6];
+    let mut d1_len = 0usize;
+    d1_pts[d1_len] = lo;
+    d1_len += 1;
+    for w in d2_pts[..d2_len].windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 1e-15 {
+            continue;
+        }
+        let fa = eval_poly4_deriv(c, a);
+        let fb = eval_poly4_deriv(c, b);
+        if fa.abs() <= 1e-15 {
+            if a > lo && a < hi {
+                d1_pts[d1_len] = a;
+                d1_len += 1;
+            }
+        } else if (fa < 0.0) != (fb < 0.0) {
+            let r = bisect_root(a, b, fa, |x| eval_poly4_deriv(c, x));
+            d1_pts[d1_len] = r;
+            d1_len += 1;
+        }
+    }
+    d1_pts[d1_len] = hi;
+    d1_len += 1;
+    d1_pts[..d1_len].sort_by(|a, b| a.total_cmp(b));
+
+    // 3. Find real roots of P(u) = 0 on each monotone interval of P(u),
+    //    plus check critical points for tangential (double-root) touches.
+    for w in d1_pts[..d1_len].windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 1e-15 {
+            continue;
+        }
+        let fa = eval_poly4(c, a);
+        let fb = eval_poly4(c, b);
+        if fa == 0.0 {
+            if count < out.len() {
+                out[count] = a;
+                count += 1;
+            }
+        } else if fb == 0.0 {
+            if count < out.len() {
+                out[count] = b;
+                count += 1;
+            }
+        } else if (fa < 0.0) != (fb < 0.0) {
+            let r = bisect_root(a, b, fa, |x| eval_poly4(c, x));
+            if count < out.len() {
+                out[count] = r;
+                count += 1;
+            }
+        }
+    }
+    // Include interior critical points (roots of P') so tangential touches where P(r) ≈ 0
+    // without a sign change are still tested against exact curve distance.
+    for &r in &d1_pts[1..d1_len.saturating_sub(1)] {
+        if count < out.len() && eval_poly4(c, r).abs() <= 1e-4 {
+            out[count] = r;
+            count += 1;
+        }
+    }
+
+    (out, count)
+}
+
+/// Finds all intersections between two quadratic Bézier segments using exact
+/// `f64` algebraic implicitization (quartic polynomial) with 2D Newton-Raphson polishing,
+/// plus coincident-endpoint detection.
 fn intersect_quad_quad(
     a: PlanarSeg,
     b: PlanarSeg,
@@ -486,85 +605,151 @@ fn intersect_quad_quad(
     out_a: &mut Vec<f64>,
     out_b: &mut Vec<f64>,
 ) {
+    let (
+        PlanarSeg::Quad {
+            p0: a0,
+            p1: a1,
+            p2: a2,
+        },
+        PlanarSeg::Quad {
+            p0: b0,
+            p1: b1,
+            p2: b2,
+        },
+    ) = (a, b)
+    else {
+        return;
+    };
+
     // Coincident endpoint check: if endpoints of B lie on A (or vice versa), record their parameter.
-    for pt in [b.start(), b.end()] {
-        if let Some(t) = closest_param_on_quad_if_on_curve(a, pt, eps) {
+    let endpoint_eps = eps * 0.5;
+    for pt in [b0, b2] {
+        if let Some(t) = closest_param_on_quad_if_on_curve(a, pt, endpoint_eps) {
             record_split(out_a, t);
         }
     }
-    for pt in [a.start(), a.end()] {
-        if let Some(u) = closest_param_on_quad_if_on_curve(b, pt, eps) {
+    for pt in [a0, a2] {
+        if let Some(u) = closest_param_on_quad_if_on_curve(b, pt, endpoint_eps) {
             record_split(out_b, u);
         }
     }
 
-    // Recursive subdivision stack: (t0, t1, u0, u1, depth)
-    let mut stack: Vec<(f64, f64, f64, f64, u32)> = Vec::with_capacity(64);
-    stack.push((0.0, 1.0, 0.0, 1.0, 0));
+    // Normalize both curves around `a0` to O(1) scale for numerical conditioning.
+    let scale = (a1 - a0)
+        .length()
+        .max((a2 - a0).length())
+        .max((b0 - a0).length())
+        .max((b1 - a0).length())
+        .max((b2 - a0).length())
+        .max(1e-9);
+    let inv_s = 1.0 / scale;
 
+    let na1 = (a1 - a0) * inv_s;
+    let na2 = (a2 - a0) * inv_s;
+    let nb0 = (b0 - a0) * inv_s;
+    let nb1 = (b1 - a0) * inv_s;
+    let nb2 = (b2 - a0) * inv_s;
+
+    // A(t) = d1*t + d2*t^2
+    let d1 = 2.0 * na1;
+    let d2 = na2 - 2.0 * na1;
+    let d_cross = d1.perp_dot(d2);
+
+    // If A is nearly collinear, fall back to exact line-quad intersection.
+    if d_cross.abs() <= 1e-10 {
+        intersect_line_quad(a0, a2, b0, b1, b2, out_a, out_b);
+        return;
+    }
+
+    // B(u) = e0 + e1*u + e2*u^2
+    let e0 = nb0;
+    let e1 = 2.0 * (nb1 - nb0);
+    let e2 = nb0 - 2.0 * nb1 + nb2;
+
+    // Implicit equation of A(t): (p × d2)^2 + (d1 × d2) * (p × d1) = 0,
+    // with exact parameter recovery t = (p × d2) / (d1 × d2).
+    let p0 = e0.perp_dot(d2);
+    let p1 = e1.perp_dot(d2);
+    let p2 = e2.perp_dot(d2);
+
+    let q0 = e0.perp_dot(d1);
+    let q1 = e1.perp_dot(d1);
+    let q2 = e2.perp_dot(d1);
+
+    let raw_c = [
+        p0 * p0 + d_cross * q0,
+        2.0 * p1 * p0 + d_cross * q1,
+        p1 * p1 + 2.0 * p2 * p0 + d_cross * q2,
+        2.0 * p2 * p1,
+        p2 * p2,
+    ];
+    let max_c = raw_c
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if max_c <= 1e-14 {
+        // Coincident parabolas — already handled by coincident endpoint splitting above.
+        return;
+    }
+    let inv_c = 1.0 / max_c;
+    let c = [
+        raw_c[0] * inv_c,
+        raw_c[1] * inv_c,
+        raw_c[2] * inv_c,
+        raw_c[3] * inv_c,
+        raw_c[4] * inv_c,
+    ];
+
+    let (roots, count) = solve_quartic_in_interval(c, -1e-6, 1.0 + 1e-6);
+    let range = -PARAM_EPS..=1.0 + PARAM_EPS;
+    let accept_eps = eps * 0.5;
     let mut found: Vec<(f64, f64)> = Vec::new();
-    const MAX_DEPTH: u32 = 44;
-    const SUB_EPS: f64 = 1e-8;
 
-    while let Some((t0, t1, u0, u1, depth)) = stack.pop() {
-        let sa = a.sub_segment(t0, t1);
-        let sb = b.sub_segment(u0, u1);
-        if !sa.control_aabb().intersects(&sb.control_aabb(), eps * 0.25) {
+    for &raw_u in &roots[..count] {
+        if !range.contains(&raw_u) {
             continue;
         }
-
-        let dt = t1 - t0;
-        let du = u1 - u0;
-        let a_span = sa.start().distance(sa.end());
-        let b_span = sb.start().distance(sb.end());
-
-        if depth >= MAX_DEPTH || (dt < SUB_EPS && du < SUB_EPS) || (a_span < eps && b_span < eps) {
-            // Polish with 2D Newton-Raphson from cell midpoint.
-            let mut t = 0.5 * (t0 + t1);
-            let mut u = 0.5 * (u0 + u1);
-            for _ in 0..8 {
-                let f = a.eval(t) - b.eval(u);
-                if f.length_squared() < 1e-22 {
-                    break;
-                }
-                let ta = a.tangent(t);
-                let tb = b.tangent(u);
-                let det = -ta.x * tb.y + ta.y * tb.x;
-                if det.abs() < 1e-18 {
-                    break;
-                }
-                let step_t = (-tb.y * f.x + tb.x * f.y) / det;
-                let step_u = (-ta.y * f.x + ta.x * f.y) / det;
-                let nt = (t - step_t).clamp(t0, t1);
-                let nu = (u - step_u).clamp(u0, u1);
-                if a.eval(nt).distance_squared(b.eval(nu)) < f.length_squared() {
-                    t = nt;
-                    u = nu;
-                } else {
-                    break;
-                }
-            }
-            if a.eval(t).distance(b.eval(u)) <= eps * 2.0 {
-                let duplicate = found
-                    .iter()
-                    .any(|&(ft, fu)| (ft - t).abs() < 1e-5 && (fu - u).abs() < 1e-5);
-                if !duplicate {
-                    found.push((t, u));
-                    record_split(out_a, t);
-                    record_split(out_b, u);
-                }
-            }
+        let mut u = raw_u.clamp(0.0, 1.0);
+        let bu = e0 + e1 * u + e2 * (u * u);
+        let raw_t = bu.perp_dot(d2) / d_cross;
+        if !range.contains(&raw_t) {
             continue;
         }
+        let mut t = raw_t.clamp(0.0, 1.0);
 
-        if dt >= du {
-            let tm = 0.5 * (t0 + t1);
-            stack.push((t0, tm, u0, u1, depth + 1));
-            stack.push((tm, t1, u0, u1, depth + 1));
-        } else {
-            let um = 0.5 * (u0 + u1);
-            stack.push((t0, t1, u0, um, depth + 1));
-            stack.push((t0, t1, um, u1, depth + 1));
+        // Polish with 2D Newton-Raphson in original coordinates.
+        for _ in 0..8 {
+            let f = a.eval(t) - b.eval(u);
+            if f.length_squared() < 1e-24 {
+                break;
+            }
+            let ta = a.tangent(t);
+            let tb = b.tangent(u);
+            let det = -ta.x * tb.y + ta.y * tb.x;
+            if det.abs() < 1e-18 {
+                break;
+            }
+            let step_t = (-tb.y * f.x + tb.x * f.y) / det;
+            let step_u = (-ta.y * f.x + ta.x * f.y) / det;
+            let nt = (t - step_t).clamp(0.0, 1.0);
+            let nu = (u - step_u).clamp(0.0, 1.0);
+            if a.eval(nt).distance_squared(b.eval(nu)) < f.length_squared() {
+                t = nt;
+                u = nu;
+            } else {
+                break;
+            }
+        }
+
+        if a.eval(t).distance(b.eval(u)) <= accept_eps {
+            let duplicate = found
+                .iter()
+                .any(|&(ft, fu)| (ft - t).abs() < 1e-6 && (fu - u).abs() < 1e-6);
+            if !duplicate {
+                found.push((t, u));
+                record_split(out_a, t);
+                record_split(out_b, u);
+            }
         }
     }
 }
@@ -984,7 +1169,7 @@ pub fn build_planar_arrangement(
                 min_dist = d;
             }
         }
-        let probe_dist = (min_dist * 0.25).max(weld_eps * 0.25);
+        let probe_dist = (min_dist * 0.25).max(coord_scale * 1e-11);
 
         let w_left = evaluate_winding(&edges, mid + left_n * probe_dist);
         let w_right = evaluate_winding(&edges, mid - left_n * probe_dist);
@@ -1228,7 +1413,7 @@ pub fn build_clipped_planar_arrangement(
                 min_dist = d;
             }
         }
-        let probe_dist = (min_dist * 0.25).max(weld_eps * 0.25);
+        let probe_dist = (min_dist * 0.25).max(coord_scale * 1e-11);
 
         let left_filled = eval_clipped_fill(mid + left_n * probe_dist);
         let right_filled = eval_clipped_fill(mid - left_n * probe_dist);
@@ -1324,7 +1509,10 @@ pub fn build_clipped_planar_arrangement(
 }
 
 fn assemble_boundary_loops(segs: &[PlanarSeg], weld_eps: f64) -> Vec<Vec<usize>> {
-    let mut welder = VertexWelder::new(weld_eps * 2.0);
+    // Endpoints were already snapped to exact welded `DVec2` vertices in Stage 3 (and Stage 5
+    // subdivision produces exact shared midpoints). Use a tighter epsilon here so distinct
+    // Stage-3 vertices separated by `> weld_eps` are never collapsed into 1-edge self-loops.
+    let mut welder = VertexWelder::new(weld_eps * 0.25);
     let mut edge_verts: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
     let mut outgoing: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut in_degree: HashMap<usize, usize> = HashMap::new();

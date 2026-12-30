@@ -69,23 +69,23 @@ fn cpu_loop_blinn_hit_count(geom: &DecodedSvgGeometry, p: Vec2) -> u32 {
 }
 
 fn barycentric(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> Option<(f32, f32, f32)> {
-    let v0 = b - a;
-    let v1 = c - a;
-    let v2 = p - a;
-    let d00 = v0.dot(v0);
-    let d01 = v0.dot(v1);
-    let d11 = v1.dot(v1);
-    let d20 = v2.dot(v0);
-    let d21 = v2.dot(v1);
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() <= 1e-12 {
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let bx = b.x as f64;
+    let by = b.y as f64;
+    let cx = c.x as f64;
+    let cy = c.y as f64;
+    let px = p.x as f64;
+    let py = p.y as f64;
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if area.abs() <= 1e-12 {
         return None;
     }
-    let inv = 1.0 / denom;
-    let v = (d11 * d20 - d01 * d21) * inv;
-    let w = (d00 * d21 - d01 * d20) * inv;
-    let u = 1.0 - v - w;
-    Some((u, v, w))
+    let inv = 1.0 / area;
+    let w0 = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * inv;
+    let w1 = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * inv;
+    let w2 = 1.0 - w0 - w1;
+    Some((w0 as f32, w1 as f32, w2 as f32))
 }
 
 fn decode_svg(xml: &str) -> DecodedSvgGeometry {
@@ -586,5 +586,112 @@ fn multi_path_nested_details_union_into_outer_occluder_silhouette() {
                 "{label} convex hull must be convex at vertex {i}, got cross={cross}"
             );
         }
+    }
+}
+
+#[test]
+fn inkscape_stroked_cusps_and_grazing_quad_intersections_produce_closed_loops() {
+    // Regression test for Inkscape stroked paths with shallow-angle self-intersecting
+    // quadratic offset curves (tuft inner corners) and near-parallel stroke edges.
+    // Previously, loose quad-quad subdivision left open boundary loops whose implicit
+    // `end(true)` chords drew stray diagonal black lines across the artwork.
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">
+            <path
+               id="tuft"
+               style="fill:#fddf34;stroke:#000000;stroke-width:0.980787;stroke-linecap:butt;stroke-linejoin:miter"
+               d="m 85.385691,100.08992 c 0,0 11.901462,-6.943939 14.044832,-15.824107 2.871657,-5.397548 3.249257,-10.574687 3.249257,-10.574687 -0.96451,-3.709437 -4.9956,-10.41433 -4.9956,-10.41433 6.32293,2.585366 8.66728,7.790047 8.66728,7.790047 0,0 0.63591,-2.545283 -0.55366,-4.47432 -0.87351,-1.195568 -3.31468,-4.899671 -3.31468,-4.899671 0,0 3.95259,2.503795 5.19737,3.825407 1.17124,1.328431 2.80434,5.116037 2.80434,5.116037 1.36404,-2.821678 0.68486,-5.88782 0.68486,-5.88782 0,0 1.98997,2.982047 2.33098,6.598564 1.59475,9.785221 -0.2125,13.825597 -2.41843,23.024667 l -1.60507,5.706903 c -8.38346,-1.365162 -20.210971,-1.103191 -24.091479,0.0133 z" />
+            <g transform="matrix(1.0134035,0.29594911,-0.28387405,1.0565103,37.917133,-41.834559)">
+                <path
+                   id="tongue"
+                   style="fill:#d4794a;stroke:#000000;stroke-width:0.93061172;stroke-linecap:butt;stroke-linejoin:miter"
+                   d="m 101.42553,141.13136 c 2.13644,-1.68939 6.4092,-5.06806 11.22557,-5.76647 4.81636,-0.6984 10.17593,1.28353 12.31483,2.89362 2.1389,1.61009 1.05704,2.84829 -0.84783,4.49815 -1.90487,1.64985 -4.63254,3.7112 -7.86814,4.58783 -3.2356,0.87663 -6.97875,0.56846 -9.66673,-0.0998 -2.68798,-0.66827 -4.32052,-1.69659 -5.37239,-2.49054 -1.05186,-0.79396 -1.523019,-1.35353 -1.746501,-1.63671 -0.223481,-0.28318 -0.199401,-0.28993 -0.187326,-0.29332 0.01207,-0.003 0.01208,-0.003 2.148517,-1.69274 z" />
+            </g>
+        </svg>
+    "##;
+
+    let limits = SvgLoadLimits::default();
+    let doc = parse_svg(svg.as_bytes(), &limits).expect("parse_svg failed");
+    let scale = doc.view_box.max_extent().max(1.0);
+    let cubic_tol = scale * 1e-4;
+    let rest_world = doc.compute_rest_world_transforms();
+
+    // Every fill and expanded stroke boundary loop must be strictly closed.
+    for (idx, node) in doc.nodes.iter().enumerate() {
+        let replicant_svg::SvgNodeKind::Path(ref path) = node.kind else {
+            continue;
+        };
+        let world_tf = rest_world[idx];
+        let tf_scale = world_tf
+            .matrix2
+            .x_axis
+            .length()
+            .max(world_tf.matrix2.y_axis.length())
+            .max(1e-4);
+        let local_stroke_tol = (cubic_tol / tf_scale).max(1e-6);
+
+        let stroke = path.stroke.as_ref().expect("path has stroke");
+        let local_sc = replicant_svg::expand_stroke_to_contours(&path.contours, stroke, local_stroke_tol);
+        let world_sc: Vec<SvgContour> = local_sc
+            .iter()
+            .map(|c| SvgContour {
+                closed: c.closed,
+                segments: c
+                    .segments
+                    .iter()
+                    .map(|seg| match *seg {
+                        SvgSegment::Line { p0, p1 } => SvgSegment::Line {
+                            p0: world_tf.transform_point2(p0),
+                            p1: world_tf.transform_point2(p1),
+                        },
+                        SvgSegment::Quadratic { p0, p1, p2 } => SvgSegment::Quadratic {
+                            p0: world_tf.transform_point2(p0),
+                            p1: world_tf.transform_point2(p1),
+                            p2: world_tf.transform_point2(p2),
+                        },
+                        SvgSegment::Cubic { p0, p1, p2, p3 } => SvgSegment::Cubic {
+                            p0: world_tf.transform_point2(p0),
+                            p1: world_tf.transform_point2(p1),
+                            p2: world_tf.transform_point2(p2),
+                            p3: world_tf.transform_point2(p3),
+                        },
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let arr = build_planar_arrangement(&world_sc, SvgFillRule::NonZero, cubic_tol);
+        assert!(!arr.boundary_loops.is_empty());
+        for (li, lp) in arr.boundary_loops.iter().enumerate() {
+            let start = match arr.boundary_edges[lp[0]] {
+                replicant_svg::BoundaryEdge::Line { p0, .. }
+                | replicant_svg::BoundaryEdge::CurveConvex { p0, .. }
+                | replicant_svg::BoundaryEdge::CurveConcave { p0, .. } => p0,
+            };
+            let end = match arr.boundary_edges[*lp.last().unwrap()] {
+                replicant_svg::BoundaryEdge::Line { p1, .. } => p1,
+                replicant_svg::BoundaryEdge::CurveConvex { p2, .. }
+                | replicant_svg::BoundaryEdge::CurveConcave { p2, .. } => p2,
+            };
+            let gap = start.distance(end);
+            assert!(
+                gap < 1e-3,
+                "node {:?} stroke loop {li} is open (gap={gap:.5}, start={start:?}, end={end:?})",
+                node.id
+            );
+        }
+    }
+
+    // Full decode must validate cleanly and have zero stray geometry along the former
+    // diagonal chord cutting across the exterior left of the yellow tuft.
+    let geom = decode_svg(svg);
+    let mm_to_px = 96.0 / 25.4;
+    for (mx, my) in [(90.0_f32, 85.0_f32), (94.0, 80.0), (96.0, 75.0)] {
+        let pt = Vec2::new(mx * mm_to_px, my * mm_to_px);
+        assert_eq!(
+            cpu_loop_blinn_hit_count(&geom, pt),
+            0,
+            "exterior point ({mx}, {my})mm must not be covered by stray stroke chord"
+        );
     }
 }
