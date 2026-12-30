@@ -74,6 +74,39 @@ impl EditorCamera2d {
         (self.ppu * self.zoom).max(0.001)
     }
 
+    /// Effective world-unit spacing between adjacent grid lines.
+    /// Fixed at `grid_spacing` when [`Self::adaptive_grid`] is `false`, or adjusted in
+    /// powers of two to stay between ~18 and 96 logical pixels when `true`.
+    #[must_use]
+    pub fn effective_grid_step(&self) -> f32 {
+        let ppu = self.pixels_per_unit();
+        let mut step = self.grid_spacing.max(0.0625);
+        if self.adaptive_grid {
+            while step * ppu < 18.0 {
+                step *= 2.0;
+            }
+            while step * ppu > 96.0 && step > 0.125 {
+                step *= 0.5;
+            }
+        }
+        step
+    }
+
+    /// Effective logical pixels per grid cell at the current editor zoom.
+    #[inline]
+    #[must_use]
+    pub fn grid_pixels_per_step(&self) -> f32 {
+        self.effective_grid_step() * self.pixels_per_unit()
+    }
+
+    /// Active game-camera pixels per grid cell (using [`Self::sprite_ppu`]).
+    /// Reflects how many in-game pixels one grid cell spans once the game is running.
+    #[inline]
+    #[must_use]
+    pub fn grid_game_pixels_per_step(&self) -> f32 {
+        self.effective_grid_step() * self.sprite_ppu()
+    }
+
     /// Base pixels-per-world-unit used to auto-size sprites without `custom_size`.
     /// Matches the active scene's primary game `Camera2d::sprite_ppu()` when present.
     #[inline]
@@ -208,16 +241,7 @@ pub fn draw_editor_2d_grid_system(
     }
 
     let ppu = editor_cam.pixels_per_unit();
-    let mut step = editor_cam.grid_spacing.max(0.0625);
-    if editor_cam.adaptive_grid {
-        // Choose a power-of-two grid step so lines never bunch closer than ~18 logical px.
-        while step * ppu < 18.0 {
-            step *= 2.0;
-        }
-        while step * ppu > 96.0 && step > 0.125 {
-            step *= 0.5;
-        }
-    }
+    let step = editor_cam.effective_grid_step();
     let show_grid_lines = step * ppu >= 4.0;
 
     let top_left = editor_cam.screen_to_world(Vec2::ZERO, logical);

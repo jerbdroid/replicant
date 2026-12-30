@@ -1589,6 +1589,7 @@ impl EditorWorkspace {
             can_undo: h.can_undo(),
             can_redo: h.can_redo(),
             show_grid: h.show_grid(),
+            adaptive_grid: h.adaptive_grid(),
             show_colliders_in_play: h.show_colliders_in_play(),
             debug_gizmos_enabled: eff_gizmos.enabled,
             debug_colliders_enabled: eff_gizmos.colliders,
@@ -1719,6 +1720,10 @@ impl EditorWorkspace {
             // Viewport & Gizmos
             "viewport.toggle_grid" => {
                 self.host.borrow_mut().toggle_grid();
+                self.notify_all(cx);
+            }
+            "viewport.toggle_adaptive_grid" => {
+                self.host.borrow_mut().toggle_adaptive_grid();
                 self.notify_all(cx);
             }
             "viewport.toggle_debug_gizmos" => {
@@ -2892,13 +2897,15 @@ impl Render for EditorWorkspace {
                     .text_color(rgb(0x9aa4b2))
                     .whitespace_nowrap()
                     .child(format!(
-                        "{} | {}x{} | ({:.1}, {:.1}) {:.2}x | F{}",
+                        "{} | {}x{} | ({:.1}, {:.1}) {:.2}x | Grid: {}u ({:.0}px) | F{}",
                         stats.mode.label(),
                         stats.viewport_size.0,
                         stats.viewport_size.1,
                         stats.camera_center.x,
                         stats.camera_center.y,
                         stats.camera_zoom,
+                        format_grid_step(stats.grid_step),
+                        stats.grid_game_px,
                         stats.frame_count,
                     )),
             )
@@ -4765,9 +4772,17 @@ impl EditorWorkspace {
         left_offset: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (is_2d, show_grid) = {
+        let (is_2d, show_grid, adaptive_grid, grid_spacing, active_cam_ppu, has_active_cam) = {
             let h = self.host.borrow();
-            (h.viewport_mode() == ViewportMode::Mode2D, h.show_grid())
+            let (ppu, has_cam) = h.active_camera_ppu();
+            (
+                h.viewport_mode() == ViewportMode::Mode2D,
+                h.show_grid(),
+                h.adaptive_grid(),
+                h.grid_spacing(),
+                ppu,
+                has_cam,
+            )
         };
 
         div()
@@ -4820,6 +4835,117 @@ impl EditorWorkspace {
                     cx.notify();
                 }),
             ))
+            .child(menu_item(
+                "menu-view-adaptive-grid",
+                if adaptive_grid {
+                    "Adaptive Grid  •"
+                } else {
+                    "Adaptive Grid"
+                },
+                None,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.host.borrow_mut().toggle_adaptive_grid();
+                    cx.notify();
+                }),
+            ))
+            .when(!adaptive_grid, |el| {
+                let presets = [0.25_f32, 0.5, 1.0, 2.0, 4.0];
+                let px_presets = [8.0_f32, 16.0, 32.0, 64.0];
+                let cam_label = if has_active_cam {
+                    format!("Active Cam: {:.0} px/u", active_cam_ppu)
+                } else {
+                    format!("Default Cam: {:.0} px/u", active_cam_ppu)
+                };
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(0x6b7280))
+                        .child(cam_label),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(0x8b95a5))
+                                .mr(px(2.0))
+                                .child("Unit:"),
+                        )
+                        .children(presets.into_iter().map(|preset| {
+                            let active = (grid_spacing - preset).abs() < 1e-4;
+                            let id = format!("menu-grid-unit-{}", (preset * 100.0) as u32);
+                            let label = format_grid_step(preset);
+                            div()
+                                .id(gpui::SharedString::from(id))
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .text_size(px(10.0))
+                                .cursor_pointer()
+                                .bg(if active { rgb(0x3b82f6) } else { rgb(0x2a303d) })
+                                .text_color(if active { rgb(0xffffff) } else { rgb(0xc9d1d9) })
+                                .hover(|s| s.bg(if active { rgb(0x3b82f6) } else { rgb(0x374151) }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.host.borrow_mut().set_grid_spacing(preset);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(label)
+                        })),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(0x8b95a5))
+                                .mr(px(2.0))
+                                .child("Px:"),
+                        )
+                        .children(px_presets.into_iter().map(|px_val| {
+                            let target_spacing = (px_val / active_cam_ppu).max(0.0625);
+                            let active = (grid_spacing - target_spacing).abs() < 1e-3;
+                            let id = format!("menu-grid-px-{}", px_val as u32);
+                            let label = format!("{:.0}", px_val);
+                            div()
+                                .id(gpui::SharedString::from(id))
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .text_size(px(10.0))
+                                .cursor_pointer()
+                                .bg(if active { rgb(0x3b82f6) } else { rgb(0x2a303d) })
+                                .text_color(if active { rgb(0xffffff) } else { rgb(0xc9d1d9) })
+                                .hover(|s| s.bg(if active { rgb(0x3b82f6) } else { rgb(0x374151) }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.host.borrow_mut().set_grid_spacing_pixels(px_val);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(label)
+                        })),
+                )
+            })
             .child(menu_item(
                 "menu-view-reset-camera",
                 "Reset Camera",
@@ -6536,6 +6662,16 @@ impl Render for DockTooltip {
             .when(!self.shortcut.is_empty(), |d| {
                 d.child(div().text_color(rgb(0x7a8494)).child(self.shortcut))
             })
+    }
+}
+
+fn format_grid_step(step: f32) -> String {
+    if (step - step.round()).abs() < 1e-4 {
+        format!("{:.0}", step)
+    } else if (step * 10.0 - (step * 10.0).round()).abs() < 1e-4 {
+        format!("{:.1}", step)
+    } else {
+        format!("{:.2}", step)
     }
 }
 

@@ -18,6 +18,7 @@ pub struct CommandContext {
     pub can_undo: bool,
     pub can_redo: bool,
     pub show_grid: bool,
+    pub adaptive_grid: bool,
     pub show_colliders_in_play: bool,
     pub debug_gizmos_enabled: bool,
     pub debug_colliders_enabled: bool,
@@ -251,6 +252,13 @@ const COMMANDS: &[PaletteCommand] = &[
         category: "Viewport",
         label: "Toggle Grid",
         shortcut: Some("Ctrl+Shift+G"),
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_adaptive_grid",
+        category: "Viewport",
+        label: "Toggle Adaptive Grid",
+        shortcut: None,
         when: CommandWhen::HasProject,
     },
     PaletteCommand {
@@ -567,6 +575,11 @@ fn command_detail(cmd: &PaletteCommand, ctx: &CommandContext) -> Option<String> 
             "Currently: On".to_string()
         } else {
             "Currently: Off".to_string()
+        }),
+        "viewport.toggle_adaptive_grid" => Some(if ctx.adaptive_grid {
+            "Currently: Adaptive".to_string()
+        } else {
+            "Currently: Fixed".to_string()
         }),
         "editor.toggle_format_on_save" => Some(if ctx.format_on_save {
             "Currently: On".to_string()

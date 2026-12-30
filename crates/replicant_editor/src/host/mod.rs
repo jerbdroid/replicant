@@ -561,6 +561,12 @@ pub struct EditorStats {
     pub viewport_size: (u32, u32),
     pub camera_center: Vec2,
     pub camera_zoom: f32,
+    pub grid_step: f32,
+    pub grid_px: f32,
+    pub grid_game_px: f32,
+    pub active_cam_ppu: f32,
+    pub has_active_cam: bool,
+    pub adaptive_grid: bool,
     pub mode: ViewportMode,
     pub sink_name: &'static str,
     pub asset_progress: AssetLoadProgress,
@@ -573,6 +579,12 @@ impl Default for EditorStats {
             viewport_size: (0, 0),
             camera_center: Vec2::ZERO,
             camera_zoom: 1.0,
+            grid_step: 1.0,
+            grid_px: 32.0,
+            grid_game_px: 32.0,
+            active_cam_ppu: 32.0,
+            has_active_cam: false,
+            adaptive_grid: false,
             mode: ViewportMode::Mode2D,
             sink_name: "Readback",
             asset_progress: AssetLoadProgress::default(),
@@ -2683,6 +2695,57 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .is_some_and(|c| c.show_grid)
     }
 
+    pub fn toggle_adaptive_grid(&mut self) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+        {
+            cam.adaptive_grid = !cam.adaptive_grid;
+        }
+    }
+
+    #[must_use]
+    pub fn adaptive_grid(&self) -> bool {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorCamera2d>())
+            .is_some_and(|c| c.adaptive_grid)
+    }
+
+    #[must_use]
+    pub fn grid_spacing(&self) -> f32 {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorCamera2d>())
+            .map_or(1.0, |c| c.grid_spacing)
+    }
+
+    pub fn set_grid_spacing(&mut self, spacing: f32) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+        {
+            cam.grid_spacing = spacing.max(0.0625);
+        }
+    }
+
+    #[must_use]
+    pub fn active_camera_ppu(&self) -> (f32, bool) {
+        self.app
+            .as_ref()
+            .and_then(|a| a.world().resource::<EditorCamera2d>())
+            .map_or((32.0, false), |c| {
+                (c.sprite_ppu(), c.scene_sprite_ppu.is_some())
+            })
+    }
+
+    pub fn set_grid_spacing_pixels(&mut self, pixels: f32) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(cam) = app.world_mut().resource_mut::<EditorCamera2d>()
+        {
+            let ppu = cam.sprite_ppu();
+            cam.grid_spacing = (pixels / ppu).max(0.0625);
+        }
+    }
+
     fn apply_bool_cvar(world: &mut World, name: &str, enabled: bool) {
         let raw = if enabled { "true" } else { "false" };
         let _ = set_cvar_in_world(world, name, raw);
@@ -2799,9 +2862,30 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let (viewport_size, sink_name) = world
             .non_send_resource::<EditorViewportState>()
             .map_or(((0, 0), "Readback"), |s| (s.desired_size, s.sink.sink_name()));
-        let (camera_center, camera_zoom) = world
-            .resource::<EditorCamera2d>()
-            .map_or((Vec2::ZERO, 1.0), |c| (c.center, c.zoom));
+        let (
+            camera_center,
+            camera_zoom,
+            grid_step,
+            grid_px,
+            grid_game_px,
+            active_cam_ppu,
+            has_active_cam,
+            adaptive_grid,
+        ) = world.resource::<EditorCamera2d>().map_or(
+            (Vec2::ZERO, 1.0, 1.0, 32.0, 32.0, 32.0, false, false),
+            |c| {
+                (
+                    c.center,
+                    c.zoom,
+                    c.effective_grid_step(),
+                    c.grid_pixels_per_step(),
+                    c.grid_game_pixels_per_step(),
+                    c.sprite_ppu(),
+                    c.scene_sprite_ppu.is_some(),
+                    c.adaptive_grid,
+                )
+            },
+        );
         let asset_progress = world
             .resource::<AssetServer>()
             .map_or_else(AssetLoadProgress::default, AssetServer::load_progress);
@@ -2810,6 +2894,12 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             viewport_size,
             camera_center,
             camera_zoom,
+            grid_step,
+            grid_px,
+            grid_game_px,
+            active_cam_ppu,
+            has_active_cam,
+            adaptive_grid,
             mode: self.viewport_mode(),
             sink_name,
             asset_progress,
