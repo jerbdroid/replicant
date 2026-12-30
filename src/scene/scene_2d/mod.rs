@@ -6,6 +6,7 @@ pub mod camera_2d;
 pub mod extract_2d;
 pub mod helpers;
 pub mod lighting_2d;
+pub mod lighting_2d_debug;
 pub mod particles_2d;
 pub mod sprite;
 pub mod svg;
@@ -29,6 +30,11 @@ pub use lighting_2d::{
     Light2dExtractionStats, LightOccluder2d, Lighting2dDebugState, LightingMode2d, PointLight2d,
     RayTracedLighting2dSettings, RayTracedQualityPreset2d, ShadowCullMode2d, cone_bounds_2d,
     extract_lighting_2d_system, extract_svg_occluders_2d_system, frustum_bounds_2d,
+};
+pub use lighting_2d_debug::{
+    LightOccluderDebugConfig, Lighting2dDebugDrawPlugin, PointLightDebugConfig,
+    draw_light_occluder_debug_system, draw_occluder_segments_2d, draw_point_light_debug_system,
+    draw_screen_circle_2d, draw_spot_cone_2d, light_gizmo_color_2d,
 };
 pub use particles_2d::{
     ColorGradient, ColorStop, Curve1d, EmitterShape2d, PARALLEL_PARTICLE_SIM_THRESHOLD,
