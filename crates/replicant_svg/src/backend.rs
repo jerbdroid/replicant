@@ -12,7 +12,8 @@ use crate::arrangement::{
 };
 use crate::ir::{
     SvgClipPath, SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFillRule,
-    SvgLoadLimits, SvgNodeKind, SvgOccluderContour, SvgOccluderData, SvgPaintDef, SvgPaintOrder,
+    SvgLoadLimits, SvgNodeKind, SvgNodeOccluderContours, SvgOccluderContour, SvgOccluderData,
+    SvgPaintDef, SvgPaintOrder,
     SvgPaintRef, SvgRect, SvgSegment, SvgSpreadMethod,
 };
 use crate::stroke::expand_stroke_to_contours;
@@ -445,6 +446,7 @@ struct GeometryEmitter<'a> {
     gradient_stops: Vec<GpuSvgGradientStop>,
     gradient_transforms: Vec<GpuSvgGradientTransform>,
     occluder_contours: Vec<SvgOccluderContour>,
+    occluder_node_contours: Vec<SvgNodeOccluderContours>,
     occluder_fill_contours: Vec<SvgContour>,
     occluder_fill_path_count: u32,
     geometry_bounds: SvgRect,
@@ -502,12 +504,25 @@ impl<'a> GeometryEmitter<'a> {
         if !is_stroke {
             self.occluder_fill_path_count += 1;
             arrangement_to_svg_contours(&arr, &mut self.occluder_fill_contours);
+            let mut node_occluders = Vec::new();
+            extract_occluder_contours(&arr, (cubic_tol * 20.0).max(0.25), &mut node_occluders);
             if self.occluder_fill_path_count == 1 {
-                extract_occluder_contours(
-                    &arr,
-                    (cubic_tol * 20.0).max(0.25),
-                    &mut self.occluder_contours,
-                );
+                self.occluder_contours
+                    .extend(node_occluders.iter().cloned());
+            }
+            if !node_occluders.is_empty() {
+                if let Some(existing) = self
+                    .occluder_node_contours
+                    .iter_mut()
+                    .find(|entry| entry.node_index == node_index as u32)
+                {
+                    existing.contours.extend(node_occluders);
+                } else {
+                    self.occluder_node_contours.push(SvgNodeOccluderContours {
+                        node_index: node_index as u32,
+                        contours: node_occluders,
+                    });
+                }
             }
         }
 
@@ -891,6 +906,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
             gradient_stops: Vec::new(),
             gradient_transforms: Vec::new(),
             occluder_contours: Vec::new(),
+            occluder_node_contours: Vec::new(),
             occluder_fill_contours: Vec::new(),
             occluder_fill_path_count: 0,
             geometry_bounds: SvgRect::EMPTY,
@@ -1117,6 +1133,7 @@ impl SvgGeometryBackend for LoopBlinnQuadraticBackend {
                 contours: emitter.occluder_contours,
                 fill_rule: SvgFillRule::NonZero,
                 convex_hull,
+                node_contours: emitter.occluder_node_contours,
             },
             isolation_groups,
             diagnostics: doc.diagnostics.clone(),

@@ -835,3 +835,197 @@ fn hot_reloading_svg_clip_and_rig_reflects_immediately_in_pose_and_overrides() {
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn svg_socket_collider_tracks_world_pose_visibility_and_serializes() {
+    use replicant::collision::{Collider2d, CollisionBridge2d, CollisionPlugin};
+    use replicant::scene::{
+        LightOccluder2d, SaveOptions, SceneTypeRegistry, SpawnOptions, register_builtin_scene_types,
+        save_world_to_ron, spawn_scene_from_ron, spawn_svg_socket_collider,
+    };
+    use replicant_assets::SvgAsset;
+    use replicant_collision::Shape2d;
+    use replicant_rhi::{BindlessStorageBufferIndex, BufferId};
+    use replicant_svg::{
+        LoopBlinnQuadraticBackend, SvgFallbackPolicy, SvgGeometryBackend, SvgLoadLimits, parse_svg,
+    };
+
+    let svg_src = r##"
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <rect id="arm" x="40" y="40" width="20" height="20" fill="#ff0000"/>
+        </svg>
+    "##;
+    let limits = SvgLoadLimits::default();
+    let doc = parse_svg(svg_src.as_bytes(), &limits).unwrap();
+    let decoded = LoopBlinnQuadraticBackend::default()
+        .build(&doc, &limits, SvgFallbackPolicy::FirstStop)
+        .unwrap();
+    let svg_asset = SvgAsset {
+        document: doc,
+        gpu: replicant_gfx::SvgAssetGpu {
+            generation: 1,
+            vertex_buffer: BufferId::new(0, 1),
+            vertex_buf_bindless: BindlessStorageBufferIndex::INVALID,
+            index_buffer: BufferId::new(0, 1),
+            index_buf_bindless: BindlessStorageBufferIndex::INVALID,
+            paint_buffer: BufferId::new(0, 1),
+            paint_buf_bindless: BindlessStorageBufferIndex::INVALID,
+            gradient_stop_buffer: None,
+            gradient_stop_buf_bindless: None,
+            gradient_xform_buffer: None,
+            gradient_xform_buf_bindless: None,
+            index_count: decoded.indices.len() as u32,
+            vertex_count: decoded.vertices.len() as u32,
+        },
+        view_box: decoded.view_box,
+        content_bounds: decoded.content_bounds,
+        geometry_bounds: decoded.geometry_bounds,
+        occluder_data: decoded.occluder_data,
+        isolation_groups: decoded.isolation_groups,
+        diagnostics: decoded.diagnostics,
+        stats: decoded.stats,
+    };
+
+    let mut rig = SvgRigAsset::new("Fighter", "fighter.svg");
+    rig.components.push(SvgRigComponent {
+        id: ComponentId::new(1),
+        label: "Arm".into(),
+        binding: SvgNodeBinding::BySvgId("arm".into()),
+        parent: None,
+        pivot: Vec2::new(50.0, 50.0),
+        default_visible: true,
+        tags: Vec::new(),
+    });
+    rig.sockets.push(SvgSocket {
+        id: SocketId::new(7),
+        name: "WeaponTip".into(),
+        component: ComponentId::new(1),
+        local_offset: Transform2D::from_translation(Vec2::new(60.0, 50.0)),
+    });
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin)
+            .add(CollisionPlugin),
+    );
+    let mut built = app.build().unwrap();
+
+    let svg_handle = {
+        let server = built.world_mut().resource_mut::<AssetServer>().unwrap();
+        server.add(svg_asset)
+    };
+
+    // Spawn animated SVG parent at world (2.0, 3.0).
+    // With default units_per_svg_unit = 0.01 and anchor = (0.5, 0.5) on 100x100 viewBox:
+    // SVG (50, 50) maps to local (0, 0), and SVG (60, 50) maps to local (+0.1, 0.0).
+    let parent = spawn_spatial(built.world_mut(), Transform::from_xyz(2.0, 3.0, 0.0));
+    built
+        .world_mut()
+        .add_component(parent, Svg2d::from_handle(svg_handle))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(parent, SvgRigInstance::from_inline(rig.clone()))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(parent, SvgNodeOverrides::new())
+        .unwrap();
+
+    let child = spawn_svg_socket_collider(
+        built.world_mut(),
+        parent,
+        SvgSocketAttachment::new(SocketId::new(7))
+            .with_visibility_policy(AttachmentVisibilityPolicy::FollowSocket),
+        Collider2d::kinematic(Shape2d::box_half_extents(Vec2::new(0.25, 0.1))),
+    )
+    .unwrap();
+    built
+        .world_mut()
+        .add_component(child, LightOccluder2d::rect(Vec2::new(0.5, 0.2)))
+        .unwrap();
+
+    built.run_startup().unwrap();
+    // Run two frames so PostUpdate resolves sockets and FixedUpdate syncs CollisionBridge2d.
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+
+    // Child local Transform should be in parent Y-up world units with (1, 1) scale (no 0.01 / -Y leak).
+    let child_tf = *built.world().get::<Transform>(child).unwrap();
+    assert!(
+        (child_tf.translation.x - 0.1).abs() < 1e-3 && child_tf.translation.y.abs() < 1e-3,
+        "expected socket local translation (~0.1, 0.0), got {:?}",
+        child_tf.translation
+    );
+    assert!(
+        (child_tf.scale.x - 1.0).abs() < 1e-3 && (child_tf.scale.y - 1.0).abs() < 1e-3,
+        "expected unit positive socket scale (1, 1), got {:?}",
+        child_tf.scale
+    );
+
+    // Synced Collider2d in CollisionBridge2d should be at world (2.1, 3.0) with rotation ~0 (not flipped by PI).
+    {
+        let bridge = built.world().resource::<CollisionBridge2d>().unwrap();
+        let handle = bridge
+            .primary_handle(child)
+            .expect("socket child collider registered");
+        let rec = bridge.world.get(handle).expect("collider record");
+        assert!(rec.enabled);
+        assert!(
+            (rec.world_pose.translation - Vec2::new(2.1, 3.0)).length() < 1e-3,
+            "expected world_pose ~(2.1, 3.0), got {:?}",
+            rec.world_pose.translation
+        );
+        assert!(
+            rec.world_pose.rotation.abs() < 1e-3,
+            "expected world_pose rotation ~0 (no PI reflection flip), got {}",
+            rec.world_pose.rotation
+        );
+    }
+
+    // Hiding the Arm component must disable both Collider2d and LightOccluder2d on the socket child.
+    {
+        let inst = built.world_mut().get_mut::<SvgRigInstance>(parent).unwrap();
+        inst.state
+            .set_component_visible_runtime(&rig, ComponentId::new(1), Some(false));
+    }
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+    built.update_with_delta(Duration::from_millis(20)).unwrap();
+
+    assert!(
+        !built.world().get::<Collider2d>(child).unwrap().enabled,
+        "Collider2d should be disabled when socket component is hidden"
+    );
+    assert!(
+        !built.world().get::<LightOccluder2d>(child).unwrap().enabled,
+        "LightOccluder2d should be disabled when socket component is hidden"
+    );
+
+    // SvgSocketAttachment must round-trip through SceneTypeRegistry RON serialization.
+    let mut registry = SceneTypeRegistry::new();
+    register_builtin_scene_types(&mut registry).unwrap();
+    let ron_str = save_world_to_ron(built.world(), &registry, &SaveOptions::default()).unwrap();
+    let mut dst_world = cerberus::ecs::World::new();
+    let spawned =
+        spawn_scene_from_ron(&mut dst_world, &registry, &ron_str, &SpawnOptions::default())
+            .unwrap();
+    let found_attach = spawned.entity_map.iter().find_map(|(_, e)| {
+        dst_world
+            .get::<SvgSocketAttachment>(e)
+            .copied()
+    });
+    assert_eq!(
+        found_attach,
+        Some(
+            SvgSocketAttachment::new(SocketId::new(7))
+                .with_visibility_policy(AttachmentVisibilityPolicy::FollowSocket)
+        )
+    );
+
+    built.shutdown().unwrap();
+}

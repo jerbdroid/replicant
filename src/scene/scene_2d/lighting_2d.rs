@@ -12,12 +12,14 @@ use replicant_gfx::{
     LIGHT_2D_FLAG_FRUSTUM, Light2dTraceMode, LightingDebugView2d, OCCLUDER_2D_CULL_BACK,
     OCCLUDER_2D_CULL_BOTH, OCCLUDER_2D_CULL_FRONT,
 };
-use replicant_svg::SvgOccluderData;
+use replicant_svg::{SvgOccluderContour, SvgOccluderData};
 use serde::{Deserialize, Serialize};
 
 use super::camera_2d::{Camera2d, Rect2d, prefer_active_camera_2d};
 use super::sprite::{Sprite, SpriteShape};
-use super::svg::compute_svg_to_world_affine;
+use super::svg::{
+    Svg2d, SvgNodeOverrides, compute_svg_to_world_affine, eval_node_transforms_and_visibility,
+};
 use crate::scene::manager::{
     EditorVisibilityFilter, OptRes, SceneId, SceneManager, SceneMember, camera_is_visible,
     entity_visible_to_view,
@@ -961,28 +963,36 @@ impl LightOccluder2d {
         occ
     }
 
-    /// Builds a [`LightOccluder2d`] from decoupled [`SvgOccluderData`] transformed by `svg_to_local`.
-    #[must_use]
-    pub fn from_svg_occluder_data(data: &SvgOccluderData, svg_to_local: Affine2) -> Self {
-        let mut segments = Vec::new();
-        let flipped = svg_to_local.matrix2.determinant() < 0.0;
-        for contour in &data.contours {
+    fn push_svg_contour_segments(
+        contours: &[SvgOccluderContour],
+        to_local: Affine2,
+        out: &mut Vec<[Vec2; 2]>,
+    ) {
+        let flipped = to_local.matrix2.determinant() < 0.0;
+        for contour in contours {
             if contour.points.len() < 2 {
                 continue;
             }
             let n = contour.points.len();
             let edge_count = if contour.closed { n } else { n - 1 };
             for i in 0..edge_count {
-                let mut a = svg_to_local.transform_point2(contour.points[i]);
-                let mut b = svg_to_local.transform_point2(contour.points[(i + 1) % n]);
+                let mut a = to_local.transform_point2(contour.points[i]);
+                let mut b = to_local.transform_point2(contour.points[(i + 1) % n]);
                 if flipped {
                     std::mem::swap(&mut a, &mut b);
                 }
                 if a.distance_squared(b) > 1e-10 {
-                    segments.push([a, b]);
+                    out.push([a, b]);
                 }
             }
         }
+    }
+
+    /// Builds a [`LightOccluder2d`] from decoupled [`SvgOccluderData`] transformed by `svg_to_local`.
+    #[must_use]
+    pub fn from_svg_occluder_data(data: &SvgOccluderData, svg_to_local: Affine2) -> Self {
+        let mut segments = Vec::new();
+        Self::push_svg_contour_segments(&data.contours, svg_to_local, &mut segments);
         Self {
             segments,
             enabled: true,
@@ -992,6 +1002,36 @@ impl LightOccluder2d {
             shadow_group: 0,
             self_shadow: false,
         }
+    }
+
+    /// Resolves local-space shadow-occluder segments for an [`SvgAsset`], using per-node
+    /// transformed contours when `overrides` is non-empty and falling back to the merged static
+    /// outer silhouette otherwise.
+    pub fn resolve_svg_segments_with_overrides(
+        asset: &SvgAsset,
+        svg_to_local: Affine2,
+        overrides: Option<&SvgNodeOverrides>,
+        out: &mut Vec<[Vec2; 2]>,
+    ) {
+        out.clear();
+        if let Some(ov) = overrides.filter(|o| !o.is_empty())
+            && !asset.occluder_data.node_contours.is_empty()
+        {
+            let mut eff_tf = Vec::new();
+            let mut eff_vis = Vec::new();
+            eval_node_transforms_and_visibility(asset, ov, &mut eff_tf, &mut eff_vis);
+
+            for entry in &asset.occluder_data.node_contours {
+                let idx = entry.node_index as usize;
+                if !eff_vis.get(idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                let node_tf = eff_tf.get(idx).copied().unwrap_or(Affine2::IDENTITY);
+                Self::push_svg_contour_segments(&entry.contours, svg_to_local * node_tf, out);
+            }
+            return;
+        }
+        Self::push_svg_contour_segments(&asset.occluder_data.contours, svg_to_local, out);
     }
 
     /// Resolves the effective local-space segments for this occluder into `out`,
@@ -1521,14 +1561,24 @@ pub fn extract_lighting_2d_system(
 
 /// Worker-eligible companion system to [`extract_lighting_2d_system`] that extracts vector
 /// shadow-occluder segments for [`Sprite`] entities backed by an [`SvgAsset`](replicant_assets::SvgAsset)
-/// when [`LightOccluder2d::match_sprite`] is enabled.
+/// and standalone [`Svg2d`] entities when [`LightOccluder2d::match_sprite`] is enabled.
+///
+/// When [`SvgNodeOverrides`] is present and non-empty, per-node contours are transformed and
+/// visibility-culled using the animated node hierarchy; static SVGs use the merged outer silhouette.
 ///
 /// Chained immediately after [`extract_lighting_2d_system`] in `RenderSet::Extract` so
 /// [`FrameLight2dStaging`] receives exact SVG outline occluders without requiring
 /// `AssetServer` in standalone lighting unit tests.
 pub fn extract_svg_occluders_2d_system(
     mut cameras: QueryView<(&GlobalTransform, &Camera2d, Option<&SceneMember>)>,
-    mut occluders: QueryView<(&GlobalTransform, &LightOccluder2d, &Sprite, Option<&SceneMember>)>,
+    mut occluders: QueryView<(
+        &GlobalTransform,
+        &LightOccluder2d,
+        Option<&Sprite>,
+        Option<&Svg2d>,
+        Option<&SvgNodeOverrides>,
+        Option<&SceneMember>,
+    )>,
     assets: Res<AssetServer>,
     visibility_filter: OptRes<EditorVisibilityFilter>,
     mut staging: ResMut<FrameLight2dStaging>,
@@ -1599,19 +1649,38 @@ pub fn extract_svg_occluders_2d_system(
     let occ_cull_rect = Rect2d::new(view_rect.min - margin, view_rect.max + margin);
 
     let mut resolved_segments = Vec::new();
-    occluders.for_each_slices(|entities, (tfs, occ_slice, sprites, members)| {
-        for (idx, ((tf, occ), sprite)) in tfs
-            .iter()
-            .zip(occ_slice.iter())
-            .zip(sprites.iter())
-            .enumerate()
-        {
+    occluders.for_each_slices(|entities, (tfs, occ_slice, sprites, svgs, overrides_slice, members)| {
+        for (idx, (tf, occ)) in tfs.iter().zip(occ_slice.iter()).enumerate() {
             if staging.occluders.len() >= max_occluders {
                 break;
             }
-            if !occ.enabled || !occ.match_sprite || sprite.svg.is_none() {
+            if !occ.enabled || !occ.match_sprite {
                 continue;
             }
+
+            let svg_owned;
+            let svg_ref: Option<&Svg2d> = if let Some(s) = svgs.map(|slice| &slice[idx])
+                && s.asset.is_some()
+            {
+                Some(s)
+            } else if let Some(sp) = sprites.map(|slice| &slice[idx])
+                && sp.svg.is_some()
+            {
+                svg_owned = sp.to_svg_2d_view();
+                Some(&svg_owned)
+            } else {
+                None
+            };
+            let Some(svg_view) = svg_ref else {
+                continue;
+            };
+            let Some(ref svg_handle) = svg_view.asset else {
+                continue;
+            };
+            let Some(asset) = assets.get::<SvgAsset>(svg_handle.id()) else {
+                continue;
+            };
+
             let member = members.map(|m| &m[idx]);
             if (occ.shadow_layers & effective_layer_mask) == 0
                 || !entity_visible_to_view(
@@ -1623,7 +1692,15 @@ pub fn extract_svg_occluders_2d_system(
             {
                 continue;
             }
-            occ.resolve_segments_with_assets(Some(sprite), Some(&assets), &mut resolved_segments);
+
+            let (svg_to_local, _) = compute_svg_to_world_affine(svg_view, asset, Mat4::IDENTITY);
+            let overrides = overrides_slice.map(|o| &o[idx]);
+            LightOccluder2d::resolve_svg_segments_with_overrides(
+                asset,
+                svg_to_local,
+                overrides,
+                &mut resolved_segments,
+            );
             if resolved_segments.is_empty() {
                 continue;
             }
@@ -1712,5 +1789,96 @@ mod tests {
 
         let entity = Entity::new(0, 1);
         assert_ne!(entity_occluder_id_2d(entity), 0);
+    }
+
+    #[test]
+    fn resolve_svg_segments_with_overrides_transforms_and_culls_per_node() {
+        use super::super::svg::SvgNodeOverride;
+        use replicant_rhi::{BindlessStorageBufferIndex, BufferId};
+        use replicant_svg::{
+            LoopBlinnQuadraticBackend, SvgFallbackPolicy, SvgGeometryBackend, SvgLoadLimits,
+            parse_svg,
+        };
+
+        let svg_src = r##"
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <rect id="body" x="10" y="10" width="20" height="20" fill="#ff0000"/>
+                <rect id="arm" x="40" y="10" width="20" height="20" fill="#00ff00"/>
+            </svg>
+        "##;
+        let limits = SvgLoadLimits::default();
+        let doc = parse_svg(svg_src.as_bytes(), &limits).unwrap();
+        let decoded = LoopBlinnQuadraticBackend::default()
+            .build(&doc, &limits, SvgFallbackPolicy::FirstStop)
+            .unwrap();
+        let asset = SvgAsset {
+            document: doc,
+            gpu: replicant_gfx::SvgAssetGpu {
+                generation: 1,
+                vertex_buffer: BufferId::new(0, 1),
+                vertex_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                index_buffer: BufferId::new(0, 1),
+                index_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                paint_buffer: BufferId::new(0, 1),
+                paint_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                gradient_stop_buffer: None,
+                gradient_stop_buf_bindless: None,
+                gradient_xform_buffer: None,
+                gradient_xform_buf_bindless: None,
+                index_count: decoded.indices.len() as u32,
+                vertex_count: decoded.vertices.len() as u32,
+            },
+            view_box: decoded.view_box,
+            content_bounds: decoded.content_bounds,
+            geometry_bounds: decoded.geometry_bounds,
+            occluder_data: decoded.occluder_data,
+            isolation_groups: decoded.isolation_groups,
+            diagnostics: decoded.diagnostics,
+            stats: decoded.stats,
+        };
+
+        let svg_view = Svg2d::default();
+        let (svg_to_local, _) = compute_svg_to_world_affine(&svg_view, &asset, Mat4::IDENTITY);
+
+        // Static path (no overrides): emits both rects from merged contours.
+        let mut static_segs = Vec::new();
+        LightOccluder2d::resolve_svg_segments_with_overrides(
+            &asset,
+            svg_to_local,
+            None,
+            &mut static_segs,
+        );
+        assert_eq!(static_segs.len(), 8);
+
+        // Animated path: translate "arm" by (+100, 0) in SVG units (+1.0 in world X) and hide "body".
+        let mut overrides = SvgNodeOverrides::new();
+        let body_idx = asset.node_index("body").expect("body node");
+        let arm_idx = asset.node_index("arm").expect("arm node");
+        overrides.set(SvgNodeOverride::new(body_idx).with_visible(false));
+        overrides.set(
+            SvgNodeOverride::new(arm_idx)
+                .with_transform(Affine2::from_translation(Vec2::new(100.0, 0.0))),
+        );
+
+        let mut anim_segs = Vec::new();
+        LightOccluder2d::resolve_svg_segments_with_overrides(
+            &asset,
+            svg_to_local,
+            Some(&overrides),
+            &mut anim_segs,
+        );
+        // Only the 4 edges of the visible "arm" rect remain.
+        assert_eq!(anim_segs.len(), 4);
+        // Arm originally spanned SVG x=[40, 60] -> world x=[-0.1, 0.1]; shifted by +100 SVG units -> [0.9, 1.1].
+        let min_x = anim_segs
+            .iter()
+            .flat_map(|s| [s[0].x, s[1].x])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = anim_segs
+            .iter()
+            .flat_map(|s| [s[0].x, s[1].x])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x - 0.9).abs() < 1e-3, "expected min_x ~0.9, got {min_x}");
+        assert!((max_x - 1.1).abs() < 1e-3, "expected max_x ~1.1, got {max_x}");
     }
 }

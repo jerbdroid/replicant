@@ -465,6 +465,14 @@ pub struct SvgOccluderContour {
     pub closed: bool,
 }
 
+/// Per-node fill occluder contours in SVG document space (rest pose), used when
+/// `SvgNodeOverrides` animates individual nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SvgNodeOccluderContours {
+    pub node_index: u32,
+    pub contours: Vec<SvgOccluderContour>,
+}
+
 /// Optional decoupled vector occluder representation extracted from an SVG document
 /// for 2D lighting shadow casters and 2D physics convex-hull colliders (separate from visual render triangles).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -476,6 +484,9 @@ pub struct SvgOccluderData {
     /// runtime `ConvexHull` collider derivation.
     #[serde(default)]
     pub convex_hull: Vec<Vec2>,
+    /// Per-node fill contours in SVG document space (rest pose) for animated light occlusion.
+    #[serde(default)]
+    pub node_contours: Vec<SvgNodeOccluderContours>,
 }
 
 /// Kind of node in the pre-order [`SvgDocument::nodes`] hierarchy.

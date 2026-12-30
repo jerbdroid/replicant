@@ -18,9 +18,10 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use cerberus::ecs::{Entity, QueryView, World};
+use cerberus::ecs::{Entity, QueryView, StaleEntityError, World};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Affine2, Mat2, Quat, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 use replicant_app::{
     App, IntoSystemConfigs, IntoSystemSetConfigs, Plugin, PostUpdateSet, ScheduleLabel, SystemSet,
     Time,
@@ -41,9 +42,11 @@ use replicant_svg_anim::{
     decode_compiled_rig, validate_rig,
 };
 
-use crate::scene::hierarchy::Parent;
+use crate::collision::Collider2d;
+use crate::scene::hierarchy::{Parent, set_parent, spawn_spatial};
 use crate::scene::manager::{SceneMember, entity_is_simulating};
 use crate::scene::transform::Transform;
+use super::lighting_2d::LightOccluder2d;
 use super::sprite::Sprite;
 use super::svg::{Svg2d, SvgAspectMode, SvgBoundsMode, SvgNodeOverride, SvgNodeOverrides};
 
@@ -620,10 +623,12 @@ impl SvgAnimator {
 /// Socket transforms are written to this entity's **local** [`Transform`] before
 /// `PostUpdateSet::TransformPropagate` so Replicant's standard hierarchy propagation computes
 /// `GlobalTransform` once without world-to-local roundtrips.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SvgSocketAttachment {
     pub socket_id: SocketId,
+    #[serde(default)]
     pub local_offset: Transform2D,
+    #[serde(default)]
     pub visibility_policy: AttachmentVisibilityPolicy,
 }
 
@@ -1149,6 +1154,15 @@ pub fn sync_svg_node_overrides_system(
                     && let Some(svg_asset) = assets.get::<SvgAsset>(svg_handle.id())
                 {
                     let svg_to_local = compute_svg_to_local_affine(svg, svg_asset);
+                    // Convert socket basis from SVG Y-down document units into parent-local Y-up
+                    // world units so attached children (including `Collider2d`, `LightOccluder2d`,
+                    // and `Sprite`) inherit `(1, 1)` rest scale without a spurious Y reflection.
+                    let sx = svg_to_local.matrix2.x_axis.length().max(1e-6);
+                    let sy = svg_to_local.matrix2.y_axis.length().max(1e-6);
+                    let svg_to_yup_unit = Affine2::from_mat2(Mat2::from_cols(
+                        Vec2::new(1.0 / sx, 0.0),
+                        Vec2::new(0.0, -1.0 / sy),
+                    ));
                     let rest_world = svg_asset.document.compute_rest_world_transforms();
 
                     for socket in &rig_asset.sockets {
@@ -1169,7 +1183,7 @@ pub fn sync_svg_node_overrides_system(
                                 compose_local_animation_transform(Vec2::ZERO, socket.local_offset);
                             let doc_tf =
                                 eff_doc_delta * rest_world[node_idx as usize] * socket_offset;
-                            let local_tf = svg_to_local * doc_tf;
+                            let local_tf = svg_to_local * doc_tf * svg_to_yup_unit;
                             socket_cache
                                 .entries
                                 .insert((entity, socket.id), (local_tf, eff_vis, true));
@@ -1189,11 +1203,18 @@ pub fn sync_svg_node_overrides_system(
 /// visibility policies onto [`SvgSocketAttachment`] child entities **before**
 /// `PostUpdateSet::TransformPropagate`.
 pub fn apply_svg_socket_attachments_system(
-    mut attachments: QueryView<(
+    mut visual_attachments: QueryView<(
         &Parent,
         &SvgSocketAttachment,
         &mut Transform,
         Option<&mut Svg2d>,
+        Option<&mut Sprite>,
+    )>,
+    mut physics_attachments: QueryView<(
+        &Parent,
+        &SvgSocketAttachment,
+        Option<&mut Collider2d>,
+        Option<&mut LightOccluder2d>,
     )>,
     socket_cache: Res<SvgSocketTransformCache>,
     mut stats: ResMut<SvgAnimStats>,
@@ -1202,7 +1223,9 @@ pub fn apply_svg_socket_attachments_system(
         return;
     }
 
-    for (_, (parents, attach_slice, transforms, mut child_svgs)) in attachments.iter_slices_mut() {
+    for (_, (parents, attach_slice, transforms, mut child_svgs, mut child_sprites)) in
+        visual_attachments.iter_slices_mut()
+    {
         for i in 0..parents.len() {
             let parent_entity = parents[i].entity();
             let attach = &attach_slice[i];
@@ -1217,21 +1240,68 @@ pub fn apply_svg_socket_attachments_system(
             let preserve_z = transforms[i].translation.z;
             transforms[i] = affine2_to_local_transform(final_local, preserve_z);
 
-            if let Some(ref mut svgs) = child_svgs {
-                match attach.visibility_policy {
-                    AttachmentVisibilityPolicy::FollowSocket => {
-                        svgs[i].visible = is_resolved && socket_vis;
-                    }
-                    AttachmentVisibilityPolicy::HideOnUnresolved => {
-                        svgs[i].visible = is_resolved;
-                    }
-                    AttachmentVisibilityPolicy::Independent => {}
+            let desired_active = match attach.visibility_policy {
+                AttachmentVisibilityPolicy::FollowSocket => Some(is_resolved && socket_vis),
+                AttachmentVisibilityPolicy::HideOnUnresolved => Some(is_resolved),
+                AttachmentVisibilityPolicy::Independent => None,
+            };
+
+            if let Some(active) = desired_active {
+                if let Some(ref mut svgs) = child_svgs {
+                    svgs[i].visible = active;
+                }
+                if let Some(ref mut sprites) = child_sprites {
+                    sprites[i].visible = active;
                 }
             }
 
             stats.synced_sockets += 1;
         }
     }
+
+    for (_, (parents, attach_slice, mut child_colliders, mut child_occluders)) in
+        physics_attachments.iter_slices_mut()
+    {
+        for i in 0..parents.len() {
+            let parent_entity = parents[i].entity();
+            let attach = &attach_slice[i];
+            let Some(&(_, socket_vis, is_resolved)) =
+                socket_cache.entries.get(&(parent_entity, attach.socket_id))
+            else {
+                continue;
+            };
+
+            let desired_active = match attach.visibility_policy {
+                AttachmentVisibilityPolicy::FollowSocket => Some(is_resolved && socket_vis),
+                AttachmentVisibilityPolicy::HideOnUnresolved => Some(is_resolved),
+                AttachmentVisibilityPolicy::Independent => None,
+            };
+
+            if let Some(active) = desired_active {
+                if let Some(ref mut colliders) = child_colliders {
+                    colliders[i].enabled = active;
+                }
+                if let Some(ref mut occluders) = child_occluders {
+                    occluders[i].enabled = active;
+                }
+            }
+        }
+    }
+}
+
+/// Spawns a child entity parented to `parent` that tracks `socket_id` via [`SvgSocketAttachment`]
+/// and carries a dynamic [`Collider2d`] (e.g., an animated weapon hitbox or character hurtbox).
+pub fn spawn_svg_socket_collider(
+    world: &mut World,
+    parent: Entity,
+    attachment: SvgSocketAttachment,
+    collider: Collider2d,
+) -> Result<Entity, StaleEntityError> {
+    let child = spawn_spatial(world, Transform::IDENTITY);
+    set_parent(world, child, parent)?;
+    world.add_component(child, attachment)?;
+    world.add_component(child, collider)?;
+    Ok(child)
 }
 
 // ---------------------------------------------------------------------------

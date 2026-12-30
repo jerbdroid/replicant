@@ -30,7 +30,8 @@ use crate::scene::{
     ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight, PointLight2d, Projection,
     ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite, SpriteShape,
     SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAnimator, SvgAspectMode, SvgBoundsMode, SvgClip,
-    SvgGraph, SvgNodeOverride, SvgNodeOverrides, SvgRig, SvgRigInstance, TextureAtlas, TileChunk,
+    SvgGraph, SvgNodeOverride, SvgNodeOverrides, SvgRig, SvgRigInstance, SvgSocketAttachment,
+    TextureAtlas, TileChunk,
     Tilemap, Tileset, Transform, TransformCache,
 };
 
@@ -44,6 +45,7 @@ pub const TYPE_NAME_SVG_2D: &str = "replicant::Svg2d";
 pub const TYPE_NAME_SVG_RIG_INSTANCE: &str = "replicant::SvgRigInstance";
 pub const TYPE_NAME_SVG_ANIMATOR: &str = "replicant::SvgAnimator";
 pub const TYPE_NAME_SVG_NODE_OVERRIDES: &str = "replicant::SvgNodeOverrides";
+pub const TYPE_NAME_SVG_SOCKET_ATTACHMENT: &str = "replicant::SvgSocketAttachment";
 pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
 pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
 pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
@@ -145,6 +147,7 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         remove: remove_svg_node_overrides,
         remap_entities: None,
     })?;
+    registry.register::<SvgSocketAttachment>(TYPE_NAME_SVG_SOCKET_ATTACHMENT)?;
     registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
     registry.register::<SpriteSlice>(TYPE_NAME_SPRITE_SLICE)?;
     registry.register::<SpriteSheetAnimation>(TYPE_NAME_SPRITE_ANIMATION)?;

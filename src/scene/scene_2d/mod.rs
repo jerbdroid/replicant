@@ -42,7 +42,7 @@ pub use svg::{
     DEFAULT_UNITS_PER_SVG_UNIT, ExtractedSvg, FrameSvg2dStaging, Svg2d, SvgAspectMode,
     SvgBoundsMode, SvgExtractionStats, SvgNodeOverride, SvgNodeOverrides,
     clear_frame_svg_2d_system, compute_svg_to_world_affine, eval_node_hierarchy_and_bounds,
-    extract_svgs_2d_system,
+    eval_node_transforms_and_visibility, extract_svgs_2d_system,
 };
 pub use svg_anim::{
     DispatchedSvgAnimEvent, SvgAnim2dPlugin, SvgAnimClock, SvgAnimEventQueue, SvgAnimSet,
@@ -50,7 +50,7 @@ pub use svg_anim::{
     SvgRigInstance, SvgRigLoader, SvgSocketAttachment, SvgSocketTransformCache,
     advance_and_evaluate_svg_anim_system, apply_script_svg_anim_command,
     apply_svg_socket_attachments_system, compute_svg_to_local_affine,
-    dispatch_svg_anim_events_system, resolve_svg_rig_bindings_system,
+    dispatch_svg_anim_events_system, resolve_svg_rig_bindings_system, spawn_svg_socket_collider,
     sync_svg_node_overrides_system,
 };
 pub use tilemap::{

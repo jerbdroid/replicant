@@ -406,6 +406,37 @@ pub fn compute_svg_to_world_affine(
     (world_2d * svg_to_local, src)
 }
 
+/// Evaluates pre-order accumulated document-space override transforms and effective visibility
+/// for every node in `asset.document.nodes`.
+pub fn eval_node_transforms_and_visibility(
+    asset: &SvgAsset,
+    overrides: &SvgNodeOverrides,
+    out_tf: &mut Vec<Affine2>,
+    out_vis: &mut Vec<bool>,
+) {
+    let nodes = &asset.document.nodes;
+    out_tf.clear();
+    out_vis.clear();
+    out_tf.reserve(nodes.len());
+    out_vis.reserve(nodes.len());
+
+    for (i, node) in nodes.iter().enumerate() {
+        let ov = overrides.overrides.iter().find(|o| o.node_index == i as u32);
+        let parent_tf = node
+            .parent
+            .and_then(|p| out_tf.get(p as usize).copied())
+            .unwrap_or(Affine2::IDENTITY);
+        let parent_vis = node
+            .parent
+            .and_then(|p| out_vis.get(p as usize).copied())
+            .unwrap_or(true);
+
+        let local_delta = ov.map_or(Affine2::IDENTITY, |o| o.transform);
+        out_tf.push(parent_tf * local_delta);
+        out_vis.push(parent_vis && node.visible && ov.map_or(true, |o| o.visible));
+    }
+}
+
 pub fn eval_node_hierarchy_and_bounds(
     asset: &SvgAsset,
     overrides: &SvgNodeOverrides,

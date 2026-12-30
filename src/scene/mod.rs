@@ -73,8 +73,8 @@ pub use scene_2d::{
     compute_svg_to_local_affine, compute_svg_to_world_affine, dispatch_svg_anim_events_system,
     extract_lighting_2d_system, extract_particles_2d_system, extract_sprites_2d_system,
     extract_svg_occluders_2d_system, extract_svgs_2d_system, extract_tilemaps_2d_system,
-    resolve_svg_rig_bindings_system, simulate_particles_2d_system, sync_camera_2d_viewport_system,
-    sync_svg_node_overrides_system, DispatchedSvgAnimEvent,
+    resolve_svg_rig_bindings_system, simulate_particles_2d_system, spawn_svg_socket_collider,
+    sync_camera_2d_viewport_system, sync_svg_node_overrides_system, DispatchedSvgAnimEvent,
 };
 pub use serialization::{
     ComponentRegistration, DeserializeComponentFn, DeserializeContext, DeserializeResourceFn,
@@ -91,7 +91,8 @@ pub use serialization::{
     TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_RENDER_ASSET_BINDING, TYPE_NAME_SCENE_ENVIRONMENT,
     TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE,
     TYPE_NAME_SPRITE_ANIMATION, TYPE_NAME_SPRITE_SLICE, TYPE_NAME_SVG_2D, TYPE_NAME_SVG_ANIMATOR,
-    TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE, TYPE_NAME_TILEMAP,
+    TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE, TYPE_NAME_SVG_SOCKET_ATTACHMENT,
+    TYPE_NAME_TILEMAP,
     TYPE_NAME_TRANSFORM,
     Transient,
     UnknownTypePolicy, entity_serde, from_scene_value, option_entity_serde,

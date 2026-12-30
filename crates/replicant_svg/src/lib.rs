@@ -24,8 +24,8 @@ pub use backend::{
 pub use ir::{
     SvgClipPath, SvgContour, SvgDiagnostic, SvgDocument, SvgError, SvgFallbackPolicy, SvgFeature,
     SvgFillRule, SvgGradientStop, SvgLineCap, SvgLineJoin, SvgLoadLimits, SvgNode, SvgNodeKind,
-    SvgOccluderContour, SvgOccluderData, SvgPaintDef, SvgPaintOrder, SvgPaintRef, SvgPathGeometry,
-    SvgRect, SvgSegment, SvgSpreadMethod, SvgStrokeDef,
+    SvgNodeOccluderContours, SvgOccluderContour, SvgOccluderData, SvgPaintDef, SvgPaintOrder,
+    SvgPaintRef, SvgPathGeometry, SvgRect, SvgSegment, SvgSpreadMethod, SvgStrokeDef,
 };
 pub use parser::parse_svg;
 pub use stroke::expand_stroke_to_contours;

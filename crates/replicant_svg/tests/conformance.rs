@@ -555,6 +555,15 @@ fn multi_path_nested_details_union_into_outer_occluder_silhouette() {
         2,
         "overlapping head+torso with eyes should union into 1 contour + 1 disjoint leg contour"
     );
+    assert_eq!(
+        char_geom.occluder_data.node_contours.len(),
+        5,
+        "per-node occluder contours should preserve all 5 individual fill paths for animation"
+    );
+    for entry in &char_geom.occluder_data.node_contours {
+        assert!(!entry.contours.is_empty());
+        assert!(entry.contours.iter().all(|c| c.closed && c.points.len() >= 3));
+    }
 
     // Precomputed convex hull for 2D physics colliders: strictly convex and within vertex budget.
     for (label, hull) in [
