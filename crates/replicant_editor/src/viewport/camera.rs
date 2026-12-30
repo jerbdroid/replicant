@@ -31,6 +31,9 @@ pub struct EditorCamera2d {
     pub max_zoom: f32,
     /// Whether the 2D world grid is visible.
     pub show_grid: bool,
+    /// Whether the 2D grid spacing adapts dynamically to zoom level.
+    /// When `false`, the grid stays fixed at [`Self::grid_spacing`] world units.
+    pub adaptive_grid: bool,
     /// Base grid cell size in world units.
     pub grid_spacing: f32,
     /// Active isolation layer mask rendered by the editor's 2D viewport camera.
@@ -49,6 +52,7 @@ impl Default for EditorCamera2d {
             min_zoom: 0.1,
             max_zoom: 32.0,
             show_grid: true,
+            adaptive_grid: false,
             grid_spacing: 1.0,
             render_layers: LayerMask::DEFAULT,
             scene_sprite_ppu: None,
@@ -203,15 +207,18 @@ pub fn draw_editor_2d_grid_system(
         return;
     }
 
-    // Choose a power-of-two grid step so lines never bunch closer than ~18 logical px.
     let ppu = editor_cam.pixels_per_unit();
     let mut step = editor_cam.grid_spacing.max(0.0625);
-    while step * ppu < 18.0 {
-        step *= 2.0;
+    if editor_cam.adaptive_grid {
+        // Choose a power-of-two grid step so lines never bunch closer than ~18 logical px.
+        while step * ppu < 18.0 {
+            step *= 2.0;
+        }
+        while step * ppu > 96.0 && step > 0.125 {
+            step *= 0.5;
+        }
     }
-    while step * ppu > 96.0 && step > 0.125 {
-        step *= 0.5;
-    }
+    let show_grid_lines = step * ppu >= 4.0;
 
     let top_left = editor_cam.screen_to_world(Vec2::ZERO, logical);
     let bottom_right = editor_cam.screen_to_world(logical, logical);
@@ -238,6 +245,9 @@ pub fn draw_editor_2d_grid_system(
     let start_ix = (min_x / step).floor() as i64;
     let end_ix = (max_x / step).ceil() as i64;
     for ix in start_ix..=end_ix {
+        if ix != 0 && !show_grid_lines {
+            continue;
+        }
         let wx = ix as f32 * step;
         let sx = editor_cam.world_to_screen(Vec2::new(wx, 0.0), logical).x;
         let color = if ix == 0 {
@@ -253,6 +263,9 @@ pub fn draw_editor_2d_grid_system(
     let start_iy = (min_y / step).floor() as i64;
     let end_iy = (max_y / step).ceil() as i64;
     for iy in start_iy..=end_iy {
+        if iy != 0 && !show_grid_lines {
+            continue;
+        }
         let wy = iy as f32 * step;
         let sy = editor_cam.world_to_screen(Vec2::new(0.0, wy), logical).y;
         let color = if iy == 0 {
