@@ -47,9 +47,9 @@ use crate::ui::title_bar::{
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
-    QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, TitleBar, TitleBarAction,
-    TopMenu, ViewportPanel,
+    OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
+    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimStudioPanel,
+    TitleBar, TitleBarAction, TopMenu, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
 
@@ -79,6 +79,7 @@ enum CenterViewMode {
     Code,
     Split,
     InputMap,
+    SvgAnim,
 }
 
 impl CenterViewMode {
@@ -88,6 +89,7 @@ impl CenterViewMode {
             Self::Code => "code",
             Self::Split => "split",
             Self::InputMap => "input_map",
+            Self::SvgAnim => "svg_anim",
         }
     }
 
@@ -96,6 +98,7 @@ impl CenterViewMode {
             "code" => Self::Code,
             "split" => Self::Split,
             "input_map" => Self::InputMap,
+            "svg_anim" => Self::SvgAnim,
             _ => Self::Scene,
         }
     }
@@ -218,6 +221,7 @@ pub struct EditorWorkspace {
     viewport: Entity<ViewportPanel>,
     script_editor: Entity<ScriptEditorPanel>,
     action_map_editor: Entity<ActionMapEditorPanel>,
+    svg_anim_studio: Entity<SvgAnimStudioPanel>,
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
@@ -278,6 +282,7 @@ impl EditorWorkspace {
             panel
         });
         let action_map_editor = cx.new(|cx| ActionMapEditorPanel::new(Rc::clone(&host), cx));
+        let svg_anim_studio = cx.new(|_| SvgAnimStudioPanel::empty());
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|cx| AssetBrowserPanel::new(Rc::clone(&host), cx));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
@@ -400,6 +405,17 @@ impl EditorWorkspace {
                 this.notify_all(cx);
             }
         });
+        let sub_open_svg = cx.subscribe(&asset_browser, |this, _, event: &OpenSvgAnimFile, cx| {
+            let path = event.0.clone();
+            let res = cx.update_entity(&this.svg_anim_studio, |ed, cx| ed.open_file(&path, cx));
+            if let Err(err) = res {
+                log::error!("Failed to open SVG animation '{}': {err}", path.display());
+            } else {
+                this.center_mode = CenterViewMode::SvgAnim;
+                this.save_active_project_session(cx);
+                this.notify_all(cx);
+            }
+        });
         let sub_ren_a = cx.subscribe(&asset_browser, |this, _, ev: &ScriptFileRenamed, cx| {
             let old_path = ev.old_path.clone();
             let new_path = ev.new_path.clone();
@@ -492,6 +508,7 @@ impl EditorWorkspace {
             viewport,
             script_editor,
             action_map_editor,
+            svg_anim_studio,
             inspector,
             asset_browser,
             console,
@@ -535,6 +552,7 @@ impl EditorWorkspace {
                 sub_a_ctx,
                 sub_open,
                 sub_open_inp,
+                sub_open_svg,
                 sub_ren_a,
                 sub_ren_s,
                 sub_inp,
@@ -2043,6 +2061,14 @@ impl EditorWorkspace {
                 self.pending_restore_focus = Some(self.action_map_editor.read(cx).focus_handle());
                 cx.notify();
             }
+            "5" if !ks.modifiers.shift
+                && !self.quick_input.read(cx).is_open()
+                && self.host.borrow().has_active_project() =>
+            {
+                cx.stop_propagation();
+                self.center_mode = CenterViewMode::SvgAnim;
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -2497,6 +2523,18 @@ impl Render for EditorWorkspace {
                             }
                             let fh = this.action_map_editor.read(cx).focus_handle();
                             window.focus(&fh, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_icon_btn(
+                        "view-svg-anim-btn",
+                        ICON_MODE_2D,
+                        "SVG Anim",
+                        "Ctrl+5",
+                        self.center_mode == CenterViewMode::SvgAnim,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.center_mode = CenterViewMode::SvgAnim;
                             cx.notify();
                         }),
                     )),
@@ -2960,6 +2998,12 @@ impl Render for EditorWorkspace {
                                     .w_full()
                                     .overflow_hidden()
                                     .child(self.action_map_editor.clone()),
+                                CenterViewMode::SvgAnim => div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(self.svg_anim_studio.clone()),
                                 CenterViewMode::Split => {
                                     let left_pct = self.split_ratio;
                                     let right_pct = 1.0 - self.split_ratio;
@@ -4238,6 +4282,21 @@ impl EditorWorkspace {
                     }
                     let fh = this.action_map_editor.read(cx).focus_handle();
                     window.focus(&fh, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                "menu-view-svg-anim",
+                if self.center_mode == CenterViewMode::SvgAnim {
+                    "SVG Anim  •"
+                } else {
+                    "SVG Anim"
+                },
+                Some("Ctrl+5"),
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.close_menus(cx);
+                    this.center_mode = CenterViewMode::SvgAnim;
                     cx.notify();
                 }),
             ))

@@ -30,6 +30,10 @@ pub struct OpenScriptFile(pub PathBuf);
 #[derive(Debug, Clone)]
 pub struct OpenInputMapFile(pub PathBuf);
 
+/// GPUI event emitted when a panel requests opening an `.svg` or `.svgrig.ron` file in the SVG Animation Studio.
+#[derive(Debug, Clone)]
+pub struct OpenSvgAnimFile(pub PathBuf);
+
 /// GPUI event emitted when a script file is renamed on disk.
 #[derive(Debug, Clone)]
 pub struct ScriptFileRenamed {

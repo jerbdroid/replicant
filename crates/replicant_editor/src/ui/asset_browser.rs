@@ -15,7 +15,9 @@ use gpui::{
 
 use crate::host::{AssetKind, EngineHost};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
-use crate::ui::{EditorChanged, OpenInputMapFile, OpenScriptFile, ScriptFileRenamed};
+use crate::ui::{
+    EditorChanged, OpenInputMapFile, OpenScriptFile, OpenSvgAnimFile, ScriptFileRenamed,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BrowseRoot {
@@ -52,6 +54,7 @@ pub struct ScriptsContextMenuRequest {
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
 impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
 impl EventEmitter<OpenInputMapFile> for AssetBrowserPanel {}
+impl EventEmitter<OpenSvgAnimFile> for AssetBrowserPanel {}
 impl EventEmitter<ScriptFileRenamed> for AssetBrowserPanel {}
 impl EventEmitter<ScriptsContextMenuRequest> for AssetBrowserPanel {}
 
@@ -370,7 +373,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | INP to edit | TEX/SVG to spawn | .rs to edit | .wasm to load"),
+                    .child("Click DIR to enter | SCN to open | INP to edit | TEX/SVG to spawn (Anim to animate) | .rs to edit | .wasm to load"),
             );
 
         let mut grid = div()
@@ -576,6 +579,19 @@ impl Render for AssetBrowserPanel {
                                 }
                                 cx.notify();
                             }
+                            AssetKind::Other => {
+                                let is_svg_rig = rel_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.ends_with(".svgrig.ron"));
+                                if is_svg_rig
+                                    && let Some(full_path) =
+                                        this.host.borrow().resolve_asset_path(&rel_path)
+                                {
+                                    cx.emit(OpenSvgAnimFile(full_path));
+                                    cx.notify();
+                                }
+                            }
                             _ => {}
                         }));
 
@@ -640,6 +656,31 @@ impl Render for AssetBrowserPanel {
                                     cx.notify();
                                 }))
                                 .child("Edit"),
+                        );
+                    }
+
+                    if kind == AssetKind::Svg && !in_scripts_root {
+                        let rel_svg_anim = entry.rel_path.clone();
+                        chip = chip.child(
+                            div()
+                                .id(("asset-svg-anim", idx))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(0x0f766e))
+                                .text_color(rgb(0xccfbf1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(full_path) =
+                                        this.host.borrow().resolve_asset_path(&rel_svg_anim)
+                                    {
+                                        cx.emit(OpenSvgAnimFile(full_path));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Anim"),
                         );
                     }
 
