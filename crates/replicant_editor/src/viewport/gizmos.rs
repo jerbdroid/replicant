@@ -6,11 +6,13 @@ use std::f32::consts::TAU;
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Quat, Vec2, Vec3};
+use replicant::collision_core::{ColliderMobility, ColliderRole, Pose2d, Shape2d, ShapeSource2d};
 use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
 use replicant::{
-    AssetServer, Camera2d, Color, DebugDraw, EditorVisibilityFilter, GlobalTransform,
-    LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite,
-    Svg2d, SvgNodeOverrides, Transform, ViewportScale, entity_visible_to_view,
+    AssetServer, Camera2d, Collider2d, CollisionBridge2d, Color, DebugDraw, EditorVisibilityFilter,
+    GlobalTransform, LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember,
+    ShadowCullMode2d, Sprite, Svg2d, SvgNodeOverrides, Transform, ViewportScale,
+    entity_visible_to_view,
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
@@ -494,8 +496,8 @@ pub fn draw_editor_2d_gizmos_system(
         OptRes<EditorVisibilityFilter>,
         OptRes<EditorFocusState>,
     ),
-    mut debug_draw: ResMut<DebugDraw>,
-    (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
+    (mut debug_draw, collision_bridge): (ResMut<DebugDraw>, OptRes<CollisionBridge2d>),
+    (world_cam_query, light_query, occluder_query, collider_query, mut sprite_query, mut gtf_query): (
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Camera2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(
@@ -506,6 +508,7 @@ pub fn draw_editor_2d_gizmos_system(
             Option<&SvgNodeOverrides>,
             Option<&SceneMember>,
         )>,
+        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Collider2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(&GlobalTransform, &Sprite)>,
         cerberus::ecs::QueryView<(&GlobalTransform, Option<&SceneMember>)>,
     ),
@@ -632,6 +635,56 @@ pub fn draw_editor_2d_gizmos_system(
                 }
             }
         }
+    }
+
+    // 2b2. Collider2d wireframes in Edit mode (allows aligning hitboxes/hurtboxes with
+    // sprites, standalone SVGs, and socket-attached children before entering Play mode).
+    let shared_shapes = collision_bridge.get().map(|b| b.world.shapes());
+    let project_world = |world_pt: Vec2| editor_cam.world_to_screen(world_pt, logical);
+    for (entity, gtf, collider, member) in collider_query.iter() {
+        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
+            continue;
+        }
+        let sprite = sprite_query.get(entity).map(|(_, s)| s);
+        let mat = gtf.to_mat4();
+        let world_scale = Vec2::new(
+            mat.x_axis.truncate().length().abs(),
+            mat.y_axis.truncate().length().abs(),
+        );
+        let rot = mat.x_axis.y.atan2(mat.x_axis.x);
+        let world_pose = Pose2d::new(gtf.translation().truncate(), rot);
+        let (resolved_shape, local_pose) =
+            collider.resolve_shape_and_pose_with_assets(sprite, Some(&assets), world_scale);
+        let shape = match &resolved_shape {
+            ShapeSource2d::Inline(s) => Some(s),
+            ShapeSource2d::Shared(id) => shared_shapes.and_then(|st| st.get(*id)),
+        };
+        let Some(shape) = shape else {
+            continue;
+        };
+        let is_sel = gizmo.selected == Some(entity);
+        let alpha = if is_sel { 235 } else { 135 };
+        let color = if !collider.enabled {
+            Color::rgba(148, 163, 184, if is_sel { 150 } else { 75 })
+        } else if collider.role == ColliderRole::Sensor {
+            Color::rgba(250, 204, 21, alpha)
+        } else if collider.one_way.is_some() {
+            Color::rgba(56, 189, 248, alpha)
+        } else {
+            match collider.mobility {
+                ColliderMobility::Kinematic => Color::rgba(74, 222, 128, alpha),
+                ColliderMobility::Static => Color::rgba(34, 197, 94, alpha),
+            }
+        };
+        let pose = world_pose.compose(local_pose);
+        draw_collider_shape_2d_gizmo(
+            &mut debug_draw,
+            shared_shapes,
+            shape,
+            pose,
+            color,
+            &project_world,
+        );
     }
 
     // 2c. Fallback hover indicator for non-sprite entities (regular 2D sprites and SVG-backed
@@ -1006,6 +1059,105 @@ fn draw_screen_circle(
         let next = center + Vec2::new(angle.cos() * radius, angle.sin() * radius);
         debug_draw.line_2d(prev, next, color);
         prev = next;
+    }
+}
+
+fn draw_world_circle_2d_gizmo(
+    dd: &mut DebugDraw,
+    center: Vec2,
+    radius: f32,
+    color: Color,
+    project: &impl Fn(Vec2) -> Vec2,
+) {
+    const SEGMENTS: u32 = 24;
+    let step = TAU / (SEGMENTS as f32);
+    let mut prev = project(Vec2::new(center.x + radius, center.y));
+    for i in 1..=SEGMENTS {
+        let (s, c) = (step * i as f32).sin_cos();
+        let next = project(Vec2::new(center.x + c * radius, center.y + s * radius));
+        dd.line_2d(prev, next, color);
+        prev = next;
+    }
+}
+
+fn draw_collider_shape_2d_gizmo(
+    dd: &mut DebugDraw,
+    store: Option<&replicant::collision_core::ShapeStore2d>,
+    shape: &Shape2d,
+    pose: Pose2d,
+    color: Color,
+    project: &impl Fn(Vec2) -> Vec2,
+) {
+    match shape {
+        Shape2d::Circle(c) => {
+            draw_world_circle_2d_gizmo(dd, pose.translation, c.radius, color, project);
+        }
+        Shape2d::Box { half_extents } => {
+            let he = half_extents.abs();
+            let corners = [
+                project(pose.transform_point(Vec2::new(-he.x, -he.y))),
+                project(pose.transform_point(Vec2::new(he.x, -he.y))),
+                project(pose.transform_point(Vec2::new(he.x, he.y))),
+                project(pose.transform_point(Vec2::new(-he.x, he.y))),
+            ];
+            for i in 0..4 {
+                dd.line_2d(corners[i], corners[(i + 1) % 4], color);
+            }
+        }
+        Shape2d::Capsule(cap) => {
+            let (a, b) = cap.world_endpoints(pose);
+            draw_world_circle_2d_gizmo(dd, a, cap.radius, color, project);
+            draw_world_circle_2d_gizmo(dd, b, cap.radius, color, project);
+            let right = pose.rotate_vec(Vec2::new(cap.radius, 0.0));
+            dd.line_2d(project(a + right), project(b + right), color);
+            dd.line_2d(project(a - right), project(b - right), color);
+        }
+        Shape2d::Segment(seg) => {
+            let (a, b) = seg.world_endpoints(pose);
+            dd.line_2d(project(a), project(b), color);
+        }
+        Shape2d::ConvexPolygon(poly) => {
+            let verts = poly.vertices();
+            for i in 0..verts.len() {
+                let a = project(pose.transform_point(verts[i]));
+                let b = project(pose.transform_point(verts[(i + 1) % verts.len()]));
+                dd.line_2d(a, b, color);
+            }
+        }
+        Shape2d::Compound(children) => {
+            if let Some(st) = store {
+                for child in children {
+                    if let Some(s) = st.get(child.shape_id) {
+                        draw_collider_shape_2d_gizmo(
+                            dd,
+                            store,
+                            s,
+                            pose.compose(child.pose),
+                            color,
+                            project,
+                        );
+                    }
+                }
+            }
+        }
+        Shape2d::Tilemap(tm) => {
+            for edge in tm.boundary_edges() {
+                let a = project(pose.transform_point(edge.a));
+                let b = project(pose.transform_point(edge.b));
+                dd.line_2d(a, b, color);
+            }
+        }
+        Shape2d::HalfSpace(hs) => {
+            if let Some(n) = hs.world_normal(&pose) {
+                let tangent = Vec2::new(-n.y, n.x);
+                let a = project(pose.translation - tangent * 10.0);
+                let b = project(pose.translation + tangent * 10.0);
+                dd.line_2d(a, b, color);
+                let mid = project(pose.translation);
+                let tip = project(pose.translation + n * 0.5);
+                dd.line_2d(mid, tip, color);
+            }
+        }
     }
 }
 
@@ -1595,6 +1747,49 @@ mod tests {
             world.resource::<DebugDraw>().unwrap().segment_count(),
             0,
             "Hidden scene members must not draw gizmos"
+        );
+    }
+
+    #[test]
+    fn edit_mode_draws_collider_2d_wireframes() {
+        use cerberus::scheduler::Schedule;
+
+        let mut world = World::new();
+        world.insert_resource(ViewportMode::Mode2D);
+        world.insert_resource(EditorMode::Edit);
+        world.insert_resource(EditorCamera2d::default());
+        world.insert_resource(EditorGizmoState::default());
+        world.insert_resource(ViewportScale {
+            viewport_physical: (800, 600),
+            scale_factor: 1.0,
+        });
+        world.insert_resource(AssetServer::new());
+        world.insert_resource(DebugDraw::default());
+
+        let e = spawn_spatial(&mut world, Transform::from_translation(Vec3::new(1.0, 2.0, 0.0)));
+        world
+            .add_component(e, Collider2d::new(Shape2d::box_half_extents(Vec2::new(1.0, 0.5))))
+            .unwrap();
+
+        let mut builder = Schedule::builder();
+        builder.add_system(draw_editor_2d_gizmos_system);
+        let mut schedule = builder.build().unwrap();
+
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<DebugDraw>().unwrap().segment_count(),
+            4,
+            "Box Collider2d should draw 4 wireframe edges in Edit mode"
+        );
+
+        // In Play mode, edit-mode gizmos must not draw.
+        world.insert_resource(DebugDraw::default());
+        world.insert_resource(EditorMode::Play);
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<DebugDraw>().unwrap().segment_count(),
+            0,
+            "Edit-mode Collider2d gizmos must not run in Play mode"
         );
     }
 }

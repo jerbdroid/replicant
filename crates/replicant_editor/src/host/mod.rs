@@ -28,8 +28,8 @@ use replicant::console::{
 use replicant::scene::{
     TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME,
     TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE,
-    TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE,
-    TYPE_NAME_TRANSFORM,
+    TYPE_NAME_SVG_2D, TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES,
+    TYPE_NAME_SVG_RIG_INSTANCE, TYPE_NAME_SVG_SOCKET_ATTACHMENT, TYPE_NAME_TRANSFORM,
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
@@ -50,16 +50,16 @@ use replicant::{
     SaveOptions, SceneAssignment, SceneDocument, SceneEntityId, SceneEvent, SceneId, SceneManager,
     SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
-    SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, SvgAnim2dPlugin,
-    SvgAnimator, SvgClip, SvgGraph, SvgNodeOverrides, SvgRig, SvgRigInstance, TextureAsset,
-    Transform, Transient, UnknownTypePolicy, UntypedHandle, VfsPath, VfsUri, ViewportRenderPlugin,
-    ViewportScale,
-    WindowPlugin, from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
-    load_wasm_script_asset, parent_relative_mat4, record_2d_viewport_graph, save_prefab,
-    save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
-    spawn_spatial,
+    SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, Svg2d,
+    SvgAnim2dPlugin, SvgAnimator, SvgClip, SvgGraph, SvgNodeOverrides, SvgRig, SvgRigInstance,
+    SvgSocketAttachment, TextureAsset, Transform, Transient, UnknownTypePolicy, UntypedHandle,
+    VfsPath, VfsUri, ViewportRenderPlugin, ViewportScale, WindowPlugin, from_scene_value,
+    invalidate_subtree_transform_caches, is_descendant_or_self, load_wasm_script_asset,
+    parent_relative_mat4, record_2d_viewport_graph, save_prefab, save_world_to_ron,
+    scene_manager_lifecycle_system, set_parent, spawn_scene, spawn_scene_with_assets,
+    spawn_spatial, spawn_svg_socket_collider,
 };
-use replicant_svg_anim::{ClipId, SkinId, SlotId, VariantId};
+use replicant_svg_anim::{ClipId, SkinId, SlotId, SocketId, VariantId};
 
 use replicant_publish::{
     PublishDiagnosticLevel, PublishError, PublishHandle, PublishOptions, PublishResult,
@@ -249,6 +249,15 @@ pub struct HierarchyEntry {
     pub is_prefab_instance: bool,
 }
 
+/// Kind of convenience child entity to spawn attached to a rig socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketAttachmentSpawnKind {
+    /// Child with `SvgSocketAttachment` + `Collider2d` (via `spawn_svg_socket_collider`).
+    Collider,
+    /// Child with `SvgSocketAttachment` + `LightOccluder2d`.
+    Occluder,
+}
+
 /// Resolved metadata for an entity's [`SvgRigInstance`] component in the Inspector.
 #[derive(Debug, Clone)]
 pub struct InspectedSvgRig {
@@ -259,6 +268,8 @@ pub struct InspectedSvgRig {
     pub available_skins: Vec<(SkinId, String)>,
     /// Available slots `(SlotId, slot_name, default_variant, Vec<(VariantId, variant_name)>)`.
     pub available_slots: Vec<(SlotId, String, Option<VariantId>, Vec<(VariantId, String)>)>,
+    /// Available sockets `(SocketId, name)` from the loaded/inline rig.
+    pub available_sockets: Vec<(SocketId, String)>,
     pub component_count: usize,
     pub binding_diagnostics: Vec<String>,
 }
@@ -320,6 +331,12 @@ pub struct InspectedEntity {
     pub svg_rig_instance: Option<InspectedSvgRig>,
     pub svg_animator: Option<InspectedSvgAnimator>,
     pub svg_node_overrides: Option<SvgNodeOverrides>,
+    pub svg_2d: Option<Svg2d>,
+    /// Relative VFS asset path of `svg_2d.asset` when assigned (e.g. `"hero.svg"`).
+    pub svg_2d_asset_path: Option<String>,
+    pub svg_socket_attachment: Option<SvgSocketAttachment>,
+    /// Sockets `(SocketId, name)` defined on this entity's parent `SvgRigInstance` (if any).
+    pub parent_rig_sockets: Vec<(SocketId, String)>,
     pub script_data: Option<ScriptData>,
     /// Exported script types (`(type_name, ScriptTypeKind, allow_multiple)`) from currently loaded script modules.
     pub available_script_types: Vec<(String, ScriptTypeKind, bool)>,
@@ -5297,9 +5314,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         let sprite_resolved_size = sprite.as_ref().map(|s| {
             resolve_sprite_world_size(s, world.resource::<AssetServer>(), sprite_ppu)
         });
+        let svg_2d_ref = world.get::<Svg2d>(entity);
+        let svg_2d = svg_2d_ref.cloned();
+        let svg_2d_asset_path = svg_2d_ref
+            .and_then(|s| s.asset.as_ref())
+            .and_then(|h| world.resource::<AssetServer>().and_then(|srv| srv.path(h.id())))
+            .map(|p| p.path().as_str().to_string());
         let svg_diagnostics: Vec<String> = sprite
             .as_ref()
             .and_then(|s| s.svg.as_ref())
+            .or_else(|| svg_2d_ref.and_then(|s| s.asset.as_ref()))
             .and_then(|h| {
                 world
                     .resource::<AssetServer>()
@@ -5307,16 +5331,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             })
             .map(|asset| asset.diagnostics.iter().map(|d| format!("{d:?}")).collect())
             .unwrap_or_default();
-        let svg_2d = world.get::<replicant::Svg2d>(entity);
         let svg_overrides_ref = world.get::<SvgNodeOverrides>(entity);
         let sprite_occluder_segments: Option<Vec<[Vec2; 2]>> =
-            if sprite.is_some() || svg_2d.is_some() {
+            if sprite.is_some() || svg_2d_ref.is_some() {
                 let mut segs = Vec::new();
                 LightOccluder2d::default()
                     .with_match_sprite(true)
                     .resolve_segments_with_assets_and_overrides(
                         sprite.as_ref(),
-                        svg_2d,
+                        svg_2d_ref,
                         svg_overrides_ref,
                         world.resource::<AssetServer>(),
                         &mut segs,
@@ -5390,6 +5413,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                         .collect()
                 })
                 .unwrap_or_default();
+            let available_sockets = rig_asset
+                .map(|r| r.sockets.iter().map(|s| (s.id, s.name.clone())).collect())
+                .unwrap_or_default();
             let component_count = rig_asset.map_or(0, |r| r.components.len());
             let binding_diagnostics = instance
                 .state
@@ -5403,6 +5429,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                 rig_name,
                 available_skins,
                 available_slots,
+                available_sockets,
                 component_count,
                 binding_diagnostics,
             }
@@ -5489,6 +5516,23 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             }
         });
         let svg_node_overrides = world.get::<SvgNodeOverrides>(entity).cloned();
+        let svg_socket_attachment = world.get::<SvgSocketAttachment>(entity).copied();
+        let parent_rig_sockets: Vec<(SocketId, String)> = parent
+            .and_then(|p| world.get::<SvgRigInstance>(p))
+            .and_then(|inst| {
+                let rig_asset: Option<&replicant_svg_anim::SvgRigAsset> =
+                    if let Some(ref inline) = inst.inline_rig {
+                        Some(inline)
+                    } else if let Some(ref h) = inst.rig {
+                        world
+                            .resource::<AssetServer>()
+                            .and_then(|srv| srv.get::<SvgRig>(h.id()).map(|r| &r.0))
+                    } else {
+                        None
+                    };
+                rig_asset.map(|r| r.sockets.iter().map(|s| (s.id, s.name.clone())).collect())
+            })
+            .unwrap_or_default();
         let script_data = world.get::<ScriptData>(entity).cloned();
 
         let mut available_script_types = Vec::new();
@@ -5530,9 +5574,11 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                             | TYPE_NAME_LIGHT_OCCLUDER_2D
                             | TYPE_NAME_COLLIDER_2D
                             | TYPE_NAME_COLLIDER_3D
+                            | TYPE_NAME_SVG_2D
                             | TYPE_NAME_SVG_RIG_INSTANCE
                             | TYPE_NAME_SVG_ANIMATOR
                             | TYPE_NAME_SVG_NODE_OVERRIDES
+                            | TYPE_NAME_SVG_SOCKET_ATTACHMENT
                             | TYPE_NAME_SCRIPT_DATA
                     ) {
                         continue;
@@ -5599,6 +5645,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             svg_rig_instance,
             svg_animator,
             svg_node_overrides,
+            svg_2d,
+            svg_2d_asset_path,
+            svg_socket_attachment,
+            parent_rig_sockets,
             script_data,
             available_script_types,
             script_schemas,
@@ -6360,6 +6410,96 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         {
             anim.seek_base_layer(time);
         }
+    }
+
+    /// Assigns or clears the `.svg` asset handle on `entity`'s standalone [`Svg2d`] component.
+    pub fn set_svg_2d_asset(
+        &mut self,
+        entity: Entity,
+        rel_path: Option<&str>,
+    ) -> Result<(), String> {
+        let (old_svg, next_svg, status) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_svg = app
+                .world()
+                .get::<Svg2d>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an Svg2d component".to_string())?;
+            let mut next_svg = old_svg.clone();
+            let status = if let Some(rel) = rel_path {
+                let norm = rel.replace('\\', "/");
+                let handle = app
+                    .world_mut()
+                    .resource_mut::<AssetServer>()
+                    .ok_or_else(|| "AssetServer resource missing".to_string())?
+                    .load_str::<replicant::assets::SvgAsset>(&norm)
+                    .map_err(|e| format!("Failed to load SVG '{norm}': {e}"))?;
+                next_svg.asset = Some(handle);
+                format!("Assigned Svg2d asset '{norm}'")
+            } else {
+                next_svg.asset = None;
+                "Cleared Svg2d asset".to_string()
+            };
+            (old_svg, next_svg, status)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::<Svg2d>::new(entity, Some(old_svg), Some(next_svg))
+                .with_label("Set Svg2d Asset"),
+        ))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Spawns a child entity parented to `parent` with an [`SvgSocketAttachment`] bound to
+    /// `socket_id`, plus either a [`Collider2d`] (via [`spawn_svg_socket_collider`]) or a
+    /// [`LightOccluder2d`]. Selects the newly spawned child entity.
+    pub fn spawn_socket_attachment_child(
+        &mut self,
+        parent: Entity,
+        socket_id: SocketId,
+        socket_name: &str,
+        kind: SocketAttachmentSpawnKind,
+    ) -> Result<Entity, String> {
+        let app = self
+            .app
+            .as_mut()
+            .ok_or_else(|| "EngineHost not initialized".to_string())?;
+        let world = app.world_mut();
+        let parent_member = world.get::<SceneMember>(parent).copied();
+        let attachment = SvgSocketAttachment::new(socket_id);
+        let (child, label) = match kind {
+            SocketAttachmentSpawnKind::Collider => {
+                let col = Collider2d::new(replicant::collision_core::Shape2d::box_half_extents(
+                    Vec2::splat(0.25),
+                ));
+                let e = spawn_svg_socket_collider(world, parent, attachment, col)
+                    .map_err(|e| format!("Failed to spawn socket collider: {e}"))?;
+                (e, format!("{socket_name} Collider"))
+            }
+            SocketAttachmentSpawnKind::Occluder => {
+                let e = spawn_spatial(world, Transform::IDENTITY);
+                set_parent(world, e, parent)
+                    .map_err(|e| format!("Failed to parent socket occluder: {e}"))?;
+                world
+                    .add_component(e, attachment)
+                    .map_err(|e| format!("Failed to attach SvgSocketAttachment: {e}"))?;
+                world
+                    .add_component(e, LightOccluder2d::rect(Vec2::splat(0.5)))
+                    .map_err(|e| format!("Failed to attach LightOccluder2d: {e}"))?;
+                (e, format!("{socket_name} Occluder"))
+            }
+        };
+        let _ = world.add_component(child, Name::new(label.clone()));
+        if let Some(member) = parent_member {
+            let _ = world.add_component(child, member);
+        }
+        self.select_entity(Some(child));
+        self.ui_dirty = true;
+        self.last_status = Some(format!("Spawned socket attachment '{label}'"));
+        Ok(child)
     }
 
     /// Clears all runtime entries on `entity`'s [`SvgNodeOverrides`] via an undoable command.

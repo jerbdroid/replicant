@@ -13,14 +13,15 @@ use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
     TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
-    TYPE_NAME_SPRITE_SLICE, TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES,
-    TYPE_NAME_SVG_RIG_INSTANCE,
+    TYPE_NAME_SPRITE_SLICE, TYPE_NAME_SVG_2D, TYPE_NAME_SVG_ANIMATOR,
+    TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE, TYPE_NAME_SVG_SOCKET_ATTACHMENT,
 };
 use replicant::{
     Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d,
-    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, SvgAnimator, SvgNodeOverrides,
-    SvgRigInstance, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
+    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAnimator, SvgNodeOverrides,
+    SvgRig, SvgRigInstance, SvgSocketAttachment, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
+use replicant_svg_anim::SocketId;
 
 use crate::commands::{EditorCommand, SetComponentCommand};
 use crate::viewport::ViewportMode;
@@ -129,6 +130,19 @@ impl EditorComponentRegistry {
                         Some(Sprite::solid(Vec2::ONE, Color::rgba(120, 190, 250, 255))),
                     )
                     .with_label("Add Sprite"),
+                )
+            },
+        });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_2D,
+            display_name: "Svg2d",
+            category: "2D",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<Svg2d>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(Svg2d::default()))
+                        .with_label("Add Svg2d"),
                 )
             },
         });
@@ -252,6 +266,40 @@ impl EditorComponentRegistry {
                 )
             },
         });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_SOCKET_ATTACHMENT,
+            display_name: "SvgSocketAttachment",
+            category: "2D SVG Animation",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<SvgSocketAttachment>(e),
+            add_default_cmd: |e, world| {
+                // Default to the first socket defined on the parent entity's SvgRigInstance if any.
+                let default_socket_id = world
+                    .get::<replicant::Parent>(e)
+                    .and_then(|p| world.get::<SvgRigInstance>(p.entity()))
+                    .and_then(|inst| {
+                        let rig_ref = if let Some(ref inline) = inst.inline_rig {
+                            Some(inline)
+                        } else if let Some(ref h) = inst.rig {
+                            world
+                                .resource::<replicant::assets::AssetServer>()
+                                .and_then(|srv| srv.get::<SvgRig>(h.id()).map(|r| &r.0))
+                        } else {
+                            None
+                        };
+                        rig_ref.and_then(|r| r.sockets.first().map(|s| s.id))
+                    })
+                    .unwrap_or_else(|| SocketId::new(1));
+                Box::new(
+                    SetComponentCommand::new(
+                        e,
+                        None,
+                        Some(SvgSocketAttachment::new(default_socket_id)),
+                    )
+                    .with_label("Add SvgSocketAttachment"),
+                )
+            },
+        });
 
         // 2D lighting
         reg.register(EditorComponentDesc {
@@ -274,10 +322,12 @@ impl EditorComponentRegistry {
             domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<LightOccluder2d>(e),
             add_default_cmd: |e, world| {
-                // Match sibling Sprite shape & bounds when available so new occluders align
-                // immediately and continue following sprite edits.
+                // Match sibling Sprite or standalone Svg2d shape & bounds when available so new
+                // occluders align immediately and continue following sprite/SVG edits.
                 let occluder = if let Some(sprite) = world.get::<Sprite>(e) {
                     LightOccluder2d::from_sprite(sprite).with_match_sprite(true)
+                } else if world.has::<Svg2d>(e) {
+                    LightOccluder2d::rect(Vec2::ONE).with_match_sprite(true)
                 } else {
                     LightOccluder2d::rect(Vec2::ONE)
                 };
@@ -296,7 +346,7 @@ impl EditorComponentRegistry {
             domain: ComponentDomain::Only2D,
             is_present: |w, e| w.has::<Collider2d>(e),
             add_default_cmd: |e, world| {
-                // Match sibling Sprite bounds when available for instant WYSIWYG alignment.
+                // Match sibling Sprite or standalone Svg2d bounds when available for instant WYSIWYG alignment.
                 let shape = if let Some(sprite) = world.get::<Sprite>(e) {
                     let size = sprite.custom_size.unwrap_or(Vec2::ONE);
                     match sprite.shape {
@@ -308,6 +358,26 @@ impl EditorComponentRegistry {
                         }
                         _ => Shape2d::box_half_extents(size * 0.5),
                     }
+                } else if let Some(svg) = world.get::<Svg2d>(e) {
+                    let size = svg
+                        .size
+                        .or_else(|| {
+                            svg.asset.as_ref().and_then(|h| {
+                                world
+                                    .resource::<replicant::assets::AssetServer>()
+                                    .and_then(|srv| srv.get::<replicant::assets::SvgAsset>(h.id()))
+                                    .map(|asset| {
+                                        let vb = if !asset.view_box.is_empty() {
+                                            asset.view_box
+                                        } else {
+                                            asset.content_bounds
+                                        };
+                                        (vb.size() * svg.units_per_svg_unit).max(Vec2::splat(0.1))
+                                    })
+                            })
+                        })
+                        .unwrap_or(Vec2::ONE);
+                    Shape2d::box_half_extents(size * 0.5)
                 } else {
                     Shape2d::box_half_extents(Vec2::splat(0.5))
                 };
@@ -662,5 +732,80 @@ mod tests {
         assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_RIG_INSTANCE));
         assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_ANIMATOR));
         assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_NODE_OVERRIDES));
+    }
+
+    #[test]
+    fn registry_supports_standalone_svg2d_and_socket_attachment_defaults() {
+        use replicant_svg_anim::{ComponentId, SvgRigAsset, SvgRigComponent, SvgSocket, Transform2D};
+
+        let reg = EditorComponentRegistry::with_builtins();
+        let mut world = World::new();
+
+        // Standalone Svg2d entity: LightOccluder2d defaults to match_sprite=true and Collider2d
+        // aligns to Svg2d explicit size.
+        let parent = spawn_spatial(&mut world, Transform::IDENTITY);
+        let avail = reg.available_for_mode(&world, parent, ViewportMode::Mode2D);
+        assert!(avail.iter().any(|e| e.type_name == TYPE_NAME_SVG_2D));
+        assert!(
+            avail
+                .iter()
+                .any(|e| e.type_name == TYPE_NAME_SVG_SOCKET_ATTACHMENT)
+        );
+
+        world
+            .add_component(parent, Svg2d::default().with_size(Vec2::new(6.0, 4.0)))
+            .unwrap();
+        let mut add_occ = (reg
+            .get(TYPE_NAME_LIGHT_OCCLUDER_2D)
+            .unwrap()
+            .add_default_cmd)(parent, &world);
+        add_occ.apply(&mut world).unwrap();
+        assert!(
+            world.get::<LightOccluder2d>(parent).unwrap().match_sprite,
+            "LightOccluder2d added to standalone Svg2d should enable match_sprite"
+        );
+
+        let mut add_col = (reg.get(TYPE_NAME_COLLIDER_2D).unwrap().add_default_cmd)(parent, &world);
+        add_col.apply(&mut world).unwrap();
+        assert_eq!(
+            world.get::<Collider2d>(parent).unwrap().shape,
+            replicant::collision_core::ShapeSource2d::Inline(Shape2d::box_half_extents(Vec2::new(
+                3.0, 2.0
+            )))
+        );
+
+        // Parent with inline rig socket: child SvgSocketAttachment defaults to that socket ID.
+        let mut rig = SvgRigAsset::new("Hero", "hero.svg");
+        let comp_id = ComponentId::new(1);
+        rig.components.push(SvgRigComponent {
+            id: comp_id,
+            label: "hand".into(),
+            binding: replicant_svg_anim::SvgNodeBinding::BySvgId("hand".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        });
+        rig.sockets.push(SvgSocket {
+            id: SocketId::new(42),
+            name: "weapon_tip".into(),
+            component: comp_id,
+            local_offset: Transform2D::IDENTITY,
+        });
+        world
+            .add_component(parent, SvgRigInstance::from_inline(rig))
+            .unwrap();
+
+        let child = spawn_spatial(&mut world, Transform::IDENTITY);
+        replicant::set_parent(&mut world, child, parent).unwrap();
+        let mut add_att = (reg
+            .get(TYPE_NAME_SVG_SOCKET_ATTACHMENT)
+            .unwrap()
+            .add_default_cmd)(child, &world);
+        add_att.apply(&mut world).unwrap();
+        let att = world
+            .get::<SvgSocketAttachment>(child)
+            .expect("SvgSocketAttachment attached");
+        assert_eq!(att.socket_id, SocketId::new(42));
     }
 }

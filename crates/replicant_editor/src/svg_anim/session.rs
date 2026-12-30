@@ -7,9 +7,10 @@ use glam::Vec2;
 use replicant_svg::SvgDocument;
 use replicant_svg_anim::{
     ClipId, ComponentId, EventKind, Interpolation, LayerBlendMode, PreviewOutput,
-    RigBindingDiagnostic, RotationMode, SkinId, SlotId, SvgAnimClip, SvgAnimEvent, SvgAnimLayer,
-    SvgAnimTrack, SvgKeyframe, SvgNodeBinding, SvgPoseEvaluator, SvgRigAsset, SvgRigRuntimeState,
-    SvgSkin, SvgTrackData, SvgTrackTarget, Transform2D, VariantId, apply_pose_to_runtime_state,
+    RigBindingDiagnostic, RotationMode, SkinId, SlotId, SocketId, SvgAnimClip, SvgAnimEvent,
+    SvgAnimLayer, SvgAnimTrack, SvgKeyframe, SvgNodeBinding, SvgPoseEvaluator, SvgRigAsset,
+    SvgRigRuntimeState, SvgSkin, SvgSocket, SvgTrackData, SvgTrackTarget, Transform2D, VariantId,
+    apply_pose_to_runtime_state,
 };
 
 /// Active authoring mode (Setup edits rig only; Animate edits clips only).
@@ -378,6 +379,7 @@ pub struct SvgAnimEditorSession {
     pub looping: bool,
     pub active_skin: Option<SkinId>,
     pub selected_component: Option<ComponentId>,
+    pub selected_socket: Option<SocketId>,
     pub locked_components: HashSet<ComponentId>,
     pub collapsed_components: HashSet<ComponentId>,
     pub solo_components: Vec<ComponentId>,
@@ -408,6 +410,7 @@ impl SvgAnimEditorSession {
             looping: true,
             active_skin,
             selected_component,
+            selected_socket: None,
             locked_components: HashSet::new(),
             collapsed_components: HashSet::new(),
             solo_components: Vec::new(),
@@ -607,6 +610,11 @@ impl SvgAnimEditorSession {
         if self.selected_component == Some(comp_id) {
             self.selected_component = self.rig.components.first().map(|c| c.id);
         }
+        if let Some(sel_sock) = self.selected_socket
+            && self.rig.socket(sel_sock).is_none()
+        {
+            self.selected_socket = self.rig.sockets.first().map(|s| s.id);
+        }
         self.locked_components.remove(&comp_id);
         self.collapsed_components.remove(&comp_id);
         self.solo_components.retain(|&c| c != comp_id);
@@ -646,6 +654,11 @@ impl SvgAnimEditorSession {
             .is_some_and(|sel| missing.contains(&sel))
         {
             self.selected_component = self.rig.components.first().map(|c| c.id);
+        }
+        if let Some(sel_sock) = self.selected_socket
+            && self.rig.socket(sel_sock).is_none()
+        {
+            self.selected_socket = self.rig.sockets.first().map(|s| s.id);
         }
         for cid in &missing {
             self.locked_components.remove(cid);
@@ -985,6 +998,179 @@ impl SvgAnimEditorSession {
             self.active_skin = self.rig.skins.first().map(|s| s.id);
         }
         true
+    }
+
+    /// Creates a new attachment [`SvgSocket`] bound to `component` (undoable),
+    /// initialized at the bound component's node-local `pivot` so it sits on the
+    /// bone's artwork rather than at SVG viewBox origin `(0, 0)`.
+    pub fn add_socket(
+        &mut self,
+        component: ComponentId,
+        name: Option<String>,
+    ) -> Option<SocketId> {
+        let initial_pivot = self.rig.component(component)?.pivot;
+        let next_raw = self
+            .rig
+            .sockets
+            .iter()
+            .map(|s| s.id.raw())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = SocketId::new(next_raw);
+        let socket_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("socket_{next_raw}"));
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        after.sockets.push(SvgSocket {
+            id,
+            name: socket_name,
+            component,
+            local_offset: Transform2D::from_translation(initial_pivot),
+        });
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Add Socket".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        self.selected_socket = Some(id);
+        Some(id)
+    }
+
+    /// Renames an existing [`SvgSocket`] (undoable).
+    pub fn rename_socket(&mut self, socket_id: SocketId, new_name: impl Into<String>) -> bool {
+        let trimmed = new_name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(existing) = self.rig.socket(socket_id) else {
+            return false;
+        };
+        if existing.name == trimmed {
+            return false;
+        }
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        if let Some(s) = after.sockets.iter_mut().find(|s| s.id == socket_id) {
+            s.name = trimmed;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Rename Socket".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Deletes an [`SvgSocket`] by `socket_id` (undoable).
+    pub fn delete_socket(&mut self, socket_id: SocketId) -> bool {
+        if self.rig.socket(socket_id).is_none() {
+            return false;
+        }
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        after.sockets.retain(|s| s.id != socket_id);
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Delete Socket".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self.selected_socket == Some(socket_id) {
+            self.selected_socket = self.rig.sockets.first().map(|s| s.id);
+        }
+        true
+    }
+
+    /// Rebinds an [`SvgSocket`] to a different rig bone/component (undoable),
+    /// shifting `local_offset.translation` by `(new_pivot - old_pivot)` so the socket
+    /// moves onto the newly bound bone while preserving any relative offset.
+    pub fn set_socket_component(&mut self, socket_id: SocketId, component: ComponentId) -> bool {
+        let Some(new_pivot) = self.rig.component(component).map(|c| c.pivot) else {
+            return false;
+        };
+        let Some(existing) = self.rig.socket(socket_id) else {
+            return false;
+        };
+        if existing.component == component {
+            return false;
+        }
+        let old_pivot = self
+            .rig
+            .component(existing.component)
+            .map_or(Vec2::ZERO, |c| c.pivot);
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        if let Some(s) = after.sockets.iter_mut().find(|s| s.id == socket_id) {
+            s.component = component;
+            s.local_offset.translation += new_pivot - old_pivot;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Rebind Socket Bone".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Updates an [`SvgSocket`]'s local offset transform (undoable).
+    pub fn set_socket_local_offset(&mut self, socket_id: SocketId, offset: Transform2D) -> bool {
+        let Some(existing) = self.rig.socket(socket_id) else {
+            return false;
+        };
+        if existing.local_offset == offset {
+            return false;
+        }
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        if let Some(s) = after.sockets.iter_mut().find(|s| s.id == socket_id) {
+            s.local_offset = offset;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Edit Socket Offset".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Commits an interactive rig edit (such as dragging a socket on the canvas) as a single
+    /// undoable [`SvgAnimCommand::ModifyRig`] entry.
+    pub fn commit_rig_snapshot(&mut self, description: impl Into<String>, before: SvgRigAsset) {
+        if self.rig == before {
+            return;
+        }
+        let after = self.rig.clone();
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: description.into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
     }
 
     /// Creates a new animation clip, activates it, and records an undo entry.
@@ -1764,4 +1950,77 @@ fn move_key_vec<T: Clone>(keys: &mut Vec<SvgKeyframe<T>>, from_time: f32, to_tim
     keys.push(moved_key);
     keys.sort_by(|a, b| a.time.total_cmp(&b.time));
     true
+}
+
+#[cfg(test)]
+mod socket_authoring_tests {
+    use super::*;
+    use replicant_svg_anim::SvgRigComponent;
+
+    #[test]
+    fn socket_crud_rebind_offset_and_undo_redo() {
+        let mut rig = SvgRigAsset::new("Hero", "hero.svg");
+        let c1 = ComponentId::new(1);
+        let c2 = ComponentId::new(2);
+        rig.components.push(SvgRigComponent {
+            id: c1,
+            label: "torso".into(),
+            binding: SvgNodeBinding::BySvgId("torso".into()),
+            parent: None,
+            pivot: Vec2::new(100.0, 200.0),
+            default_visible: true,
+            tags: Vec::new(),
+        });
+        rig.components.push(SvgRigComponent {
+            id: c2,
+            label: "hand".into(),
+            binding: SvgNodeBinding::BySvgId("hand".into()),
+            parent: None,
+            pivot: Vec2::new(160.0, 240.0),
+            default_visible: true,
+            tags: Vec::new(),
+        });
+
+        let mut session = SvgAnimEditorSession::new(rig, None);
+        let sid = session.add_socket(c1, Some("sword_mount".into())).unwrap();
+        assert_eq!(session.selected_socket, Some(sid));
+        assert_eq!(session.rig.sockets.len(), 1);
+        assert_eq!(session.rig.socket(sid).unwrap().name, "sword_mount");
+        assert_eq!(
+            session.rig.socket(sid).unwrap().local_offset,
+            Transform2D::from_translation(Vec2::new(100.0, 200.0))
+        );
+
+        assert!(session.rename_socket(sid, "blade_tip"));
+        assert_eq!(session.rig.socket(sid).unwrap().name, "blade_tip");
+
+        assert!(session.set_socket_component(sid, c2));
+        assert_eq!(session.rig.socket(sid).unwrap().component, c2);
+        assert_eq!(
+            session.rig.socket(sid).unwrap().local_offset,
+            Transform2D::from_translation(Vec2::new(160.0, 240.0))
+        );
+
+        let offset = Transform2D {
+            translation: Vec2::new(12.5, -4.0),
+            rotation: 0.5,
+            scale: Vec2::new(1.2, 0.8),
+        };
+        assert!(session.set_socket_local_offset(sid, offset));
+        assert_eq!(session.rig.socket(sid).unwrap().local_offset, offset);
+
+        // Undo offset -> back to rebind pivot, then redo.
+        assert!(session.undo().is_some());
+        assert_eq!(
+            session.rig.socket(sid).unwrap().local_offset,
+            Transform2D::from_translation(Vec2::new(160.0, 240.0))
+        );
+        assert!(session.redo().is_some());
+        assert_eq!(session.rig.socket(sid).unwrap().local_offset, offset);
+
+        // Delete socket and verify selection cleared.
+        assert!(session.delete_socket(sid));
+        assert!(session.rig.sockets.is_empty());
+        assert_eq!(session.selected_socket, None);
+    }
 }

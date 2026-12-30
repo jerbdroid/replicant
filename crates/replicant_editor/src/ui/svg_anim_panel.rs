@@ -24,8 +24,9 @@ use replicant_svg::{
 };
 use replicant_svg_anim::{
     ClipId, ComponentId, EventKind, Interpolation, ResolvedNodeOutput, ResolvedRigCache,
-    RigBindingDiagnostic, SvgAnimClip, SvgAnimEvent, SvgNodeBinding, SvgRigAsset, SvgTrackData,
-    SvgTrackTarget, Transform2D, invert_affine2_checked, sample_rotation, sample_vec2,
+    RigBindingDiagnostic, SocketId, SvgAnimClip, SvgAnimEvent, SvgNodeBinding, SvgRigAsset,
+    SvgTrackData, SvgTrackTarget, Transform2D, compose_local_animation_transform,
+    invert_affine2_checked, sample_rotation, sample_vec2,
 };
 
 use crate::svg_anim::{
@@ -110,11 +111,23 @@ struct CanvasGizmoDrag {
     current_pivot: Vec2,
 }
 
+/// Active interactive drag state for repositioning a rig socket on the SVG canvas.
+#[derive(Debug, Clone)]
+struct SocketCanvasDrag {
+    socket_id: SocketId,
+    before_rig: SvgRigAsset,
+    start_doc_pt: Vec2,
+    start_offset: Transform2D,
+    /// Inverse of the bound bone's animated document transform (`(eff_tf * rest_world)^-1`).
+    bone_doc_to_local: Option<Affine2>,
+}
+
 /// Active inline rename target in [`SvgAnimStudioPanel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InlineRenameTarget {
     Event(usize),
     Component(ComponentId),
+    Socket(SocketId),
     Clip(ClipId),
     ClipFrames(ClipId),
 }
@@ -180,6 +193,7 @@ pub struct SvgAnimStudioPanel {
     status_message: Option<String>,
     last_canvas_tf: Rc<RefCell<Option<CanvasViewportTransform>>>,
     active_drag: Option<CanvasGizmoDrag>,
+    active_socket_drag: Option<SocketCanvasDrag>,
     last_timeline_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     last_timeline_body_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     last_dopesheet_row_ids: Rc<RefCell<Vec<ComponentId>>>,
@@ -191,6 +205,7 @@ pub struct SvgAnimStudioPanel {
     rename_focus: Option<FocusHandle>,
     panel_focus: Option<FocusHandle>,
     parent_picker_open: bool,
+    socket_bone_picker_open: bool,
     select_mode: SvgSelectMode,
     hovered_list_component: Option<ComponentId>,
     hovered_canvas_component: Option<ComponentId>,
@@ -211,6 +226,7 @@ impl SvgAnimStudioPanel {
             status_message: None,
             last_canvas_tf: Rc::new(RefCell::new(None)),
             active_drag: None,
+            active_socket_drag: None,
             last_timeline_bounds: Rc::new(RefCell::new(None)),
             last_timeline_body_bounds: Rc::new(RefCell::new(None)),
             last_dopesheet_row_ids: Rc::new(RefCell::new(Vec::new())),
@@ -222,6 +238,7 @@ impl SvgAnimStudioPanel {
             rename_focus: None,
             panel_focus: None,
             parent_picker_open: false,
+            socket_bone_picker_open: false,
             select_mode: SvgSelectMode::Group,
             hovered_list_component: None,
             hovered_canvas_component: None,
@@ -378,7 +395,7 @@ impl SvgAnimStudioPanel {
     ) {
         let fh = self.ensure_rename_focus(cx);
         window.focus(&fh, cx);
-        let mut input = InlineTextInput::new(current_name);
+        let mut input = InlineTextInput::new(current_name.to_string());
         input.select_all();
         self.active_rename = Some(ActiveInlineRename {
             target: InlineRenameTarget::Event(event_index),
@@ -396,10 +413,28 @@ impl SvgAnimStudioPanel {
     ) {
         let fh = self.ensure_rename_focus(cx);
         window.focus(&fh, cx);
-        let mut input = InlineTextInput::new(current_name);
+        let mut input = InlineTextInput::new(current_name.to_string());
         input.select_all();
         self.active_rename = Some(ActiveInlineRename {
             target: InlineRenameTarget::Clip(clip_id),
+            input,
+        });
+        cx.notify();
+    }
+
+    fn start_socket_rename(
+        &mut self,
+        socket_id: SocketId,
+        current_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fh = self.ensure_rename_focus(cx);
+        window.focus(&fh, cx);
+        let mut input = InlineTextInput::new(current_name.to_string());
+        input.select_all();
+        self.active_rename = Some(ActiveInlineRename {
+            target: InlineRenameTarget::Socket(socket_id),
             input,
         });
         cx.notify();
@@ -452,6 +487,17 @@ impl SvgAnimStudioPanel {
                                 .map(|c| c.label.clone())
                                 .unwrap_or_default();
                             self.status_message = Some(format!("Renamed component to '{updated}'"));
+                        }
+                    }
+                    InlineRenameTarget::Socket(sid) => {
+                        if self.session.rename_socket(sid, text) {
+                            let updated = self
+                                .session
+                                .rig
+                                .socket(sid)
+                                .map(|s| s.name.clone())
+                                .unwrap_or_default();
+                            self.status_message = Some(format!("Renamed socket to '{updated}'"));
                         }
                     }
                     InlineRenameTarget::Clip(clip_id) => {
@@ -2216,6 +2262,506 @@ impl SvgAnimStudioPanel {
             }
         }
 
+        // Sockets section (rig attachment points for modular hitboxes, occluders, weapons, VFX).
+        let mut sockets_box = div().flex().flex_col().gap(px(4.0));
+        if self.session.rig.sockets.is_empty() {
+            sockets_box = sockets_box.child(
+                div()
+                    .text_color(rgb(0x6b7280))
+                    .child("No sockets. Click + New to bind a socket to the selected bone."),
+            );
+        } else {
+            for sock in &self.session.rig.sockets {
+                let sid = sock.id;
+                let sname = sock.name.clone();
+                let is_sel = self.session.selected_socket == Some(sid);
+                let bone_label = self
+                    .session
+                    .rig
+                    .component(sock.component)
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| format!("<missing #{}>", sock.component.raw()));
+                let is_renaming = self
+                    .active_rename
+                    .as_ref()
+                    .is_some_and(|r| r.target == InlineRenameTarget::Socket(sid));
+
+                let name_el = if is_renaming {
+                    let fh = self
+                        .rename_focus
+                        .clone()
+                        .unwrap_or_else(|| cx.focus_handle());
+                    let styled = self
+                        .active_rename
+                        .as_ref()
+                        .map(|r| r.input.styled_text());
+                    div()
+                        .id(("svg_sock_rename_input", sid.raw() as usize))
+                        .track_focus(&fh)
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(0x111827))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .text_color(rgb(0xffffff))
+                        .on_key_down(cx.listener(|this, ev, _, cx| {
+                            cx.stop_propagation();
+                            this.handle_inline_rename_key(ev, cx);
+                        }))
+                        .when_some(styled, |d, s| d.child(s))
+                } else {
+                    let sname_click = sname.clone();
+                    div()
+                        .id(("svg_sock_name", sid.raw() as usize))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .text_color(if is_sel {
+                            rgb(0xfef08a)
+                        } else {
+                            rgb(0xe5e7eb)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.start_socket_rename(sid, &sname_click, window, cx);
+                                } else {
+                                    this.session.selected_socket = Some(sid);
+                                    this.socket_bone_picker_open = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(format!("◆ {sname}"))
+                };
+
+                sockets_box = sockets_box.child(
+                    div()
+                        .id(("svg_sock_row", sid.raw() as usize))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(5.0))
+                        .py(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(if is_sel {
+                            rgb(0x2a3347)
+                        } else {
+                            rgb(0x23252e)
+                        })
+                        .border_1()
+                        .border_color(if is_sel {
+                            rgb(0xf59e0b)
+                        } else {
+                            rgb(0x2d3039)
+                        })
+                        .child(name_el)
+                        .child(
+                            div()
+                                .text_color(rgb(0x9ca3af))
+                                .child(format!("→ {bone_label}")),
+                        )
+                        .child(
+                            div()
+                                .id(("svg_sock_ren_btn", sid.raw() as usize))
+                                .px(px(3.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(0x374151))
+                                .text_color(rgb(0xe5e7eb))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.start_socket_rename(sid, &sname, window, cx);
+                                    }),
+                                )
+                                .child("Ren"),
+                        )
+                        .child(
+                            div()
+                                .id(("svg_sock_del", sid.raw() as usize))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .bg(rgb(0x7f1d1d))
+                                .text_color(rgb(0xfecaca))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.active_rename = None;
+                                        this.socket_bone_picker_open = false;
+                                        if this.session.delete_socket(sid) {
+                                            this.status_message = Some("Deleted socket".into());
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+
+        // Selected socket transform & bone binding sub-inspector.
+        if let Some(sel_sid) = self.session.selected_socket
+            && let Some(sock) = self.session.rig.socket(sel_sid).cloned()
+        {
+            let bone_label = self
+                .session
+                .rig
+                .component(sock.component)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| format!("<missing #{}>", sock.component.raw()));
+            let offset = sock.local_offset;
+            let deg = offset.rotation.to_degrees();
+
+            let mut detail = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(6.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x1f222c))
+                .border_1()
+                .border_color(rgb(0x374151))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0xfef08a))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} (id:{})", sock.name, sel_sid.raw())),
+                        )
+                        .child(
+                            div()
+                                .id("svg_sock_reset_tf")
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(0x374151))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let pivot = this
+                                            .session
+                                            .rig
+                                            .socket(sel_sid)
+                                            .and_then(|s| this.session.rig.component(s.component))
+                                            .map_or(Vec2::ZERO, |c| c.pivot);
+                                        this.session.set_socket_local_offset(
+                                            sel_sid,
+                                            Transform2D::from_translation(pivot),
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Reset"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(div().text_color(rgb(0x9ca3af)).child("Bone"))
+                        .child(
+                            div()
+                                .id("svg_sock_bone_toggle")
+                                .flex_1()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(if self.socket_bone_picker_open {
+                                    rgb(0x1d4ed8)
+                                } else {
+                                    rgb(0x2d3140)
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.socket_bone_picker_open =
+                                            !this.socket_bone_picker_open;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(bone_label),
+                        ),
+                );
+
+            if self.socket_bone_picker_open {
+                let mut picker = div()
+                    .id("svg_sock_bone_picker_scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .max_h(px(110.0))
+                    .overflow_y_scroll()
+                    .p(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(0x11131a))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6));
+                for comp in &self.session.rig.components {
+                    let cid = comp.id;
+                    let is_cur = cid == sock.component;
+                    picker = picker.child(
+                        div()
+                            .id(("svg_sock_bone_opt", cid.raw() as usize))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(2.0))
+                            .bg(if is_cur {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x18191e)
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.session.set_socket_component(sel_sid, cid);
+                                    this.socket_bone_picker_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(comp.label.clone()),
+                    );
+                }
+                detail = detail.child(picker);
+            }
+
+            let step_chip = |id: (&'static str, usize),
+                             label: &'static str,
+                             delta_fn: Box<dyn Fn(Transform2D) -> Transform2D + 'static>,
+                             cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(0x374151))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let next = delta_fn(offset);
+                            this.session.set_socket_local_offset(sel_sid, next);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
+
+            detail = detail
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0x9ca3af))
+                                .child(format!("X: {:.1}", offset.translation.x)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .child(step_chip(
+                                    ("svg_sock_x", 0),
+                                    "-10",
+                                    Box::new(|mut t| {
+                                        t.translation.x -= 10.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_x", 1),
+                                    "-1",
+                                    Box::new(|mut t| {
+                                        t.translation.x -= 1.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_x", 2),
+                                    "+1",
+                                    Box::new(|mut t| {
+                                        t.translation.x += 1.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_x", 3),
+                                    "+10",
+                                    Box::new(|mut t| {
+                                        t.translation.x += 10.0;
+                                        t
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0x9ca3af))
+                                .child(format!("Y: {:.1}", offset.translation.y)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .child(step_chip(
+                                    ("svg_sock_y", 0),
+                                    "-10",
+                                    Box::new(|mut t| {
+                                        t.translation.y -= 10.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_y", 1),
+                                    "-1",
+                                    Box::new(|mut t| {
+                                        t.translation.y -= 1.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_y", 2),
+                                    "+1",
+                                    Box::new(|mut t| {
+                                        t.translation.y += 1.0;
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_y", 3),
+                                    "+10",
+                                    Box::new(|mut t| {
+                                        t.translation.y += 10.0;
+                                        t
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0x9ca3af))
+                                .child(format!("Rot: {deg:.1}°")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .child(step_chip(
+                                    ("svg_sock_r", 0),
+                                    "-15°",
+                                    Box::new(|mut t| {
+                                        t.rotation -= 15.0f32.to_radians();
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_r", 1),
+                                    "-5°",
+                                    Box::new(|mut t| {
+                                        t.rotation -= 5.0f32.to_radians();
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_r", 2),
+                                    "+5°",
+                                    Box::new(|mut t| {
+                                        t.rotation += 5.0f32.to_radians();
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_r", 3),
+                                    "+15°",
+                                    Box::new(|mut t| {
+                                        t.rotation += 15.0f32.to_radians();
+                                        t
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0x9ca3af))
+                                .child(format!("Scale: ({:.2}, {:.2})", offset.scale.x, offset.scale.y)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.0))
+                                .child(step_chip(
+                                    ("svg_sock_s", 0),
+                                    "-0.1",
+                                    Box::new(|mut t| {
+                                        t.scale = (t.scale - Vec2::splat(0.1)).max(Vec2::splat(0.05));
+                                        t
+                                    }),
+                                    cx,
+                                ))
+                                .child(step_chip(
+                                    ("svg_sock_s", 1),
+                                    "+0.1",
+                                    Box::new(|mut t| {
+                                        t.scale += Vec2::splat(0.1);
+                                        t
+                                    }),
+                                    cx,
+                                )),
+                        ),
+                );
+            sockets_box = sockets_box.child(detail);
+        }
+
         div()
             .id("svg_inspector_scroll")
             .flex()
@@ -2236,6 +2782,48 @@ impl SvgAnimStudioPanel {
                     .child("Component Inspector"),
             )
             .child(selected_comp_section)
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(0x2d3039))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Sockets ({})", self.session.rig.sockets.len())),
+                    )
+                    .child(
+                        div()
+                            .id("svg_insp_new_socket")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x374151))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let target_comp = this
+                                        .session
+                                        .selected_component
+                                        .or_else(|| this.session.rig.components.first().map(|c| c.id));
+                                    if let Some(cid) = target_comp
+                                        && let Some(sid) = this.session.add_socket(cid, None)
+                                    {
+                                        this.socket_bone_picker_open = false;
+                                        this.status_message =
+                                            Some(format!("Created socket #{}", sid.raw()));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("+ New"),
+                    ),
+            )
+            .child(sockets_box)
             .child(
                 div()
                     .pt(px(6.0))
@@ -3388,6 +3976,49 @@ impl SvgAnimStudioPanel {
         let screen_pt = Vec2::new(f32::from(event.position.x), f32::from(event.position.y));
         let tool = self.session.tool;
 
+        // 0. Check if user clicked directly on a rig socket gizmo to select / drag it.
+        if !self.session.rig.sockets.is_empty() {
+            let rest_world = doc.compute_rest_world_transforms();
+            let mut best_sock: Option<(SocketId, f32, Affine2)> = None;
+            for sock in &self.session.rig.sockets {
+                let Some(c_idx) = self.session.rig.component_index(sock.component) else {
+                    continue;
+                };
+                let Some(node_idx) = cache.node_index(c_idx) else {
+                    continue;
+                };
+                let bone_delta = eval_node_accumulated_delta(&doc, &preview.outputs, node_idx);
+                let bone_doc_tf = bone_delta * rest_world[node_idx as usize];
+                let sock_tf = bone_doc_tf
+                    * compose_local_animation_transform(Vec2::ZERO, sock.local_offset);
+                let origin_doc = sock_tf.transform_point2(Vec2::ZERO);
+                let origin_px = {
+                    let p = tf.doc_to_screen(origin_doc);
+                    Vec2::new(f32::from(p.x), f32::from(p.y))
+                };
+                let dist = screen_pt.distance(origin_px);
+                if dist <= 11.0 && best_sock.is_none_or(|(_, bd, _)| dist < bd) {
+                    best_sock = Some((sock.id, dist, bone_doc_tf));
+                }
+            }
+            if let Some((sid, _, bone_doc_tf)) = best_sock
+                && let Some(sock) = self.session.rig.socket(sid).cloned()
+            {
+                self.session.selected_socket = Some(sid);
+                self.socket_bone_picker_open = false;
+                self.active_socket_drag = Some(SocketCanvasDrag {
+                    socket_id: sid,
+                    before_rig: self.session.rig.clone(),
+                    start_doc_pt: doc_pt,
+                    start_offset: sock.local_offset,
+                    bone_doc_to_local: invert_affine2_checked(bone_doc_tf),
+                });
+                self.status_message = Some(format!("Selected socket '{}' — drag to move", sock.name));
+                cx.notify();
+                return;
+            }
+        }
+
         // If a transform/pivot tool is active and a component is selected, check gizmo handles first.
         if tool != SvgAnimTool::Select
             && let Some(sel_cid) = self.session.selected_component
@@ -3482,6 +4113,32 @@ impl SvgAnimStudioPanel {
     }
 
     fn handle_canvas_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(ref sock_drag) = self.active_socket_drag {
+            if let Some(tf) = *self.last_canvas_tf.borrow() {
+                let cur_doc = tf.screen_to_doc(event.position);
+                let doc_delta = cur_doc - sock_drag.start_doc_pt;
+                let local_delta = sock_drag
+                    .bone_doc_to_local
+                    .map_or(doc_delta, |inv| inv.transform_vector2(doc_delta));
+                let mut next_offset = sock_drag.start_offset;
+                next_offset.translation = sock_drag.start_offset.translation + local_delta;
+                if let Some(s) = self
+                    .session
+                    .rig
+                    .sockets
+                    .iter_mut()
+                    .find(|s| s.id == sock_drag.socket_id)
+                {
+                    s.local_offset = next_offset;
+                    self.status_message = Some(format!(
+                        "Socket '{}': ({:.1}, {:.1})",
+                        s.name, next_offset.translation.x, next_offset.translation.y
+                    ));
+                }
+                cx.notify();
+            }
+            return;
+        }
         let Some(mut drag) = self.active_drag else {
             // Not dragging: update hover highlight based on current cursor position & select mode.
             let next_hover = (|| {
@@ -3599,6 +4256,12 @@ impl SvgAnimStudioPanel {
     }
 
     fn handle_canvas_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(sock_drag) = self.active_socket_drag.take() {
+            self.session
+                .commit_rig_snapshot("Move Socket", sock_drag.before_rig);
+            cx.notify();
+            return;
+        }
         let Some(drag) = self.active_drag.take() else {
             return;
         };
@@ -3638,6 +4301,7 @@ impl SvgAnimStudioPanel {
         let doc_for_layout = doc.clone();
         let rig = self.session.rig.clone();
         let selected = self.session.selected_component;
+        let selected_socket = self.session.selected_socket;
         let hovered = self.effective_hovered_component();
         let active_tool = self.session.tool;
         let svg_gen = self.session.svg_generation;
@@ -3699,6 +4363,7 @@ impl SvgAnimStudioPanel {
                             svg_gen,
                             outputs,
                             selected,
+                            selected_socket,
                             hovered,
                             active_tool,
                         );
@@ -3862,6 +4527,7 @@ fn paint_svg_document_preview(
     svg_gen: u64,
     outputs: &[ResolvedNodeOutput],
     selected: Option<replicant_svg_anim::ComponentId>,
+    selected_socket: Option<SocketId>,
     hovered: Option<replicant_svg_anim::ComponentId>,
     active_tool: SvgAnimTool,
 ) {
@@ -4112,6 +4778,93 @@ fn paint_svg_document_preview(
                 );
             }
         }
+    }
+
+    // 4. Draw rig sockets (diamond origin + oriented X/Y axes) on the animated preview.
+    if !rig.sockets.is_empty() {
+        let mut cache = ResolvedRigCache::new();
+        cache.rebuild(rig, doc, svg_gen);
+        for sock in &rig.sockets {
+            let Some(c_idx) = rig.component_index(sock.component) else {
+                continue;
+            };
+            let Some(node_idx) = cache.node_index(c_idx) else {
+                continue;
+            };
+            let ni = node_idx as usize;
+            let bone_visible = eff_vis.get(ni).copied().unwrap_or(true);
+            let bone_doc_tf = eff_tf.get(ni).copied().unwrap_or(Affine2::IDENTITY)
+                * rest_world.get(ni).copied().unwrap_or(Affine2::IDENTITY);
+            let sock_tf = bone_doc_tf
+                * compose_local_animation_transform(Vec2::ZERO, sock.local_offset);
+            let origin_doc = sock_tf.transform_point2(Vec2::ZERO);
+            let axis_x = sock_tf.transform_vector2(Vec2::X).normalize_or(Vec2::X);
+            let axis_y = sock_tf.transform_vector2(Vec2::Y).normalize_or(Vec2::Y);
+            let is_sel = selected_socket == Some(sock.id);
+            paint_socket_gizmo(window, tf, origin_doc, axis_x, axis_y, is_sel, bone_visible);
+        }
+    }
+}
+
+fn paint_socket_gizmo(
+    window: &mut Window,
+    tf: CanvasViewportTransform,
+    origin_doc: Vec2,
+    axis_x: Vec2,
+    axis_y: Vec2,
+    is_selected: bool,
+    bone_visible: bool,
+) {
+    let p_pt = tf.doc_to_screen(origin_doc);
+    let p = Vec2::new(f32::from(p_pt.x), f32::from(p_pt.y));
+    let alpha = if bone_visible { 1.0 } else { 0.35 };
+    let axis_len = if is_selected { 28.0 } else { 18.0 };
+    let r = if is_selected { 7.0 } else { 5.0 };
+
+    // Orientation axes (X = warm red/orange, Y = emerald green).
+    let x_end = p + axis_x * axis_len;
+    let y_end = p + axis_y * axis_len;
+    let mut x_pb = PathBuilder::stroke(px(if is_selected { 2.2 } else { 1.5 }));
+    x_pb.move_to(point(px(p.x), px(p.y)));
+    x_pb.line_to(point(px(x_end.x), px(x_end.y)));
+    if let Ok(path) = x_pb.build() {
+        window.paint_path(path, rgba_to_hsla([0.96, 0.38, 0.25, alpha]));
+    }
+    let mut y_pb = PathBuilder::stroke(px(if is_selected { 2.2 } else { 1.5 }));
+    y_pb.move_to(point(px(p.x), px(p.y)));
+    y_pb.line_to(point(px(y_end.x), px(y_end.y)));
+    if let Ok(path) = y_pb.build() {
+        window.paint_path(path, rgba_to_hsla([0.22, 0.85, 0.50, alpha]));
+    }
+
+    // Diamond socket marker at origin.
+    let fill_color = if is_selected {
+        [0.98, 0.78, 0.16, 0.85 * alpha]
+    } else {
+        [0.18, 0.82, 0.85, 0.65 * alpha]
+    };
+    let stroke_color = if is_selected {
+        [1.0, 0.96, 0.72, alpha]
+    } else {
+        [0.55, 0.95, 0.98, alpha]
+    };
+    let mut fill_pb = PathBuilder::fill();
+    fill_pb.move_to(point(px(p.x), px(p.y - r)));
+    fill_pb.line_to(point(px(p.x + r), px(p.y)));
+    fill_pb.line_to(point(px(p.x), px(p.y + r)));
+    fill_pb.line_to(point(px(p.x - r), px(p.y)));
+    fill_pb.close();
+    if let Ok(path) = fill_pb.build() {
+        window.paint_path(path, rgba_to_hsla(fill_color));
+    }
+    let mut stroke_pb = PathBuilder::stroke(px(if is_selected { 2.0 } else { 1.3 }));
+    stroke_pb.move_to(point(px(p.x), px(p.y - r)));
+    stroke_pb.line_to(point(px(p.x + r), px(p.y)));
+    stroke_pb.line_to(point(px(p.x), px(p.y + r)));
+    stroke_pb.line_to(point(px(p.x - r), px(p.y)));
+    stroke_pb.close();
+    if let Ok(path) = stroke_pb.build() {
+        window.paint_path(path, rgba_to_hsla(stroke_color));
     }
 }
 

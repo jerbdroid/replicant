@@ -19,22 +19,26 @@ use replicant::collision_core::{
     ColliderMobility, ColliderRole, OneWayPolicy2d, OneWayPolicy3d, Pose2d, Shape2d, Shape3d,
     ShapeSource2d, ShapeSource3d,
 };
+use replicant::scene::{SvgAspectMode, SvgBoundsMode};
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
     ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
-    SpriteColliderFit,
     LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d,
     RayTracedLighting2dSettings, RayTracedQualityPreset2d, ScalingMode2d, SceneValue, ScriptData,
-    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind,
-    SvgAnimator, SvgNodeOverrides, SvgRigInstance, Transform,
+    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteColliderFit, SpriteShape,
+    SpriteShapeKind, Svg2d, SvgAnimator, SvgNodeOverrides, SvgRigInstance, SvgSocketAttachment,
+    Transform,
 };
+use replicant_svg_anim::{AttachmentVisibilityPolicy, SocketId, Transform2D};
 
 use crate::commands::{
     EditorCommand, SetAmbientLight2dCommand, SetCamera2dCommand, SetComponentCommand,
     SetComponentValueCommand, SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
     SetSpriteCommand, SetTransformCommand,
 };
-use crate::host::{EngineHost, InspectedSvgAnimator, InspectedSvgRig};
+use crate::host::{
+    EngineHost, InspectedSvgAnimator, InspectedSvgRig, SocketAttachmentSpawnKind,
+};
 use crate::ui::EditorChanged;
 use crate::ui::cursor::{CursorBlink, render_text_with_block_cursor};
 use crate::ui::color_util::{
@@ -273,9 +277,11 @@ pub struct InspectorPanel {
     color_slider_bounds: Rc<RefCell<HashMap<ColorSliderKey, Bounds<Pixels>>>>,
     active_color_drag: Option<ActiveColorDrag>,
     sprite_texture_picker_entity: Option<Entity>,
+    svg_2d_picker_entity: Option<Entity>,
     svg_rig_picker_entity: Option<Entity>,
     svg_clip_picker_entity: Option<Entity>,
     svg_graph_picker_entity: Option<Entity>,
+    svg_socket_picker_entity: Option<Entity>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -298,9 +304,11 @@ impl InspectorPanel {
             color_slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_color_drag: None,
             sprite_texture_picker_entity: None,
+            svg_2d_picker_entity: None,
             svg_rig_picker_entity: None,
             svg_clip_picker_entity: None,
             svg_graph_picker_entity: None,
+            svg_socket_picker_entity: None,
         }
     }
 
@@ -5863,16 +5871,18 @@ impl InspectorPanel {
         occluder: LightOccluder2d,
         sprite_info: Option<(SpriteShape, Vec2, Vec2)>,
         sprite_occluder_segments: Option<Vec<[Vec2; 2]>>,
+        is_animated_svg: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_components.contains("LightOccluder2d");
-        let following_sprite = occluder.match_sprite && sprite_info.is_some();
         let resolved_sprite_segments: Option<Vec<[Vec2; 2]>> =
             sprite_occluder_segments.or_else(|| {
                 sprite_info.map(|(shape, size, anchor)| {
                     LightOccluder2d::from_sprite_shape(shape, size, anchor).segments
                 })
             });
+        let is_standalone_svg = sprite_info.is_none() && resolved_sprite_segments.is_some();
+        let following_sprite = occluder.match_sprite && resolved_sprite_segments.is_some();
         let o_remove = occluder.clone();
         let o_toggle = occluder.clone();
         let o_follow = occluder.clone();
@@ -5937,9 +5947,14 @@ impl InspectorPanel {
         ));
 
         if let Some(follow_segments) = resolved_sprite_segments.clone() {
+            let follow_label = if is_standalone_svg {
+                "Follow SVG"
+            } else {
+                "Follow Sprite"
+            };
             top_row = top_row.child(small_chip(
                 "occ-follow-sprite",
-                "Follow Sprite",
+                follow_label,
                 occluder.match_sprite,
                 cx.listener(move |this, _, _, cx| {
                     let mut next = o_follow.clone();
@@ -6114,9 +6129,14 @@ impl InspectorPanel {
         if following_sprite {
             let bake_segments = resolved_sprite_segments.clone().unwrap_or_default();
             let resolved_len = bake_segments.len();
+            let bake_label = if is_animated_svg {
+                "Bake Static Pose"
+            } else {
+                "Bake to Custom"
+            };
             top_row = top_row.child(small_chip(
                 "occ-bake-custom",
-                "Bake to Custom",
+                bake_label,
                 false,
                 cx.listener(move |this, _, _, cx| {
                     let next = LightOccluder2d {
@@ -6137,17 +6157,31 @@ impl InspectorPanel {
                     );
                 }),
             ));
+            let status_text = if is_animated_svg {
+                format!("Following Animated SVG ({resolved_len} segments — updates per frame)")
+            } else if is_standalone_svg {
+                format!("Following SVG ({resolved_len} segments)")
+            } else {
+                format!("Following Sprite ({resolved_len} segments)")
+            };
             card = card
                 .child(top_row)
                 .child(cull_row)
                 .child(layers_editor)
                 .child(group_row)
-                .child(
+                .child(div().text_xs().text_color(rgb(0x94a3b8)).child(status_text));
+            if is_animated_svg {
+                card = card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x94a3b8))
-                        .child(format!("Following Sprite ({resolved_len} segments)")),
+                        .text_color(rgb(0xf5c451))
+                        .bg(rgb(0x3a2a14))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .child("Baking writes static segments from the current preview pose and disables Follow Sprite, stopping per-frame animation tracking."),
                 );
+            }
             return card.into_any_element();
         }
 
@@ -6892,6 +6926,85 @@ impl InspectorPanel {
             card = card.child(slots_box);
         }
 
+        if !rig.available_sockets.is_empty() {
+            let mut socks_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!("Sockets ({})", rig.available_sockets.len())),
+                );
+            for (s_idx, (sid, sname)) in rig.available_sockets.iter().enumerate() {
+                let socket_id = *sid;
+                let name_col = sname.clone();
+                let name_occ = sname.clone();
+                socks_box = socks_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xcbd5e1))
+                                .child(format!("◆ {sname} (#{})", sid.raw())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(3.0))
+                                .child(small_chip(
+                                    ("svg-rig-attach-col", s_idx),
+                                    "+ Collider",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .host
+                                            .borrow_mut()
+                                            .spawn_socket_attachment_child(
+                                                entity,
+                                                socket_id,
+                                                &name_col,
+                                                SocketAttachmentSpawnKind::Collider,
+                                            )
+                                        {
+                                            log::error!("Failed to spawn socket collider: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small_chip(
+                                    ("svg-rig-attach-occ", s_idx),
+                                    "+ Occluder",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this
+                                            .host
+                                            .borrow_mut()
+                                            .spawn_socket_attachment_child(
+                                                entity,
+                                                socket_id,
+                                                &name_occ,
+                                                SocketAttachmentSpawnKind::Occluder,
+                                            )
+                                        {
+                                            log::error!("Failed to spawn socket occluder: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
+            card = card.child(socks_box);
+        }
+
         if !rig.binding_diagnostics.is_empty() {
             let mut diag_box = div()
                 .flex()
@@ -7615,6 +7728,956 @@ impl InspectorPanel {
                     .child(format!("... and {} more", count - 6)),
             );
         }
+
+        card.into_any_element()
+    }
+
+    fn render_svg_2d_card(
+        &self,
+        entity: Entity,
+        svg: Svg2d,
+        asset_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("Svg2d");
+        let s_remove = svg.clone();
+        let mut card = section_card(
+            "svg2d-toggle",
+            "Svg2d",
+            collapsed,
+            Some(
+                small_chip(
+                    "svg2d-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<Svg2d>::new(
+                                    entity,
+                                    Some(s_remove.clone()),
+                                    None,
+                                )
+                                .with_label("Remove Svg2d"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("Svg2d", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let picker_open = self.svg_2d_picker_entity == Some(entity);
+        let has_asset = svg.asset.is_some();
+        let display_path = asset_path
+            .clone()
+            .unwrap_or_else(|| "None (.svg)".to_string());
+
+        let mut asset_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("SVG"),
+            )
+            .child(
+                div()
+                    .id("svg2d-asset-picker-toggle")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if picker_open {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x1e293b)
+                    })
+                    .border_1()
+                    .border_color(if picker_open {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x334155)
+                    })
+                    .text_xs()
+                    .text_color(if has_asset {
+                        rgb(0xe2e8f0)
+                    } else {
+                        rgb(0x94a3b8)
+                    })
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x334155)))
+                    .child(display_path)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.svg_2d_picker_entity = if this.svg_2d_picker_entity == Some(entity) {
+                            None
+                        } else {
+                            Some(entity)
+                        };
+                        cx.notify();
+                    })),
+            );
+        if has_asset {
+            asset_row = asset_row.child(small_chip(
+                "svg2d-asset-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.svg_2d_picker_entity = None;
+                    if let Err(err) = this.host.borrow_mut().set_svg_2d_asset(entity, None) {
+                        log::error!("Failed to clear Svg2d asset: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        }
+        card = card.child(asset_row);
+
+        if picker_open {
+            let candidates = self.host.borrow().list_svg_assets();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            if candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No .svg files in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in candidates.into_iter().enumerate() {
+                    let is_selected = asset_path.as_deref() == Some(rel_path.as_str());
+                    let path_for_click = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("svg2d-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x1e2430)
+                            })
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_2d_picker_entity = None;
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .set_svg_2d_asset(entity, Some(&path_for_click))
+                                {
+                                    log::error!("Failed to assign Svg2d asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            card = card.child(list);
+        }
+
+        let s_vis = svg.clone();
+        let s_unlit = svg.clone();
+        let s_hard = svg.clone();
+        let s_fx = svg.clone();
+        let s_fy = svg.clone();
+        let flags_row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .child(small_chip(
+                "svg2d-visible",
+                if svg.visible { "Visible" } else { "Hidden" },
+                svg.visible,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_vis.clone();
+                    next.visible = !next.visible;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(s_vis.clone()), Some(next))
+                                .with_label("Toggle Svg2d Visible"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "svg2d-unlit",
+                "Unlit",
+                svg.unlit,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_unlit.clone();
+                    next.unlit = !next.unlit;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(s_unlit.clone()), Some(next))
+                                .with_label("Toggle Svg2d Unlit"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "svg2d-hard-edges",
+                "Hard Edges",
+                svg.hard_edges,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_hard.clone();
+                    next.hard_edges = !next.hard_edges;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(s_hard.clone()), Some(next))
+                                .with_label("Toggle Svg2d Hard Edges"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "svg2d-flip-x",
+                "Flip X",
+                svg.flip_x,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_fx.clone();
+                    next.flip_x = !next.flip_x;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(s_fx.clone()), Some(next))
+                                .with_label("Toggle Svg2d Flip X"),
+                        ),
+                        cx,
+                    );
+                }),
+            ))
+            .child(small_chip(
+                "svg2d-flip-y",
+                "Flip Y",
+                svg.flip_y,
+                cx.listener(move |this, _, _, cx| {
+                    let mut next = s_fy.clone();
+                    next.flip_y = !next.flip_y;
+                    this.run_cmd(
+                        Box::new(
+                            SetComponentCommand::new(entity, Some(s_fy.clone()), Some(next))
+                                .with_label("Toggle Svg2d Flip Y"),
+                        ),
+                        cx,
+                    );
+                }),
+            ));
+        card = card.child(flags_row);
+
+        let s_up_dec = svg.clone();
+        let s_up_inc = svg.clone();
+        let s_up_edit = svg.clone();
+        card = card.child(self.float_stepper_row(
+            "svg2d-units",
+            "Units / SVG",
+            entity,
+            svg.units_per_svg_unit,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = s_up_dec.clone();
+                next.units_per_svg_unit = (next.units_per_svg_unit - 0.005).max(0.0001);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(s_up_dec.clone()), Some(next))
+                            .with_label("Edit Svg2d Units"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = s_up_inc.clone();
+                next.units_per_svg_unit = (next.units_per_svg_unit + 0.005).max(0.0001);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(s_up_inc.clone()), Some(next))
+                            .with_label("Edit Svg2d Units"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = s_up_edit.clone();
+                next.units_per_svg_unit = val.max(0.0001);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(s_up_edit.clone()), Some(next))
+                            .with_label("Edit Svg2d Units"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let s_asp_p = svg.clone();
+        let s_asp_s = svg.clone();
+        let s_bnd_v = svg.clone();
+        let s_bnd_c = svg.clone();
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Aspect"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.0))
+                            .child(small_chip(
+                                "svg2d-aspect-preserve",
+                                "Preserve",
+                                svg.aspect_mode == SvgAspectMode::Preserve,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = s_asp_p.clone();
+                                    next.aspect_mode = SvgAspectMode::Preserve;
+                                    this.run_cmd(
+                                        Box::new(
+                                            SetComponentCommand::new(
+                                                entity,
+                                                Some(s_asp_p.clone()),
+                                                Some(next),
+                                            )
+                                            .with_label("Set Svg2d Aspect Mode"),
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(small_chip(
+                                "svg2d-aspect-stretch",
+                                "Stretch",
+                                svg.aspect_mode == SvgAspectMode::Stretch,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = s_asp_s.clone();
+                                    next.aspect_mode = SvgAspectMode::Stretch;
+                                    this.run_cmd(
+                                        Box::new(
+                                            SetComponentCommand::new(
+                                                entity,
+                                                Some(s_asp_s.clone()),
+                                                Some(next),
+                                            )
+                                            .with_label("Set Svg2d Aspect Mode"),
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Bounds"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.0))
+                            .child(small_chip(
+                                "svg2d-bounds-vb",
+                                "ViewBox",
+                                svg.bounds_mode == SvgBoundsMode::ViewBox,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = s_bnd_v.clone();
+                                    next.bounds_mode = SvgBoundsMode::ViewBox;
+                                    this.run_cmd(
+                                        Box::new(
+                                            SetComponentCommand::new(
+                                                entity,
+                                                Some(s_bnd_v.clone()),
+                                                Some(next),
+                                            )
+                                            .with_label("Set Svg2d Bounds Mode"),
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(small_chip(
+                                "svg2d-bounds-content",
+                                "Content",
+                                svg.bounds_mode == SvgBoundsMode::Content,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = s_bnd_c.clone();
+                                    next.bounds_mode = SvgBoundsMode::Content;
+                                    this.run_cmd(
+                                        Box::new(
+                                            SetComponentCommand::new(
+                                                entity,
+                                                Some(s_bnd_c.clone()),
+                                                Some(next),
+                                            )
+                                            .with_label("Set Svg2d Bounds Mode"),
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            );
+
+        card.into_any_element()
+    }
+
+    fn render_svg_socket_attachment_card(
+        &self,
+        entity: Entity,
+        attach: SvgSocketAttachment,
+        parent_rig_sockets: Vec<(SocketId, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("SvgSocketAttachment");
+        let a_remove = attach;
+        let mut card = section_card(
+            "svg-sock-att-toggle",
+            "SvgSocketAttachment",
+            collapsed,
+            Some(
+                small_chip(
+                    "svg-sock-att-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<SvgSocketAttachment>::new(
+                                    entity,
+                                    Some(a_remove),
+                                    None,
+                                )
+                                .with_label("Remove SvgSocketAttachment"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("SvgSocketAttachment", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        if !parent_rig_sockets.is_empty() {
+            let picker_open = self.svg_socket_picker_entity == Some(entity);
+            let current_label = parent_rig_sockets
+                .iter()
+                .find(|(sid, _)| *sid == attach.socket_id)
+                .map(|(sid, name)| format!("◆ {name} (#{})", sid.raw()))
+                .unwrap_or_else(|| format!("Unbound (#{})", attach.socket_id.raw()));
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w(px(56.0))
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("Socket"),
+                    )
+                    .child(
+                        div()
+                            .id("svg-sock-picker-toggle")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if picker_open {
+                                rgb(0x1d4ed8)
+                            } else {
+                                rgb(0x1e293b)
+                            })
+                            .border_1()
+                            .border_color(if picker_open {
+                                rgb(0x3b82f6)
+                            } else {
+                                rgb(0x334155)
+                            })
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .child(current_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_socket_picker_entity =
+                                    if this.svg_socket_picker_entity == Some(entity) {
+                                        None
+                                    } else {
+                                        Some(entity)
+                                    };
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if picker_open {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x151922))
+                    .border_1()
+                    .border_color(rgb(0x334155));
+                for (idx, (sid, sname)) in parent_rig_sockets.iter().enumerate() {
+                    let socket_id = *sid;
+                    let is_cur = socket_id == attach.socket_id;
+                    let old_att = attach;
+                    list = list.child(
+                        div()
+                            .id(("svg-sock-att-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_cur {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x1e2430)
+                            })
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(format!("◆ {sname} (#{})", socket_id.raw()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_socket_picker_entity = None;
+                                let mut next = old_att;
+                                next.socket_id = socket_id;
+                                this.run_cmd(
+                                    Box::new(
+                                        SetComponentCommand::new(
+                                            entity,
+                                            Some(old_att),
+                                            Some(next),
+                                        )
+                                        .with_label("Set SvgSocketAttachment Socket"),
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                card = card.child(list);
+            }
+        } else {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Parent has no SvgRigInstance sockets (raw ID mode)"),
+            );
+        }
+
+        let a_id_dec = attach;
+        let a_id_inc = attach;
+        let a_id_edit = attach;
+        card = card.child(self.int_stepper_row(
+            "svg-sock-att-id",
+            "Socket ID",
+            entity,
+            i64::from(attach.socket_id.raw()),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_id_dec;
+                next.socket_id = SocketId::new(next.socket_id.raw().saturating_sub(1).max(1));
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_id_dec), Some(next))
+                            .with_label("Edit SvgSocketAttachment ID"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_id_inc;
+                next.socket_id = SocketId::new(next.socket_id.raw().saturating_add(1));
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_id_inc), Some(next))
+                            .with_label("Edit SvgSocketAttachment ID"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = a_id_edit;
+                next.socket_id = SocketId::new(val.clamp(1, i64::from(u32::MAX)) as u32);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_id_edit), Some(next))
+                            .with_label("Edit SvgSocketAttachment ID"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let a_vis_f = attach;
+        let a_vis_h = attach;
+        let a_vis_i = attach;
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Visibility"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(3.0))
+                        .child(small_chip(
+                            "svg-sock-vis-follow",
+                            "Follow",
+                            attach.visibility_policy == AttachmentVisibilityPolicy::FollowSocket,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = a_vis_f;
+                                next.visibility_policy = AttachmentVisibilityPolicy::FollowSocket;
+                                this.run_cmd(
+                                    Box::new(
+                                        SetComponentCommand::new(
+                                            entity,
+                                            Some(a_vis_f),
+                                            Some(next),
+                                        )
+                                        .with_label("Set Socket Visibility Policy"),
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "svg-sock-vis-hide",
+                            "HideUnres",
+                            attach.visibility_policy
+                                == AttachmentVisibilityPolicy::HideOnUnresolved,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = a_vis_h;
+                                next.visibility_policy =
+                                    AttachmentVisibilityPolicy::HideOnUnresolved;
+                                this.run_cmd(
+                                    Box::new(
+                                        SetComponentCommand::new(
+                                            entity,
+                                            Some(a_vis_h),
+                                            Some(next),
+                                        )
+                                        .with_label("Set Socket Visibility Policy"),
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_chip(
+                            "svg-sock-vis-indep",
+                            "Indep",
+                            attach.visibility_policy == AttachmentVisibilityPolicy::Independent,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = a_vis_i;
+                                next.visibility_policy = AttachmentVisibilityPolicy::Independent;
+                                this.run_cmd(
+                                    Box::new(
+                                        SetComponentCommand::new(
+                                            entity,
+                                            Some(a_vis_i),
+                                            Some(next),
+                                        )
+                                        .with_label("Set Socket Visibility Policy"),
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )),
+                ),
+        );
+
+        let a_reset = attach;
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Local Offset"),
+                )
+                .child(small_chip(
+                    "svg-sock-att-reset-offset",
+                    "Reset",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = a_reset;
+                        next.local_offset = Transform2D::IDENTITY;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::new(entity, Some(a_reset), Some(next))
+                                    .with_label("Reset Socket Local Offset"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )),
+        );
+
+        let a_tx_dec = attach;
+        let a_tx_inc = attach;
+        let a_tx_edit = attach;
+        card = card.child(self.float_stepper_row(
+            "svg-sock-att-tx",
+            "Offset X",
+            entity,
+            attach.local_offset.translation.x,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_tx_dec;
+                next.local_offset.translation.x -= 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_tx_dec), Some(next))
+                            .with_label("Edit Socket Offset X"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_tx_inc;
+                next.local_offset.translation.x += 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_tx_inc), Some(next))
+                            .with_label("Edit Socket Offset X"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = a_tx_edit;
+                next.local_offset.translation.x = val;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_tx_edit), Some(next))
+                            .with_label("Edit Socket Offset X"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let a_ty_dec = attach;
+        let a_ty_inc = attach;
+        let a_ty_edit = attach;
+        card = card.child(self.float_stepper_row(
+            "svg-sock-att-ty",
+            "Offset Y",
+            entity,
+            attach.local_offset.translation.y,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_ty_dec;
+                next.local_offset.translation.y -= 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_ty_dec), Some(next))
+                            .with_label("Edit Socket Offset Y"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_ty_inc;
+                next.local_offset.translation.y += 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_ty_inc), Some(next))
+                            .with_label("Edit Socket Offset Y"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = a_ty_edit;
+                next.local_offset.translation.y = val;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_ty_edit), Some(next))
+                            .with_label("Edit Socket Offset Y"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let a_rot_dec = attach;
+        let a_rot_inc = attach;
+        let a_rot_edit = attach;
+        card = card.child(self.float_stepper_row(
+            "svg-sock-att-rot",
+            "Rot (deg)",
+            entity,
+            attach.local_offset.rotation.to_degrees(),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_rot_dec;
+                next.local_offset.rotation -= 5.0f32.to_radians();
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_rot_dec), Some(next))
+                            .with_label("Edit Socket Rotation"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_rot_inc;
+                next.local_offset.rotation += 5.0f32.to_radians();
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_rot_inc), Some(next))
+                            .with_label("Edit Socket Rotation"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, deg, cx| {
+                let mut next = a_rot_edit;
+                next.local_offset.rotation = deg.to_radians();
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_rot_edit), Some(next))
+                            .with_label("Edit Socket Rotation"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let a_sx_dec = attach;
+        let a_sx_inc = attach;
+        let a_sx_edit = attach;
+        card = card.child(self.float_stepper_row(
+            "svg-sock-att-sx",
+            "Scale X",
+            entity,
+            attach.local_offset.scale.x,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_sx_dec;
+                next.local_offset.scale.x = (next.local_offset.scale.x - 0.1).max(0.01);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sx_dec), Some(next))
+                            .with_label("Edit Socket Scale X"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_sx_inc;
+                next.local_offset.scale.x += 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sx_inc), Some(next))
+                            .with_label("Edit Socket Scale X"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = a_sx_edit;
+                next.local_offset.scale.x = val.max(0.01);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sx_edit), Some(next))
+                            .with_label("Edit Socket Scale X"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        let a_sy_dec = attach;
+        let a_sy_inc = attach;
+        let a_sy_edit = attach;
+        card = card.child(self.float_stepper_row(
+            "svg-sock-att-sy",
+            "Scale Y",
+            entity,
+            attach.local_offset.scale.y,
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_sy_dec;
+                next.local_offset.scale.y = (next.local_offset.scale.y - 0.1).max(0.01);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sy_dec), Some(next))
+                            .with_label("Edit Socket Scale Y"),
+                    ),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let mut next = a_sy_inc;
+                next.local_offset.scale.y += 0.1;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sy_inc), Some(next))
+                            .with_label("Edit Socket Scale Y"),
+                    ),
+                    cx,
+                );
+            }),
+            move |this, val, cx| {
+                let mut next = a_sy_edit;
+                next.local_offset.scale.y = val.max(0.01);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::new(entity, Some(a_sy_edit), Some(next))
+                            .with_label("Edit Socket Scale Y"),
+                    ),
+                    cx,
+                );
+            },
+            cx,
+        ));
 
         card.into_any_element()
     }
@@ -9359,11 +10422,18 @@ impl Render for InspectorPanel {
                         s.anchor,
                     )
                 });
+                let is_animated_svg = info.svg_rig_instance.is_some()
+                    || info.svg_animator.is_some()
+                    || info
+                        .svg_node_overrides
+                        .as_ref()
+                        .is_some_and(|o| !o.overrides.is_empty());
                 body = body.child(self.render_light_occluder_2d_card(
                     entity,
                     occluder,
                     sprite_info,
                     info.sprite_occluder_segments.clone(),
+                    is_animated_svg,
                     cx,
                 ));
             }
@@ -9386,6 +10456,14 @@ impl Render for InspectorPanel {
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
             }
+            if let Some(svg_2d) = info.svg_2d.clone() {
+                body = body.child(self.render_svg_2d_card(
+                    entity,
+                    svg_2d,
+                    info.svg_2d_asset_path.clone(),
+                    cx,
+                ));
+            }
             if let Some(svg_rig) = info.svg_rig_instance.clone() {
                 body = body.child(self.render_svg_rig_card(entity, svg_rig, cx));
             }
@@ -9399,6 +10477,14 @@ impl Render for InspectorPanel {
             }
             if let Some(svg_ovs) = info.svg_node_overrides.clone() {
                 body = body.child(self.render_svg_node_overrides_card(entity, svg_ovs, cx));
+            }
+            if let Some(sock_att) = info.svg_socket_attachment {
+                body = body.child(self.render_svg_socket_attachment_card(
+                    entity,
+                    sock_att,
+                    info.parent_rig_sockets.clone(),
+                    cx,
+                ));
             }
             if let Some(ref sd) = info.script_data {
                 for (comp_idx, (cname, cval)) in sd.components.iter().enumerate() {
