@@ -49,6 +49,7 @@ use crate::ui::{
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
     OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
     ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimStudioPanel,
+    SvgComponentInspectorPanel, SvgComponentsPanel, SvgDopesheetPanel,
     TitleBar, TitleBarAction, TopMenu, ViewportPanel,
 };
 use crate::viewport::{GizmoSpace, GizmoTool, ViewportMode};
@@ -107,18 +108,21 @@ impl CenterViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftDockPanel {
     Hierarchy,
+    SvgComponents,
 }
 
 impl LeftDockPanel {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Hierarchy => "hierarchy",
+            Self::SvgComponents => "svg_components",
         }
     }
 
     fn from_option_str(s: Option<&str>) -> Option<Self> {
         match s {
             Some("hierarchy") => Some(Self::Hierarchy),
+            Some("svg_components") => Some(Self::SvgComponents),
             _ => None,
         }
     }
@@ -128,6 +132,7 @@ impl LeftDockPanel {
 enum BottomDockPanel {
     Assets,
     Console,
+    Dopesheet,
 }
 
 impl BottomDockPanel {
@@ -135,6 +140,7 @@ impl BottomDockPanel {
         match panel {
             Some(Self::Assets) => "assets",
             Some(Self::Console) => "console",
+            Some(Self::Dopesheet) => "dopesheet",
             None => "hidden",
         }
     }
@@ -142,6 +148,7 @@ impl BottomDockPanel {
     fn from_str_lossy(s: &str) -> Option<Self> {
         match s {
             "console" => Some(Self::Console),
+            "dopesheet" => Some(Self::Dopesheet),
             "hidden" => None,
             _ => Some(Self::Assets),
         }
@@ -151,18 +158,21 @@ impl BottomDockPanel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightDockPanel {
     Inspector,
+    ComponentInspector,
 }
 
 impl RightDockPanel {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Inspector => "inspector",
+            Self::ComponentInspector => "component_inspector",
         }
     }
 
     fn from_option_str(s: Option<&str>) -> Option<Self> {
         match s {
             Some("inspector") => Some(Self::Inspector),
+            Some("component_inspector") => Some(Self::ComponentInspector),
             _ => None,
         }
     }
@@ -222,6 +232,9 @@ pub struct EditorWorkspace {
     script_editor: Entity<ScriptEditorPanel>,
     action_map_editor: Entity<ActionMapEditorPanel>,
     svg_anim_studio: Entity<SvgAnimStudioPanel>,
+    svg_components: Entity<SvgComponentsPanel>,
+    svg_component_inspector: Entity<SvgComponentInspectorPanel>,
+    svg_dopesheet: Entity<SvgDopesheetPanel>,
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
@@ -240,6 +253,11 @@ pub struct EditorWorkspace {
     left_panel: Option<LeftDockPanel>,
     bottom_panel: Option<BottomDockPanel>,
     right_panel: Option<RightDockPanel>,
+    saved_non_anim_docks: Option<(
+        Option<LeftDockPanel>,
+        Option<BottomDockPanel>,
+        Option<RightDockPanel>,
+    )>,
     hierarchy_width: f32,
     inspector_width: f32,
     bottom_height: f32,
@@ -282,7 +300,15 @@ impl EditorWorkspace {
             panel
         });
         let action_map_editor = cx.new(|cx| ActionMapEditorPanel::new(Rc::clone(&host), cx));
-        let svg_anim_studio = cx.new(|_| SvgAnimStudioPanel::empty());
+        let svg_anim_studio = cx.new(|_| {
+            let mut studio = SvgAnimStudioPanel::empty();
+            studio.set_embedded_docks(true);
+            studio
+        });
+        let svg_components = cx.new(|cx| SvgComponentsPanel::new(svg_anim_studio.clone(), cx));
+        let svg_component_inspector =
+            cx.new(|cx| SvgComponentInspectorPanel::new(svg_anim_studio.clone(), cx));
+        let svg_dopesheet = cx.new(|cx| SvgDopesheetPanel::new(svg_anim_studio.clone(), cx));
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|cx| AssetBrowserPanel::new(Rc::clone(&host), cx));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
@@ -400,7 +426,7 @@ impl EditorWorkspace {
             if let Err(err) = res {
                 log::error!("Failed to open input map '{}': {err}", path.display());
             } else {
-                this.center_mode = CenterViewMode::InputMap;
+                this.set_center_mode(CenterViewMode::InputMap, cx);
                 this.save_active_project_session(cx);
                 this.notify_all(cx);
             }
@@ -411,7 +437,7 @@ impl EditorWorkspace {
             if let Err(err) = res {
                 log::error!("Failed to open SVG animation '{}': {err}", path.display());
             } else {
-                this.center_mode = CenterViewMode::SvgAnim;
+                this.set_center_mode(CenterViewMode::SvgAnim, cx);
                 this.save_active_project_session(cx);
                 this.notify_all(cx);
             }
@@ -509,6 +535,9 @@ impl EditorWorkspace {
             script_editor,
             action_map_editor,
             svg_anim_studio,
+            svg_components,
+            svg_component_inspector,
+            svg_dopesheet,
             inspector,
             asset_browser,
             console,
@@ -527,6 +556,7 @@ impl EditorWorkspace {
             left_panel: Some(LeftDockPanel::Hierarchy),
             bottom_panel: Some(BottomDockPanel::Assets),
             right_panel: Some(RightDockPanel::Inspector),
+            saved_non_anim_docks: None,
             hierarchy_width: prefs.hierarchy_width,
             inspector_width: prefs.inspector_width,
             bottom_height: prefs.bottom_height,
@@ -645,7 +675,43 @@ impl EditorWorkspace {
         self.notify_all(cx);
     }
 
+    fn set_center_mode(&mut self, mode: CenterViewMode, _cx: &mut Context<Self>) {
+        let was_anim = self.center_mode == CenterViewMode::SvgAnim;
+        let is_anim = mode == CenterViewMode::SvgAnim;
+        if is_anim && !was_anim {
+            self.saved_non_anim_docks = Some((
+                self.left_panel.filter(|p| *p != LeftDockPanel::SvgComponents),
+                self.bottom_panel.filter(|p| *p != BottomDockPanel::Dopesheet),
+                self.right_panel
+                    .filter(|p| *p != RightDockPanel::ComponentInspector),
+            ));
+            self.left_panel = Some(LeftDockPanel::SvgComponents);
+            self.bottom_panel = Some(BottomDockPanel::Dopesheet);
+            self.right_panel = Some(RightDockPanel::ComponentInspector);
+        } else if !is_anim && was_anim {
+            if let Some((l, b, r)) = self.saved_non_anim_docks.take() {
+                self.left_panel = l;
+                self.bottom_panel = b;
+                self.right_panel = r;
+            } else {
+                if self.left_panel == Some(LeftDockPanel::SvgComponents) {
+                    self.left_panel = Some(LeftDockPanel::Hierarchy);
+                }
+                if self.bottom_panel == Some(BottomDockPanel::Dopesheet) {
+                    self.bottom_panel = Some(BottomDockPanel::Assets);
+                }
+                if self.right_panel == Some(RightDockPanel::ComponentInspector) {
+                    self.right_panel = Some(RightDockPanel::Inspector);
+                }
+            }
+        }
+        self.center_mode = mode;
+    }
+
     fn toggle_left_panel(&mut self, panel: LeftDockPanel, cx: &mut Context<Self>) {
+        if panel == LeftDockPanel::SvgComponents && self.center_mode != CenterViewMode::SvgAnim {
+            return;
+        }
         self.left_panel = if self.left_panel == Some(panel) {
             None
         } else {
@@ -656,6 +722,9 @@ impl EditorWorkspace {
     }
 
     fn toggle_bottom_panel(&mut self, panel: BottomDockPanel, cx: &mut Context<Self>) {
+        if panel == BottomDockPanel::Dopesheet && self.center_mode != CenterViewMode::SvgAnim {
+            return;
+        }
         self.bottom_panel = if self.bottom_panel == Some(panel) {
             None
         } else {
@@ -666,6 +735,11 @@ impl EditorWorkspace {
     }
 
     fn toggle_right_panel(&mut self, panel: RightDockPanel, cx: &mut Context<Self>) {
+        if panel == RightDockPanel::ComponentInspector
+            && self.center_mode != CenterViewMode::SvgAnim
+        {
+            return;
+        }
         self.right_panel = if self.right_panel == Some(panel) {
             None
         } else {
@@ -700,6 +774,17 @@ impl EditorWorkspace {
         self.left_panel = LeftDockPanel::from_option_str(ps.left_panel.as_deref());
         self.bottom_panel = BottomDockPanel::from_str_lossy(&ps.bottom_tab);
         self.right_panel = RightDockPanel::from_option_str(ps.right_panel.as_deref());
+        if self.center_mode != CenterViewMode::SvgAnim {
+            if self.left_panel == Some(LeftDockPanel::SvgComponents) {
+                self.left_panel = Some(LeftDockPanel::Hierarchy);
+            }
+            if self.bottom_panel == Some(BottomDockPanel::Dopesheet) {
+                self.bottom_panel = Some(BottomDockPanel::Assets);
+            }
+            if self.right_panel == Some(RightDockPanel::ComponentInspector) {
+                self.right_panel = Some(RightDockPanel::Inspector);
+            }
+        }
         self.recent_files = ps.recent_files.clone();
         let project_root = self
             .host
@@ -2025,7 +2110,7 @@ impl EditorWorkspace {
                 && self.host.borrow().has_active_project() =>
             {
                 cx.stop_propagation();
-                self.center_mode = CenterViewMode::Scene;
+                self.set_center_mode(CenterViewMode::Scene, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -2034,7 +2119,7 @@ impl EditorWorkspace {
                 && self.host.borrow().has_active_project() =>
             {
                 cx.stop_propagation();
-                self.center_mode = CenterViewMode::Code;
+                self.set_center_mode(CenterViewMode::Code, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -2043,7 +2128,7 @@ impl EditorWorkspace {
                 && self.host.borrow().has_active_project() =>
             {
                 cx.stop_propagation();
-                self.center_mode = CenterViewMode::Split;
+                self.set_center_mode(CenterViewMode::Split, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
@@ -2052,7 +2137,7 @@ impl EditorWorkspace {
                 && self.host.borrow().has_active_project() =>
             {
                 cx.stop_propagation();
-                self.center_mode = CenterViewMode::InputMap;
+                self.set_center_mode(CenterViewMode::InputMap, cx);
                 if self.action_map_editor.read(cx).file_path().is_none() {
                     cx.update_entity(&self.action_map_editor, |ed, cx| {
                         ed.open_project_default(cx);
@@ -2066,7 +2151,7 @@ impl EditorWorkspace {
                 && self.host.borrow().has_active_project() =>
             {
                 cx.stop_propagation();
-                self.center_mode = CenterViewMode::SvgAnim;
+                self.set_center_mode(CenterViewMode::SvgAnim, cx);
                 cx.notify();
             }
             _ => {}
@@ -2363,6 +2448,7 @@ impl Render for EditorWorkspace {
         let is_edit = editor_mode.is_edit();
         let show_gizmo_tools =
             matches!(self.center_mode, CenterViewMode::Scene | CenterViewMode::Split);
+        let show_scene_tabs = show_gizmo_tools;
 
         let toolbar = div()
             .h(px(34.0))
@@ -2480,7 +2566,7 @@ impl Render for EditorWorkspace {
                         self.center_mode == CenterViewMode::Scene,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.center_mode = CenterViewMode::Scene;
+                            this.set_center_mode(CenterViewMode::Scene, cx);
                             cx.notify();
                         }),
                     ))
@@ -2492,7 +2578,7 @@ impl Render for EditorWorkspace {
                         self.center_mode == CenterViewMode::Code,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.center_mode = CenterViewMode::Code;
+                            this.set_center_mode(CenterViewMode::Code, cx);
                             cx.notify();
                         }),
                     ))
@@ -2504,7 +2590,7 @@ impl Render for EditorWorkspace {
                         self.center_mode == CenterViewMode::Split,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.center_mode = CenterViewMode::Split;
+                            this.set_center_mode(CenterViewMode::Split, cx);
                             cx.notify();
                         }),
                     ))
@@ -2516,7 +2602,7 @@ impl Render for EditorWorkspace {
                         self.center_mode == CenterViewMode::InputMap,
                         true,
                         cx.listener(|this, _, window, cx| {
-                            this.center_mode = CenterViewMode::InputMap;
+                            this.set_center_mode(CenterViewMode::InputMap, cx);
                             if this.action_map_editor.read(cx).file_path().is_none() {
                                 cx.update_entity(&this.action_map_editor, |ed, cx| {
                                     ed.open_project_default(cx);
@@ -2530,12 +2616,12 @@ impl Render for EditorWorkspace {
                     .child(toolbar_icon_btn(
                         "view-svg-anim-btn",
                         ICON_MODE_2D,
-                        "SVG Anim",
+                        "Animation",
                         "Ctrl+5",
                         self.center_mode == CenterViewMode::SvgAnim,
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.center_mode = CenterViewMode::SvgAnim;
+                            this.set_center_mode(CenterViewMode::SvgAnim, cx);
                             cx.notify();
                         }),
                     )),
@@ -2571,10 +2657,16 @@ impl Render for EditorWorkspace {
                     )),
             );
 
+        let is_anim_mode = self.center_mode == CenterViewMode::SvgAnim;
         let hierarchy_open = self.left_panel == Some(LeftDockPanel::Hierarchy);
+        let svg_components_open =
+            is_anim_mode && self.left_panel == Some(LeftDockPanel::SvgComponents);
         let assets_open = self.bottom_panel == Some(BottomDockPanel::Assets);
         let console_open = self.bottom_panel == Some(BottomDockPanel::Console);
+        let dopesheet_open = is_anim_mode && self.bottom_panel == Some(BottomDockPanel::Dopesheet);
         let inspector_open = self.right_panel == Some(RightDockPanel::Inspector);
+        let comp_inspector_open =
+            is_anim_mode && self.right_panel == Some(RightDockPanel::ComponentInspector);
 
         let status_bar = div()
             .h(px(26.0))
@@ -2602,8 +2694,20 @@ impl Render for EditorWorkspace {
                         "Hierarchy",
                         "Ctrl+Shift+H",
                         hierarchy_open,
+                        true,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_left_panel(LeftDockPanel::Hierarchy, cx);
+                        }),
+                    ))
+                    .child(dock_icon_btn(
+                        "dock-left-svg-components",
+                        ICON_MODE_2D,
+                        "SVG Components & Slots",
+                        "",
+                        svg_components_open,
+                        is_anim_mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_left_panel(LeftDockPanel::SvgComponents, cx);
                         }),
                     ))
                     .child(status_bar_divider())
@@ -2663,6 +2767,7 @@ impl Render for EditorWorkspace {
                         "Assets",
                         "Ctrl+J",
                         assets_open,
+                        true,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_bottom_panel(BottomDockPanel::Assets, cx);
                         }),
@@ -2673,8 +2778,20 @@ impl Render for EditorWorkspace {
                         "Console",
                         "Ctrl+`",
                         console_open,
+                        true,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_bottom_panel(BottomDockPanel::Console, cx);
+                        }),
+                    ))
+                    .child(dock_icon_btn(
+                        "dock-bottom-dopesheet",
+                        ICON_GRID,
+                        "Dopesheet",
+                        "",
+                        dopesheet_open,
+                        is_anim_mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_bottom_panel(BottomDockPanel::Dopesheet, cx);
                         }),
                     ))
                     .child(status_bar_divider())
@@ -2684,8 +2801,20 @@ impl Render for EditorWorkspace {
                         "Inspector",
                         "Ctrl+Shift+I",
                         inspector_open,
+                        true,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_right_panel(RightDockPanel::Inspector, cx);
+                        }),
+                    ))
+                    .child(dock_icon_btn(
+                        "dock-right-comp-inspector",
+                        ICON_SIZE,
+                        "Component Inspector",
+                        "",
+                        comp_inspector_open,
+                        is_anim_mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_right_panel(RightDockPanel::ComponentInspector, cx);
                         }),
                     )),
             );
@@ -2917,19 +3046,21 @@ impl Render for EditorWorkspace {
                 .flex()
                 .flex_col()
                 .child(toolbar)
-                .child(scene_tab_bar)
-                .when_some(scene_rename_error, |el, err| {
-                    el.child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .bg(rgb(0x450a0a))
-                            .border_b_1()
-                            .border_color(rgb(0x7f1d1d))
-                            .text_xs()
-                            .text_color(rgb(0xfecaca))
-                            .child(err),
-                    )
+                .when(show_scene_tabs, |el| {
+                    el.child(scene_tab_bar)
+                        .when_some(scene_rename_error, |el, err| {
+                            el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .bg(rgb(0x450a0a))
+                                    .border_b_1()
+                                    .border_color(rgb(0x7f1d1d))
+                                    .text_xs()
+                                    .text_color(rgb(0xfecaca))
+                                    .child(err),
+                            )
+                        })
                 })
                 .child(
                     div()
@@ -2948,7 +3079,12 @@ impl Render for EditorWorkspace {
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .child(match panel {
-                                        LeftDockPanel::Hierarchy => self.hierarchy.clone(),
+                                        LeftDockPanel::Hierarchy => {
+                                            self.hierarchy.clone().into_any_element()
+                                        }
+                                        LeftDockPanel::SvgComponents => {
+                                            self.svg_components.clone().into_any_element()
+                                        }
                                     }),
                             )
                             .child(
@@ -3090,6 +3226,15 @@ impl Render for EditorWorkspace {
                                             .border_color(rgb(0x2e3340))
                                             .overflow_hidden()
                                             .child(self.console.clone()),
+                                        BottomDockPanel::Dopesheet => div()
+                                            .h(px(self.bottom_height))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(0x14151a))
+                                            .border_t_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .overflow_hidden()
+                                            .child(self.svg_dopesheet.clone()),
                                     };
                                     el.child(
                                         div()
@@ -3147,7 +3292,12 @@ impl Render for EditorWorkspace {
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .child(match panel {
-                                        RightDockPanel::Inspector => self.inspector.clone(),
+                                        RightDockPanel::Inspector => {
+                                            self.inspector.clone().into_any_element()
+                                        }
+                                        RightDockPanel::ComponentInspector => {
+                                            self.svg_component_inspector.clone().into_any_element()
+                                        }
                                     }),
                             )
                         }),
@@ -4230,7 +4380,7 @@ impl EditorWorkspace {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.close_menus(cx);
-                    this.center_mode = CenterViewMode::Scene;
+                    this.set_center_mode(CenterViewMode::Scene, cx);
                     cx.notify();
                 }),
             ))
@@ -4245,7 +4395,7 @@ impl EditorWorkspace {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.close_menus(cx);
-                    this.center_mode = CenterViewMode::Code;
+                    this.set_center_mode(CenterViewMode::Code, cx);
                     cx.notify();
                 }),
             ))
@@ -4260,7 +4410,7 @@ impl EditorWorkspace {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.close_menus(cx);
-                    this.center_mode = CenterViewMode::Split;
+                    this.set_center_mode(CenterViewMode::Split, cx);
                     cx.notify();
                 }),
             ))
@@ -4275,7 +4425,7 @@ impl EditorWorkspace {
                 true,
                 cx.listener(|this, _, window, cx| {
                     this.close_menus(cx);
-                    this.center_mode = CenterViewMode::InputMap;
+                    this.set_center_mode(CenterViewMode::InputMap, cx);
                     if this.action_map_editor.read(cx).file_path().is_none() {
                         cx.update_entity(&this.action_map_editor, |ed, cx| {
                             ed.open_project_default(cx);
@@ -4289,15 +4439,15 @@ impl EditorWorkspace {
             .child(menu_item(
                 "menu-view-svg-anim",
                 if self.center_mode == CenterViewMode::SvgAnim {
-                    "SVG Anim  •"
+                    "Animation  •"
                 } else {
-                    "SVG Anim"
+                    "Animation"
                 },
                 Some("Ctrl+5"),
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.close_menus(cx);
-                    this.center_mode = CenterViewMode::SvgAnim;
+                    this.set_center_mode(CenterViewMode::SvgAnim, cx);
                     cx.notify();
                 }),
             ))
@@ -5939,9 +6089,12 @@ fn dock_icon_btn(
     label: &'static str,
     shortcut: &'static str,
     active: bool,
+    enabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let icon_color = if active {
+    let icon_color = if !enabled {
+        rgb(0x475569)
+    } else if active {
         rgb(0x60a5fa)
     } else {
         rgb(0x8892a4)
@@ -5954,20 +6107,23 @@ fn dock_icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .bg(if active {
+        .bg(if enabled && active {
             rgb(0x2b3240)
         } else {
             rgb(0x181a20)
         })
-        .hover(move |s| {
-            s.bg(if active {
-                rgb(0x343d4f)
-            } else {
-                rgb(0x252a35)
-            })
+        .when(!enabled, |d| d.opacity(0.45))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if active {
+                        rgb(0x343d4f)
+                    } else {
+                        rgb(0x252a35)
+                    })
+                })
+                .on_click(on_click)
         })
-        .on_click(on_click)
         .tooltip(move |_window, cx| cx.new(|_| DockTooltip { label, shortcut }).into())
         .child(svg().path(icon_path).size(px(14.0)).text_color(icon_color))
 }

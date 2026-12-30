@@ -200,6 +200,48 @@ fn geometry_aware_picking_respects_shapes_draw_order_and_locks() {
 }
 
 #[test]
+fn remove_component_tracks_keeps_component_in_rig_and_is_undoable() {
+    let doc = parse_svg(SAMPLE_SVG, &SvgLoadLimits::default()).expect("parse svg");
+    let mut session = SvgAnimEditorSession::from_svg_document("Hero", "hero.svg", doc);
+    let clip_id = ClipId::new(1);
+    session.add_clip(SvgAnimClip::new(clip_id, "Idle", 1.0, 24));
+
+    let arm_id = session.rig.component_by_label("arm_l").unwrap().id;
+    let torso_id = session.rig.component_by_label("torso").unwrap().id;
+
+    session.set_mode(SvgAnimEditorMode::Animate);
+    session.scrub(0.0);
+    assert!(session.edit_component_transform(arm_id, Transform2D::from_rotation(0.25)));
+    assert!(session.edit_component_transform(torso_id, Transform2D::from_rotation(0.1)));
+    assert!(!session.clips[&clip_id].tracks.is_empty());
+
+    // Remove arm_l swimlane -> tracks gone, component still exists in rig!
+    assert!(session.remove_component_tracks(arm_id));
+    assert!(session.rig.component(arm_id).is_some());
+    assert!(
+        session.clips[&clip_id]
+            .tracks
+            .iter()
+            .all(|t| t.target != replicant_svg_anim::SvgTrackTarget::Component(arm_id))
+    );
+    assert!(
+        session.clips[&clip_id]
+            .tracks
+            .iter()
+            .any(|t| t.target == replicant_svg_anim::SvgTrackTarget::Component(torso_id))
+    );
+
+    // Undo restores arm_l tracks.
+    assert!(session.undo().is_some());
+    assert!(
+        session.clips[&clip_id]
+            .tracks
+            .iter()
+            .any(|t| t.target == replicant_svg_anim::SvgTrackTarget::Component(arm_id))
+    );
+}
+
+#[test]
 fn collapse_skins_multiclip_and_event_keyframe_editing() {
     use replicant_svg_anim::{EventKind, Interpolation, SvgAnimEvent};
 

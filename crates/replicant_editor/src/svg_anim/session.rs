@@ -1043,6 +1043,37 @@ impl SvgAnimEditorSession {
         true
     }
 
+    /// Removes all animation tracks targeting `comp_id` from the active clip (undoable),
+    /// without removing the component from the rig or SVG document.
+    pub fn remove_component_tracks(&mut self, comp_id: ComponentId) -> bool {
+        let Some(clip_id) = self.active_clip else {
+            return false;
+        };
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        let mut after = before.clone();
+        let prev_len = after.tracks.len();
+        after
+            .tracks
+            .retain(|tr| tr.target != SvgTrackTarget::Component(comp_id));
+        if after.tracks.len() == prev_len {
+            return false;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Remove Component Swimlane".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        self.unkeyed_transforms.remove(&comp_id);
+        true
+    }
+
     /// Removes all keyframes on `comp_id` at `self.playhead` (within `1e-3`s) in the active clip.
     pub fn delete_keyframe_at_playhead(&mut self, comp_id: ComponentId) -> bool {
         let Some(clip_id) = self.active_clip else {
