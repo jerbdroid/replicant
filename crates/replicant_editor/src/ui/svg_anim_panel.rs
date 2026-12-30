@@ -6,22 +6,24 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use glam::{Affine2, Vec2};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Bounds, ClipboardItem, ClipboardKind, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    PathBuilder, PathPromptOptions, Pixels, Render, Rgba, StatefulInteractiveElement, Styled,
-    Window, canvas, div, point, px, rgb, svg,
+    Bounds, ClipboardItem, ClipboardKind, Context, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Render, Rgba,
+    StatefulInteractiveElement, Styled, Task, Window, canvas, div, point, px, rgb, svg,
 };
 use replicant_svg::{
     SvgContour, SvgDocument, SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgRect,
     SvgSegment, parse_svg,
 };
 use replicant_svg_anim::{
-    ClipId, ComponentId, ResolvedNodeOutput, ResolvedRigCache, RigBindingDiagnostic, SvgAnimClip,
-    SvgRigAsset, Transform2D, invert_affine2_checked,
+    ClipId, ComponentId, EventKind, Interpolation, ResolvedNodeOutput, ResolvedRigCache,
+    RigBindingDiagnostic, SvgAnimClip, SvgAnimEvent, SvgRigAsset, SvgTrackData, SvgTrackTarget,
+    Transform2D, invert_affine2_checked, sample_rotation, sample_vec2,
 };
 
 use crate::svg_anim::{
@@ -32,6 +34,7 @@ use crate::ui::assets::{
     ICON_EYE, ICON_EYE_OFF, ICON_LOCK, ICON_MOVE, ICON_PIVOT, ICON_ROTATE, ICON_SCALE, ICON_SELECT,
     ICON_SOLO, ICON_UNLOCK,
 };
+use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 
 /// Cached screen-to-SVG mapping from the most recent canvas layout pass (for click-to-pick).
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +107,12 @@ struct CanvasGizmoDrag {
     current_pivot: Vec2,
 }
 
+/// Active inline rename target in [`SvgAnimStudioPanel`].
+struct InlineEventRename {
+    event_index: usize,
+    input: InlineTextInput,
+}
+
 /// GPUI panel hosting an interactive [`SvgAnimEditorSession`].
 pub struct SvgAnimStudioPanel {
     pub session: SvgAnimEditorSession,
@@ -112,6 +121,11 @@ pub struct SvgAnimStudioPanel {
     status_message: Option<String>,
     last_canvas_tf: Rc<RefCell<Option<CanvasViewportTransform>>>,
     active_drag: Option<CanvasGizmoDrag>,
+    last_timeline_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    scrubbing_timeline: bool,
+    renaming_event: Option<InlineEventRename>,
+    rename_focus: Option<FocusHandle>,
+    _playback_task: Option<Task<()>>,
 }
 
 impl SvgAnimStudioPanel {
@@ -124,7 +138,90 @@ impl SvgAnimStudioPanel {
             status_message: None,
             last_canvas_tf: Rc::new(RefCell::new(None)),
             active_drag: None,
+            last_timeline_bounds: Rc::new(RefCell::new(None)),
+            scrubbing_timeline: false,
+            renaming_event: None,
+            rename_focus: None,
+            _playback_task: None,
         }
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.session.playing {
+            self.stop_playback(cx);
+            return;
+        }
+        let duration = self
+            .session
+            .active_clip
+            .and_then(|id| self.session.clips.get(&id))
+            .map_or(0.0, |c| c.duration);
+        if duration <= 0.0 {
+            self.status_message = Some("Active clip has zero duration".into());
+            cx.notify();
+            return;
+        }
+        self.session.set_mode(SvgAnimEditorMode::Animate);
+        if !self.session.looping && self.session.playhead >= duration - 1e-4 {
+            self.session.scrub(0.0);
+        }
+        self.session.playing = true;
+        cx.notify();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let mut last_tick = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let now = Instant::now();
+                let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
+                last_tick = now;
+
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if !this.session.playing {
+                            return false;
+                        }
+                        let dur = this
+                            .session
+                            .active_clip
+                            .and_then(|id| this.session.clips.get(&id))
+                            .map_or(0.0, |c| c.duration);
+                        if dur <= 0.0 {
+                            this.session.playing = false;
+                            cx.notify();
+                            return false;
+                        }
+                        let next = this.session.playhead + dt;
+                        if this.session.looping {
+                            this.session.playhead = next.rem_euclid(dur);
+                        } else if next >= dur {
+                            this.session.playhead = dur;
+                            this.session.playing = false;
+                            cx.notify();
+                            return false;
+                        } else {
+                            this.session.playhead = next;
+                        }
+                        this.session.unkeyed_transforms.clear();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._playback_task = Some(task);
+    }
+
+    fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.session.playing = false;
+        self._playback_task = None;
+        cx.notify();
     }
 
     #[must_use]
@@ -165,6 +262,12 @@ impl SvgAnimStudioPanel {
                 None
             };
             let mut session = SvgAnimEditorSession::new(rig, doc);
+            let rig_stem = file_name
+                .strip_suffix(".svgrig.ron")
+                .unwrap_or("rig");
+            if let Some(dir) = path.parent() {
+                load_sibling_clips(dir, rig_stem, &mut session);
+            }
             if session.clips.is_empty() {
                 session.add_clip(SvgAnimClip::new(ClipId::new(1), "Default", 1.0, 24));
             }
@@ -172,10 +275,11 @@ impl SvgAnimStudioPanel {
             self.rig_path = Some(path.to_path_buf());
             self.svg_path = svg_candidate;
             self.status_message = Some(format!(
-                "Loaded rig '{}' ({} components, {} slots)",
+                "Loaded rig '{}' ({} components, {} slots, {} clip(s))",
                 self.session.rig.name,
                 self.session.rig.components.len(),
-                self.session.rig.slots.len()
+                self.session.rig.slots.len(),
+                self.session.clips.len()
             ));
             cx.notify();
             return Ok(());
@@ -199,6 +303,9 @@ impl SvgAnimStudioPanel {
         } else {
             SvgAnimEditorSession::from_svg_document(stem, file_name, doc)
         };
+        if let Some(dir) = path.parent() {
+            load_sibling_clips(dir, stem, &mut session);
+        }
         if session.clips.is_empty() {
             session.add_clip(SvgAnimClip::new(ClipId::new(1), "Default", 1.0, 24));
         }
@@ -207,10 +314,11 @@ impl SvgAnimStudioPanel {
         self.svg_path = Some(path.to_path_buf());
         self.rig_path = Some(sibling_rig);
         self.status_message = Some(format!(
-            "Loaded '{}' ({} components, {} slots)",
+            "Loaded '{}' ({} components, {} slots, {} clip(s))",
             file_name,
             self.session.rig.components.len(),
-            self.session.rig.slots.len()
+            self.session.rig.slots.len(),
+            self.session.clips.len()
         ));
         cx.notify();
         Ok(())
@@ -279,9 +387,16 @@ impl SvgAnimStudioPanel {
                 }
                 let mut saved_clips = 0usize;
                 if let Some(dir) = rig_path.parent() {
+                    let rig_stem = rig_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_suffix(".svgrig.ron"))
+                        .unwrap_or("rig");
                     for clip in self.session.clips.values() {
                         if let Ok(clip_ron) = clip.to_ron_string() {
-                            let clip_path = dir.join(format!("{}.svganim.ron", clip.name));
+                            let safe_clip = sanitize_clip_filename(&clip.name);
+                            let clip_path =
+                                dir.join(format!("{rig_stem}.{safe_clip}.svganim.ron"));
                             if fs::write(&clip_path, clip_ron).is_ok() {
                                 saved_clips += 1;
                             }
@@ -406,6 +521,7 @@ impl SvgAnimStudioPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.stop_playback(cx);
                                     this.session.set_mode(SvgAnimEditorMode::Setup);
                                     cx.notify();
                                 }),
@@ -465,6 +581,30 @@ impl SvgAnimStudioPanel {
                                 }),
                             )
                             .child(format!("Skin: {active_skin_name}")),
+                    )
+                    .child(
+                        div()
+                            .id("svg_new_skin")
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x374151))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    let id = this.session.create_skin(None);
+                                    let name = this
+                                        .session
+                                        .rig
+                                        .skin(id)
+                                        .map_or("Skin", |s| s.name.as_str())
+                                        .to_string();
+                                    this.status_message = Some(format!("Created skin '{name}'"));
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ Skin"),
                     ),
             )
             .child(
@@ -483,8 +623,7 @@ impl SvgAnimStudioPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.session.playing = !this.session.playing;
-                                    cx.notify();
+                                    this.toggle_playback(cx);
                                 }),
                             )
                             .child(if playing { "Pause" } else { "Play" }),
@@ -645,16 +784,21 @@ impl SvgAnimStudioPanel {
             );
         }
 
-        // Labeled SVG components with hierarchy indentation and Eye / Solo / Lock icons.
+        // Labeled SVG components with collapsible hierarchy indentation and Eye / Solo / Lock icons.
         for comp in &self.session.rig.components {
             if active_only && !comp.default_visible {
                 continue;
             }
             let cid = comp.id;
+            if self.session.is_hidden_by_collapsed_ancestor(cid) {
+                continue;
+            }
             let is_selected = selected == Some(cid);
             let is_visible = comp.default_visible;
             let is_locked = self.session.locked_components.contains(&cid);
             let is_solo = self.session.solo_components.contains(&cid);
+            let has_children = self.session.component_has_children(cid);
+            let is_collapsed = self.session.collapsed_components.contains(&cid);
             let label = comp.label.clone();
 
             // Compute organizational nesting depth for clean indentation.
@@ -667,7 +811,7 @@ impl SvgAnimStudioPanel {
                 }
                 cur_p = self.session.rig.component(p_id).and_then(|c| c.parent);
             }
-            let indent_px = 6.0 + (depth as f32) * 10.0;
+            let indent_px = 4.0 + (depth as f32) * 10.0;
 
             list = list.child(
                 div()
@@ -696,15 +840,46 @@ impl SvgAnimStudioPanel {
                     )
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .text_color(if is_visible {
-                                rgb(0xe5e7eb)
+                            .child(if has_children {
+                                div()
+                                    .id(("svg_comp_collapse", cid.raw()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(2.0))
+                                    .text_color(rgb(0x9ca3af))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.session.toggle_collapsed(cid);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_collapsed { "▸" } else { "▾" })
                             } else {
-                                rgb(0x6b7280)
+                                div().id(("svg_comp_leaf", cid.raw())).w(px(14.0))
                             })
-                            .child(label),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_color(if is_visible {
+                                        rgb(0xe5e7eb)
+                                    } else {
+                                        rgb(0x6b7280)
+                                    })
+                                    .child(label),
+                            ),
                     )
                     .child(
                         div()
@@ -931,11 +1106,222 @@ impl SvgAnimStudioPanel {
                 },
             );
 
+        let mut skins_box = div().flex().flex_col().gap(px(3.0));
+        for skin in &self.session.rig.skins {
+            let sid = skin.id;
+            let is_active = self.session.active_skin == Some(sid);
+            let s_name = skin.name.clone();
+            skins_box = skins_box.child(
+                div()
+                    .id(("svg_insp_skin", sid.raw()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x23252e)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.session.active_skin = Some(sid);
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().text_color(rgb(0xe5e7eb)).child(s_name))
+                    .child(
+                        div()
+                            .id(("svg_insp_skin_del", sid.raw()))
+                            .px(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(0x7f1d1d))
+                            .text_color(rgb(0xfecaca))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.delete_skin(sid);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
+
+        // Clip Events list: jump to time, toggle Gameplay/Marker kind, inline rename, delete.
+        let mut events_box = div().flex().flex_col().gap(px(3.0));
+        if let Some(clip) = self
+            .session
+            .active_clip
+            .and_then(|id| self.session.clips.get(&id))
+        {
+            for (ev_idx, ev) in clip.events.iter().enumerate() {
+                let ev_time = ev.time;
+                let ev_name = ev.name.clone();
+                let ev_kind = ev.kind;
+                let is_renaming = self
+                    .renaming_event
+                    .as_ref()
+                    .is_some_and(|r| r.event_index == ev_idx);
+
+                let name_el = if is_renaming {
+                    let fh = self
+                        .rename_focus
+                        .clone()
+                        .unwrap_or_else(|| cx.focus_handle());
+                    let text_val = self
+                        .renaming_event
+                        .as_ref()
+                        .map_or_else(String::new, |r| r.input.text().to_string());
+                    div()
+                        .id(("svg_ev_rename_input", ev_idx))
+                        .track_focus(&fh)
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .text_color(rgb(0xffffff))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(ref mut ren) = this.renaming_event {
+                                let (action, _) = ren.input.handle_key_down(ev, None);
+                                match action {
+                                    InlineInputAction::Commit => {
+                                        let idx = ren.event_index;
+                                        let new_name = ren.input.text().to_string();
+                                        this.renaming_event = None;
+                                        this.session.rename_event(idx, new_name);
+                                        cx.notify();
+                                    }
+                                    InlineInputAction::Cancel => {
+                                        this.renaming_event = None;
+                                        cx.notify();
+                                    }
+                                    InlineInputAction::Changed | InlineInputAction::None => {
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }))
+                        .child(text_val)
+                } else {
+                    let name_for_ren = ev_name.clone();
+                    div()
+                        .id(("svg_ev_name", ev_idx))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .text_color(rgb(0xe5e7eb))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let fh = cx.focus_handle();
+                                window.focus(&fh, cx);
+                                this.rename_focus = Some(fh);
+                                this.renaming_event = Some(InlineEventRename {
+                                    event_index: ev_idx,
+                                    input: InlineTextInput::new(name_for_ren.clone()),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(ev_name)
+                };
+
+                events_box = events_box.child(
+                    div()
+                        .id(("svg_ev_row", ev_idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(5.0))
+                        .py(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(0x23252e))
+                        .child(
+                            div()
+                                .id(("svg_ev_time", ev_idx))
+                                .text_color(rgb(0x9ca3af))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.session.set_mode(SvgAnimEditorMode::Animate);
+                                        this.session.scrub(ev_time);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("{ev_time:.2}s")),
+                        )
+                        .child(name_el)
+                        .child(
+                            div()
+                                .id(("svg_ev_kind", ev_idx))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .bg(match ev_kind {
+                                    EventKind::Gameplay => rgb(0x1d4ed8),
+                                    EventKind::EditorMarker => rgb(0xb45309),
+                                })
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session.toggle_event_kind(ev_idx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(match ev_kind {
+                                    EventKind::Gameplay => "Game",
+                                    EventKind::EditorMarker => "Mark",
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("svg_ev_del", ev_idx))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .bg(rgb(0x7f1d1d))
+                                .text_color(rgb(0xfecaca))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.renaming_event = None;
+                                        this.session.delete_event(ev_idx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+
         div()
+            .id("svg_inspector_scroll")
             .flex()
             .flex_col()
-            .w(px(250.0))
+            .w(px(260.0))
             .h_full()
+            .overflow_y_scroll()
             .p(px(8.0))
             .gap(px(8.0))
             .bg(rgb(0x18191e))
@@ -949,6 +1335,43 @@ impl SvgAnimStudioPanel {
                     .child("Component Inspector"),
             )
             .child(div().text_color(rgb(0xd1d5db)).child(selected_summary))
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(0x2d3039))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Skins"))
+                    .child(
+                        div()
+                            .id("svg_insp_new_skin")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x374151))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.session.create_skin(None);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("+ New"),
+                    ),
+            )
+            .child(skins_box)
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(0x2d3039))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Clip Events (click name to rename)"),
+            )
+            .child(events_box)
             .child(
                 div()
                     .pt(px(6.0))
@@ -969,47 +1392,333 @@ impl SvgAnimStudioPanel {
             .child(diag_box)
     }
 
+    fn scrub_from_timeline_x(&mut self, x_px: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.last_timeline_bounds.borrow() else {
+            return;
+        };
+        let duration = self
+            .session
+            .active_clip
+            .and_then(|id| self.session.clips.get(&id))
+            .map_or(1.0, |c| c.duration.max(0.01));
+        let width = f32::from(bounds.size.width).max(1.0);
+        let rel = ((f32::from(x_px) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0);
+        self.session.set_mode(SvgAnimEditorMode::Animate);
+        self.session.scrub(rel * duration);
+        cx.notify();
+    }
+
     fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t_mode = self.session.timeline_mode;
         let playhead = self.session.playhead;
+        let active_clip = self
+            .session
+            .active_clip
+            .and_then(|id| self.session.clips.get(&id))
+            .cloned();
+        let duration = active_clip.as_ref().map_or(1.0, |c| c.duration.max(0.01));
+        let fps = active_clip.as_ref().map_or(24, |c| c.sample_rate.max(1));
+        let cur_frame = (playhead * fps as f32).round() as u32;
+        let total_frames = (duration * fps as f32).round() as u32;
 
-        let mut slot_lanes = div().flex().flex_col().gap(px(4.0));
-        for slot in &self.session.rig.slots {
-            let spans = self.session.compute_slot_variant_bars(slot.id);
-            let mut bar_row = div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(div().w(px(90.0)).text_color(rgb(0x9ca3af)).child(slot.name.clone()));
+        // Collect Dopesheet rows: (label, keyframe_times, is_selected_comp)
+        let mut dopesheet_rows: Vec<(String, Vec<f32>, bool)> = Vec::new();
+        if let Some(ref clip) = active_clip {
+            // Collect unique components that have tracks in this clip.
+            let mut comp_keys: Vec<(ComponentId, Vec<f32>)> = Vec::new();
+            for track in &clip.tracks {
+                if let SvgTrackTarget::Component(cid) = track.target {
+                    let times: Vec<f32> = match &track.data {
+                        SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => {
+                            k.iter().map(|e| e.time).collect()
+                        }
+                        SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => {
+                            keys.iter().map(|e| e.time).collect()
+                        }
+                        SvgTrackData::Tint(k) => k.iter().map(|e| e.time).collect(),
+                        SvgTrackData::Visibility(k) => k.iter().map(|e| e.time).collect(),
+                        SvgTrackData::SlotVariant(_) => Vec::new(),
+                    };
+                    if let Some((_, existing)) = comp_keys.iter_mut().find(|(id, _)| *id == cid) {
+                        existing.extend(times);
+                    } else {
+                        comp_keys.push((cid, times));
+                    }
+                }
+            }
+            // Ensure selected component is always visible as a row so + Key is immediately visible.
+            if let Some(sel) = self.session.selected_component
+                && !comp_keys.iter().any(|(id, _)| *id == sel)
+            {
+                comp_keys.push((sel, Vec::new()));
+            }
+            for (cid, mut times) in comp_keys {
+                times.sort_by(f32::total_cmp);
+                times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+                let label = self
+                    .session
+                    .rig
+                    .component(cid)
+                    .map_or_else(|| format!("Comp {}", cid.raw()), |c| c.label.clone());
+                let is_sel = self.session.selected_component == Some(cid);
+                dopesheet_rows.push((label, times, is_sel));
+            }
+        }
 
-            for span in spans {
-                bar_row = bar_row.child(
+        let event_times: Vec<f32> = active_clip
+            .as_ref()
+            .map(|c| c.events.iter().map(|e| e.time).collect())
+            .unwrap_or_default();
+
+        let slot_bars: Vec<(String, Vec<crate::svg_anim::VariantBarSpan>)> = self
+            .session
+            .rig
+            .slots
+            .iter()
+            .map(|s| (s.name.clone(), self.session.compute_slot_variant_bars(s.id)))
+            .collect();
+
+        // Build left row labels for Dopesheet mode.
+        let mut left_labels = div()
+            .flex()
+            .flex_col()
+            .w(px(130.0))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(rgb(0x2d3039))
+            .child(
+                div()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(0x9ca3af))
+                    .border_b_1()
+                    .border_color(rgb(0x262932))
+                    .child(format!("Frame {cur_frame}/{total_frames}")),
+            );
+
+        if t_mode == TimelineViewMode::Dopesheet {
+            left_labels = left_labels.child(
+                div()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(0xfbbf24))
+                    .border_b_1()
+                    .border_color(rgb(0x1f222a))
+                    .child(format!("Events ({})", event_times.len())),
+            );
+            for (slot_name, _) in &slot_bars {
+                left_labels = left_labels.child(
                     div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .bg(if span.variant_id.is_some() {
-                            rgb(0x1d4ed8)
-                        } else {
-                            rgb(0x374151)
-                        })
-                        .text_xs()
-                        .child(format!(
-                            "{} ({:.2}s-{:.2}s)",
-                            span.label, span.start_time, span.end_time
-                        )),
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .text_color(rgb(0x93c5fd))
+                        .border_b_1()
+                        .border_color(rgb(0x1f222a))
+                        .child(format!("Slot: {slot_name}")),
                 );
             }
-            slot_lanes = slot_lanes.child(bar_row);
+            for (label, times, is_sel) in &dopesheet_rows {
+                left_labels = left_labels.child(
+                    div()
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .bg(if *is_sel {
+                            rgb(0x282d3a)
+                        } else {
+                            rgb(0x14151a)
+                        })
+                        .text_color(if *is_sel {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0xd1d5db)
+                        })
+                        .border_b_1()
+                        .border_color(rgb(0x1f222a))
+                        .child(format!("{label} ({})", times.len())),
+                );
+            }
+        } else {
+            let sel_name = self
+                .session
+                .selected_component
+                .and_then(|id| self.session.rig.component(id))
+                .map_or("None", |c| c.label.as_str());
+            left_labels = left_labels
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .text_color(rgb(0xe5e7eb))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(sel_name.to_string()),
+                )
+                .child(div().px(px(6.0)).text_color(rgb(0xf87171)).child("— Pos X"))
+                .child(div().px(px(6.0)).text_color(rgb(0x4ade80)).child("— Pos Y"))
+                .child(div().px(px(6.0)).text_color(rgb(0x38bdf8)).child("— Rotation"))
+                .child(div().px(px(6.0)).text_color(rgb(0xfbbf24)).child("— Scale X"));
         }
+
+        let tl_bounds_slot = Rc::clone(&self.last_timeline_bounds);
+        let selected_comp = self.session.selected_component;
+        let dopesheet_rows_paint = dopesheet_rows;
+        let slot_bars_paint = slot_bars;
+        let clip_for_curve = active_clip;
+
+        let timeline_canvas = div()
+            .id("svg_timeline_track_area")
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(rgb(0x111217))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.scrubbing_timeline = true;
+                    this.scrub_from_timeline_x(ev.position.x, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.scrubbing_timeline {
+                    this.scrub_from_timeline_x(ev.position.x, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.scrubbing_timeline = false;
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        *tl_bounds_slot.borrow_mut() = Some(bounds);
+                        bounds
+                    },
+                    move |bounds, _state, window, _cx| {
+                        match t_mode {
+                            TimelineViewMode::Dopesheet => paint_dopesheet_canvas(
+                                window,
+                                bounds,
+                                duration,
+                                fps,
+                                playhead,
+                                &event_times,
+                                &slot_bars_paint,
+                                &dopesheet_rows_paint,
+                            ),
+                            TimelineViewMode::CurveEditor => paint_curve_editor_canvas(
+                                window,
+                                bounds,
+                                duration,
+                                fps,
+                                playhead,
+                                clip_for_curve.as_ref(),
+                                selected_comp,
+                            ),
+                        }
+                    },
+                )
+                .size_full(),
+            );
+
+        // Multi-clip switcher pills (sorted by ClipId) + "+ Clip" button.
+        let mut clip_ids: Vec<ClipId> = self.session.clips.keys().copied().collect();
+        clip_ids.sort();
+        let mut clip_bar = div().flex().items_center().gap(px(4.0));
+        for cid in clip_ids {
+            if let Some(c) = self.session.clips.get(&cid) {
+                let is_active = self.session.active_clip == Some(cid);
+                let c_name = c.name.clone();
+                clip_bar = clip_bar.child(
+                    div()
+                        .id(("svg_clip_tab", cid.raw()))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            rgb(0x1d4ed8)
+                        } else {
+                            rgb(0x2c2e36)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.renaming_event = None;
+                                this.session.select_clip(cid);
+                                cx.notify();
+                            }),
+                        )
+                        .child(c_name)
+                        .when(self.session.clips.len() > 1, |pill| {
+                            pill.child(
+                                div()
+                                    .id(("svg_clip_del", cid.raw()))
+                                    .px(px(3.0))
+                                    .rounded(px(2.0))
+                                    .text_color(rgb(0xfecaca))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.renaming_event = None;
+                                            this.session.delete_clip(cid);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                        }),
+                );
+            }
+        }
+        clip_bar = clip_bar.child(
+            div()
+                .id("svg_add_clip")
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x374151))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.renaming_event = None;
+                        this.session.create_new_clip(None, 1.0, 24);
+                        cx.notify();
+                    }),
+                )
+                .child("+ Clip"),
+        );
+
+        let key_interp_label = self
+            .session
+            .selected_component
+            .and_then(|cid| self.session.keyframe_interpolation_at_playhead(cid))
+            .map(|interp| match interp {
+                Interpolation::Linear => "Interp: Linear",
+                Interpolation::Bezier { .. } => "Interp: Bezier",
+                Interpolation::Step => "Interp: Step",
+            });
 
         div()
             .flex()
             .flex_col()
-            .h(px(170.0))
+            .h(px(205.0))
             .w_full()
-            .p(px(8.0))
-            .gap(px(6.0))
             .bg(rgb(0x14151a))
             .border_t_1()
             .border_color(rgb(0x2d3039))
@@ -1020,6 +1729,10 @@ impl SvgAnimStudioPanel {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .border_b_1()
+                    .border_color(rgb(0x262932))
                     .child(
                         div()
                             .flex()
@@ -1068,18 +1781,48 @@ impl SvgAnimStudioPanel {
                                         }),
                                     )
                                     .child("Curve Editor"),
-                            ),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(0x2d3039)))
+                            .child(clip_bar),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(format!("Playhead: {playhead:.2}s"))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("svg_key_selected")
-                                    .px(px(7.0))
+                                    .text_color(rgb(0x9ca3af))
+                                    .child(format!("{playhead:.2}s / {duration:.2}s")),
+                            )
+                            .when_some(key_interp_label, |row, label| {
+                                row.child(
+                                    div()
+                                        .id("svg_key_interp_cycle")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x374151))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(cid) = this.session.selected_component {
+                                                    this.session
+                                                        .cycle_keyframe_interpolation_at_playhead(
+                                                            cid,
+                                                        );
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("svg_add_event")
+                                    .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .bg(rgb(0x374151))
@@ -1087,15 +1830,68 @@ impl SvgAnimStudioPanel {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
+                                            let t = this.session.playhead;
+                                            this.session.add_event_marker(SvgAnimEvent {
+                                                time: t,
+                                                name: format!("event_{:.2}", t),
+                                                kind: EventKind::Gameplay,
+                                                payload: None,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ Event"),
+                            )
+                            .child(
+                                div()
+                                    .id("svg_del_key")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x7f1d1d))
+                                    .text_color(rgb(0xfecaca))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(cid) = this.session.selected_component {
+                                                this.session.delete_keyframe_at_playhead(cid);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("- Key"),
+                            )
+                            .child(
+                                div()
+                                    .id("svg_key_selected")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2563eb))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.session.set_mode(SvgAnimEditorMode::Animate);
                                             this.session.key_selected();
                                             cx.notify();
                                         }),
                                     )
-                                    .child("+ Key (K)"),
+                                    .child("+ Key"),
                             ),
                     ),
             )
-            .child(slot_lanes)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(left_labels)
+                    .child(timeline_canvas),
+            )
     }
 
     fn handle_canvas_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -1828,6 +2624,357 @@ fn paint_active_tool_gizmo(
             paint_line(window, p - Vec2::new(7.0, 0.0), p + Vec2::new(7.0, 0.0), 1.2, yellow);
             paint_line(window, p - Vec2::new(0.0, 7.0), p + Vec2::new(0.0, 7.0), 1.2, yellow);
         }
+    }
+}
+
+fn paint_timeline_ruler_and_grid(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    duration: f32,
+    fps: u32,
+    playhead: f32,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let ruler_h = 20.0f32;
+
+    // Ruler header bar background.
+    let mut rbg = PathBuilder::fill();
+    rbg.move_to(point(px(x0), px(y0)));
+    rbg.line_to(point(px(x0 + w), px(y0)));
+    rbg.line_to(point(px(x0 + w), px(y0 + ruler_h)));
+    rbg.line_to(point(px(x0), px(y0 + ruler_h)));
+    rbg.close();
+    if let Ok(path) = rbg.build() {
+        window.paint_path(path, rgba_to_hsla([0.11, 0.12, 0.15, 1.0]));
+    }
+
+    // Frame grid ticks.
+    let total_frames = ((duration * fps as f32).round() as u32).max(1);
+    let step = (total_frames / 12).max(1);
+    for f in (0..=total_frames).step_by(step as usize) {
+        let t = (f as f32 / total_frames as f32).clamp(0.0, 1.0);
+        let x = x0 + t * w;
+        let is_major = f % (step * 2) == 0;
+        let mut line = PathBuilder::stroke(px(1.0));
+        line.move_to(point(px(x), px(y0 + if is_major { 6.0 } else { 12.0 })));
+        line.line_to(point(px(x), px(y0 + h)));
+        if let Ok(path) = line.build() {
+            let alpha = if is_major { 0.16 } else { 0.08 };
+            window.paint_path(path, rgba_to_hsla([0.75, 0.80, 0.90, alpha]));
+        }
+    }
+
+    // Ruler bottom divider.
+    let mut div_line = PathBuilder::stroke(px(1.0));
+    div_line.move_to(point(px(x0), px(y0 + ruler_h)));
+    div_line.line_to(point(px(x0 + w), px(y0 + ruler_h)));
+    if let Ok(path) = div_line.build() {
+        window.paint_path(path, rgba_to_hsla([0.22, 0.25, 0.32, 1.0]));
+    }
+
+    // Playhead vertical line + top triangle handle.
+    let ph_x = x0 + (playhead / duration.max(1e-4)).clamp(0.0, 1.0) * w;
+    let mut ph_line = PathBuilder::stroke(px(1.5));
+    ph_line.move_to(point(px(ph_x), px(y0 + 10.0)));
+    ph_line.line_to(point(px(ph_x), px(y0 + h)));
+    if let Ok(path) = ph_line.build() {
+        window.paint_path(path, rgba_to_hsla([0.96, 0.36, 0.26, 0.95]));
+    }
+    let mut tri = PathBuilder::fill();
+    tri.move_to(point(px(ph_x - 5.0), px(y0 + 2.0)));
+    tri.line_to(point(px(ph_x + 5.0), px(y0 + 2.0)));
+    tri.line_to(point(px(ph_x), px(y0 + 11.0)));
+    tri.close();
+    if let Ok(path) = tri.build() {
+        window.paint_path(path, rgba_to_hsla([0.96, 0.36, 0.26, 1.0]));
+    }
+}
+
+fn paint_diamond(window: &mut Window, cx: f32, cy: f32, r: f32, color: [f32; 4]) {
+    let mut d = PathBuilder::fill();
+    d.move_to(point(px(cx), px(cy - r)));
+    d.line_to(point(px(cx + r), px(cy)));
+    d.line_to(point(px(cx), px(cy + r)));
+    d.line_to(point(px(cx - r), px(cy)));
+    d.close();
+    if let Ok(path) = d.build() {
+        window.paint_path(path, rgba_to_hsla(color));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dopesheet_canvas(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    duration: f32,
+    fps: u32,
+    playhead: f32,
+    event_times: &[f32],
+    slot_bars: &[(String, Vec<crate::svg_anim::VariantBarSpan>)],
+    rows: &[(String, Vec<f32>, bool)],
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width).max(1.0);
+    let row_h = 20.0f32;
+    let inv_dur = 1.0 / duration.max(1e-4);
+
+    // Row separator lines + events + slot bars + component keyframe diamonds.
+    let mut cur_y = y0 + row_h; // below ruler
+
+    // 1. Events row.
+    for &t in event_times {
+        let kx = x0 + (t * inv_dur).clamp(0.0, 1.0) * w;
+        paint_diamond(window, kx, cur_y + row_h * 0.5, 4.5, [0.98, 0.75, 0.14, 1.0]);
+    }
+    cur_y += row_h;
+
+    // 2. Slot variant bar rows.
+    for (_, spans) in slot_bars {
+        for span in spans {
+            let sx = x0 + (span.start_time * inv_dur).clamp(0.0, 1.0) * w;
+            let ex = x0 + (span.end_time * inv_dur).clamp(0.0, 1.0) * w;
+            if ex - sx >= 2.0 {
+                let mut bar = PathBuilder::fill();
+                bar.move_to(point(px(sx + 1.0), px(cur_y + 3.0)));
+                bar.line_to(point(px(ex - 1.0), px(cur_y + 3.0)));
+                bar.line_to(point(px(ex - 1.0), px(cur_y + row_h - 3.0)));
+                bar.line_to(point(px(sx + 1.0), px(cur_y + row_h - 3.0)));
+                bar.close();
+                if let Ok(path) = bar.build() {
+                    let col = if span.variant_id.is_some() {
+                        [0.18, 0.42, 0.85, 0.85]
+                    } else {
+                        [0.24, 0.27, 0.34, 0.7]
+                    };
+                    window.paint_path(path, rgba_to_hsla(col));
+                }
+            }
+        }
+        cur_y += row_h;
+    }
+
+    // 3. Component keyframe rows.
+    for (_, times, is_sel) in rows {
+        if *is_sel {
+            let mut hi = PathBuilder::fill();
+            hi.move_to(point(px(x0), px(cur_y)));
+            hi.line_to(point(px(x0 + w), px(cur_y)));
+            hi.line_to(point(px(x0 + w), px(cur_y + row_h)));
+            hi.line_to(point(px(x0), px(cur_y + row_h)));
+            hi.close();
+            if let Ok(path) = hi.build() {
+                window.paint_path(path, rgba_to_hsla([0.22, 0.32, 0.50, 0.22]));
+            }
+        }
+        let mut sep = PathBuilder::stroke(px(1.0));
+        sep.move_to(point(px(x0), px(cur_y + row_h)));
+        sep.line_to(point(px(x0 + w), px(cur_y + row_h)));
+        if let Ok(path) = sep.build() {
+            window.paint_path(path, rgba_to_hsla([0.16, 0.18, 0.22, 1.0]));
+        }
+        for &t in times {
+            let kx = x0 + (t * inv_dur).clamp(0.0, 1.0) * w;
+            let col = if *is_sel {
+                [0.35, 0.78, 0.98, 1.0]
+            } else {
+                [0.95, 0.68, 0.20, 1.0]
+            };
+            paint_diamond(window, kx, cur_y + row_h * 0.5, 4.5, col);
+        }
+        cur_y += row_h;
+    }
+
+    paint_timeline_ruler_and_grid(window, bounds, duration, fps, playhead);
+}
+
+fn paint_curve_editor_canvas(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    duration: f32,
+    fps: u32,
+    playhead: f32,
+    clip: Option<&SvgAnimClip>,
+    selected_comp: Option<ComponentId>,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y) + 20.0;
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = (f32::from(bounds.size.height) - 24.0).max(20.0);
+
+    // Horizontal reference grid lines (top, mid/zero, bottom).
+    for frac in [0.2, 0.5, 0.8] {
+        let y = y0 + frac * h;
+        let mut line = PathBuilder::stroke(px(1.0));
+        line.move_to(point(px(x0), px(y)));
+        line.line_to(point(px(x0 + w), px(y)));
+        if let Ok(path) = line.build() {
+            let alpha = if (frac - 0.5).abs() < 0.01 { 0.25 } else { 0.10 };
+            window.paint_path(path, rgba_to_hsla([0.75, 0.80, 0.90, alpha]));
+        }
+    }
+
+    if let (Some(clip), Some(cid)) = (clip, selected_comp) {
+        // Collect curves to plot for the selected component: (samples_y, key_points, color)
+        let mut curves: Vec<(Vec<(f32, f32)>, Vec<(f32, f32)>, [f32; 4])> = Vec::new();
+        const SAMPLES: usize = 48;
+
+        for track in &clip.tracks {
+            if track.target != SvgTrackTarget::Component(cid) {
+                continue;
+            }
+            match &track.data {
+                SvgTrackData::Translation(keys) if !keys.is_empty() => {
+                    let mut sx = Vec::with_capacity(SAMPLES + 1);
+                    let mut sy = Vec::with_capacity(SAMPLES + 1);
+                    for s in 0..=SAMPLES {
+                        let t = (s as f32 / SAMPLES as f32) * duration;
+                        if let Some(v) = sample_vec2(keys, t) {
+                            sx.push((t, v.x));
+                            sy.push((t, v.y));
+                        }
+                    }
+                    let kx: Vec<(f32, f32)> = keys.iter().map(|k| (k.time, k.value.x)).collect();
+                    let ky: Vec<(f32, f32)> = keys.iter().map(|k| (k.time, k.value.y)).collect();
+                    curves.push((sx, kx, [0.97, 0.44, 0.44, 1.0]));
+                    curves.push((sy, ky, [0.29, 0.87, 0.50, 1.0]));
+                }
+                SvgTrackData::Rotation { mode, keys } if !keys.is_empty() => {
+                    let mut sr = Vec::with_capacity(SAMPLES + 1);
+                    for s in 0..=SAMPLES {
+                        let t = (s as f32 / SAMPLES as f32) * duration;
+                        if let Some(r) = sample_rotation(keys, *mode, t) {
+                            sr.push((t, r));
+                        }
+                    }
+                    let kr: Vec<(f32, f32)> = keys.iter().map(|k| (k.time, k.value)).collect();
+                    curves.push((sr, kr, [0.22, 0.74, 0.97, 1.0]));
+                }
+                SvgTrackData::Scale(keys) if !keys.is_empty() => {
+                    let mut ss = Vec::with_capacity(SAMPLES + 1);
+                    for s in 0..=SAMPLES {
+                        let t = (s as f32 / SAMPLES as f32) * duration;
+                        if let Some(v) = sample_vec2(keys, t) {
+                            ss.push((t, v.x));
+                        }
+                    }
+                    let ks: Vec<(f32, f32)> = keys.iter().map(|k| (k.time, k.value.x)).collect();
+                    curves.push((ss, ks, [0.98, 0.75, 0.14, 1.0]));
+                }
+                _ => {}
+            }
+        }
+
+        // Auto-fit vertical value range across all curves on this component.
+        let mut min_v = -1.0f32;
+        let mut max_v = 1.0f32;
+        for (pts, _, _) in &curves {
+            for &(_, v) in pts {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+        }
+        let pad_v = ((max_v - min_v) * 0.15).max(0.25);
+        min_v -= pad_v;
+        max_v += pad_v;
+        let inv_span = 1.0 / (max_v - min_v).max(1e-4);
+        let inv_dur = 1.0 / duration.max(1e-4);
+
+        let map_pt = |t: f32, v: f32| -> (f32, f32) {
+            let px_x = x0 + (t * inv_dur).clamp(0.0, 1.0) * w;
+            let norm_y = ((v - min_v) * inv_span).clamp(0.0, 1.0);
+            let px_y = y0 + (1.0 - norm_y) * h;
+            (px_x, px_y)
+        };
+
+        for (samples, keys, color) in &curves {
+            if samples.len() >= 2 {
+                let mut pb = PathBuilder::stroke(px(1.8));
+                let (sx0, sy0) = map_pt(samples[0].0, samples[0].1);
+                pb.move_to(point(px(sx0), px(sy0)));
+                for &(t, v) in &samples[1..] {
+                    let (sx, sy) = map_pt(t, v);
+                    pb.line_to(point(px(sx), px(sy)));
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgba_to_hsla(*color));
+                }
+            }
+            for &(kt, kv) in keys {
+                let (kx, ky) = map_pt(kt, kv);
+                paint_diamond(window, kx, ky, 4.0, *color);
+            }
+        }
+    }
+
+    paint_timeline_ruler_and_grid(window, bounds, duration, fps, playhead);
+}
+
+fn sanitize_clip_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() { "clip".into() } else { s }
+}
+
+/// Loads sibling `.svganim.ron` clips for `rig_stem` from `dir`.
+///
+/// Prefers namespaced `<rig_stem>.<clip>.svganim.ron` files, and also falls back to
+/// legacy un-namespaced `<clip>.svganim.ron` files in `dir` if no namespaced files exist.
+fn load_sibling_clips(dir: &Path, rig_stem: &str, session: &mut SvgAnimEditorSession) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{rig_stem}.");
+    let mut namespaced: Vec<PathBuf> = Vec::new();
+    let mut unnamespaced: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".svganim.ron") {
+            continue;
+        }
+        if name.starts_with(&prefix) {
+            namespaced.push(p);
+        } else {
+            unnamespaced.push(p);
+        }
+    }
+
+    let mut chosen = if !namespaced.is_empty() {
+        namespaced
+    } else {
+        unnamespaced
+    };
+    chosen.sort();
+
+    let mut loaded: Vec<SvgAnimClip> = Vec::new();
+    for clip_path in chosen {
+        if let Ok(text) = fs::read_to_string(&clip_path)
+            && let Ok(clip) = SvgAnimClip::from_ron_str(&text)
+        {
+            loaded.push(clip);
+        }
+    }
+    loaded.sort_by_key(|c| c.id);
+    for clip in loaded {
+        session.add_clip(clip);
     }
 }
 

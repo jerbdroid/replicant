@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use glam::Vec2;
 use replicant_svg::SvgDocument;
 use replicant_svg_anim::{
-    ClipId, ComponentId, Interpolation, LayerBlendMode, PreviewOutput, RigBindingDiagnostic,
-    RotationMode, SkinId, SlotId, SvgAnimClip, SvgAnimEvent, SvgAnimLayer, SvgAnimTrack,
-    SvgKeyframe, SvgNodeBinding, SvgPoseEvaluator, SvgRigAsset, SvgRigRuntimeState, SvgTrackData,
-    SvgTrackTarget, Transform2D, VariantId, apply_pose_to_runtime_state,
+    ClipId, ComponentId, EventKind, Interpolation, LayerBlendMode, PreviewOutput,
+    RigBindingDiagnostic, RotationMode, SkinId, SlotId, SvgAnimClip, SvgAnimEvent, SvgAnimLayer,
+    SvgAnimTrack, SvgKeyframe, SvgNodeBinding, SvgPoseEvaluator, SvgRigAsset, SvgRigRuntimeState,
+    SvgSkin, SvgTrackData, SvgTrackTarget, Transform2D, VariantId, apply_pose_to_runtime_state,
 };
 
 /// Active authoring mode (Setup edits rig only; Animate edits clips only).
@@ -100,6 +100,16 @@ pub enum SvgAnimCommand {
         before: SvgAnimClip,
         after: SvgAnimClip,
     },
+    /// Add a new clip to the session.
+    AddClip { clip: SvgAnimClip },
+    /// Remove a clip from the session.
+    RemoveClip { clip: SvgAnimClip },
+    /// Snapshot-based reversible skin list edit (create, rename, delete).
+    ModifySkins {
+        description: String,
+        before: Vec<SvgSkin>,
+        after: Vec<SvgSkin>,
+    },
 }
 
 impl SvgAnimCommand {
@@ -110,7 +120,11 @@ impl SvgAnimCommand {
             Self::RebindComponent { .. } => "Rebind SVG Component",
             Self::RenameComponentLabel { .. } => "Rename Component Label",
             Self::SetComponentDefaultVisible { .. } => "Toggle Default Visibility",
-            Self::ModifyClip { description, .. } => description.as_str(),
+            Self::ModifyClip { description, .. } | Self::ModifySkins { description, .. } => {
+                description.as_str()
+            }
+            Self::AddClip { .. } => "Create Animation Clip",
+            Self::RemoveClip { .. } => "Delete Animation Clip",
         }
     }
 
@@ -154,6 +168,15 @@ impl SvgAnimCommand {
             }
             Self::ModifyClip { clip_id, after, .. } => {
                 clips.insert(*clip_id, after.clone());
+            }
+            Self::AddClip { clip } => {
+                clips.insert(clip.id, clip.clone());
+            }
+            Self::RemoveClip { clip } => {
+                clips.remove(&clip.id);
+            }
+            Self::ModifySkins { after, .. } => {
+                rig.skins = after.clone();
             }
         }
     }
@@ -200,6 +223,15 @@ impl SvgAnimCommand {
                 clip_id, before, ..
             } => {
                 clips.insert(*clip_id, before.clone());
+            }
+            Self::AddClip { clip } => {
+                clips.remove(&clip.id);
+            }
+            Self::RemoveClip { clip } => {
+                clips.insert(clip.id, clip.clone());
+            }
+            Self::ModifySkins { before, .. } => {
+                rig.skins = before.clone();
             }
         }
     }
@@ -309,6 +341,7 @@ pub struct SvgAnimEditorSession {
     pub active_skin: Option<SkinId>,
     pub selected_component: Option<ComponentId>,
     pub locked_components: HashSet<ComponentId>,
+    pub collapsed_components: HashSet<ComponentId>,
     pub solo_components: Vec<ComponentId>,
     pub active_only_filter: bool,
     pub search_query: String,
@@ -338,6 +371,7 @@ impl SvgAnimEditorSession {
             active_skin,
             selected_component,
             locked_components: HashSet::new(),
+            collapsed_components: HashSet::new(),
             solo_components: Vec::new(),
             active_only_filter: false,
             search_query: String::new(),
@@ -599,6 +633,392 @@ impl SvgAnimEditorSession {
         } else {
             self.solo_components.push(comp_id);
         }
+    }
+
+    /// Toggles collapsed state for a parent component in the outliner.
+    pub fn toggle_collapsed(&mut self, comp_id: ComponentId) {
+        if !self.collapsed_components.remove(&comp_id) {
+            self.collapsed_components.insert(comp_id);
+        }
+    }
+
+    /// Returns `true` if any component lists `comp_id` as its organizational parent.
+    #[must_use]
+    pub fn component_has_children(&self, comp_id: ComponentId) -> bool {
+        self.rig.components.iter().any(|c| c.parent == Some(comp_id))
+    }
+
+    /// Returns `true` if any ancestor of `comp_id` is currently collapsed in the outliner.
+    #[must_use]
+    pub fn is_hidden_by_collapsed_ancestor(&self, comp_id: ComponentId) -> bool {
+        let mut cur = self.rig.component(comp_id).and_then(|c| c.parent);
+        let mut guard = 0usize;
+        while let Some(p_id) = cur {
+            guard += 1;
+            if guard > self.rig.components.len() {
+                break;
+            }
+            if self.collapsed_components.contains(&p_id) {
+                return true;
+            }
+            cur = self.rig.component(p_id).and_then(|c| c.parent);
+        }
+        false
+    }
+
+    /// Creates a new deterministic [`SvgSkin`] snapshotting current slot defaults and
+    /// component visibilities, activates it, and records an undo entry.
+    pub fn create_skin(&mut self, name: Option<String>) -> SkinId {
+        let next_raw = self
+            .rig
+            .skins
+            .iter()
+            .map(|s| s.id.raw())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let skin_id = SkinId::new(next_raw);
+        let skin_name = name.unwrap_or_else(|| format!("Skin_{next_raw}"));
+
+        let before = self.rig.skins.clone();
+        let mut after = before.clone();
+        after.push(SvgSkin {
+            id: skin_id,
+            name: skin_name,
+            slot_selections: self
+                .rig
+                .slots
+                .iter()
+                .map(|s| (s.id, s.default_variant))
+                .collect(),
+            component_visibility: self
+                .rig
+                .components
+                .iter()
+                .map(|c| (c.id, c.default_visible))
+                .collect(),
+            component_tints: Vec::new(),
+        });
+        self.undo.execute(
+            SvgAnimCommand::ModifySkins {
+                description: "Create Skin".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        self.active_skin = Some(skin_id);
+        skin_id
+    }
+
+    /// Deletes a skin by `skin_id` (undoable).
+    pub fn delete_skin(&mut self, skin_id: SkinId) -> bool {
+        if !self.rig.skins.iter().any(|s| s.id == skin_id) {
+            return false;
+        }
+        let before = self.rig.skins.clone();
+        let after: Vec<SvgSkin> = before.iter().filter(|s| s.id != skin_id).cloned().collect();
+        self.undo.execute(
+            SvgAnimCommand::ModifySkins {
+                description: "Delete Skin".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self.active_skin == Some(skin_id) {
+            self.active_skin = self.rig.skins.first().map(|s| s.id);
+        }
+        true
+    }
+
+    /// Creates a new animation clip, activates it, and records an undo entry.
+    pub fn create_new_clip(
+        &mut self,
+        name: Option<String>,
+        duration: f32,
+        sample_rate: u32,
+    ) -> ClipId {
+        let next_raw = self
+            .clips
+            .keys()
+            .map(|id| id.raw())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let clip_id = ClipId::new(next_raw);
+        let clip_name = name.unwrap_or_else(|| format!("Clip_{next_raw}"));
+        let clip = SvgAnimClip::new(clip_id, clip_name, duration, sample_rate);
+        self.undo.execute(
+            SvgAnimCommand::AddClip { clip },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        self.active_clip = Some(clip_id);
+        self.scrub(0.0);
+        clip_id
+    }
+
+    /// Selects an existing clip by `clip_id` and clamps the playhead.
+    pub fn select_clip(&mut self, clip_id: ClipId) -> bool {
+        if !self.clips.contains_key(&clip_id) {
+            return false;
+        }
+        self.active_clip = Some(clip_id);
+        self.scrub(self.playhead);
+        true
+    }
+
+    /// Deletes a clip by `clip_id` (undoable).
+    pub fn delete_clip(&mut self, clip_id: ClipId) -> bool {
+        let Some(clip) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        self.undo.execute(
+            SvgAnimCommand::RemoveClip { clip },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self.active_clip == Some(clip_id) {
+            let mut ids: Vec<ClipId> = self.clips.keys().copied().collect();
+            ids.sort();
+            self.active_clip = ids.first().copied();
+            self.scrub(0.0);
+        }
+        true
+    }
+
+    /// Removes all keyframes on `comp_id` at `self.playhead` (within `1e-3`s) in the active clip.
+    pub fn delete_keyframe_at_playhead(&mut self, comp_id: ComponentId) -> bool {
+        let Some(clip_id) = self.active_clip else {
+            return false;
+        };
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        let t = self.playhead;
+        let mut after = before.clone();
+        let mut removed_any = false;
+        for track in &mut after.tracks {
+            if track.target != SvgTrackTarget::Component(comp_id) {
+                continue;
+            }
+            match &mut track.data {
+                SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => {
+                    let prev = k.len();
+                    k.retain(|e| (e.time - t).abs() > 1e-3);
+                    removed_any |= k.len() != prev;
+                }
+                SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => {
+                    let prev = keys.len();
+                    keys.retain(|e| (e.time - t).abs() > 1e-3);
+                    removed_any |= keys.len() != prev;
+                }
+                SvgTrackData::Tint(k) => {
+                    let prev = k.len();
+                    k.retain(|e| (e.time - t).abs() > 1e-3);
+                    removed_any |= k.len() != prev;
+                }
+                SvgTrackData::Visibility(k) => {
+                    let prev = k.len();
+                    k.retain(|e| (e.time - t).abs() > 1e-3);
+                    removed_any |= k.len() != prev;
+                }
+                SvgTrackData::SlotVariant(_) => {}
+            }
+        }
+        if !removed_any {
+            return false;
+        }
+        // Drop empty tracks cleanly.
+        after.tracks.retain(|tr| match &tr.data {
+            SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => !k.is_empty(),
+            SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => !keys.is_empty(),
+            SvgTrackData::Tint(k) => !k.is_empty(),
+            SvgTrackData::Visibility(k) => !k.is_empty(),
+            SvgTrackData::SlotVariant(k) => !k.is_empty(),
+        });
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Delete Keyframe".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Returns the interpolation mode of the keyframe on `comp_id` at `self.playhead`, if any.
+    #[must_use]
+    pub fn keyframe_interpolation_at_playhead(&self, comp_id: ComponentId) -> Option<Interpolation> {
+        let clip = self.active_clip.and_then(|id| self.clips.get(&id))?;
+        let t = self.playhead;
+        for track in &clip.tracks {
+            if track.target != SvgTrackTarget::Component(comp_id) {
+                continue;
+            }
+            let found = match &track.data {
+                SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => {
+                    k.iter().find(|e| (e.time - t).abs() <= 1e-3).map(|e| e.interpolation)
+                }
+                SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => {
+                    keys.iter().find(|e| (e.time - t).abs() <= 1e-3).map(|e| e.interpolation)
+                }
+                SvgTrackData::Tint(k) => {
+                    k.iter().find(|e| (e.time - t).abs() <= 1e-3).map(|e| e.interpolation)
+                }
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Cycles the interpolation kind (`Linear` -> `Bezier` -> `Step` -> `Linear`) for all
+    /// keyframes on `comp_id` at `self.playhead` (undoable).
+    pub fn cycle_keyframe_interpolation_at_playhead(
+        &mut self,
+        comp_id: ComponentId,
+    ) -> Option<Interpolation> {
+        let cur = self.keyframe_interpolation_at_playhead(comp_id)?;
+        let next = match cur {
+            Interpolation::Linear => Interpolation::Bezier {
+                out_tangent: Vec2::new(0.42, 0.0),
+                in_tangent: Vec2::new(0.58, 1.0),
+            },
+            Interpolation::Bezier { .. } => Interpolation::Step,
+            Interpolation::Step => Interpolation::Linear,
+        };
+        let clip_id = self.active_clip?;
+        let before = self.clips.get(&clip_id)?.clone();
+        let mut after = before.clone();
+        let t = self.playhead;
+        for track in &mut after.tracks {
+            if track.target != SvgTrackTarget::Component(comp_id) {
+                continue;
+            }
+            match &mut track.data {
+                SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => {
+                    for e in k.iter_mut().filter(|e| (e.time - t).abs() <= 1e-3) {
+                        e.interpolation = next;
+                    }
+                }
+                SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => {
+                    for e in keys.iter_mut().filter(|e| (e.time - t).abs() <= 1e-3) {
+                        e.interpolation = next;
+                    }
+                }
+                SvgTrackData::Tint(k) => {
+                    for e in k.iter_mut().filter(|e| (e.time - t).abs() <= 1e-3) {
+                        e.interpolation = next;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Change Keyframe Interpolation".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        Some(next)
+    }
+
+    /// Removes the event at `event_index` in the active clip (undoable).
+    pub fn delete_event(&mut self, event_index: usize) -> bool {
+        let Some(clip_id) = self.active_clip else {
+            return false;
+        };
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        if event_index >= before.events.len() {
+            return false;
+        }
+        let mut after = before.clone();
+        after.events.remove(event_index);
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Delete Event".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Renames the event at `event_index` in the active clip (undoable).
+    pub fn rename_event(&mut self, event_index: usize, new_name: impl Into<String>) -> bool {
+        let Some(clip_id) = self.active_clip else {
+            return false;
+        };
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        if event_index >= before.events.len() {
+            return false;
+        }
+        let new_name = new_name.into();
+        if new_name.trim().is_empty() {
+            return false;
+        }
+        let mut after = before.clone();
+        after.events[event_index].name = new_name;
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Rename Event".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Toggles `EventKind::Gameplay` <-> `EventKind::EditorMarker` on `event_index` (undoable).
+    pub fn toggle_event_kind(&mut self, event_index: usize) -> bool {
+        let Some(clip_id) = self.active_clip else {
+            return false;
+        };
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        if event_index >= before.events.len() {
+            return false;
+        }
+        let mut after = before.clone();
+        after.events[event_index].kind = match after.events[event_index].kind {
+            EventKind::Gameplay => EventKind::EditorMarker,
+            EventKind::EditorMarker => EventKind::Gameplay,
+        };
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Change Event Kind".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
     }
 
     /// Toggles lock state for `comp_id` (locked components cannot be picked in viewport).

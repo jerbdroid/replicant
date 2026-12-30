@@ -198,3 +198,74 @@ fn geometry_aware_picking_respects_shapes_draw_order_and_locks() {
     );
     assert!((new_local_pivot - Vec2::new(5.0, 7.0)).length() < 1e-4);
 }
+
+#[test]
+fn collapse_skins_multiclip_and_event_keyframe_editing() {
+    use replicant_svg_anim::{EventKind, Interpolation, SvgAnimEvent};
+
+    let doc = parse_svg(SAMPLE_SVG, &SvgLoadLimits::default()).expect("parse svg");
+    let mut session = SvgAnimEditorSession::from_svg_document("Hero", "hero.svg", doc);
+
+    let torso_id = session.rig.component_by_label("torso").unwrap().id;
+    let arm_id = session.rig.component_by_label("arm_l").unwrap().id;
+
+    // 1. Collapsing torso hides its child arm_l in the outliner.
+    assert!(session.component_has_children(torso_id));
+    assert!(!session.is_hidden_by_collapsed_ancestor(arm_id));
+    session.toggle_collapsed(torso_id);
+    assert!(session.is_hidden_by_collapsed_ancestor(arm_id));
+    session.toggle_collapsed(torso_id);
+    assert!(!session.is_hidden_by_collapsed_ancestor(arm_id));
+
+    // 2. Creating and deleting skins (with Undo).
+    let s1 = session.create_skin(Some("Knight".into()));
+    assert_eq!(session.rig.skins.len(), 1);
+    assert_eq!(session.active_skin, Some(s1));
+    assert!(session.delete_skin(s1));
+    assert!(session.rig.skins.is_empty());
+    session.undo();
+    assert_eq!(session.rig.skins.len(), 1);
+
+    // 3. Multiple clips: create, switch, delete.
+    let c1 = session.create_new_clip(Some("Idle".into()), 1.0, 24);
+    let c2 = session.create_new_clip(Some("Run".into()), 0.8, 24);
+    assert_eq!(session.clips.len(), 2);
+    assert_eq!(session.active_clip, Some(c2));
+    assert!(session.select_clip(c1));
+    assert_eq!(session.active_clip, Some(c1));
+    assert!(session.delete_clip(c2));
+    assert_eq!(session.clips.len(), 1);
+
+    // 4. Keyframes: add, cycle interpolation (Linear -> Bezier -> Step), delete.
+    session.set_mode(SvgAnimEditorMode::Animate);
+    session.scrub(0.5);
+    assert!(session.edit_component_transform(arm_id, Transform2D::from_rotation(0.5)));
+    assert_eq!(
+        session.keyframe_interpolation_at_playhead(arm_id),
+        Some(Interpolation::Linear)
+    );
+    assert!(matches!(
+        session.cycle_keyframe_interpolation_at_playhead(arm_id),
+        Some(Interpolation::Bezier { .. })
+    ));
+    assert_eq!(
+        session.cycle_keyframe_interpolation_at_playhead(arm_id),
+        Some(Interpolation::Step)
+    );
+    assert!(session.delete_keyframe_at_playhead(arm_id));
+    assert_eq!(session.keyframe_interpolation_at_playhead(arm_id), None);
+
+    // 5. Events: add, rename, toggle kind (Gameplay <-> EditorMarker), delete.
+    assert!(session.add_event_marker(SvgAnimEvent {
+        time: 0.25,
+        name: "step".into(),
+        kind: EventKind::Gameplay,
+        payload: None,
+    }));
+    assert!(session.rename_event(0, "footstep_l"));
+    assert_eq!(session.clips[&c1].events[0].name, "footstep_l");
+    assert!(session.toggle_event_kind(0));
+    assert_eq!(session.clips[&c1].events[0].kind, EventKind::EditorMarker);
+    assert!(session.delete_event(0));
+    assert!(session.clips[&c1].events.is_empty());
+}
