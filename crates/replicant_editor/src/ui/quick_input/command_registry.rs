@@ -19,6 +19,11 @@ pub struct CommandContext {
     pub can_redo: bool,
     pub show_grid: bool,
     pub show_colliders_in_play: bool,
+    pub debug_gizmos_enabled: bool,
+    pub debug_colliders_enabled: bool,
+    pub debug_occluders_enabled: bool,
+    pub debug_lights_enabled: bool,
+    pub debug_cameras_enabled: bool,
     pub format_on_save: bool,
     pub is_3d_viewport: bool,
     pub hierarchy_open: bool,
@@ -247,6 +252,41 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Toggle Grid",
         shortcut: Some("Ctrl+Shift+G"),
         when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_debug_gizmos",
+        category: "Viewport",
+        label: "Toggle Debug Gizmos",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_collision_debug",
+        category: "Viewport",
+        label: "Toggle Collision Debug Gizmos",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_occluder_debug",
+        category: "Viewport",
+        label: "Toggle Light Occluder Debug Gizmos",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_light_gizmos",
+        category: "Viewport",
+        label: "Toggle Light Debug Gizmos",
+        shortcut: None,
+        when: CommandWhen::HasProject,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_camera_gizmos",
+        category: "Viewport",
+        label: "Toggle Camera Frame Gizmos",
+        shortcut: None,
+        when: CommandWhen::ProjectEditMode,
     },
     PaletteCommand {
         id: "viewport.reset_camera",
@@ -539,6 +579,31 @@ fn command_detail(cmd: &PaletteCommand, ctx: &CommandContext) -> Option<String> 
             "Currently: Running".to_string()
         }),
         "play.toggle_collision_debug" => Some(if ctx.show_colliders_in_play {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_debug_gizmos" => Some(if ctx.debug_gizmos_enabled {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_collision_debug" => Some(if ctx.debug_colliders_enabled {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_occluder_debug" => Some(if ctx.debug_occluders_enabled {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_light_gizmos" => Some(if ctx.debug_lights_enabled {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_camera_gizmos" => Some(if ctx.debug_cameras_enabled {
             "Currently: Shown".to_string()
         } else {
             "Currently: Hidden".to_string()

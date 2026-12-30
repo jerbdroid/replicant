@@ -24,6 +24,7 @@ pub const ICON_LOCAL: &str = "icons/local.svg";
 pub const ICON_MODE_2D: &str = "icons/mode-2d.svg";
 pub const ICON_MODE_3D: &str = "icons/mode-3d.svg";
 pub const ICON_GRID: &str = "icons/grid.svg";
+pub const ICON_GIZMOS: &str = "icons/gizmos.svg";
 pub const ICON_SCENE: &str = "icons/scene.svg";
 pub const ICON_CODE: &str = "icons/code.svg";
 pub const ICON_SPLIT: &str = "icons/split.svg";
@@ -56,6 +57,7 @@ const LOCAL_SVG: &[u8] = include_bytes!("../../assets/icons/local.svg");
 const MODE_2D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-2d.svg");
 const MODE_3D_SVG: &[u8] = include_bytes!("../../assets/icons/mode-3d.svg");
 const GRID_SVG: &[u8] = include_bytes!("../../assets/icons/grid.svg");
+const GIZMOS_SVG: &[u8] = include_bytes!("../../assets/icons/gizmos.svg");
 const SCENE_SVG: &[u8] = include_bytes!("../../assets/icons/scene.svg");
 const CODE_SVG: &[u8] = include_bytes!("../../assets/icons/code.svg");
 const SPLIT_SVG: &[u8] = include_bytes!("../../assets/icons/split.svg");
@@ -89,6 +91,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_MODE_2D, MODE_2D_SVG),
     (ICON_MODE_3D, MODE_3D_SVG),
     (ICON_GRID, GRID_SVG),
+    (ICON_GIZMOS, GIZMOS_SVG),
     (ICON_SCENE, SCENE_SVG),
     (ICON_CODE, CODE_SVG),
     (ICON_SPLIT, SPLIT_SVG),

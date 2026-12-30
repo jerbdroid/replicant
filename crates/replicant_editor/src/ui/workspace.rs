@@ -23,15 +23,15 @@ use crate::commands::EntityPreset;
 use crate::editor::{DocumentSymbolItem, filter_document_symbols, parse_symbol_item_id};
 use crate::host::{EditorMode, EngineHost};
 use crate::project::{
-    EditorLayoutPrefs, EditorSession, LoadedProject, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH,
-    MAX_INSPECTOR_WIDTH, MAX_SPLIT_RATIO, MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH,
-    MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession, ProjectTemplate,
-    default_projects_parent_dir, sanitize_project_dir_name,
+    DebugGizmoCategory, DebugGizmoMode, EditorLayoutPrefs, EditorSession, LoadedProject,
+    MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH, MAX_INSPECTOR_WIDTH, MAX_SPLIT_RATIO,
+    MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession,
+    ProjectTemplate, default_projects_parent_dir, sanitize_project_dir_name,
 };
 use crate::ui::assets::{
-    ICON_ASSETS, ICON_CODE, ICON_CONSOLE, ICON_GRID, ICON_HIERARCHY, ICON_INPUT, ICON_INSPECTOR,
-    ICON_LOCAL, ICON_MODE_2D, ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO, ICON_ROTATE,
-    ICON_SCALE, ICON_SCENE, ICON_SELECT, ICON_SIZE, ICON_SPLIT, ICON_WORLD,
+    ICON_ASSETS, ICON_CODE, ICON_CONSOLE, ICON_GIZMOS, ICON_GRID, ICON_HIERARCHY, ICON_INPUT,
+    ICON_INSPECTOR, ICON_LOCAL, ICON_MODE_2D, ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO,
+    ICON_ROTATE, ICON_SCALE, ICON_SCENE, ICON_SELECT, ICON_SIZE, ICON_SPLIT, ICON_WORLD,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
@@ -186,6 +186,15 @@ enum ActiveMenu {
     MenuBar(TopMenu),
     ProjectSwitcher,
     PlayConfig,
+    DebugGizmos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DebugGizmoTab {
+    #[default]
+    Shared,
+    Edit,
+    Play,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +274,7 @@ pub struct EditorWorkspace {
     split_ratio: f32,
     active_resize: Option<ResizeDrag>,
     active_menu: ActiveMenu,
+    debug_gizmo_tab: DebugGizmoTab,
     hierarchy_context_menu: Option<HierarchyContextMenuRequest>,
     scripts_context_menu: Option<ScriptsContextMenuRequest>,
     new_project_modal: Option<NewProjectModalState>,
@@ -575,6 +585,7 @@ impl EditorWorkspace {
             split_ratio: prefs.split_ratio,
             active_resize: None,
             active_menu: ActiveMenu::None,
+            debug_gizmo_tab: DebugGizmoTab::Shared,
             hierarchy_context_menu: None,
             scripts_context_menu: None,
             new_project_modal: None,
@@ -610,7 +621,7 @@ impl EditorWorkspace {
         }
         ws.host
             .borrow_mut()
-            .set_show_colliders_in_play(ws.session.show_colliders_in_play);
+            .set_debug_gizmo_prefs(ws.session.debug_gizmos);
         if ws.host.borrow().has_active_project() {
             ws.refresh_workspace_files(cx);
         }
@@ -675,16 +686,35 @@ impl EditorWorkspace {
         self.notify_all(cx);
     }
 
-    fn toggle_play_colliders(&mut self, cx: &mut Context<Self>) {
-        let next = {
+    fn sync_debug_gizmos_session(&mut self) {
+        let prefs = self.host.borrow().debug_gizmo_prefs();
+        self.session.debug_gizmos = prefs;
+        self.session.show_colliders_in_play = prefs.resolve(DebugGizmoMode::Play).colliders;
+        self.session.save();
+    }
+
+    fn toggle_debug_gizmo_in_active_mode(
+        &mut self,
+        category: DebugGizmoCategory,
+        cx: &mut Context<Self>,
+    ) {
+        {
             let mut h = self.host.borrow_mut();
-            h.toggle_show_colliders_in_play();
-            h.show_colliders_in_play()
-        };
-        if self.session.show_colliders_in_play != next {
-            self.session.show_colliders_in_play = next;
-            self.session.save();
+            let mode = if h.editor_mode().is_playing_or_paused() {
+                DebugGizmoMode::Play
+            } else {
+                DebugGizmoMode::Edit
+            };
+            let current = h.debug_gizmo_prefs().resolve_raw(mode, category);
+            h.set_debug_gizmo_override(mode, category, Some(!current));
         }
+        self.sync_debug_gizmos_session();
+        self.notify_all(cx);
+    }
+
+    fn toggle_play_colliders(&mut self, cx: &mut Context<Self>) {
+        self.host.borrow_mut().toggle_show_colliders_in_play();
+        self.sync_debug_gizmos_session();
         self.notify_all(cx);
     }
 
@@ -1535,6 +1565,12 @@ impl EditorWorkspace {
         let mode = h.editor_mode();
         let has_active_script = self.script_editor.read(cx).has_open_tabs();
         let format_on_save = self.script_editor.read(cx).format_on_save();
+        let gizmo_mode = if mode.is_playing_or_paused() {
+            DebugGizmoMode::Play
+        } else {
+            DebugGizmoMode::Edit
+        };
+        let eff_gizmos = h.effective_debug_gizmos(gizmo_mode);
         CommandContext {
             has_project: h.has_active_project(),
             is_edit_mode: mode.is_edit(),
@@ -1547,6 +1583,11 @@ impl EditorWorkspace {
             can_redo: h.can_redo(),
             show_grid: h.show_grid(),
             show_colliders_in_play: h.show_colliders_in_play(),
+            debug_gizmos_enabled: eff_gizmos.enabled,
+            debug_colliders_enabled: eff_gizmos.colliders,
+            debug_occluders_enabled: eff_gizmos.light_occluders,
+            debug_lights_enabled: eff_gizmos.lights,
+            debug_cameras_enabled: eff_gizmos.cameras,
             format_on_save,
             is_3d_viewport: h.viewport_mode() == ViewportMode::Mode3D,
             hierarchy_open: self.left_panel == Some(LeftDockPanel::Hierarchy),
@@ -1672,6 +1713,21 @@ impl EditorWorkspace {
             "viewport.toggle_grid" => {
                 self.host.borrow_mut().toggle_grid();
                 self.notify_all(cx);
+            }
+            "viewport.toggle_debug_gizmos" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Master, cx);
+            }
+            "viewport.toggle_collision_debug" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Colliders, cx);
+            }
+            "viewport.toggle_occluder_debug" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::LightOccluders, cx);
+            }
+            "viewport.toggle_light_gizmos" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Lights, cx);
+            }
+            "viewport.toggle_camera_gizmos" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Cameras, cx);
             }
             "viewport.reset_camera" => {
                 self.host.borrow_mut().reset_camera();
@@ -2576,6 +2632,81 @@ impl Render for EditorWorkspace {
                             cx.notify();
                         }),
                     ))
+                    .child({
+                        let gizmo_mode = if is_edit {
+                            DebugGizmoMode::Edit
+                        } else {
+                            DebugGizmoMode::Play
+                        };
+                        let (gizmos_active, has_mode_overrides) = {
+                            let h = self.host.borrow();
+                            let prefs = h.debug_gizmo_prefs();
+                            (
+                                prefs.resolve(gizmo_mode).enabled,
+                                prefs.has_overrides(gizmo_mode),
+                            )
+                        };
+                        let menu_open = self.active_menu == ActiveMenu::DebugGizmos;
+                        let active = menu_open || gizmos_active;
+                        let icon_color = if active { rgb(0xffffff) } else { rgb(0xd8dee9) };
+                        div()
+                            .id("gizmos-menu-btn")
+                            .relative()
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                rgb(0x3b82f6)
+                            } else {
+                                rgb(0x2b303b)
+                            })
+                            .hover(move |s| {
+                                s.bg(if active {
+                                    rgb(0x2563eb)
+                                } else {
+                                    rgb(0x363d4a)
+                                })
+                            })
+                            .tooltip(|_window, cx| {
+                                cx.new(|_| DockTooltip {
+                                    label: "Debug Gizmos",
+                                    shortcut: "",
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = if this.active_menu == ActiveMenu::DebugGizmos {
+                                    ActiveMenu::None
+                                } else {
+                                    ActiveMenu::DebugGizmos
+                                };
+                                this.set_active_menu(next, cx);
+                            }))
+                            .child(svg().path(ICON_GIZMOS).size(px(14.0)).text_color(icon_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(icon_color)
+                                    .child("▾"),
+                            )
+                            .when(has_mode_overrides, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(rgb(0xfbbf24))
+                                        .absolute()
+                                        .top(px(2.0))
+                                        .right(px(2.0)),
+                                )
+                            })
+                    })
                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(0x334155)))
                     .child(toolbar_icon_btn(
                         "view-scene-btn",
@@ -3334,6 +3465,8 @@ impl Render for EditorWorkspace {
             root = root.child(self.render_project_switcher(active_project_root.as_deref(), cx));
         } else if self.active_menu == ActiveMenu::PlayConfig {
             root = root.child(self.render_play_config_menu(cx));
+        } else if self.active_menu == ActiveMenu::DebugGizmos {
+            root = root.child(self.render_debug_gizmos_menu(cx));
         } else if let Some(req) = self.hierarchy_context_menu.clone() {
             let viewport_mode = self.host.borrow().viewport_mode();
             root = root.child(self.render_hierarchy_context_menu(
@@ -3599,6 +3732,272 @@ impl EditorWorkspace {
                             .child(recent_list),
                     ),
             )
+    }
+
+    fn render_debug_gizmos_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let prefs = self.host.borrow().debug_gizmo_prefs();
+        let tab = self.debug_gizmo_tab;
+        let active_mode = match tab {
+            DebugGizmoTab::Shared => None,
+            DebugGizmoTab::Edit => Some(DebugGizmoMode::Edit),
+            DebugGizmoTab::Play => Some(DebugGizmoMode::Play),
+        };
+
+        let is_checked = |cat: DebugGizmoCategory| -> bool {
+            match active_mode {
+                None => prefs.shared(cat),
+                Some(m) => prefs.resolve_raw(m, cat),
+            }
+        };
+        let is_overridden = |cat: DebugGizmoCategory| -> bool {
+            active_mode.is_some_and(|m| prefs.overrides(m).get(cat).is_some())
+        };
+        let has_tab_overrides = active_mode.is_some_and(|m| prefs.has_overrides(m));
+
+        let render_tab = |id: &'static str, label: &'static str, target: DebugGizmoTab, cx: &mut Context<Self>| {
+            let active = tab == target;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .bg(if active { rgb(0x2d3544) } else { rgba(0x00000000) })
+                .text_color(if active { rgb(0xf1f5f9) } else { rgb(0x94a3b8) })
+                .hover(|s| s.bg(rgb(0x28303e)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.debug_gizmo_tab = target;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let render_row = |id: &'static str,
+                          reset_id: &'static str,
+                          label: &'static str,
+                          swatch: Option<u32>,
+                          cat: DebugGizmoCategory,
+                          cx: &mut Context<Self>| {
+            let checked = is_checked(cat);
+            let overridden = is_overridden(cat);
+            div()
+                .id(id)
+                .mx(px(4.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x2d3544)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = !checked;
+                    {
+                        let mut h = this.host.borrow_mut();
+                        match active_mode {
+                            None => h.set_debug_gizmo_shared(cat, next),
+                            Some(m) => h.set_debug_gizmo_override(m, cat, Some(next)),
+                        }
+                    }
+                    this.sync_debug_gizmos_session();
+                    this.notify_all(cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if checked {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x475569)
+                                })
+                                .bg(if checked {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x161922)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .when_some(swatch, |el, color| {
+                            el.child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xe5e9f0))
+                                .child(label),
+                        ),
+                )
+                .when(overridden, |el| {
+                    el.child(
+                        div()
+                            .id(reset_id)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .hover(|s| s.bg(rgb(0x3b4252)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(m) = active_mode {
+                                    this.host
+                                        .borrow_mut()
+                                        .set_debug_gizmo_override(m, cat, None);
+                                    this.sync_debug_gizmos_session();
+                                    this.notify_all(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x3b82f6)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child("×"),
+                            ),
+                    )
+                })
+        };
+
+        let show_cameras_row = tab != DebugGizmoTab::Play;
+        let cameras_label = if tab == DebugGizmoTab::Shared {
+            "Cameras (Edit only)"
+        } else {
+            "Cameras"
+        };
+
+        div()
+            .id("debug-gizmos-popover")
+            .absolute()
+            .top(px(TITLE_BAR_HEIGHT + 34.0 + 2.0))
+            .left(px(195.0))
+            .w(px(248.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x20242e))
+            .border_1()
+            .border_color(rgb(0x333b4a))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_section_label("Debug Gizmos"))
+            .child(
+                div()
+                    .mx(px(6.0))
+                    .mb(px(4.0))
+                    .p(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(0x161922))
+                    .flex()
+                    .flex_row()
+                    .gap(px(2.0))
+                    .child(render_tab("gizmos-tab-shared", "Shared", DebugGizmoTab::Shared, cx))
+                    .child(render_tab("gizmos-tab-edit", "Edit", DebugGizmoTab::Edit, cx))
+                    .child(render_tab("gizmos-tab-play", "Play", DebugGizmoTab::Play, cx)),
+            )
+            .child(render_row(
+                "gizmo-row-master",
+                "gizmo-reset-master",
+                "Enable Debug Gizmos",
+                None,
+                DebugGizmoCategory::Master,
+                cx,
+            ))
+            .child(div().mx(px(8.0)).my(px(2.0)).h(px(1.0)).bg(rgb(0x2e3340)))
+            .child(render_row(
+                "gizmo-row-colliders",
+                "gizmo-reset-colliders",
+                "Colliders",
+                Some(0x34e65a),
+                DebugGizmoCategory::Colliders,
+                cx,
+            ))
+            .child(render_row(
+                "gizmo-row-occluders",
+                "gizmo-reset-occluders",
+                "Light Occluders",
+                Some(0x38bdf8),
+                DebugGizmoCategory::LightOccluders,
+                cx,
+            ))
+            .child(render_row(
+                "gizmo-row-lights",
+                "gizmo-reset-lights",
+                "Lights",
+                Some(0xfbbf24),
+                DebugGizmoCategory::Lights,
+                cx,
+            ))
+            .when(show_cameras_row, |el| {
+                el.child(render_row(
+                    "gizmo-row-cameras",
+                    "gizmo-reset-cameras",
+                    cameras_label,
+                    Some(0x5ad2f0),
+                    DebugGizmoCategory::Cameras,
+                    cx,
+                ))
+            })
+            .when(has_tab_overrides, |el| {
+                el.child(div().mx(px(8.0)).my(px(2.0)).h(px(1.0)).bg(rgb(0x2e3340)))
+                    .child(
+                        div()
+                            .id("gizmos-reset-all-overrides")
+                            .mx(px(6.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x2d3544)))
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = active_mode {
+                                    this.host.borrow_mut().clear_debug_gizmo_overrides(m);
+                                    this.sync_debug_gizmos_session();
+                                    this.notify_all(cx);
+                                }
+                            }))
+                            .child("Reset Overrides to Shared"),
+                    )
+            })
     }
 
     fn render_play_config_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
