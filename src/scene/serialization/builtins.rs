@@ -10,9 +10,13 @@
 use std::any::TypeId;
 
 use cerberus::ecs::{Entity, World};
-use glam::Vec2;
+use glam::{Affine2, Mat2, Vec2};
 use replicant_assets::{Asset, AssetServer, Handle, SvgAsset, TextureAsset, UntypedHandle};
 use replicant_gfx::{BlendMode2d, Color, DrawPhase, DrawPhaseMask, SpriteFilter, ViewId};
+use replicant_svg_anim::{
+    ClipId, LayerBlendMode, SkinId, SlotId, SvgAnimClip, SvgAnimGraph, SvgAnimLayer, SvgRigAsset,
+    VariantId,
+};
 use serde::{Deserialize, Serialize};
 
 use super::asset_refs::register_asset_ref_types;
@@ -21,12 +25,13 @@ use super::error::SceneError;
 use super::registry::{ComponentRegistration, ResourceRegistration, SceneTypeRegistry};
 use super::value::{SceneValue, from_scene_value, to_scene_value};
 use crate::scene::{
-    AmbientLight2d, AtlasRegionId, Camera, Camera2d, DirectionalLight, GlobalTransform,
-    DEFAULT_UNITS_PER_SVG_UNIT, LightOccluder2d, Name, PackedTile, ParticleEffect2d,
-    ParticleEffect2dFile, ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight,
-    PointLight2d, Projection, ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight,
-    Sprite, SpriteShape, SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAspectMode, SvgBoundsMode,
-    TextureAtlas, TileChunk, Tilemap, Tileset, Transform, TransformCache,
+    AmbientLight2d, AtlasRegionId, Camera, Camera2d, DEFAULT_UNITS_PER_SVG_UNIT, DirectionalLight,
+    GlobalTransform, LightOccluder2d, Name, PackedTile, ParticleEffect2d, ParticleEffect2dFile,
+    ParticleEffectSource, ParticleEmitter2d, PixelSnapMode, PointLight, PointLight2d, Projection,
+    ScalingMode2d, SceneEnvironment, SkyboxMode, SortOrder2d, SpotLight, Sprite, SpriteShape,
+    SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAnimator, SvgAspectMode, SvgBoundsMode, SvgClip,
+    SvgGraph, SvgNodeOverride, SvgNodeOverrides, SvgRig, SvgRigInstance, TextureAtlas, TileChunk,
+    Tilemap, Tileset, Transform, TransformCache,
 };
 
 pub const TYPE_NAME_NAME: &str = "replicant::Name";
@@ -36,6 +41,9 @@ pub const TYPE_NAME_CAMERA: &str = "replicant::Camera";
 pub const TYPE_NAME_CAMERA_2D: &str = "replicant::Camera2d";
 pub const TYPE_NAME_SPRITE: &str = "replicant::Sprite";
 pub const TYPE_NAME_SVG_2D: &str = "replicant::Svg2d";
+pub const TYPE_NAME_SVG_RIG_INSTANCE: &str = "replicant::SvgRigInstance";
+pub const TYPE_NAME_SVG_ANIMATOR: &str = "replicant::SvgAnimator";
+pub const TYPE_NAME_SVG_NODE_OVERRIDES: &str = "replicant::SvgNodeOverrides";
 pub const TYPE_NAME_SORT_ORDER_2D: &str = "replicant::SortOrder2d";
 pub const TYPE_NAME_SPRITE_SLICE: &str = "replicant::SpriteSlice";
 pub const TYPE_NAME_SPRITE_ANIMATION: &str = "replicant::SpriteSheetAnimation";
@@ -108,6 +116,33 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         serialize: serialize_svg_2d,
         deserialize: deserialize_svg_2d,
         remove: remove_svg_2d,
+        remap_entities: None,
+    })?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_SVG_RIG_INSTANCE,
+        type_id: TypeId::of::<SvgRigInstance>(),
+        is_tag: false,
+        serialize: serialize_svg_rig_instance,
+        deserialize: deserialize_svg_rig_instance,
+        remove: remove_svg_rig_instance,
+        remap_entities: None,
+    })?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_SVG_ANIMATOR,
+        type_id: TypeId::of::<SvgAnimator>(),
+        is_tag: false,
+        serialize: serialize_svg_animator,
+        deserialize: deserialize_svg_animator,
+        remove: remove_svg_animator,
+        remap_entities: None,
+    })?;
+    registry.register_custom(ComponentRegistration {
+        type_name: TYPE_NAME_SVG_NODE_OVERRIDES,
+        type_id: TypeId::of::<SvgNodeOverrides>(),
+        is_tag: false,
+        serialize: serialize_svg_node_overrides,
+        deserialize: deserialize_svg_node_overrides,
+        remove: remove_svg_node_overrides,
         remap_entities: None,
     })?;
     registry.register::<SortOrder2d>(TYPE_NAME_SORT_ORDER_2D)?;
@@ -956,6 +991,295 @@ fn deserialize_svg_2d(
 
 fn remove_svg_2d(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
     Ok(world.remove_component::<Svg2d>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// SvgRigInstance proxy (serializes rig asset path / inline rig + default skin/slots)
+// ---------------------------------------------------------------------------
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
+const fn default_identity_mat2() -> [f32; 4] {
+    [1.0, 0.0, 0.0, 1.0]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SvgRigInstanceProxy {
+    #[serde(default)]
+    rig: Option<String>,
+    #[serde(default)]
+    inline_rig: Option<SvgRigAsset>,
+    #[serde(default)]
+    default_skin: Option<SkinId>,
+    #[serde(default)]
+    default_slot_overrides: Vec<(SlotId, Option<VariantId>)>,
+}
+
+fn serialize_svg_rig_instance(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let inst = world.get::<SvgRigInstance>(entity)?;
+    let proxy = SvgRigInstanceProxy {
+        rig: resolve_handle_path(world, inst.rig.as_ref()),
+        inline_rig: inst.inline_rig.clone(),
+        default_skin: inst.default_skin,
+        default_slot_overrides: inst.default_slot_overrides.clone(),
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_svg_rig_instance(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: SvgRigInstanceProxy = from_scene_value(value)?;
+    let rig_handle = load_optional_asset::<SvgRig>(proxy.rig.as_deref(), ctx)?;
+    let mut inst = if let Some(handle) = rig_handle {
+        let mut i = SvgRigInstance::from_handle(handle);
+        i.inline_rig = proxy.inline_rig;
+        i
+    } else if let Some(inline) = proxy.inline_rig {
+        SvgRigInstance::from_inline(inline)
+    } else {
+        SvgRigInstance::default()
+    };
+    inst.default_skin = proxy.default_skin;
+    inst.default_slot_overrides = proxy.default_slot_overrides;
+    if let Some(inline) = inst.inline_rig.clone() {
+        inst.apply_defaults(&inline);
+    }
+    world.add_component(entity, inst)?;
+    Ok(())
+}
+
+fn remove_svg_rig_instance(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<SvgRigInstance>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// SvgAnimator proxy (serializes clip handles, graph, layers, speed, paused)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializedSvgAnimLayer {
+    name: String,
+    #[serde(default)]
+    blend_mode: LayerBlendMode,
+    #[serde(default = "default_one_f32")]
+    weight: f32,
+    #[serde(default)]
+    mask_tags: Vec<String>,
+    #[serde(default)]
+    clip: Option<ClipId>,
+    #[serde(default = "default_true")]
+    looping: bool,
+    #[serde(default = "default_one_f32")]
+    playback_speed: f32,
+    #[serde(default)]
+    reference_clip: Option<ClipId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SvgAnimatorProxy {
+    #[serde(default)]
+    clips: Vec<(ClipId, String)>,
+    #[serde(default)]
+    inline_clips: Vec<SvgAnimClip>,
+    #[serde(default)]
+    graph: Option<String>,
+    #[serde(default)]
+    inline_graph: Option<SvgAnimGraph>,
+    #[serde(default)]
+    layers: Vec<SerializedSvgAnimLayer>,
+    #[serde(default = "default_one_f32")]
+    speed: f32,
+    #[serde(default)]
+    paused: bool,
+}
+
+fn serialize_svg_animator(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let anim = world.get::<SvgAnimator>(entity)?;
+    let mut clips: Vec<(ClipId, String)> = anim
+        .clip_handles
+        .iter()
+        .filter_map(|(&id, handle)| {
+            resolve_handle_path(world, Some(handle)).map(|path| (id, path))
+        })
+        .collect();
+    clips.sort_by_key(|(id, _)| id.raw());
+
+    let mut inline_clips: Vec<SvgAnimClip> = anim.inline_clips.values().cloned().collect();
+    inline_clips.sort_by_key(|c| c.id.raw());
+
+    let layers: Vec<SerializedSvgAnimLayer> = anim
+        .layers
+        .iter()
+        .map(|layer| SerializedSvgAnimLayer {
+            name: layer.name.clone(),
+            blend_mode: layer.blend_mode,
+            weight: layer.weight,
+            mask_tags: layer.mask_tags.clone(),
+            clip: layer.playback.map(|pb| pb.clip),
+            looping: layer.playback.map_or(true, |pb| pb.looping),
+            playback_speed: layer.playback.map_or(1.0, |pb| pb.speed),
+            reference_clip: layer.reference_clip,
+        })
+        .collect();
+
+    let proxy = SvgAnimatorProxy {
+        clips,
+        inline_clips,
+        graph: resolve_handle_path(world, anim.graph.as_ref()),
+        inline_graph: anim.inline_graph.clone(),
+        layers,
+        speed: anim.speed,
+        paused: anim.paused,
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_svg_animator(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: SvgAnimatorProxy = from_scene_value(value)?;
+    let mut anim = SvgAnimator::new();
+
+    for (clip_id, path) in proxy.clips {
+        if let Some(handle) = load_optional_asset::<SvgClip>(Some(&path), ctx)? {
+            anim.register_clip_handle(clip_id, handle);
+        }
+    }
+    for clip in proxy.inline_clips {
+        anim.register_inline_clip(clip);
+    }
+
+    let graph = load_optional_asset::<SvgGraph>(proxy.graph.as_deref(), ctx)?;
+    anim.set_graph(graph);
+    anim.set_inline_graph(proxy.inline_graph);
+
+    if !proxy.layers.is_empty() {
+        anim.layers.clear();
+        for l in proxy.layers {
+            let mut layer = SvgAnimLayer::new(l.name, l.blend_mode)
+                .with_weight(l.weight)
+                .with_mask_tags(l.mask_tags);
+            layer.reference_clip = l.reference_clip;
+            if let Some(clip_id) = l.clip {
+                layer.play(clip_id, l.looping);
+                if let Some(ref mut pb) = layer.playback {
+                    pb.speed = l.playback_speed;
+                }
+            }
+            anim.layers.push(layer);
+        }
+    }
+
+    anim.speed = proxy.speed;
+    anim.paused = proxy.paused;
+    anim.preview_playing = false;
+
+    world.add_component(entity, anim)?;
+    Ok(())
+}
+
+fn remove_svg_animator(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<SvgAnimator>(entity)?.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// SvgNodeOverrides proxy (serializes per-node transform/tint/opacity/visible)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializedSvgNodeOverride {
+    node_index: u32,
+    #[serde(default = "default_identity_mat2")]
+    matrix2: [f32; 4],
+    #[serde(default)]
+    translation: [f32; 2],
+    #[serde(default = "default_sprite_color")]
+    tint: [u8; 4],
+    #[serde(default = "default_one_f32")]
+    opacity: f32,
+    #[serde(default = "default_true")]
+    visible: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SvgNodeOverridesProxy {
+    #[serde(default)]
+    overrides: Vec<SerializedSvgNodeOverride>,
+}
+
+fn serialize_svg_node_overrides(
+    world: &World,
+    entity: Entity,
+    _ctx: &SerializeContext<'_>,
+) -> Option<Result<SceneValue, SceneError>> {
+    let ovs = world.get::<SvgNodeOverrides>(entity)?;
+    let proxy = SvgNodeOverridesProxy {
+        overrides: ovs
+            .overrides
+            .iter()
+            .map(|o| {
+                let m = o.transform.matrix2;
+                SerializedSvgNodeOverride {
+                    node_index: o.node_index,
+                    matrix2: [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y],
+                    translation: [o.transform.translation.x, o.transform.translation.y],
+                    tint: o.tint.to_rgba_u8(),
+                    opacity: o.opacity,
+                    visible: o.visible,
+                }
+            })
+            .collect(),
+    };
+    Some(to_scene_value(&proxy))
+}
+
+fn deserialize_svg_node_overrides(
+    world: &mut World,
+    entity: Entity,
+    value: &SceneValue,
+    _ctx: &DeserializeContext<'_>,
+) -> Result<(), SceneError> {
+    let proxy: SvgNodeOverridesProxy = from_scene_value(value)?;
+    let overrides = proxy
+        .overrides
+        .into_iter()
+        .map(|o| SvgNodeOverride {
+            node_index: o.node_index,
+            transform: Affine2::from_mat2_translation(
+                Mat2::from_cols(
+                    Vec2::new(o.matrix2[0], o.matrix2[1]),
+                    Vec2::new(o.matrix2[2], o.matrix2[3]),
+                ),
+                Vec2::new(o.translation[0], o.translation[1]),
+            ),
+            tint: Color(o.tint),
+            opacity: o.opacity,
+            visible: o.visible,
+        })
+        .collect();
+    world.add_component(entity, SvgNodeOverrides { overrides })?;
+    Ok(())
+}
+
+fn remove_svg_node_overrides(world: &mut World, entity: Entity) -> Result<bool, SceneError> {
+    Ok(world.remove_component::<SvgNodeOverrides>(entity)?.is_some())
 }
 
 // ---------------------------------------------------------------------------

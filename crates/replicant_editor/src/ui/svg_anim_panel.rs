@@ -113,6 +113,25 @@ struct CanvasGizmoDrag {
 enum InlineRenameTarget {
     Event(usize),
     Component(ComponentId),
+    Clip(ClipId),
+    ClipFrames(ClipId),
+}
+
+/// Currently selected keyframe or event diamond in the Dopesheet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SelectedTimelineMarker {
+    Key { component_id: ComponentId, time: f32 },
+    Event { index: usize },
+}
+
+/// Active drag state for sliding a selected keyframe or event diamond between frames.
+#[derive(Debug, Clone)]
+struct TimelineMarkerDrag {
+    marker: SelectedTimelineMarker,
+    start_time: f32,
+    current_time: f32,
+    clip_id: ClipId,
+    before_clip: SvgAnimClip,
 }
 
 struct ActiveInlineRename {
@@ -164,6 +183,8 @@ pub struct SvgAnimStudioPanel {
     last_dopesheet_row_ids: Rc<RefCell<Vec<ComponentId>>>,
     last_dopesheet_header_rows: Rc<RefCell<usize>>,
     scrubbing_timeline: bool,
+    selected_marker: Option<SelectedTimelineMarker>,
+    active_marker_drag: Option<TimelineMarkerDrag>,
     active_rename: Option<ActiveInlineRename>,
     rename_focus: Option<FocusHandle>,
     panel_focus: Option<FocusHandle>,
@@ -191,6 +212,8 @@ impl SvgAnimStudioPanel {
             last_dopesheet_row_ids: Rc::new(RefCell::new(Vec::new())),
             last_dopesheet_header_rows: Rc::new(RefCell::new(1)),
             scrubbing_timeline: false,
+            selected_marker: None,
+            active_marker_drag: None,
             active_rename: None,
             rename_focus: None,
             panel_focus: None,
@@ -360,6 +383,42 @@ impl SvgAnimStudioPanel {
         cx.notify();
     }
 
+    fn start_clip_rename(
+        &mut self,
+        clip_id: ClipId,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fh = self.ensure_rename_focus(cx);
+        window.focus(&fh, cx);
+        let mut input = InlineTextInput::new(current_name);
+        input.select_all();
+        self.active_rename = Some(ActiveInlineRename {
+            target: InlineRenameTarget::Clip(clip_id),
+            input,
+        });
+        cx.notify();
+    }
+
+    fn start_clip_frames_edit(
+        &mut self,
+        clip_id: ClipId,
+        current_frames: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fh = self.ensure_rename_focus(cx);
+        window.focus(&fh, cx);
+        let mut input = InlineTextInput::new(current_frames.to_string());
+        input.select_all();
+        self.active_rename = Some(ActiveInlineRename {
+            target: InlineRenameTarget::ClipFrames(clip_id),
+            input,
+        });
+        cx.notify();
+    }
+
     fn handle_inline_rename_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let clipboard_read = cx
             .read_clipboard(ClipboardKind::Standard)
@@ -389,6 +448,28 @@ impl SvgAnimStudioPanel {
                                 .map(|c| c.label.clone())
                                 .unwrap_or_default();
                             self.status_message = Some(format!("Renamed component to '{updated}'"));
+                        }
+                    }
+                    InlineRenameTarget::Clip(clip_id) => {
+                        if self.session.rename_clip(clip_id, text) {
+                            let updated = self
+                                .session
+                                .clips
+                                .get(&clip_id)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_default();
+                            self.status_message = Some(format!("Renamed clip to '{updated}'"));
+                        }
+                    }
+                    InlineRenameTarget::ClipFrames(clip_id) => {
+                        if let Ok(frames) = text.trim().parse::<u32>() {
+                            let clamped = frames.max(1);
+                            if self.session.set_clip_frame_count(clip_id, clamped) {
+                                self.status_message =
+                                    Some(format!("Set clip length to {clamped} frames"));
+                            }
+                        } else {
+                            self.status_message = Some("Enter a valid positive frame count".into());
                         }
                     }
                 }
@@ -2252,31 +2333,210 @@ impl SvgAnimStudioPanel {
         cx.notify();
     }
 
-    fn select_swimlane_at_y(&mut self, y_px: Pixels, cx: &mut Context<Self>) {
-        if self.session.timeline_mode != TimelineViewMode::Dopesheet {
-            return;
-        }
-        let Some(body_bounds) = *self.last_timeline_body_bounds.borrow() else {
-            return;
-        };
-        let rel_y = f32::from(y_px) - f32::from(body_bounds.origin.y);
-        if rel_y < 0.0 {
-            return;
-        }
-        let row_idx = (rel_y / 20.0).floor() as usize;
+    fn snap_timeline_x_to_frame(&self, x_px: Pixels) -> Option<(u32, f32)> {
+        let bounds = (*self.last_timeline_bounds.borrow())
+            .or(*self.last_timeline_body_bounds.borrow())?;
+        let (duration, fps) = self
+            .session
+            .active_clip
+            .and_then(|id| self.session.clips.get(&id))
+            .map_or((1.0, 24u32), |c| (c.duration.max(0.01), c.sample_rate.max(1)));
+        let width = f32::from(bounds.size.width).max(1.0);
+        let rel = ((f32::from(x_px) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0);
+        let total_frames = (duration * fps as f32).round().max(1.0);
+        let frame = (rel * total_frames).round().clamp(0.0, total_frames);
+        let snapped_time = (frame / fps as f32).min(duration);
+        Some((frame as u32, snapped_time))
+    }
+
+    fn handle_timeline_body_mouse_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let body_bounds_opt = *self.last_timeline_body_bounds.borrow();
         let header_rows = *self.last_dopesheet_header_rows.borrow();
-        if row_idx < header_rows {
+        if self.session.timeline_mode == TimelineViewMode::Dopesheet
+            && let Some(body_bounds) = body_bounds_opt
+            && let Some(clip_id) = self.session.active_clip
+            && let Some(clip) = self.session.clips.get(&clip_id).cloned()
+        {
+            let x0 = f32::from(body_bounds.origin.x);
+            let w = f32::from(body_bounds.size.width).max(1.0);
+            let click_x = f32::from(ev.position.x);
+            let rel_y = f32::from(ev.position.y) - f32::from(body_bounds.origin.y);
+            let dur = clip.duration.max(1e-4);
+            let hit_tol_px = 9.0f32;
+
+            if rel_y >= 0.0 {
+                let row_idx = (rel_y / 20.0).floor() as usize;
+
+                // Row 0: Events row — check if user clicked an event dot.
+                if row_idx == 0 {
+                    let mut best: Option<(usize, f32, f32)> = None;
+                    for (idx, ev_item) in clip.events.iter().enumerate() {
+                        let ex = x0 + (ev_item.time / dur).clamp(0.0, 1.0) * w;
+                        let dist = (click_x - ex).abs();
+                        if dist <= hit_tol_px && best.is_none_or(|(_, _, bd)| dist < bd) {
+                            best = Some((idx, ev_item.time, dist));
+                        }
+                    }
+                    if let Some((idx, ev_time, _)) = best {
+                        let marker = SelectedTimelineMarker::Event { index: idx };
+                        self.selected_marker = Some(marker);
+                        self.active_marker_drag = Some(TimelineMarkerDrag {
+                            marker,
+                            start_time: ev_time,
+                            current_time: ev_time,
+                            clip_id,
+                            before_clip: clip,
+                        });
+                        self.session.set_mode(SvgAnimEditorMode::Animate);
+                        self.session.scrub(ev_time);
+                        self.status_message = Some("Selected event — drag to move frame".into());
+                        cx.notify();
+                        return;
+                    }
+                }
+
+                // Component swimlane rows — select component & check if user clicked a key dot.
+                if row_idx >= header_rows {
+                    let comp_row_idx = row_idx - header_rows;
+                    let target_cid = self
+                        .last_dopesheet_row_ids
+                        .borrow()
+                        .get(comp_row_idx)
+                        .copied();
+                    if let Some(cid) = target_cid {
+                        self.select_component_from_dopesheet(cid, cx);
+
+                        let mut best: Option<(f32, f32)> = None;
+                        for track in &clip.tracks {
+                            if track.target != SvgTrackTarget::Component(cid) {
+                                continue;
+                            }
+                            let times: Vec<f32> = match &track.data {
+                                SvgTrackData::Translation(k) | SvgTrackData::Scale(k) => {
+                                    k.iter().map(|e| e.time).collect()
+                                }
+                                SvgTrackData::Rotation { keys, .. }
+                                | SvgTrackData::Opacity(keys) => {
+                                    keys.iter().map(|e| e.time).collect()
+                                }
+                                SvgTrackData::Tint(k) => k.iter().map(|e| e.time).collect(),
+                                SvgTrackData::Visibility(k) => k.iter().map(|e| e.time).collect(),
+                                SvgTrackData::SlotVariant(_) => Vec::new(),
+                            };
+                            for kt in times {
+                                let kx = x0 + (kt / dur).clamp(0.0, 1.0) * w;
+                                let dist = (click_x - kx).abs();
+                                if dist <= hit_tol_px && best.is_none_or(|(_, bd)| dist < bd) {
+                                    best = Some((kt, dist));
+                                }
+                            }
+                        }
+
+                        if let Some((key_time, _)) = best {
+                            let marker = SelectedTimelineMarker::Key {
+                                component_id: cid,
+                                time: key_time,
+                            };
+                            self.selected_marker = Some(marker);
+                            self.active_marker_drag = Some(TimelineMarkerDrag {
+                                marker,
+                                start_time: key_time,
+                                current_time: key_time,
+                                clip_id,
+                                before_clip: clip,
+                            });
+                            self.session.set_mode(SvgAnimEditorMode::Animate);
+                            self.session.scrub(key_time);
+                            self.status_message = Some("Selected key — drag to move frame".into());
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty track area: clear marker selection and scrub playhead.
+        self.selected_marker = None;
+        self.scrubbing_timeline = true;
+        self.scrub_from_timeline_x(ev.position.x, cx);
+    }
+
+    fn handle_timeline_body_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(mut drag) = self.active_marker_drag.take() {
+            if let Some((frame, target_time)) = self.snap_timeline_x_to_frame(ev.position.x)
+                && (target_time - drag.current_time).abs() > 1e-5
+            {
+                let mut updated = drag.before_clip.clone();
+                match drag.marker {
+                    SelectedTimelineMarker::Key { component_id, .. } => {
+                        SvgAnimEditorSession::move_component_keyframes_in_clip(
+                            &mut updated,
+                            component_id,
+                            drag.start_time,
+                            target_time,
+                        );
+                        self.selected_marker = Some(SelectedTimelineMarker::Key {
+                            component_id,
+                            time: target_time,
+                        });
+                        self.status_message = Some(format!("Moved key to frame {frame}"));
+                    }
+                    SelectedTimelineMarker::Event { index } => {
+                        if let Some(ev_item) = updated.events.get_mut(index) {
+                            ev_item.time = target_time;
+                        }
+                        self.selected_marker = Some(SelectedTimelineMarker::Event { index });
+                        self.status_message = Some(format!("Moved event to frame {frame}"));
+                    }
+                }
+                self.session.clips.insert(drag.clip_id, updated);
+                drag.current_time = target_time;
+                self.session.scrub(target_time);
+                cx.notify();
+            }
+            self.active_marker_drag = Some(drag);
             return;
         }
-        let comp_row_idx = row_idx - header_rows;
-        let target_cid = self
-            .last_dopesheet_row_ids
-            .borrow()
-            .get(comp_row_idx)
-            .copied();
-        if let Some(cid) = target_cid {
-            self.select_component_from_dopesheet(cid, cx);
+        if self.scrubbing_timeline {
+            self.scrub_from_timeline_x(ev.position.x, cx);
         }
+    }
+
+    fn handle_timeline_body_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.active_marker_drag.take() {
+            if (drag.current_time - drag.start_time).abs() > 1e-4 {
+                let desc = match drag.marker {
+                    SelectedTimelineMarker::Key { .. } => "Move Keyframe",
+                    SelectedTimelineMarker::Event { index } => {
+                        // Track moved event across sort_all() so highlight stays on it.
+                        if let Some(clip) = self.session.clips.get_mut(&drag.clip_id) {
+                            let target_name = clip.events.get(index).map(|e| e.name.clone());
+                            let target_time = drag.current_time;
+                            clip.sort_all();
+                            if let Some(name) = target_name
+                                && let Some(new_idx) = clip.events.iter().position(|e| {
+                                    e.name == name && (e.time - target_time).abs() <= 1e-4
+                                })
+                            {
+                                self.selected_marker =
+                                    Some(SelectedTimelineMarker::Event { index: new_idx });
+                            }
+                        }
+                        "Move Event"
+                    }
+                };
+                if matches!(drag.marker, SelectedTimelineMarker::Key { .. })
+                    && let Some(clip) = self.session.clips.get_mut(&drag.clip_id)
+                {
+                    clip.sort_all();
+                }
+                self.session
+                    .commit_clip_snapshot(drag.clip_id, desc, drag.before_clip);
+            }
+            cx.notify();
+        }
+        self.scrubbing_timeline = false;
     }
 
     fn render_timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2540,10 +2800,8 @@ impl SvgAnimStudioPanel {
 
         let tl_body_bounds_slot = Rc::clone(&self.last_timeline_body_bounds);
         let selected_comp = self.session.selected_component;
-        let dopesheet_rows_paint: Vec<(String, Vec<f32>, bool)> = dopesheet_rows
-            .into_iter()
-            .map(|(_, label, times, is_sel)| (label, times, is_sel))
-            .collect();
+        let selected_marker = self.selected_marker;
+        let dopesheet_rows_paint: Vec<(ComponentId, String, Vec<f32>, bool)> = dopesheet_rows;
         let slot_bars_paint = slot_bars;
         let clip_for_curve = active_clip;
 
@@ -2557,20 +2815,22 @@ impl SvgAnimStudioPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.select_swimlane_at_y(ev.position.y, cx);
-                    this.scrubbing_timeline = true;
-                    this.scrub_from_timeline_x(ev.position.x, cx);
+                    this.handle_timeline_body_mouse_down(ev, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.scrubbing_timeline {
-                    this.scrub_from_timeline_x(ev.position.x, cx);
-                }
+                this.handle_timeline_body_mouse_move(ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.scrubbing_timeline = false;
+                cx.listener(|this, _, _, cx| {
+                    this.handle_timeline_body_mouse_up(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.handle_timeline_body_mouse_up(cx);
                 }),
             )
             .child(
@@ -2589,6 +2849,7 @@ impl SvgAnimStudioPanel {
                             &event_times,
                             &slot_bars_paint,
                             &dopesheet_rows_paint,
+                            selected_marker,
                         ),
                         TimelineViewMode::CurveEditor => paint_curve_editor_canvas(
                             window,
@@ -2604,7 +2865,7 @@ impl SvgAnimStudioPanel {
                 .size_full(),
             );
 
-        // Multi-clip switcher pills (sorted by ClipId) + "+ Clip" button.
+        // Multi-clip switcher pills (sorted by ClipId) + double-click to rename + "+ Clip" button.
         let mut clip_ids: Vec<ClipId> = self.session.clips.keys().copied().collect();
         clip_ids.sort();
         let mut clip_bar = div().flex().items_center().gap(px(4.0));
@@ -2612,50 +2873,117 @@ impl SvgAnimStudioPanel {
             if let Some(c) = self.session.clips.get(&cid) {
                 let is_active = self.session.active_clip == Some(cid);
                 let c_name = c.name.clone();
-                clip_bar = clip_bar.child(
-                    div()
-                        .id(("svg_clip_tab", cid.raw()))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(if is_active {
-                            rgb(0x1d4ed8)
-                        } else {
-                            rgb(0x2c2e36)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.active_rename = None;
-                                this.session.select_clip(cid);
-                                cx.notify();
-                            }),
-                        )
-                        .child(c_name)
-                        .when(self.session.clips.len() > 1, |pill| {
-                            pill.child(
-                                div()
-                                    .id(("svg_clip_del", cid.raw()))
-                                    .px(px(3.0))
-                                    .rounded(px(2.0))
-                                    .text_color(rgb(0xfecaca))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.active_rename = None;
-                                            this.session.delete_clip(cid);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("×"),
+                let is_renaming_clip = self
+                    .active_rename
+                    .as_ref()
+                    .is_some_and(|r| r.target == InlineRenameTarget::Clip(cid));
+
+                if is_renaming_clip {
+                    let fh = self
+                        .rename_focus
+                        .clone()
+                        .unwrap_or_else(|| cx.focus_handle());
+                    let styled = self
+                        .active_rename
+                        .as_ref()
+                        .map(|r| r.input.styled_text());
+                    clip_bar = clip_bar.child(
+                        div()
+                            .id(("svg_clip_rename_input", cid.raw()))
+                            .track_focus(&fh)
+                            .min_w(px(72.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x0f172a))
+                            .border_1()
+                            .border_color(rgb(0x3b82f6))
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let fh = this.ensure_rename_focus(cx);
+                                    window.focus(&fh, cx);
+                                    if let Some(ref mut ren) = this.active_rename {
+                                        ren.input.set_cursor_from_mouse(
+                                            ev.position,
+                                            ev.modifiers.shift,
+                                        );
+                                        cx.notify();
+                                    }
+                                }),
                             )
-                        }),
-                );
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.active_rename = None;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.handle_inline_rename_key(ev, cx);
+                            }))
+                            .when_some(styled, |d, s| d.child(s)),
+                    );
+                } else {
+                    let rename_name = c_name.clone();
+                    clip_bar = clip_bar.child(
+                        div()
+                            .id(("svg_clip_tab", cid.raw()))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if is_active {
+                                rgb(0x1d4ed8)
+                            } else {
+                                rgb(0x2c2e36)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count >= 2 {
+                                        cx.stop_propagation();
+                                        this.session.select_clip(cid);
+                                        this.start_clip_rename(
+                                            cid,
+                                            rename_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.active_rename = None;
+                                        this.selected_marker = None;
+                                        this.session.select_clip(cid);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(c_name)
+                            .when(self.session.clips.len() > 1, |pill| {
+                                pill.child(
+                                    div()
+                                        .id(("svg_clip_del", cid.raw()))
+                                        .px(px(3.0))
+                                        .rounded(px(2.0))
+                                        .text_color(rgb(0xfecaca))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.active_rename = None;
+                                                this.selected_marker = None;
+                                                this.session.delete_clip(cid);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                            }),
+                    );
+                }
             }
         }
         clip_bar = clip_bar.child(
@@ -2763,6 +3091,139 @@ impl SvgAnimStudioPanel {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .when_some(self.session.active_clip, |row, active_cid| {
+                                let is_editing_frames = self.active_rename.as_ref().is_some_and(
+                                    |r| r.target == InlineRenameTarget::ClipFrames(active_cid),
+                                );
+                                let frames_el = if is_editing_frames {
+                                    let fh = self
+                                        .rename_focus
+                                        .clone()
+                                        .unwrap_or_else(|| cx.focus_handle());
+                                    let styled = self
+                                        .active_rename
+                                        .as_ref()
+                                        .map(|r| r.input.styled_text());
+                                    div()
+                                        .id("svg_clip_frames_input")
+                                        .track_focus(&fh)
+                                        .min_w(px(36.0))
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(0x0f172a))
+                                        .border_1()
+                                        .border_color(rgb(0x3b82f6))
+                                        .text_color(rgb(0xffffff))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                let fh = this.ensure_rename_focus(cx);
+                                                window.focus(&fh, cx);
+                                                if let Some(ref mut ren) = this.active_rename {
+                                                    ren.input.set_cursor_from_mouse(
+                                                        ev.position,
+                                                        ev.modifiers.shift,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            this.active_rename = None;
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &KeyDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.handle_inline_rename_key(ev, cx);
+                                            },
+                                        ))
+                                        .when_some(styled, |d, s| d.child(s))
+                                } else {
+                                    div()
+                                        .id("svg_clip_frames_val")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(0x23252e))
+                                        .text_color(rgb(0xe5e7eb))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.start_clip_frames_edit(
+                                                    active_cid,
+                                                    total_frames.max(1),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(format!("{total_frames}f"))
+                                };
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("svg_clip_frames_dec")
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(0x2c2e36))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let next = total_frames
+                                                            .saturating_sub(1)
+                                                            .max(1);
+                                                        if this
+                                                            .session
+                                                            .set_clip_frame_count(active_cid, next)
+                                                        {
+                                                            this.status_message = Some(format!(
+                                                                "Clip length: {next} frames"
+                                                            ));
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child("−"),
+                                        )
+                                        .child(frames_el)
+                                        .child(
+                                            div()
+                                                .id("svg_clip_frames_inc")
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(0x2c2e36))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let next = total_frames.saturating_add(1);
+                                                        if this
+                                                            .session
+                                                            .set_clip_frame_count(active_cid, next)
+                                                        {
+                                                            this.status_message = Some(format!(
+                                                                "Clip length: {next} frames"
+                                                            ));
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child("+"),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_color(rgb(0x9ca3af))
@@ -3866,7 +4327,8 @@ fn paint_dopesheet_canvas(
     playhead: f32,
     event_times: &[f32],
     slot_bars: &[(String, Vec<crate::svg_anim::VariantBarSpan>)],
-    rows: &[(String, Vec<f32>, bool)],
+    rows: &[(ComponentId, String, Vec<f32>, bool)],
+    selected_marker: Option<SelectedTimelineMarker>,
 ) {
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
@@ -3878,8 +4340,12 @@ fn paint_dopesheet_canvas(
     let mut cur_y = y0;
 
     // 1. Events row.
-    for &t in event_times {
+    for (idx, &t) in event_times.iter().enumerate() {
         let kx = x0 + (t * inv_dur).clamp(0.0, 1.0) * w;
+        let is_marker_sel = selected_marker == Some(SelectedTimelineMarker::Event { index: idx });
+        if is_marker_sel {
+            paint_diamond(window, kx, cur_y + row_h * 0.5, 7.0, [1.0, 1.0, 1.0, 0.95]);
+        }
         paint_diamond(window, kx, cur_y + row_h * 0.5, 4.5, [0.98, 0.75, 0.14, 1.0]);
     }
     cur_y += row_h;
@@ -3910,7 +4376,7 @@ fn paint_dopesheet_canvas(
     }
 
     // 3. Component keyframe rows.
-    for (_, times, is_sel) in rows {
+    for (cid, _, times, is_sel) in rows {
         if *is_sel {
             let mut hi = PathBuilder::fill();
             hi.move_to(point(px(x0), px(cur_y)));
@@ -3930,6 +4396,16 @@ fn paint_dopesheet_canvas(
         }
         for &t in times {
             let kx = x0 + (t * inv_dur).clamp(0.0, 1.0) * w;
+            let is_marker_sel = matches!(
+                selected_marker,
+                Some(SelectedTimelineMarker::Key {
+                    component_id,
+                    time,
+                }) if component_id == *cid && (time - t).abs() <= 1e-3
+            );
+            if is_marker_sel {
+                paint_diamond(window, kx, cur_y + row_h * 0.5, 7.0, [1.0, 1.0, 1.0, 0.95]);
+            }
             let col = if *is_sel {
                 [0.35, 0.78, 0.98, 1.0]
             } else {

@@ -17,9 +17,9 @@ use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
 use replicant_script_sdk::{
     SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
-    SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, ScriptSceneState,
-    ScriptSceneTransition, ScriptSceneTransitionEvent, ScriptSceneTransitionStatus,
-    to_script_value,
+    SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, SVG_ANIM_COMMAND_CHANNEL,
+    ScriptSceneState, ScriptSceneTransition, ScriptSceneTransitionEvent,
+    ScriptSceneTransitionStatus, ScriptSvgAnimCommand, from_script_value, to_script_value,
 };
 use replicant_scripting::{
     ScriptApp, ScriptBehaviorSync, ScriptCommand, ScriptData, ScriptEntity, ScriptEntityHydrate,
@@ -35,7 +35,7 @@ use crate::console::{Console, ConsoleLevel};
 use crate::scene::{
     ActivePlaySession, Name, SceneError, SceneEvent, SceneId, SceneLoadOptions, SceneManager,
     SceneMember, SceneSimulating, SceneTransitionState, SceneVisible, Transform, UnknownTypePolicy,
-    entity_is_simulating, spawn_spatial,
+    apply_script_svg_anim_command, entity_is_simulating, spawn_spatial,
 };
 
 /// Provenance context resolved on the host when executing a deferred [`ScriptCommand`].
@@ -798,6 +798,30 @@ fn apply_frame_output(
                 }
             }
             ScriptCommand::EmitEvent { channel, payload } => {
+                if channel == SVG_ANIM_COMMAND_CHANNEL {
+                    match from_script_value::<ScriptSvgAnimCommand>(&payload) {
+                        Ok(svg_cmd) => {
+                            let script_entity = script_svg_anim_command_entity(&svg_cmd);
+                            let target = host
+                                .resolve_entity(script_entity)
+                                .or_else(|| temp_to_real.get(&script_entity).copied())
+                                .or_else(|| unpack_raw_script_entity(world, script_entity));
+                            if let Some(target_entity) = target {
+                                apply_script_svg_anim_command(world, target_entity, &svg_cmd);
+                            } else {
+                                log::warn!(
+                                    "[script] ignoring SVG anim command on unknown entity {:?}",
+                                    script_entity
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[script] failed to decode {SVG_ANIM_COMMAND_CHANNEL} payload: {err}"
+                            );
+                        }
+                    }
+                }
                 host.send_event(channel.clone(), payload.clone());
                 if let Some(events) = world.resource_mut::<Events<ScriptEvent>>() {
                     events.send(ScriptEvent { channel, payload });
@@ -819,6 +843,26 @@ fn apply_frame_output(
             }
         }
     }
+}
+
+fn script_svg_anim_command_entity(cmd: &ScriptSvgAnimCommand) -> ScriptEntity {
+    match *cmd {
+        ScriptSvgAnimCommand::Play { entity, .. }
+        | ScriptSvgAnimCommand::CrossFade { entity, .. }
+        | ScriptSvgAnimCommand::ApplySkin { entity, .. }
+        | ScriptSvgAnimCommand::SetSlot { entity, .. }
+        | ScriptSvgAnimCommand::SetComponentVisible { entity, .. }
+        | ScriptSvgAnimCommand::SetPaused { entity, .. }
+        | ScriptSvgAnimCommand::SetSpeed { entity, .. } => entity,
+    }
+}
+
+fn unpack_raw_script_entity(world: &World, script_entity: ScriptEntity) -> Option<Entity> {
+    let raw = script_entity.0;
+    let index = (raw & 0xFFFF_FFFF) as u32;
+    let generation = (raw >> 32) as u32;
+    let candidate = Entity::new(index, generation);
+    world.is_alive(candidate).then_some(candidate)
 }
 
 fn emit_transition_failure_event(

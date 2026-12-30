@@ -320,3 +320,361 @@ fn ecs_svg_anim_plugin_advances_dispatches_events_and_applies_script_commands() 
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn compiled_postcard_loaders_and_svg_graph_loader_roundtrip() {
+    use replicant::scene::{SvgGraph, SvgGraphLoader};
+    use replicant_svg_anim::{
+        GraphStateId, SvgAnimGraph, SvgGraphLayer, SvgGraphState, compile_clip_to_postcard,
+        compile_graph_to_postcard, compile_rig_to_postcard,
+    };
+
+    let (rig, clip) = build_sample_rig_and_clip();
+    let rig_bytes = compile_rig_to_postcard(&rig, None).unwrap();
+    let clip_bytes = compile_clip_to_postcard(&clip).unwrap();
+
+    let mut graph = SvgAnimGraph::new("HeroGraph");
+    graph.layers.push(SvgGraphLayer {
+        name: "Base".into(),
+        blend_mode: replicant_svg_anim::LayerBlendMode::Override,
+        weight: 1.0,
+        mask_tags: Vec::new(),
+        entry_state: GraphStateId::new(1),
+        states: vec![SvgGraphState {
+            id: GraphStateId::new(1),
+            name: "Walk".into(),
+            clip: ClipId::new(1),
+            looping: true,
+            speed: 1.0,
+        }],
+        transitions: Vec::new(),
+    });
+    let graph_ron = graph.to_ron_string().unwrap();
+    let graph_bytes = compile_graph_to_postcard(&graph).unwrap();
+
+    let rig_ctx = LoadContext::new(AssetPath::assets("hero.svgrig.postcard").unwrap());
+    let decoded_rig = SvgRigLoader
+        .decode(&rig_bytes, &LoadedDependencies::default(), &rig_ctx)
+        .expect("decode compiled svgrig.postcard");
+    assert_eq!(decoded_rig.0, rig);
+
+    let clip_ctx = LoadContext::new(AssetPath::assets("walk.svganim.postcard").unwrap());
+    let decoded_clip = SvgClipLoader
+        .decode(&clip_bytes, &LoadedDependencies::default(), &clip_ctx)
+        .expect("decode compiled svganim.postcard");
+    assert_eq!(decoded_clip.0, clip);
+
+    let graph_ron_ctx = LoadContext::new(AssetPath::assets("hero.svggraph.ron").unwrap());
+    let decoded_graph_ron: SvgGraph = SvgGraphLoader
+        .decode(graph_ron.as_bytes(), &LoadedDependencies::default(), &graph_ron_ctx)
+        .expect("decode svggraph.ron");
+    assert_eq!(decoded_graph_ron.0, graph);
+
+    let graph_bin_ctx = LoadContext::new(AssetPath::assets("hero.svggraph.postcard").unwrap());
+    let decoded_graph_bin: SvgGraph = SvgGraphLoader
+        .decode(&graph_bytes, &LoadedDependencies::default(), &graph_bin_ctx)
+        .expect("decode svggraph.postcard");
+    assert_eq!(decoded_graph_bin.0, graph);
+}
+
+#[test]
+fn svg_anim_components_roundtrip_through_scene_serialization() {
+    use replicant::scene::{
+        SaveOptions, SceneDocument, SceneTypeRegistry, SpawnOptions, SvgGraph, SvgNodeOverride,
+        TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE,
+        register_builtin_scene_types, save_world_to_ron, spawn_scene_with_assets,
+    };
+    use replicant_svg_anim::{GraphStateId, SvgAnimGraph, SvgGraphLayer, SvgGraphState};
+
+    let (rig, clip) = build_sample_rig_and_clip();
+    let rig_ron = rig.to_ron_string().unwrap();
+    let clip_ron = clip.to_ron_string().unwrap();
+    let mut graph = SvgAnimGraph::new("HeroGraph");
+    graph.layers.push(SvgGraphLayer {
+        name: "Base".into(),
+        blend_mode: replicant_svg_anim::LayerBlendMode::Override,
+        weight: 1.0,
+        mask_tags: Vec::new(),
+        entry_state: GraphStateId::new(1),
+        states: vec![SvgGraphState {
+            id: GraphStateId::new(1),
+            name: "Walk".into(),
+            clip: ClipId::new(1),
+            looping: true,
+            speed: 1.0,
+        }],
+        transitions: Vec::new(),
+    });
+    let graph_ron = graph.to_ron_string().unwrap();
+
+    let mut reg = SceneTypeRegistry::new();
+    register_builtin_scene_types(&mut reg).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin),
+    );
+    let mut built = app.build().unwrap();
+    let backend = Arc::new(
+        MemoryBackend::new_read_only()
+            .with_file("hero.svgrig.ron", rig_ron.into_bytes())
+            .unwrap()
+            .with_file("walk.svganim.ron", clip_ron.into_bytes())
+            .unwrap()
+            .with_file("hero.svggraph.ron", graph_ron.into_bytes())
+            .unwrap(),
+    );
+    built
+        .world()
+        .resource::<FileSystem>()
+        .unwrap()
+        .mount(StorageDomain::Assets, 0, backend);
+
+    let (rig_h, clip_h, graph_h) = {
+        let server = built.world().resource::<AssetServer>().unwrap();
+        (
+            server.load_str::<SvgRig>("hero.svgrig.ron").unwrap(),
+            server.load_str::<SvgClip>("walk.svganim.ron").unwrap(),
+            server.load_str::<SvgGraph>("hero.svggraph.ron").unwrap(),
+        )
+    };
+
+    let e = spawn_spatial(built.world_mut(), Transform::from_xyz(2.0, 3.0, 0.0));
+    let mut rig_inst = SvgRigInstance::from_handle(rig_h);
+    rig_inst.default_skin = Some(SkinId::new(1));
+    rig_inst.default_slot_overrides = vec![(SlotId::new(1), Some(VariantId::new(2)))];
+    built.world_mut().add_component(e, rig_inst).unwrap();
+
+    let mut anim = SvgAnimator::new();
+    anim.register_clip_handle(ClipId::new(1), clip_h);
+    anim.set_graph(Some(graph_h));
+    anim.play(ClipId::new(1), true);
+    anim.speed = 1.5;
+    anim.paused = true;
+    built.world_mut().add_component(e, anim).unwrap();
+
+    let mut ovs = SvgNodeOverrides::new();
+    ovs.set(SvgNodeOverride::new(4).with_opacity(0.5).with_visible(false));
+    built.world_mut().add_component(e, ovs).unwrap();
+
+    let ron = save_world_to_ron(built.world(), &reg, &SaveOptions::default()).unwrap();
+    assert!(ron.contains(TYPE_NAME_SVG_RIG_INSTANCE));
+    assert!(ron.contains(TYPE_NAME_SVG_ANIMATOR));
+    assert!(ron.contains(TYPE_NAME_SVG_NODE_OVERRIDES));
+
+    // Destroy original and respawn from RON with AssetServer so asset handles re-resolve.
+    built.world_mut().destroy(e);
+    let doc = SceneDocument::from_ron(&ron).unwrap();
+    let server = built.world_mut().remove_resource::<AssetServer>().unwrap();
+    let spawned = spawn_scene_with_assets(
+        built.world_mut(),
+        &reg,
+        &doc,
+        &SpawnOptions::default(),
+        &server,
+        None,
+        None,
+    )
+    .unwrap();
+    built.world_mut().insert_resource(server);
+    assert_eq!(spawned.roots.len(), 1);
+    let loaded_e = spawned.roots[0];
+
+    let loaded_rig = built.world().get::<SvgRigInstance>(loaded_e).unwrap();
+    assert!(loaded_rig.rig.is_some());
+    assert_eq!(loaded_rig.default_skin, Some(SkinId::new(1)));
+    assert_eq!(
+        loaded_rig.default_slot_overrides,
+        vec![(SlotId::new(1), Some(VariantId::new(2)))]
+    );
+
+    let loaded_anim = built.world().get::<SvgAnimator>(loaded_e).unwrap();
+    assert!(loaded_anim.clip_handles.contains_key(&ClipId::new(1)));
+    assert!(loaded_anim.graph.is_some());
+    assert!((loaded_anim.speed - 1.5).abs() < 1e-6);
+    assert!(loaded_anim.paused);
+    assert_eq!(loaded_anim.layers[0].playback.unwrap().clip, ClipId::new(1));
+
+    let loaded_ovs = built.world().get::<SvgNodeOverrides>(loaded_e).unwrap();
+    assert_eq!(loaded_ovs.overrides.len(), 1);
+    assert_eq!(loaded_ovs.overrides[0].node_index, 4);
+    assert!((loaded_ovs.overrides[0].opacity - 0.5).abs() < 1e-6);
+    assert!(!loaded_ovs.overrides[0].visible);
+
+    built.shutdown().unwrap();
+}
+
+#[test]
+fn script_sync_out_automatically_routes_svg_anim_commands() {
+    use replicant::plugins::ScriptPlugin;
+    use replicant::ScriptData;
+    use replicant_script_sdk::prelude::*;
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+    struct TriggerSvgAnim {
+        fired: bool,
+    }
+
+    impl ScriptBehavior for TriggerSvgAnim {
+        fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+            if !self.fired {
+                self.fired = true;
+                let me = ctx.entity();
+                ctx.emit_event(
+                    SVG_ANIM_COMMAND_CHANNEL,
+                    &ScriptSvgAnimCommand::CrossFade {
+                        entity: me,
+                        layer: 0,
+                        clip_id: 1,
+                        looping: true,
+                        duration: 0.2,
+                    },
+                );
+                ctx.emit_event(
+                    SVG_ANIM_COMMAND_CHANNEL,
+                    &ScriptSvgAnimCommand::ApplySkin {
+                        entity: me,
+                        skin_id: Some(1),
+                        clear_overrides: false,
+                    },
+                );
+                ctx.emit_event(
+                    SVG_ANIM_COMMAND_CHANNEL,
+                    &ScriptSvgAnimCommand::SetSpeed {
+                        entity: me,
+                        speed: 2.5,
+                    },
+                );
+            }
+        }
+    }
+
+    let (rig, clip) = build_sample_rig_and_clip();
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin)
+            .add(ScriptPlugin::new().with_static_module("svg_test", |s| {
+                s.register_behavior::<TriggerSvgAnim>("test::TriggerSvgAnim");
+            })),
+    );
+    let mut built = app.build().unwrap();
+
+    let e = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    built
+        .world_mut()
+        .add_component(e, SvgRigInstance::from_inline(rig))
+        .unwrap();
+    let mut anim = SvgAnimator::new();
+    anim.register_inline_clip(clip);
+    built.world_mut().add_component(e, anim).unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgNodeOverrides::new())
+        .unwrap();
+    let sd = ScriptData::new()
+        .with_behavior("test::TriggerSvgAnim", &TriggerSvgAnim::default())
+        .unwrap();
+    built.world_mut().add_component(e, sd).unwrap();
+
+    built.run_startup().unwrap();
+    built.update_with_delta(Duration::from_millis(16)).unwrap();
+
+    let anim_after = built.world().get::<SvgAnimator>(e).unwrap();
+    assert!((anim_after.speed - 2.5).abs() < 1e-6);
+    assert_eq!(anim_after.layers[0].playback.unwrap().clip, ClipId::new(1));
+    assert!(anim_after.layers[0].transition.is_some());
+
+    let rig_after = built.world().get::<SvgRigInstance>(e).unwrap();
+    assert_eq!(rig_after.state.active_skin(), Some(SkinId::new(1)));
+
+    built.shutdown().unwrap();
+}
+
+#[test]
+fn inline_preview_advances_while_simulation_time_is_paused_in_edit_mode() {
+    use replicant::scene::{IsolationLayer, SceneId, SceneMember, Sprite};
+
+    let (rig, clip) = build_sample_rig_and_clip();
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin),
+    );
+    let mut built = app.build().unwrap();
+
+    // Simulate Editor Edit mode: Time is paused while edit_scene is Active (simulating: true)
+    // and animator has Start Paused (`paused: true`), yet user clicks Inline Preview Play.
+    built
+        .world_mut()
+        .resource_mut::<replicant::Time>()
+        .unwrap()
+        .pause();
+
+    let e = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    built
+        .world_mut()
+        .add_component(
+            e,
+            SceneMember {
+                scene: SceneId::new(1, 0),
+                layer: IsolationLayer::DEFAULT,
+                visible: true,
+                simulating: true,
+            },
+        )
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(e, Sprite::default())
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgRigInstance::from_inline(rig))
+        .unwrap();
+    let mut anim = SvgAnimator::new();
+    anim.register_inline_clip(clip);
+    anim.play(ClipId::new(1), true);
+    anim.paused = true;
+    anim.preview_playing = true;
+    built.world_mut().add_component(e, anim).unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgNodeOverrides::new())
+        .unwrap();
+
+    built.run_startup().unwrap();
+    for _ in 0..5 {
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+    }
+
+    let pb = built
+        .world()
+        .get::<SvgAnimator>(e)
+        .unwrap()
+        .layers[0]
+        .playback
+        .unwrap();
+    assert!(
+        pb.time > 0.05,
+        "inline preview should advance via raw_delta_secs even when Time is paused (got {})",
+        pb.time
+    );
+
+    built.shutdown().unwrap();
+}

@@ -33,14 +33,18 @@ use replicant_gfx::Color;
 use replicant_script_sdk::{ScriptSvgAnimCommand, ScriptSvgAnimEvent};
 use replicant_svg::SvgRect;
 use replicant_svg_anim::{
-    AttachmentVisibilityPolicy, ClipId, ComponentId, DiscreteSwitchPolicy, EventFilter,
-    FiredAnimEvent, LayerBlendMode, RgbaColor, SkinId, SlotId, SocketId, SvgAnimClip, SvgAnimLayer,
-    SvgPoseEvaluator, SvgRigAsset, SvgRigRuntimeState, Transform2D, VariantId,
-    apply_pose_to_runtime_state, compose_local_animation_transform, validate_rig,
+    AttachmentVisibilityPolicy, COMPILED_MAGIC, ClipId, ComponentId, DiscreteSwitchPolicy,
+    EventFilter, FiredAnimEvent, LayerBlendMode, RgbaColor, SkinId, SlotId, SocketId, SvgAnimClip,
+    SvgAnimGraph, SvgAnimLayer, SvgGraphController, SvgPoseEvaluator, SvgRigAsset,
+    SvgRigRuntimeState, Transform2D, VariantId, apply_pose_to_runtime_state,
+    compose_local_animation_transform, decode_compiled_clip, decode_compiled_graph,
+    decode_compiled_rig, validate_rig,
 };
 
 use crate::scene::hierarchy::Parent;
+use crate::scene::manager::{SceneMember, entity_is_simulating};
 use crate::scene::transform::Transform;
+use super::sprite::Sprite;
 use super::svg::{Svg2d, SvgAspectMode, SvgBoundsMode, SvgNodeOverride, SvgNodeOverrides};
 
 // ---------------------------------------------------------------------------
@@ -78,7 +82,7 @@ impl Asset for SvgRig {
     }
 }
 
-/// Async off-main-thread `.svgrig.ron` [`AssetLoader`].
+/// Async off-main-thread `.svgrig.ron` / `.svgrig.postcard` [`AssetLoader`].
 #[derive(Debug, Clone, Default)]
 pub struct SvgRigLoader;
 
@@ -86,7 +90,7 @@ impl AssetLoader for SvgRigLoader {
     type Asset = SvgRig;
 
     fn extensions(&self) -> &[&str] {
-        &["svgrig.ron"]
+        &["svgrig.ron", "svgrig.postcard"]
     }
 
     fn decode(
@@ -95,10 +99,24 @@ impl AssetLoader for SvgRigLoader {
         _deps: &LoadedDependencies,
         ctx: &LoadContext,
     ) -> Result<SvgRig, AssetError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|err| AssetError::Decode(format!("invalid UTF-8 in {}: {err}", ctx.uri())))?;
-        let rig = SvgRigAsset::from_ron_str(text)
-            .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?;
+        let is_compiled = bytes.starts_with(&COMPILED_MAGIC)
+            || ctx
+                .uri()
+                .path
+                .as_str()
+                .to_ascii_lowercase()
+                .ends_with(".svgrig.postcard");
+        let rig = if is_compiled {
+            decode_compiled_rig(bytes)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+                .rig
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|err| {
+                AssetError::Decode(format!("invalid UTF-8 in {}: {err}", ctx.uri()))
+            })?;
+            SvgRigAsset::from_ron_str(text)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+        };
         let diags = validate_rig(&rig);
         for d in &diags {
             log::warn!("SvgRig validation diagnostic in {}: {d:?}", ctx.uri());
@@ -138,7 +156,7 @@ impl Asset for SvgClip {
     }
 }
 
-/// Async off-main-thread `.svganim.ron` [`AssetLoader`].
+/// Async off-main-thread `.svganim.ron` / `.svganim.postcard` [`AssetLoader`].
 #[derive(Debug, Clone, Default)]
 pub struct SvgClipLoader;
 
@@ -146,7 +164,7 @@ impl AssetLoader for SvgClipLoader {
     type Asset = SvgClip;
 
     fn extensions(&self) -> &[&str] {
-        &["svganim.ron"]
+        &["svganim.ron", "svganim.postcard"]
     }
 
     fn decode(
@@ -155,11 +173,95 @@ impl AssetLoader for SvgClipLoader {
         _deps: &LoadedDependencies,
         ctx: &LoadContext,
     ) -> Result<SvgClip, AssetError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|err| AssetError::Decode(format!("invalid UTF-8 in {}: {err}", ctx.uri())))?;
-        let clip = SvgAnimClip::from_ron_str(text)
-            .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?;
+        let is_compiled = bytes.starts_with(&COMPILED_MAGIC)
+            || ctx
+                .uri()
+                .path
+                .as_str()
+                .to_ascii_lowercase()
+                .ends_with(".svganim.postcard");
+        let clip = if is_compiled {
+            decode_compiled_clip(bytes)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+                .clip
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|err| {
+                AssetError::Decode(format!("invalid UTF-8 in {}: {err}", ctx.uri()))
+            })?;
+            SvgAnimClip::from_ron_str(text)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+        };
         Ok(SvgClip(clip))
+    }
+}
+
+/// Managed [`Asset`] wrapper for an immutable authored [`SvgAnimGraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgGraph(pub SvgAnimGraph);
+
+impl Deref for SvgGraph {
+    type Target = SvgAnimGraph;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SvgGraph {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Asset for SvgGraph {
+    type Decoded = Self;
+
+    fn upload_gpu(
+        decoded: Self::Decoded,
+        _existing: Option<&mut Self>,
+        _ctx: &mut GpuUploadContext<'_>,
+    ) -> Result<Self, AssetError> {
+        Ok(decoded)
+    }
+}
+
+/// Async off-main-thread `.svggraph.ron` / `.svggraph.postcard` [`AssetLoader`].
+#[derive(Debug, Clone, Default)]
+pub struct SvgGraphLoader;
+
+impl AssetLoader for SvgGraphLoader {
+    type Asset = SvgGraph;
+
+    fn extensions(&self) -> &[&str] {
+        &["svggraph.ron", "svggraph.postcard"]
+    }
+
+    fn decode(
+        &self,
+        bytes: &[u8],
+        _deps: &LoadedDependencies,
+        ctx: &LoadContext,
+    ) -> Result<SvgGraph, AssetError> {
+        let is_compiled = bytes.starts_with(&COMPILED_MAGIC)
+            || ctx
+                .uri()
+                .path
+                .as_str()
+                .to_ascii_lowercase()
+                .ends_with(".svggraph.postcard");
+        let graph = if is_compiled {
+            decode_compiled_graph(bytes)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+                .graph
+        } else {
+            let text = std::str::from_utf8(bytes).map_err(|err| {
+                AssetError::Decode(format!("invalid UTF-8 in {}: {err}", ctx.uri()))
+            })?;
+            SvgAnimGraph::from_ron_str(text)
+                .map_err(|err| AssetError::Decode(format!("{}: {err}", ctx.uri())))?
+        };
+        Ok(SvgGraph(graph))
     }
 }
 
@@ -269,22 +371,46 @@ pub struct SvgRigInstance {
     pub rig: Option<Handle<SvgRig>>,
     /// Optional inline [`SvgRigAsset`] (useful for procedural rigs and headless tests).
     pub inline_rig: Option<SvgRigAsset>,
+    /// Default skin applied when the rig initializes (persisted in scenes).
+    pub default_skin: Option<SkinId>,
+    /// Default slot variant overrides applied when the rig initializes (persisted in scenes).
+    pub default_slot_overrides: Vec<(SlotId, Option<VariantId>)>,
     /// Pre-allocated per-entity runtime state (skins, slots, visibility, binding cache).
     pub state: SvgRigRuntimeState,
     initialized: bool,
     last_svg_id: Option<AssetId<SvgAsset>>,
+    last_rig_id: Option<AssetId<SvgRig>>,
+}
+
+impl Default for SvgRigInstance {
+    fn default() -> Self {
+        Self {
+            rig: None,
+            inline_rig: None,
+            default_skin: None,
+            default_slot_overrides: Vec::new(),
+            state: SvgRigRuntimeState::new(&SvgRigAsset::new("", "")),
+            initialized: false,
+            last_svg_id: None,
+            last_rig_id: None,
+        }
+    }
 }
 
 impl SvgRigInstance {
     /// Creates an instance backed by a managed [`Handle<SvgRig>`].
     #[must_use]
     pub fn from_handle(rig: Handle<SvgRig>) -> Self {
+        let rig_id = rig.id();
         Self {
             rig: Some(rig),
             inline_rig: None,
+            default_skin: None,
+            default_slot_overrides: Vec::new(),
             state: SvgRigRuntimeState::new(&SvgRigAsset::new("", "")),
             initialized: false,
             last_svg_id: None,
+            last_rig_id: Some(rig_id),
         }
     }
 
@@ -295,15 +421,34 @@ impl SvgRigInstance {
         Self {
             rig: None,
             inline_rig: Some(rig),
+            default_skin: None,
+            default_slot_overrides: Vec::new(),
             state,
             initialized: true,
             last_svg_id: None,
+            last_rig_id: None,
         }
+    }
+
+    /// Applies [`Self::default_skin`] and [`Self::default_slot_overrides`] to [`Self::state`].
+    pub fn apply_defaults(&mut self, rig: &SvgRigAsset) {
+        self.state.apply_skin_and_clear_overrides(rig, self.default_skin);
+        for &(slot_id, variant) in &self.default_slot_overrides {
+            self.state
+                .set_slot_runtime_override(rig, slot_id, Some(variant));
+        }
+    }
+
+    /// Marks the runtime state as needing re-initialization on the next sync tick.
+    pub fn reset_initialization(&mut self) {
+        self.initialized = false;
+        self.state.invalidate_bindings();
     }
 
     pub(crate) fn ensure_initialized(&mut self, rig: &SvgRigAsset) {
         if !self.initialized {
             self.state = SvgRigRuntimeState::new(rig);
+            self.apply_defaults(rig);
             self.initialized = true;
         }
     }
@@ -316,6 +461,12 @@ pub struct SvgAnimator {
     pub clip_handles: HashMap<ClipId, Handle<SvgClip>>,
     /// Inline clips keyed by [`ClipId`] (for procedural clips or headless tests).
     pub inline_clips: HashMap<ClipId, SvgAnimClip>,
+    /// Optional managed state-machine graph asset (`.svggraph.ron` / `.svggraph.postcard`).
+    pub graph: Option<Handle<SvgGraph>>,
+    /// Optional inline state-machine graph.
+    pub inline_graph: Option<SvgAnimGraph>,
+    /// Runtime state-machine controller instantiated lazily from `graph` or `inline_graph`.
+    pub graph_controller: Option<SvgGraphController>,
     /// Priority-ordered animation layers (higher index = higher priority).
     pub layers: Vec<SvgAnimLayer>,
     /// Pre-allocated steady-state zero-allocation pose evaluator.
@@ -324,6 +475,9 @@ pub struct SvgAnimator {
     pub clock_source: Option<Entity>,
     pub speed: f32,
     pub paused: bool,
+    /// When `true`, advances playback even in non-simulating scenes (for Editor Inspector preview).
+    pub preview_playing: bool,
+    last_graph_id: Option<AssetId<SvgGraph>>,
 }
 
 impl Default for SvgAnimator {
@@ -338,11 +492,16 @@ impl SvgAnimator {
         Self {
             clip_handles: HashMap::new(),
             inline_clips: HashMap::new(),
+            graph: None,
+            inline_graph: None,
+            graph_controller: None,
             layers: vec![SvgAnimLayer::new("Base", LayerBlendMode::Override)],
             evaluator: SvgPoseEvaluator::default(),
             clock_source: None,
             speed: 1.0,
             paused: false,
+            preview_playing: false,
+            last_graph_id: None,
         }
     }
 
@@ -352,6 +511,49 @@ impl SvgAnimator {
 
     pub fn register_inline_clip(&mut self, clip: SvgAnimClip) {
         self.inline_clips.insert(clip.id, clip);
+    }
+
+    /// Assigns or clears the managed [`SvgGraph`] asset, resetting the runtime controller.
+    pub fn set_graph(&mut self, handle: Option<Handle<SvgGraph>>) {
+        self.last_graph_id = handle.as_ref().map(Handle::id);
+        self.graph = handle;
+        self.graph_controller = None;
+    }
+
+    /// Assigns or clears an inline [`SvgAnimGraph`], updating the runtime controller.
+    pub fn set_inline_graph(&mut self, graph: Option<SvgAnimGraph>) {
+        self.graph_controller = graph.as_ref().map(SvgGraphController::new);
+        self.inline_graph = graph;
+    }
+
+    /// Resets playback time to 0 on all layers (and resets graph controller state).
+    pub fn reset_playback(&mut self) {
+        for layer in &mut self.layers {
+            if let Some(ref mut pb) = layer.playback {
+                pb.time = 0.0;
+                pb.completed = false;
+            }
+            layer.transition = None;
+        }
+        self.graph_controller = self.inline_graph.as_ref().map(SvgGraphController::new);
+    }
+
+    /// Seeks the base layer (or graph base layer) to `time` seconds.
+    pub fn seek_base_layer(&mut self, time: f32) {
+        let clamped = time.max(0.0);
+        if let Some(ref mut ctrl) = self.graph_controller {
+            if let Some(layer) = ctrl.layers.first_mut()
+                && let Some(ref mut pb) = layer.playback
+            {
+                pb.time = clamped;
+                pb.completed = false;
+            }
+        } else if let Some(layer) = self.layers.first_mut()
+            && let Some(ref mut pb) = layer.playback
+        {
+            pb.time = clamped;
+            pb.completed = false;
+        }
     }
 
     /// Starts playing `clip` on `layer_idx` (creating intermediate override layers if needed).
@@ -571,22 +773,64 @@ fn resolve_node_doc_transform_and_visibility(
 // Cerberus Schedule Systems
 // ---------------------------------------------------------------------------
 
+fn apply_rig_defaults(
+    rig: &SvgRigAsset,
+    default_skin: Option<SkinId>,
+    default_slot_overrides: &[(SlotId, Option<VariantId>)],
+    state: &mut SvgRigRuntimeState,
+) {
+    state.apply_skin_and_clear_overrides(rig, default_skin);
+    for &(slot_id, variant) in default_slot_overrides {
+        state.set_slot_runtime_override(rig, slot_id, Some(variant));
+    }
+}
+
+fn svg_view_from_sprite(sprite: &Sprite) -> Svg2d {
+    Svg2d {
+        asset: sprite.svg.clone(),
+        size: sprite.custom_size,
+        units_per_svg_unit: sprite.svg_units_per_svg_unit,
+        aspect_mode: sprite.svg_aspect_mode,
+        bounds_mode: sprite.svg_bounds_mode,
+        anchor: sprite.anchor,
+        color: sprite.color,
+        flip_x: sprite.flip_x,
+        flip_y: sprite.flip_y,
+        blend: sprite.blend,
+        hard_edges: sprite.hard_edges,
+        aa_fringe_px: sprite.svg_aa_fringe_px,
+        light_layers: sprite.light_layers,
+        unlit: sprite.light_layers == 0,
+        visible: sprite.visible,
+    }
+}
+
 /// Step 1 (`SvgAnimSet::ResolveBindings`): rebuilds each [`SvgRigInstance`]'s
 /// `ResolvedRigCache` whenever its [`SvgAsset::generation()`] or handle changes,
 /// preserving playback state, skins, and runtime overrides across hot reloads.
 pub fn resolve_svg_rig_bindings_system(
-    mut rigs: QueryView<(&Svg2d, &mut SvgRigInstance)>,
+    mut rigs: QueryView<(Option<&Svg2d>, Option<&Sprite>, &mut SvgRigInstance)>,
     assets: Res<AssetServer>,
     mut stats: ResMut<SvgAnimStats>,
 ) {
     *stats = SvgAnimStats::default();
 
-    for (_, (svgs, instances)) in rigs.iter_slices_mut() {
-        for i in 0..svgs.len() {
-            let svg = &svgs[i];
+    for (_, (svgs, sprites, instances)) in rigs.iter_slices_mut() {
+        for i in 0..instances.len() {
             let inst = &mut instances[i];
 
-            let Some(svg_handle) = svg.asset.as_ref() else {
+            let current_rig_id = inst.rig.as_ref().map(Handle::id);
+            if inst.last_rig_id != current_rig_id {
+                inst.last_rig_id = current_rig_id;
+                inst.initialized = false;
+                inst.state.invalidate_bindings();
+            }
+
+            let svg_handle = svgs
+                .as_ref()
+                .and_then(|s| s[i].asset.as_ref())
+                .or_else(|| sprites.as_ref().and_then(|sp| sp[i].svg.as_ref()));
+            let Some(svg_handle) = svg_handle else {
                 continue;
             };
             let svg_id = svg_handle.id();
@@ -613,6 +857,12 @@ pub fn resolve_svg_rig_bindings_system(
 
             if !inst.initialized {
                 inst.state = SvgRigRuntimeState::new(rig_asset);
+                apply_rig_defaults(
+                    rig_asset,
+                    inst.default_skin,
+                    &inst.default_slot_overrides,
+                    &mut inst.state,
+                );
                 inst.initialized = true;
             }
 
@@ -629,16 +879,17 @@ pub fn resolve_svg_rig_bindings_system(
 }
 
 /// Step 2 (`SvgAnimSet::AdvanceAndEvaluate`): advances animation clocks (honoring optional
-/// shared [`SvgAnimClock`] entities), evaluates multi-layer [`SvgPose`]s, and applies them
-/// onto [`SvgRigRuntimeState`].
+/// shared [`SvgAnimClock`] entities), evaluates multi-layer [`SvgPose`]s or [`SvgAnimGraph`]s,
+/// and applies them onto [`SvgRigRuntimeState`].
 pub fn advance_and_evaluate_svg_anim_system(
     clocks: QueryView<&SvgAnimClock>,
-    mut animators: QueryView<(&mut SvgRigInstance, &mut SvgAnimator)>,
+    mut animators: QueryView<(&mut SvgRigInstance, &mut SvgAnimator, Option<&SceneMember>)>,
     assets: Res<AssetServer>,
     time: Res<Time>,
     mut stats: ResMut<SvgAnimStats>,
 ) {
     let base_dt = time.delta_secs();
+    let raw_dt = time.raw_delta_secs();
 
     // Snapshot shared clocks for O(1) lookup without aliasing.
     let mut clock_map: HashMap<Entity, SvgAnimClock> = HashMap::new();
@@ -648,10 +899,11 @@ pub fn advance_and_evaluate_svg_anim_system(
         }
     }
 
-    for (_, (instances, anim_slice)) in animators.iter_slices_mut() {
+    for (_, (instances, anim_slice, members)) in animators.iter_slices_mut() {
         for i in 0..instances.len() {
             let inst = &mut instances[i];
             let anim = &mut anim_slice[i];
+            let simulating = entity_is_simulating(members.as_ref().map(|m| &m[i]));
 
             let rig_ref: Option<&SvgRigAsset> = if let Some(ref inline) = inst.inline_rig {
                 Some(inline)
@@ -665,6 +917,12 @@ pub fn advance_and_evaluate_svg_anim_system(
             };
             if !inst.initialized {
                 inst.state = SvgRigRuntimeState::new(rig_asset);
+                apply_rig_defaults(
+                    rig_asset,
+                    inst.default_skin,
+                    &inst.default_slot_overrides,
+                    &mut inst.state,
+                );
                 inst.initialized = true;
             }
 
@@ -673,29 +931,62 @@ pub fn advance_and_evaluate_svg_anim_system(
                 .and_then(|e| clock_map.get(&e).copied())
                 .map_or((false, 1.0), |c| (c.paused, c.speed));
 
-            let effective_dt = if anim.paused || clock_paused {
-                0.0
-            } else {
+            let effective_dt = if anim.preview_playing {
+                raw_dt * anim.speed * clock_speed
+            } else if simulating && !anim.paused && !clock_paused {
                 base_dt * anim.speed * clock_speed
+            } else {
+                0.0
+            };
+
+            let current_graph_id = anim.graph.as_ref().map(Handle::id);
+            if anim.last_graph_id != current_graph_id {
+                anim.last_graph_id = current_graph_id;
+                anim.graph_controller = None;
+            }
+
+            let graph_ref: Option<&SvgAnimGraph> = if let Some(ref inline_g) = anim.inline_graph {
+                Some(inline_g)
+            } else if let Some(ref h) = anim.graph {
+                assets.get::<SvgGraph>(h.id()).map(|g| &g.0)
+            } else {
+                None
             };
 
             let clip_handles = &anim.clip_handles;
             let inline_clips = &anim.inline_clips;
             let assets_ref = &*assets;
-            let pose = anim.evaluator.evaluate(
-                rig_asset,
-                &mut anim.layers,
-                |clip_id| {
-                    if let Some(inline) = inline_clips.get(&clip_id) {
-                        return Some(inline);
-                    }
-                    let h = clip_handles.get(&clip_id)?;
-                    assets_ref.get::<SvgClip>(h.id()).map(|c| &c.0)
-                },
-                effective_dt,
-                true,
-                &[],
-            );
+            let resolve_clip = |clip_id| {
+                if let Some(inline) = inline_clips.get(&clip_id) {
+                    return Some(inline);
+                }
+                let h = clip_handles.get(&clip_id)?;
+                assets_ref.get::<SvgClip>(h.id()).map(|c| &c.0)
+            };
+
+            let pose = if let Some(graph_asset) = graph_ref {
+                let controller = anim
+                    .graph_controller
+                    .get_or_insert_with(|| SvgGraphController::new(graph_asset));
+                controller.step(
+                    graph_asset,
+                    rig_asset,
+                    resolve_clip,
+                    &mut anim.evaluator,
+                    effective_dt,
+                    simulating,
+                    &[],
+                )
+            } else {
+                anim.evaluator.evaluate(
+                    rig_asset,
+                    &mut anim.layers,
+                    resolve_clip,
+                    effective_dt,
+                    simulating,
+                    &[],
+                )
+            };
 
             apply_pose_to_runtime_state(rig_asset, pose, &mut inst.state);
             stats.evaluated_animators += 1;
@@ -729,17 +1020,21 @@ pub fn dispatch_svg_anim_events_system(
 /// into each entity's [`SvgNodeOverrides`] and populates [`SvgSocketTransformCache`] in
 /// parent-local 2D space.
 pub fn sync_svg_node_overrides_system(
-    mut rigs: QueryView<(&Svg2d, &mut SvgRigInstance, &mut SvgNodeOverrides)>,
+    mut rigs: QueryView<(
+        Option<&Svg2d>,
+        Option<&Sprite>,
+        &mut SvgRigInstance,
+        &mut SvgNodeOverrides,
+    )>,
     assets: Res<AssetServer>,
     mut socket_cache: ResMut<SvgSocketTransformCache>,
     mut stats: ResMut<SvgAnimStats>,
 ) {
     socket_cache.entries.clear();
 
-    for (entities, (svgs, instances, overrides_slice)) in rigs.iter_slices_mut() {
+    for (entities, (svgs, sprites, instances, overrides_slice)) in rigs.iter_slices_mut() {
         for i in 0..entities.len() {
             let entity = entities[i];
-            let svg = &svgs[i];
             let inst = &mut instances[i];
             let overrides = &mut overrides_slice[i];
 
@@ -774,38 +1069,52 @@ pub fn sync_svg_node_overrides_system(
             }
 
             // Compute socket transforms in parent-local 2D space if this rig defines sockets.
-            if !rig_asset.sockets.is_empty()
-                && let Some(ref svg_handle) = svg.asset
-                && let Some(svg_asset) = assets.get::<SvgAsset>(svg_handle.id())
-            {
-                let svg_to_local = compute_svg_to_local_affine(svg, svg_asset);
-                let rest_world = svg_asset.document.compute_rest_world_transforms();
+            if !rig_asset.sockets.is_empty() {
+                let svg_owned;
+                let svg_ref: Option<&Svg2d> = if let Some(ref s) = svgs {
+                    Some(&s[i])
+                } else if let Some(ref sp) = sprites
+                    && sp[i].svg.is_some()
+                {
+                    svg_owned = svg_view_from_sprite(&sp[i]);
+                    Some(&svg_owned)
+                } else {
+                    None
+                };
+                if let Some(svg) = svg_ref
+                    && let Some(ref svg_handle) = svg.asset
+                    && let Some(svg_asset) = assets.get::<SvgAsset>(svg_handle.id())
+                {
+                    let svg_to_local = compute_svg_to_local_affine(svg, svg_asset);
+                    let rest_world = svg_asset.document.compute_rest_world_transforms();
 
-                for socket in &rig_asset.sockets {
-                    let resolved_binding = rig_asset
-                        .component_index(socket.component)
-                        .and_then(|c_idx| inst.state.binding_cache().bindings.get(c_idx))
-                        .copied();
+                    for socket in &rig_asset.sockets {
+                        let resolved_binding = rig_asset
+                            .component_index(socket.component)
+                            .and_then(|c_idx| inst.state.binding_cache().bindings.get(c_idx))
+                            .copied();
 
-                    if let Some(binding) = resolved_binding
-                        && let Some(node_idx) = binding.node_index
-                    {
-                        let (eff_doc_delta, eff_vis) = resolve_node_doc_transform_and_visibility(
-                            svg_asset,
-                            Some(overrides),
-                            node_idx,
-                        );
-                        let socket_offset =
-                            compose_local_animation_transform(Vec2::ZERO, socket.local_offset);
-                        let doc_tf = eff_doc_delta * rest_world[node_idx as usize] * socket_offset;
-                        let local_tf = svg_to_local * doc_tf;
-                        socket_cache
-                            .entries
-                            .insert((entity, socket.id), (local_tf, eff_vis, true));
-                    } else {
-                        socket_cache
-                            .entries
-                            .insert((entity, socket.id), (Affine2::IDENTITY, false, false));
+                        if let Some(binding) = resolved_binding
+                            && let Some(node_idx) = binding.node_index
+                        {
+                            let (eff_doc_delta, eff_vis) = resolve_node_doc_transform_and_visibility(
+                                svg_asset,
+                                Some(overrides),
+                                node_idx,
+                            );
+                            let socket_offset =
+                                compose_local_animation_transform(Vec2::ZERO, socket.local_offset);
+                            let doc_tf =
+                                eff_doc_delta * rest_world[node_idx as usize] * socket_offset;
+                            let local_tf = svg_to_local * doc_tf;
+                            socket_cache
+                                .entries
+                                .insert((entity, socket.id), (local_tf, eff_vis, true));
+                        } else {
+                            socket_cache
+                                .entries
+                                .insert((entity, socket.id), (Affine2::IDENTITY, false, false));
+                        }
                     }
                 }
             }
@@ -1000,6 +1309,7 @@ impl Plugin for SvgAnim2dPlugin {
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(SvgRigLoader);
             server.register_loader(SvgClipLoader);
+            server.register_loader(SvgGraphLoader);
         }
 
         if !app.world().contains_resource::<SvgAnimEventQueue>() {

@@ -46,11 +46,12 @@ pub use svg::{
 };
 pub use svg_anim::{
     DispatchedSvgAnimEvent, SvgAnim2dPlugin, SvgAnimClock, SvgAnimEventQueue, SvgAnimSet,
-    SvgAnimStats, SvgAnimator, SvgClip, SvgClipLoader, SvgRig, SvgRigInstance, SvgRigLoader,
-    SvgSocketAttachment, SvgSocketTransformCache, advance_and_evaluate_svg_anim_system,
-    apply_script_svg_anim_command, apply_svg_socket_attachments_system,
-    compute_svg_to_local_affine, dispatch_svg_anim_events_system,
-    resolve_svg_rig_bindings_system, sync_svg_node_overrides_system,
+    SvgAnimStats, SvgAnimator, SvgClip, SvgClipLoader, SvgGraph, SvgGraphLoader, SvgRig,
+    SvgRigInstance, SvgRigLoader, SvgSocketAttachment, SvgSocketTransformCache,
+    advance_and_evaluate_svg_anim_system, apply_script_svg_anim_command,
+    apply_svg_socket_attachments_system, compute_svg_to_local_affine,
+    dispatch_svg_anim_events_system, resolve_svg_rig_bindings_system,
+    sync_svg_node_overrides_system,
 };
 pub use tilemap::{
     ExtractedTileChunk, FrameTilemap2dStaging, PackedTile, TileChunk, Tilemap,

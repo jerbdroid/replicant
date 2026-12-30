@@ -20,8 +20,8 @@ use replicant::{
     HdrForwardPlugin, IntoSystemConfigs, IsolationLayer, LogicalSize, MinimalPlugins, Name,
     NativeFsBackend, PakBackend, PluginGroup, PostUpdateSet, Render2dPlugin, ScalingMode2d,
     SceneEvent, SceneId, SceneLoadOptions, SceneManager, SceneMember, SceneState, ScheduleLabel,
-    ScriptPlugin, Sprite2dPlugin, StorageDomain, TextureAssetLoader, Transform, UnknownTypePolicy,
-    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin,
+    ScriptPlugin, Sprite2dPlugin, StorageDomain, SvgAnim2dPlugin, TextureAssetLoader, Transform,
+    ViewportRenderPlugin, WindowDesc, WindowMode, WindowPlugin, UnknownTypePolicy,
 };
 use replicant_project::{AssetBundleMode, LoadedProject, RenderPipelinePreset};
 use replicant_script_sdk::ScriptApp;
@@ -248,6 +248,9 @@ pub fn run_with_options(
         }
     }
 
+    if !app.is_plugin_added::<SvgAnim2dPlugin>() {
+        app.add_plugins(SvgAnim2dPlugin);
+    }
     app.add_plugins(CollisionPlugin);
 
     if config.include_console {
@@ -291,6 +294,7 @@ fn run_headless(
 ) -> Result<(), PlayerError> {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
+        .add_plugins(SvgAnim2dPlugin)
         .add_plugins(CollisionPlugin)
         .add_plugins(ScriptPlugin::new().with_static_module("game_scripts", register_scripts));
     if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {

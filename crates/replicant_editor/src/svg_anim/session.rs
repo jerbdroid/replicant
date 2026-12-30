@@ -1043,6 +1043,120 @@ impl SvgAnimEditorSession {
         true
     }
 
+    /// Renames a clip by `clip_id` (undoable).
+    pub fn rename_clip(&mut self, clip_id: ClipId, new_name: impl Into<String>) -> bool {
+        let trimmed = new_name.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        if before.name == trimmed {
+            return false;
+        }
+        let mut after = before.clone();
+        after.name = trimmed;
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Rename Clip".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Sets the length of `clip_id` in discrete frames at its `sample_rate` (undoable).
+    /// Clamps `frame_count` to at least `1` frame and clamps the playhead if active.
+    pub fn set_clip_frame_count(&mut self, clip_id: ClipId, frame_count: u32) -> bool {
+        let clamped_frames = frame_count.max(1);
+        let Some(before) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        let fps = before.sample_rate.max(1) as f32;
+        let new_duration = clamped_frames as f32 / fps;
+        if (before.duration - new_duration).abs() <= 1e-5 {
+            return false;
+        }
+        let mut after = before.clone();
+        after.duration = new_duration;
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: "Resize Clip Frames".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self.active_clip == Some(clip_id) && self.playhead > new_duration {
+            self.scrub(new_duration);
+        }
+        true
+    }
+
+    /// Moves all keyframes on `comp_id` at `from_time` (within `1e-3`s) to `to_time` inside `clip`.
+    /// If another key already exists at `to_time`, it is replaced by the moved key.
+    /// Returns `true` if any keyframe was moved.
+    pub fn move_component_keyframes_in_clip(
+        clip: &mut SvgAnimClip,
+        comp_id: ComponentId,
+        from_time: f32,
+        to_time: f32,
+    ) -> bool {
+        let mut moved = false;
+        for track in &mut clip.tracks {
+            if track.target != SvgTrackTarget::Component(comp_id) {
+                continue;
+            }
+            match &mut track.data {
+                SvgTrackData::Translation(keys) | SvgTrackData::Scale(keys) => {
+                    moved |= move_key_vec(keys, from_time, to_time);
+                }
+                SvgTrackData::Rotation { keys, .. } | SvgTrackData::Opacity(keys) => {
+                    moved |= move_key_vec(keys, from_time, to_time);
+                }
+                SvgTrackData::Tint(keys) => {
+                    moved |= move_key_vec(keys, from_time, to_time);
+                }
+                SvgTrackData::Visibility(keys) => {
+                    moved |= move_key_vec(keys, from_time, to_time);
+                }
+                SvgTrackData::SlotVariant(_) => {}
+            }
+        }
+        moved
+    }
+
+    /// Commits a pre-captured `before` snapshot against the current state of `clip_id`
+    /// as a single undoable command (used at the end of interactive marker drags).
+    pub fn commit_clip_snapshot(
+        &mut self,
+        clip_id: ClipId,
+        description: impl Into<String>,
+        before: SvgAnimClip,
+    ) -> bool {
+        let Some(after) = self.clips.get(&clip_id).cloned() else {
+            return false;
+        };
+        self.undo.execute(
+            SvgAnimCommand::ModifyClip {
+                clip_id,
+                description: description.into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
     /// Removes all animation tracks targeting `comp_id` from the active clip (undoable),
     /// without removing the component from the rig or SVG document.
     pub fn remove_component_tracks(&mut self, comp_id: ComponentId) -> bool {
@@ -1637,4 +1751,17 @@ fn upsert_slot_key(
     } else {
         keys.push(SvgKeyframe::stepped(time, variant));
     }
+}
+
+fn move_key_vec<T: Clone>(keys: &mut Vec<SvgKeyframe<T>>, from_time: f32, to_time: f32) -> bool {
+    let Some(idx) = keys.iter().position(|k| (k.time - from_time).abs() <= 1e-3) else {
+        return false;
+    };
+    let mut moved_key = keys.remove(idx);
+    moved_key.time = to_time;
+    // Replace any existing key at the destination frame to avoid duplicates.
+    keys.retain(|k| (k.time - to_time).abs() > 1e-3);
+    keys.push(moved_key);
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    true
 }

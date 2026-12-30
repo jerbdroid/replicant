@@ -25,7 +25,8 @@ use replicant::{
     SpriteColliderFit,
     LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d,
     RayTracedLighting2dSettings, RayTracedQualityPreset2d, ScalingMode2d, SceneValue, ScriptData,
-    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind, Transform,
+    ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteShape, SpriteShapeKind,
+    SvgAnimator, SvgNodeOverrides, SvgRigInstance, Transform,
 };
 
 use crate::commands::{
@@ -33,7 +34,7 @@ use crate::commands::{
     SetComponentValueCommand, SetNameCommand, SetPointLight2dCommand, SetSortOrder2dCommand,
     SetSpriteCommand, SetTransformCommand,
 };
-use crate::host::EngineHost;
+use crate::host::{EngineHost, InspectedSvgAnimator, InspectedSvgRig};
 use crate::ui::EditorChanged;
 use crate::ui::cursor::{CursorBlink, render_text_with_block_cursor};
 use crate::ui::color_util::{
@@ -272,6 +273,9 @@ pub struct InspectorPanel {
     color_slider_bounds: Rc<RefCell<HashMap<ColorSliderKey, Bounds<Pixels>>>>,
     active_color_drag: Option<ActiveColorDrag>,
     sprite_texture_picker_entity: Option<Entity>,
+    svg_rig_picker_entity: Option<Entity>,
+    svg_clip_picker_entity: Option<Entity>,
+    svg_graph_picker_entity: Option<Entity>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -294,6 +298,9 @@ impl InspectorPanel {
             color_slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_color_drag: None,
             sprite_texture_picker_entity: None,
+            svg_rig_picker_entity: None,
+            svg_clip_picker_entity: None,
+            svg_graph_picker_entity: None,
         }
     }
 
@@ -6549,6 +6556,1069 @@ impl InspectorPanel {
         card.into_any_element()
     }
 
+    fn render_svg_rig_card(
+        &self,
+        entity: Entity,
+        rig: InspectedSvgRig,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("SvgRigInstance");
+        let remove_inst = rig.instance.clone();
+        let mut card = section_card(
+            "svg-rig-toggle",
+            "SvgRigInstance",
+            collapsed,
+            Some(
+                small_chip(
+                    "svg-rig-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<SvgRigInstance>::new(
+                                    entity,
+                                    Some(remove_inst.clone()),
+                                    None,
+                                )
+                                .with_label("Remove SvgRigInstance"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("SvgRigInstance", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let picker_open = self.svg_rig_picker_entity == Some(entity);
+        let has_rig = rig.instance.rig.is_some() || rig.instance.inline_rig.is_some();
+        let rig_display = rig.rig_path.clone().unwrap_or_else(|| {
+            if rig.instance.inline_rig.is_some() {
+                rig.rig_name
+                    .clone()
+                    .unwrap_or_else(|| "<inline rig>".to_string())
+            } else {
+                "None (.svgrig.ron / .postcard)".to_string()
+            }
+        });
+
+        let mut rig_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Rig"),
+            )
+            .child(
+                div()
+                    .id("svg-rig-picker-toggle")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if picker_open {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x1e293b)
+                    })
+                    .border_1()
+                    .border_color(if picker_open {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x334155)
+                    })
+                    .text_xs()
+                    .text_color(if has_rig {
+                        rgb(0xe2e8f0)
+                    } else {
+                        rgb(0x94a3b8)
+                    })
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x334155)))
+                    .child(rig_display)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.svg_rig_picker_entity =
+                            if this.svg_rig_picker_entity == Some(entity) {
+                                None
+                            } else {
+                                Some(entity)
+                            };
+                        cx.notify();
+                    })),
+            );
+
+        if has_rig {
+            rig_row = rig_row.child(small_chip(
+                "svg-rig-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.svg_rig_picker_entity = None;
+                    if let Err(err) = this.host.borrow_mut().set_svg_rig_asset(entity, None) {
+                        log::error!("Failed to clear SVG rig asset: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        }
+
+        card = card.child(rig_row);
+
+        if picker_open {
+            let candidates = self.host.borrow().list_svg_rig_assets();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            if candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No .svgrig.ron / .svgrig.postcard files in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in candidates.into_iter().enumerate() {
+                    let is_selected = rig.rig_path.as_deref() == Some(rel_path.as_str());
+                    let path_for_click = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("svg-rig-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x1e2430)
+                            })
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_rig_picker_entity = None;
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .set_svg_rig_asset(entity, Some(&path_for_click))
+                                {
+                                    log::error!("Failed to assign SVG rig asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            card = card.child(list);
+        }
+
+        if let Some(ref rig_name) = rig.rig_name {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("{rig_name} ({} components)", rig.component_count)),
+            );
+        }
+
+        // Default Skin selector
+        if !rig.available_skins.is_empty() {
+            let active_skin = rig.instance.default_skin;
+            let mut skin_chips = div().flex().flex_wrap().gap(px(4.0)).child(small_chip(
+                "svg-skin-none",
+                "Default",
+                active_skin.is_none(),
+                cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.host.borrow_mut().set_svg_rig_default_skin(entity, None)
+                    {
+                        log::error!("Failed to clear default SVG skin: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+            for (idx, (skin_id, skin_name)) in rig.available_skins.iter().enumerate() {
+                let sid = *skin_id;
+                let selected = active_skin == Some(sid);
+                skin_chips = skin_chips.child(small_chip(
+                    ("svg-skin-opt", idx),
+                    skin_name.clone(),
+                    selected,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this
+                            .host
+                            .borrow_mut()
+                            .set_svg_rig_default_skin(entity, Some(sid))
+                        {
+                            log::error!("Failed to set default SVG skin: {err}");
+                        }
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }),
+                ));
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("Default Skin"),
+                    )
+                    .child(skin_chips),
+            );
+        }
+
+        // Default Slot overrides
+        if !rig.available_slots.is_empty() {
+            let mut slots_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Default Slots"),
+                );
+
+            for (s_idx, (slot_id, slot_name, _default_var, variants)) in
+                rig.available_slots.iter().enumerate()
+            {
+                let sid = *slot_id;
+                let current_override = rig
+                    .instance
+                    .default_slot_overrides
+                    .iter()
+                    .find(|(id, _)| *id == sid)
+                    .map(|(_, v)| *v);
+                let mut var_row = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(3.0))
+                    .child(small_chip(
+                        ("svg-slot-auto", s_idx),
+                        "Auto",
+                        current_override.is_none(),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this
+                                .host
+                                .borrow_mut()
+                                .set_svg_rig_default_slot(entity, sid, None)
+                            {
+                                log::error!("Failed to clear default slot: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(small_chip(
+                        ("svg-slot-hide", s_idx),
+                        "Hide",
+                        current_override == Some(None),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this
+                                .host
+                                .borrow_mut()
+                                .set_svg_rig_default_slot(entity, sid, Some(None))
+                            {
+                                log::error!("Failed to hide default slot: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    ));
+                for (v_idx, (vid, vname)) in variants.iter().enumerate() {
+                    let var_id = *vid;
+                    let selected = current_override == Some(Some(var_id));
+                    var_row = var_row.child(small_chip(
+                        ("svg-slot-var", s_idx * 100 + v_idx),
+                        vname.clone(),
+                        selected,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.host.borrow_mut().set_svg_rig_default_slot(
+                                entity,
+                                sid,
+                                Some(Some(var_id)),
+                            ) {
+                                log::error!("Failed to set default slot variant: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                slots_box = slots_box.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xcbd5e1))
+                                .child(slot_name.clone()),
+                        )
+                        .child(var_row),
+                );
+            }
+            card = card.child(slots_box);
+        }
+
+        if !rig.binding_diagnostics.is_empty() {
+            let mut diag_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x3a2a14))
+                .border_1()
+                .border_color(rgb(0xd99b26))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xf5c451))
+                        .child(format!("Rig Bindings ({})", rig.binding_diagnostics.len())),
+                );
+            for diag in rig.binding_diagnostics.iter().take(4) {
+                diag_box = diag_box.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xf0d8a8))
+                        .child(diag.clone()),
+                );
+            }
+            card = card.child(diag_box);
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_svg_animator_card(
+        &self,
+        entity: Entity,
+        anim_info: InspectedSvgAnimator,
+        has_node_overrides: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("SvgAnimator");
+        let remove_anim = anim_info.animator.clone();
+        let mut card = section_card(
+            "svg-anim-toggle",
+            "SvgAnimator",
+            collapsed,
+            Some(
+                small_chip(
+                    "svg-anim-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<SvgAnimator>::new(
+                                    entity,
+                                    Some(remove_anim.clone()),
+                                    None,
+                                )
+                                .with_label("Remove SvgAnimator"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("SvgAnimator", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let animator = &anim_info.animator;
+        let base_pb = animator.layers.first().and_then(|l| l.playback);
+        let active_clip = base_pb.map(|pb| pb.clip);
+        let looping = base_pb.map_or(true, |pb| pb.looping);
+        let speed = animator.speed;
+        let paused = animator.paused;
+        let preview_playing = animator.preview_playing;
+
+        // 1. State Machine Graph picker (.svggraph.ron / .svggraph.postcard)
+        let graph_picker_open = self.svg_graph_picker_entity == Some(entity);
+        let has_graph = animator.graph.is_some() || animator.inline_graph.is_some();
+        let graph_display = anim_info.graph_path.clone().unwrap_or_else(|| {
+            if animator.inline_graph.is_some() {
+                anim_info
+                    .graph_name
+                    .clone()
+                    .unwrap_or_else(|| "<inline graph>".to_string())
+            } else {
+                "None (Direct Clips)".to_string()
+            }
+        });
+
+        let mut graph_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Graph"),
+            )
+            .child(
+                div()
+                    .id("svg-graph-picker-toggle")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if graph_picker_open {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x1e293b)
+                    })
+                    .border_1()
+                    .border_color(if graph_picker_open {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x334155)
+                    })
+                    .text_xs()
+                    .text_color(if has_graph {
+                        rgb(0xe2e8f0)
+                    } else {
+                        rgb(0x94a3b8)
+                    })
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x334155)))
+                    .child(graph_display)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.svg_graph_picker_entity =
+                            if this.svg_graph_picker_entity == Some(entity) {
+                                None
+                            } else {
+                                Some(entity)
+                            };
+                        cx.notify();
+                    })),
+            );
+        if has_graph {
+            graph_row = graph_row.child(small_chip(
+                "svg-graph-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.svg_graph_picker_entity = None;
+                    if let Err(err) = this.host.borrow_mut().set_svg_animator_graph(entity, None) {
+                        log::error!("Failed to clear SVG graph: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        }
+        card = card.child(graph_row);
+
+        if graph_picker_open {
+            let candidates = self.host.borrow().list_svg_graph_assets();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            if candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No .svggraph.ron / .svggraph.postcard files in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in candidates.into_iter().enumerate() {
+                    let is_selected = anim_info.graph_path.as_deref() == Some(rel_path.as_str());
+                    let path_for_click = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("svg-graph-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x1e2430)
+                            })
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_graph_picker_entity = None;
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .set_svg_animator_graph(entity, Some(&path_for_click))
+                                {
+                                    log::error!("Failed to assign SVG graph: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            card = card.child(list);
+        }
+
+        if !anim_info.graph_state_names.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("States: {}", anim_info.graph_state_names.join(", "))),
+            );
+        }
+
+        // 2. Clips list + Add Clip picker (.svganim.ron / .svganim.postcard)
+        let clip_picker_open = self.svg_clip_picker_entity == Some(entity);
+        let mut clips_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .pt(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child(format!("Clips ({})", anim_info.clips.len())),
+                    )
+                    .child(small_chip(
+                        "svg-clip-add-toggle",
+                        if clip_picker_open { "Close" } else { "+ Add Clip" },
+                        clip_picker_open,
+                        cx.listener(move |this, _, _, cx| {
+                            this.svg_clip_picker_entity =
+                                if this.svg_clip_picker_entity == Some(entity) {
+                                    None
+                                } else {
+                                    Some(entity)
+                                };
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        for (idx, clip) in anim_info.clips.iter().enumerate() {
+            let cid = clip.clip_id;
+            let is_active = active_clip == Some(cid);
+            let label = if clip.duration > 0.0 {
+                format!("#{} {} ({:.2}s)", cid.raw(), clip.name, clip.duration)
+            } else {
+                format!("#{} {}", cid.raw(), clip.name)
+            };
+            clips_section = clips_section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(if is_active {
+                        rgb(0x1e3a5f)
+                    } else {
+                        rgb(0x1a1f2b)
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .overflow_hidden()
+                            .child(label),
+                    )
+                    .child(small_chip(
+                        ("svg-clip-select", idx),
+                        if is_active { "Active" } else { "Select" },
+                        is_active,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this
+                                .host
+                                .borrow_mut()
+                                .set_svg_animator_playback(entity, Some(cid), looping, speed, paused)
+                            {
+                                log::error!("Failed to select SVG clip: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(small_chip(
+                        ("svg-clip-del", idx),
+                        "x",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Err(err) =
+                                this.host.borrow_mut().remove_svg_animator_clip(entity, cid)
+                            {
+                                log::error!("Failed to remove SVG clip: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        if clip_picker_open {
+            let candidates = self.host.borrow().list_svg_clip_assets();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            if candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No .svganim.ron / .svganim.postcard files in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in candidates.into_iter().enumerate() {
+                    let path_for_click = rel_path.clone();
+                    list = list.child(
+                        div()
+                            .id(("svg-clip-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(rgb(0x1e2430))
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.svg_clip_picker_entity = None;
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .add_svg_animator_clip(entity, &path_for_click)
+                                {
+                                    log::error!("Failed to add SVG clip: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            clips_section = clips_section.child(list);
+        }
+        card = card.child(clips_section);
+
+        // 3. Initial Playback Settings (Loop, Paused, Speed)
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Initial"),
+                )
+                .child(small_chip(
+                    "svg-anim-loop",
+                    if looping { "Loop: On" } else { "Loop: Off" },
+                    looping,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.host.borrow_mut().set_svg_animator_playback(
+                            entity,
+                            active_clip,
+                            !looping,
+                            speed,
+                            paused,
+                        ) {
+                            log::error!("Failed to toggle SVG clip loop: {err}");
+                        }
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }),
+                ))
+                .child(small_chip(
+                    "svg-anim-paused",
+                    if paused { "Start Paused" } else { "Auto-Play" },
+                    paused,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.host.borrow_mut().set_svg_animator_playback(
+                            entity,
+                            active_clip,
+                            looping,
+                            speed,
+                            !paused,
+                        ) {
+                            log::error!("Failed to toggle SVG animator paused: {err}");
+                        }
+                        cx.emit(EditorChanged);
+                        cx.notify();
+                    }),
+                )),
+        );
+
+        card = card.child(self.float_stepper_row(
+            "svg-anim-speed",
+            "Speed",
+            entity,
+            speed,
+            cx.listener(move |this, _, _, cx| {
+                let next_speed = (speed - 0.25).max(0.0);
+                if let Err(err) = this.host.borrow_mut().set_svg_animator_playback(
+                    entity,
+                    active_clip,
+                    looping,
+                    next_speed,
+                    paused,
+                ) {
+                    log::error!("Failed to update SVG animator speed: {err}");
+                }
+                cx.emit(EditorChanged);
+                cx.notify();
+            }),
+            cx.listener(move |this, _, _, cx| {
+                let next_speed = (speed + 0.25).min(10.0);
+                if let Err(err) = this.host.borrow_mut().set_svg_animator_playback(
+                    entity,
+                    active_clip,
+                    looping,
+                    next_speed,
+                    paused,
+                ) {
+                    log::error!("Failed to update SVG animator speed: {err}");
+                }
+                cx.emit(EditorChanged);
+                cx.notify();
+            }),
+            move |this, val, cx| {
+                let next_speed = val.clamp(0.0, 20.0);
+                if let Err(err) = this.host.borrow_mut().set_svg_animator_playback(
+                    entity,
+                    active_clip,
+                    looping,
+                    next_speed,
+                    paused,
+                ) {
+                    log::error!("Failed to set SVG animator speed: {err}");
+                }
+                cx.emit(EditorChanged);
+                cx.notify();
+            },
+            cx,
+        ));
+
+        // 4. Inline Playback Preview (Edit mode play/pause, reset, scrub)
+        let cur_t = anim_info.current_time;
+        let dur = anim_info.current_duration;
+        let time_label = if dur > 0.0 {
+            format!("{cur_t:.2}s / {dur:.2}s")
+        } else {
+            format!("{cur_t:.2}s")
+        };
+
+        let mut preview_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .p(px(5.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x161b26))
+            .border_1()
+            .border_color(rgb(0x2e3545))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("Inline Preview"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xcbd5e1))
+                            .child(time_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(small_chip(
+                        "svg-prev-play",
+                        if preview_playing { "Pause" } else { "Play" },
+                        preview_playing,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host
+                                .borrow_mut()
+                                .set_svg_animator_preview_playing(entity, !preview_playing);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(small_chip(
+                        "svg-prev-reset",
+                        "Reset",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host.borrow_mut().reset_svg_animator_preview(entity);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(small_chip(
+                        "svg-prev-step-back",
+                        "-0.1s",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.host
+                                .borrow_mut()
+                                .scrub_svg_animator_preview(entity, (cur_t - 0.1).max(0.0));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(small_chip(
+                        "svg-prev-step-fwd",
+                        "+0.1s",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            let target = if dur > 0.0 {
+                                (cur_t + 0.1).min(dur)
+                            } else {
+                                cur_t + 0.1
+                            };
+                            this.host
+                                .borrow_mut()
+                                .scrub_svg_animator_preview(entity, target);
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        if dur > 0.0 {
+            let mut scrub_row = div().flex().items_center().gap(px(3.0));
+            for (idx, frac) in [0.0f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                let target_t = dur * frac;
+                let pct = (frac * 100.0) as u32;
+                scrub_row = scrub_row.child(small_chip(
+                    ("svg-prev-scrub", idx),
+                    format!("{pct}%"),
+                    (cur_t - target_t).abs() < 0.02,
+                    cx.listener(move |this, _, _, cx| {
+                        this.host
+                            .borrow_mut()
+                            .scrub_svg_animator_preview(entity, target_t);
+                        cx.notify();
+                    }),
+                ));
+            }
+            preview_box = preview_box.child(scrub_row);
+        }
+
+        card = card.child(preview_box);
+
+        if !has_node_overrides {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .p(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x3a2a14))
+                    .border_1()
+                    .border_color(rgb(0xd99b26))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(0xf5c451))
+                            .child("Missing SvgNodeOverrides (required to deform SVG)"),
+                    )
+                    .child(small_chip(
+                        "svg-anim-add-overrides",
+                        "+ Add",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this
+                                .host
+                                .borrow_mut()
+                                .add_component_to_selected(
+                                    replicant::scene::TYPE_NAME_SVG_NODE_OVERRIDES,
+                                )
+                            {
+                                log::error!("Failed to add SvgNodeOverrides: {err}");
+                            }
+                            cx.emit(EditorChanged);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_svg_node_overrides_card(
+        &self,
+        entity: Entity,
+        overrides: SvgNodeOverrides,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("SvgNodeOverrides");
+        let remove_ovs = overrides.clone();
+        let mut card = section_card(
+            "svg-ov-toggle",
+            "SvgNodeOverrides",
+            collapsed,
+            Some(
+                small_chip(
+                    "svg-ov-remove",
+                    "Remove",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<SvgNodeOverrides>::new(
+                                    entity,
+                                    Some(remove_ovs.clone()),
+                                    None,
+                                )
+                                .with_label("Remove SvgNodeOverrides"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("SvgNodeOverrides", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let count = overrides.overrides.len();
+        let mut header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(format!("{count} active node override(s)")),
+            );
+        if count > 0 {
+            header_row = header_row.child(small_chip(
+                "svg-ov-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.host.borrow_mut().clear_svg_node_overrides(entity) {
+                        log::error!("Failed to clear SvgNodeOverrides: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        }
+        card = card.child(header_row);
+
+        for ov in overrides.overrides.iter().take(6) {
+            let vis_str = if ov.visible { "vis" } else { "hidden" };
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xcbd5e1))
+                    .child(format!(
+                        "node #{} | {vis_str} | op {:.2} | t ({:.1}, {:.1})",
+                        ov.node_index,
+                        ov.opacity,
+                        ov.transform.translation.x,
+                        ov.transform.translation.y
+                    )),
+            );
+        }
+        if count > 6 {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child(format!("... and {} more", count - 6)),
+            );
+        }
+
+        card.into_any_element()
+    }
+
     fn render_camera_2d_card(
         &self,
         entity: Entity,
@@ -8316,6 +9386,20 @@ impl Render for InspectorPanel {
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
             }
+            if let Some(svg_rig) = info.svg_rig_instance.clone() {
+                body = body.child(self.render_svg_rig_card(entity, svg_rig, cx));
+            }
+            if let Some(svg_anim) = info.svg_animator.clone() {
+                body = body.child(self.render_svg_animator_card(
+                    entity,
+                    svg_anim,
+                    info.svg_node_overrides.is_some(),
+                    cx,
+                ));
+            }
+            if let Some(svg_ovs) = info.svg_node_overrides.clone() {
+                body = body.child(self.render_svg_node_overrides_card(entity, svg_ovs, cx));
+            }
             if let Some(ref sd) = info.script_data {
                 for (comp_idx, (cname, cval)) in sd.components.iter().enumerate() {
                     body = body.child(self.render_script_component_card(
@@ -8518,7 +9602,7 @@ fn section_card(
 
 fn small_chip(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -8532,7 +9616,7 @@ fn small_chip(
         .text_xs()
         .text_color(if active { rgb(0xffffff) } else { rgb(0xcbd5e1) })
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 fn is_allowed_edit_char(c: char, mode: EditMode) -> bool {

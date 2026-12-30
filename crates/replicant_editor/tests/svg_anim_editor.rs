@@ -242,6 +242,49 @@ fn remove_component_tracks_keeps_component_in_rig_and_is_undoable() {
 }
 
 #[test]
+fn clip_rename_frame_count_and_keyframe_move_are_undoable() {
+    let doc = parse_svg(SAMPLE_SVG, &SvgLoadLimits::default()).expect("parse svg");
+    let mut session = SvgAnimEditorSession::from_svg_document("Hero", "hero.svg", doc);
+    let clip_id = ClipId::new(1);
+    session.add_clip(SvgAnimClip::new(clip_id, "Default", 1.0, 24));
+    let arm_id = session.rig.component_by_label("arm_l").unwrap().id;
+
+    // Rename clip + undo/redo.
+    assert!(session.rename_clip(clip_id, "  RunCycle  "));
+    assert_eq!(session.clips[&clip_id].name, "RunCycle");
+    assert!(!session.rename_clip(clip_id, "   "));
+    assert!(session.undo().is_some());
+    assert_eq!(session.clips[&clip_id].name, "Default");
+    assert!(session.redo().is_some());
+    assert_eq!(session.clips[&clip_id].name, "RunCycle");
+
+    // Set clip frame count + playhead clamping + undo.
+    session.set_mode(SvgAnimEditorMode::Animate);
+    session.scrub(0.9);
+    assert!(session.set_clip_frame_count(clip_id, 12));
+    assert!((session.clips[&clip_id].duration - 0.5).abs() < 1e-4);
+    assert!((session.playhead - 0.5).abs() < 1e-4);
+    assert!(session.undo().is_some());
+    assert!((session.clips[&clip_id].duration - 1.0).abs() < 1e-4);
+
+    // Move component keyframe from frame 0 -> frame 6 (0.25s).
+    session.scrub(0.0);
+    assert!(session.edit_component_transform(arm_id, Transform2D::from_rotation(0.5)));
+    let before = session.clips[&clip_id].clone();
+    let clip = session.clips.get_mut(&clip_id).unwrap();
+    assert!(SvgAnimEditorSession::move_component_keyframes_in_clip(
+        clip, arm_id, 0.0, 0.25
+    ));
+    clip.sort_all();
+    assert!(session.commit_clip_snapshot(clip_id, "Move Keyframe", before));
+
+    session.scrub(0.25);
+    let preview = session.evaluate_preview().unwrap();
+    let arm_idx = session.rig.component_index(arm_id).unwrap();
+    assert!((preview.pose.components[arm_idx].transform.rotation - 0.5).abs() < 1e-4);
+}
+
+#[test]
 fn collapse_skins_multiclip_and_event_keyframe_editing() {
     use replicant_svg_anim::{EventKind, Interpolation, SvgAnimEvent};
 

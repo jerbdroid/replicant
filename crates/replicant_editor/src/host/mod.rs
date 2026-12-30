@@ -28,6 +28,7 @@ use replicant::console::{
 use replicant::scene::{
     TYPE_NAME_AMBIENT_LIGHT_2D, TYPE_NAME_CAMERA_2D, TYPE_NAME_LIGHT_OCCLUDER_2D, TYPE_NAME_NAME,
     TYPE_NAME_POINT_LIGHT_2D, TYPE_NAME_SCRIPT_DATA, TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPRITE,
+    TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE,
     TYPE_NAME_TRANSFORM,
 };
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
@@ -49,13 +50,15 @@ use replicant::{
     SaveOptions, SceneAssignment, SceneDocument, SceneEntityId, SceneEvent, SceneId, SceneManager,
     SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
     ScriptBuildHandle, ScriptBuildRunner, ScriptData, ScriptHost, ScriptPlugin, SerializeContext,
-    SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, TextureAsset,
+    SortOrder2d, SortingLayer, SpawnOptions, Sprite, Sprite2dPlugin, StorageDomain, SvgAnim2dPlugin,
+    SvgAnimator, SvgClip, SvgGraph, SvgNodeOverrides, SvgRig, SvgRigInstance, TextureAsset,
     Transform, Transient, UnknownTypePolicy, UntypedHandle, ViewportRenderPlugin, ViewportScale,
     WindowPlugin, from_scene_value, invalidate_subtree_transform_caches, is_descendant_or_self,
     load_wasm_script_asset, parent_relative_mat4, record_2d_viewport_graph, save_prefab,
     save_world_to_ron, scene_manager_lifecycle_system, spawn_scene, spawn_scene_with_assets,
     spawn_spatial,
 };
+use replicant_svg_anim::{ClipId, SkinId, SlotId, VariantId};
 
 use replicant_publish::{
     PublishDiagnosticLevel, PublishError, PublishHandle, PublishOptions, PublishResult,
@@ -245,6 +248,42 @@ pub struct HierarchyEntry {
     pub is_prefab_instance: bool,
 }
 
+/// Resolved metadata for an entity's [`SvgRigInstance`] component in the Inspector.
+#[derive(Debug, Clone)]
+pub struct InspectedSvgRig {
+    pub instance: SvgRigInstance,
+    pub rig_path: Option<String>,
+    pub rig_name: Option<String>,
+    /// Available skins `(SkinId, name)` from the loaded/inline rig.
+    pub available_skins: Vec<(SkinId, String)>,
+    /// Available slots `(SlotId, slot_name, default_variant, Vec<(VariantId, variant_name)>)`.
+    pub available_slots: Vec<(SlotId, String, Option<VariantId>, Vec<(VariantId, String)>)>,
+    pub component_count: usize,
+    pub binding_diagnostics: Vec<String>,
+}
+
+/// Single clip registration entry inside [`InspectedSvgAnimator`].
+#[derive(Debug, Clone)]
+pub struct InspectedSvgClipEntry {
+    pub clip_id: ClipId,
+    pub asset_path: Option<String>,
+    pub name: String,
+    pub duration: f32,
+    pub is_inline: bool,
+}
+
+/// Resolved metadata for an entity's [`SvgAnimator`] component in the Inspector.
+#[derive(Debug, Clone)]
+pub struct InspectedSvgAnimator {
+    pub animator: SvgAnimator,
+    pub clips: Vec<InspectedSvgClipEntry>,
+    pub graph_path: Option<String>,
+    pub graph_name: Option<String>,
+    pub graph_state_names: Vec<String>,
+    pub current_time: f32,
+    pub current_duration: f32,
+}
+
 /// Snapshot of the currently selected entity for the Inspector panel.
 #[derive(Debug, Clone)]
 pub struct InspectedEntity {
@@ -277,6 +316,9 @@ pub struct InspectedEntity {
     pub light_occluder_2d: Option<LightOccluder2d>,
     pub collider_2d: Option<Collider2d>,
     pub collider_3d: Option<Collider3d>,
+    pub svg_rig_instance: Option<InspectedSvgRig>,
+    pub svg_animator: Option<InspectedSvgAnimator>,
+    pub svg_node_overrides: Option<SvgNodeOverrides>,
     pub script_data: Option<ScriptData>,
     /// Exported script types (`(type_name, ScriptTypeKind, allow_multiple)`) from currently loaded script modules.
     pub available_script_types: Vec<(String, ScriptTypeKind, bool)>,
@@ -634,6 +676,10 @@ impl EngineHost {
                     sink_kind: config.sink_kind,
                 }),
         );
+
+        if !app.is_plugin_added::<SvgAnim2dPlugin>() {
+            app.add_plugins(SvgAnim2dPlugin);
+        }
 
         let mut built = app.build()?;
         let mut assets_mount_id = None;
@@ -1654,6 +1700,13 @@ impl EngineHost {
             return Ok(());
         };
         let world = app.world();
+        if let Some(selected) = self.selected_entity()
+            && world
+                .get::<SvgAnimator>(selected)
+                .is_some_and(|anim| anim.preview_playing)
+        {
+            self.ui_dirty = true;
+        }
         if let Some(script_host) = world.resource::<ScriptHost>() {
             let rev = script_host.revision();
             if rev != self.last_script_revision {
@@ -5250,6 +5303,139 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             )
         });
         let collider_3d = world.get::<Collider3d>(entity).cloned();
+        let svg_rig_instance = world.get::<SvgRigInstance>(entity).cloned().map(|instance| {
+            let srv = world.resource::<AssetServer>();
+            let rig_path = instance
+                .rig
+                .as_ref()
+                .and_then(|h| srv.and_then(|s| s.path(h.id())))
+                .map(|p| p.path().as_str().to_string());
+            let rig_asset: Option<&replicant_svg_anim::SvgRigAsset> =
+                if let Some(ref inline) = instance.inline_rig {
+                    Some(inline)
+                } else if let Some(ref h) = instance.rig {
+                    srv.and_then(|s| s.get::<SvgRig>(h.id()).map(|r| &r.0))
+                } else {
+                    None
+                };
+            let rig_name = rig_asset.map(|r| r.name.clone());
+            let available_skins = rig_asset
+                .map(|r| r.skins.iter().map(|s| (s.id, s.name.clone())).collect())
+                .unwrap_or_default();
+            let available_slots = rig_asset
+                .map(|r| {
+                    r.slots
+                        .iter()
+                        .map(|sl| {
+                            let variants = sl
+                                .variants
+                                .iter()
+                                .map(|v| (v.id, v.name.clone()))
+                                .collect();
+                            (sl.id, sl.name.clone(), sl.default_variant, variants)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let component_count = rig_asset.map_or(0, |r| r.components.len());
+            let binding_diagnostics = instance
+                .state
+                .binding_diagnostics()
+                .iter()
+                .map(|d| format!("{d:?}"))
+                .collect();
+            InspectedSvgRig {
+                instance,
+                rig_path,
+                rig_name,
+                available_skins,
+                available_slots,
+                component_count,
+                binding_diagnostics,
+            }
+        });
+        let svg_animator = world.get::<SvgAnimator>(entity).cloned().map(|animator| {
+            let srv = world.resource::<AssetServer>();
+            let mut clips: Vec<InspectedSvgClipEntry> = Vec::new();
+            for (&clip_id, handle) in &animator.clip_handles {
+                let asset_path = srv
+                    .and_then(|s| s.path(handle.id()))
+                    .map(|p| p.path().as_str().to_string());
+                let loaded = srv.and_then(|s| s.get::<SvgClip>(handle.id()).map(|c| &c.0));
+                let name = loaded
+                    .map(|c| c.name.clone())
+                    .or_else(|| {
+                        asset_path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| format!("Clip {}", clip_id.raw()));
+                let duration = loaded.map_or(0.0, |c| c.duration);
+                clips.push(InspectedSvgClipEntry {
+                    clip_id,
+                    asset_path,
+                    name,
+                    duration,
+                    is_inline: false,
+                });
+            }
+            for (&clip_id, clip) in &animator.inline_clips {
+                clips.push(InspectedSvgClipEntry {
+                    clip_id,
+                    asset_path: None,
+                    name: clip.name.clone(),
+                    duration: clip.duration,
+                    is_inline: true,
+                });
+            }
+            clips.sort_by_key(|c| c.clip_id.raw());
+
+            let graph_path = animator
+                .graph
+                .as_ref()
+                .and_then(|h| srv.and_then(|s| s.path(h.id())))
+                .map(|p| p.path().as_str().to_string());
+            let graph_asset: Option<&replicant_svg_anim::SvgAnimGraph> =
+                if let Some(ref g) = animator.inline_graph {
+                    Some(g)
+                } else if let Some(ref h) = animator.graph {
+                    srv.and_then(|s| s.get::<SvgGraph>(h.id()).map(|g| &g.0))
+                } else {
+                    None
+                };
+            let graph_name = graph_asset.map(|g| g.name.clone());
+            let graph_state_names = graph_asset
+                .map(|g| {
+                    g.layers
+                        .iter()
+                        .flat_map(|l| l.states.iter().map(|st| st.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let active_pb = animator
+                .graph_controller
+                .as_ref()
+                .and_then(|c| c.layers.first())
+                .and_then(|l| l.playback)
+                .or_else(|| animator.layers.first().and_then(|l| l.playback));
+            let current_time = active_pb.map_or(0.0, |pb| pb.time);
+            let current_duration = active_pb
+                .and_then(|pb| clips.iter().find(|c| c.clip_id == pb.clip))
+                .map_or(0.0, |c| c.duration);
+
+            InspectedSvgAnimator {
+                animator,
+                clips,
+                graph_path,
+                graph_name,
+                graph_state_names,
+                current_time,
+                current_duration,
+            }
+        });
+        let svg_node_overrides = world.get::<SvgNodeOverrides>(entity).cloned();
         let script_data = world.get::<ScriptData>(entity).cloned();
 
         let mut available_script_types = Vec::new();
@@ -5291,6 +5477,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                             | TYPE_NAME_LIGHT_OCCLUDER_2D
                             | TYPE_NAME_COLLIDER_2D
                             | TYPE_NAME_COLLIDER_3D
+                            | TYPE_NAME_SVG_RIG_INSTANCE
+                            | TYPE_NAME_SVG_ANIMATOR
+                            | TYPE_NAME_SVG_NODE_OVERRIDES
                             | TYPE_NAME_SCRIPT_DATA
                     ) {
                         continue;
@@ -5354,6 +5543,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             light_occluder_2d,
             collider_2d,
             collider_3d,
+            svg_rig_instance,
+            svg_animator,
+            svg_node_overrides,
             script_data,
             available_script_types,
             script_schemas,
@@ -5642,6 +5834,34 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         out
     }
 
+    /// Lists all SVG rig assets (`.svgrig.ron`, `.svgrig.postcard`) under `assets_root`.
+    #[must_use]
+    pub fn list_svg_rig_assets(&self) -> Vec<String> {
+        self.list_assets_with_suffixes(&[".svgrig.ron", ".svgrig.postcard"])
+    }
+
+    /// Lists all SVG animation clip assets (`.svganim.ron`, `.svganim.postcard`) under `assets_root`.
+    #[must_use]
+    pub fn list_svg_clip_assets(&self) -> Vec<String> {
+        self.list_assets_with_suffixes(&[".svganim.ron", ".svganim.postcard"])
+    }
+
+    /// Lists all SVG animation graph assets (`.svggraph.ron`, `.svggraph.postcard`) under `assets_root`.
+    #[must_use]
+    pub fn list_svg_graph_assets(&self) -> Vec<String> {
+        self.list_assets_with_suffixes(&[".svggraph.ron", ".svggraph.postcard"])
+    }
+
+    fn list_assets_with_suffixes(&self, suffixes: &[&str]) -> Vec<String> {
+        let Some(root) = self.assets_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_files_with_suffixes(root, root, suffixes, &mut out);
+        out.sort();
+        out
+    }
+
     /// Copies external asset files (e.g., `.svg`, `.png`, `.jpg`) into the project's
     /// `assets/<target_rel_dir>` directory and returns the list of imported VFS-relative paths.
     pub fn import_asset_files(
@@ -5780,6 +6000,335 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             Some(next_sprite),
         )))?;
         self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Assigns (or clears) a `.svgrig.ron` / `.svgrig.postcard` rig asset on `entity`'s
+    /// [`SvgRigInstance`] component via an undoable command.
+    pub fn set_svg_rig_asset(&mut self, entity: Entity, rel_path: Option<&str>) -> Result<(), String> {
+        let (old_inst, next_inst, status) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_inst = app
+                .world()
+                .get::<SvgRigInstance>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgRigInstance component".to_string())?;
+            let mut next_inst = old_inst.clone();
+            let status = if let Some(raw_path) = rel_path {
+                let vfs_str = raw_path.replace('\\', "/");
+                let handle = app
+                    .world_mut()
+                    .resource_mut::<AssetServer>()
+                    .ok_or_else(|| "AssetServer missing".to_string())?
+                    .load_str::<SvgRig>(&vfs_str)
+                    .map_err(|e| e.to_string())?;
+                next_inst.rig = Some(handle);
+                next_inst.inline_rig = None;
+                next_inst.reset_initialization();
+                format!("Assigned SVG rig {vfs_str}")
+            } else {
+                next_inst.rig = None;
+                next_inst.inline_rig = None;
+                next_inst.reset_initialization();
+                "Cleared SVG rig asset".to_string()
+            };
+            (old_inst, next_inst, status)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgRigInstance>::new(entity, Some(old_inst), Some(next_inst))
+                .with_label("Set SVG Rig Asset"),
+        ))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Sets the default skin on `entity`'s [`SvgRigInstance`] via an undoable command.
+    pub fn set_svg_rig_default_skin(
+        &mut self,
+        entity: Entity,
+        skin: Option<SkinId>,
+    ) -> Result<(), String> {
+        let (old_inst, mut next_inst) = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_inst = app
+                .world()
+                .get::<SvgRigInstance>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgRigInstance component".to_string())?;
+            let next_inst = old_inst.clone();
+            (old_inst, next_inst)
+        };
+        next_inst.default_skin = skin;
+        next_inst.reset_initialization();
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgRigInstance>::new(entity, Some(old_inst), Some(next_inst))
+                .with_label("Set SVG Default Skin"),
+        ))?;
+        Ok(())
+    }
+
+    /// Sets or clears a default slot variant override on `entity`'s [`SvgRigInstance`].
+    ///
+    /// - `None` clears the override (falls back to skin/rig default).
+    /// - `Some(None)` hides the slot by default.
+    /// - `Some(Some(vid))` activates variant `vid` by default.
+    pub fn set_svg_rig_default_slot(
+        &mut self,
+        entity: Entity,
+        slot_id: SlotId,
+        selection: Option<Option<VariantId>>,
+    ) -> Result<(), String> {
+        let (old_inst, mut next_inst) = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_inst = app
+                .world()
+                .get::<SvgRigInstance>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgRigInstance component".to_string())?;
+            let next_inst = old_inst.clone();
+            (old_inst, next_inst)
+        };
+        next_inst
+            .default_slot_overrides
+            .retain(|(sid, _)| *sid != slot_id);
+        if let Some(variant) = selection {
+            next_inst.default_slot_overrides.push((slot_id, variant));
+        }
+        next_inst.reset_initialization();
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgRigInstance>::new(entity, Some(old_inst), Some(next_inst))
+                .with_label("Set SVG Default Slot"),
+        ))?;
+        Ok(())
+    }
+
+    /// Registers a `.svganim.ron` / `.svganim.postcard` clip on `entity`'s [`SvgAnimator`].
+    pub fn add_svg_animator_clip(&mut self, entity: Entity, rel_path: &str) -> Result<(), String> {
+        let (old_anim, next_anim, status) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_anim = app
+                .world()
+                .get::<SvgAnimator>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgAnimator component".to_string())?;
+            let vfs_str = rel_path.replace('\\', "/");
+            let handle = app
+                .world_mut()
+                .resource_mut::<AssetServer>()
+                .ok_or_else(|| "AssetServer missing".to_string())?
+                .load_str::<SvgClip>(&vfs_str)
+                .map_err(|e| e.to_string())?;
+
+            // If the clip is already cached, use its authored ClipId; otherwise pick next free id.
+            let loaded_id = app
+                .world()
+                .resource::<AssetServer>()
+                .and_then(|s| s.get::<SvgClip>(handle.id()))
+                .map(|c| c.0.id);
+            let mut next_anim = old_anim.clone();
+            let clip_id = loaded_id.unwrap_or_else(|| {
+                let mut candidate = 1u32;
+                while next_anim.clip_handles.contains_key(&ClipId::new(candidate))
+                    || next_anim.inline_clips.contains_key(&ClipId::new(candidate))
+                {
+                    candidate = candidate.saturating_add(1);
+                }
+                ClipId::new(candidate)
+            });
+            next_anim.register_clip_handle(clip_id, handle);
+            if next_anim
+                .layers
+                .first()
+                .is_some_and(|l| l.playback.is_none())
+            {
+                next_anim.play(clip_id, true);
+            }
+            let status = format!("Added SVG clip {vfs_str} (id {})", clip_id.raw());
+            (old_anim, next_anim, status)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgAnimator>::new(entity, Some(old_anim), Some(next_anim))
+                .with_label("Add SVG Clip"),
+        ))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Removes a registered clip from `entity`'s [`SvgAnimator`].
+    pub fn remove_svg_animator_clip(
+        &mut self,
+        entity: Entity,
+        clip_id: ClipId,
+    ) -> Result<(), String> {
+        let (old_anim, mut next_anim) = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_anim = app
+                .world()
+                .get::<SvgAnimator>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgAnimator component".to_string())?;
+            let next_anim = old_anim.clone();
+            (old_anim, next_anim)
+        };
+        next_anim.clip_handles.remove(&clip_id);
+        next_anim.inline_clips.remove(&clip_id);
+        for layer in &mut next_anim.layers {
+            if layer.playback.is_some_and(|pb| pb.clip == clip_id) {
+                layer.playback = None;
+                layer.transition = None;
+            }
+        }
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgAnimator>::new(entity, Some(old_anim), Some(next_anim))
+                .with_label("Remove SVG Clip"),
+        ))?;
+        Ok(())
+    }
+
+    /// Assigns (or clears) a `.svggraph.ron` / `.svggraph.postcard` state-machine graph on
+    /// `entity`'s [`SvgAnimator`].
+    pub fn set_svg_animator_graph(
+        &mut self,
+        entity: Entity,
+        rel_path: Option<&str>,
+    ) -> Result<(), String> {
+        let (old_anim, next_anim, status) = {
+            let app = self
+                .app
+                .as_mut()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_anim = app
+                .world()
+                .get::<SvgAnimator>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgAnimator component".to_string())?;
+            let mut next_anim = old_anim.clone();
+            let status = if let Some(raw_path) = rel_path {
+                let vfs_str = raw_path.replace('\\', "/");
+                let handle = app
+                    .world_mut()
+                    .resource_mut::<AssetServer>()
+                    .ok_or_else(|| "AssetServer missing".to_string())?
+                    .load_str::<SvgGraph>(&vfs_str)
+                    .map_err(|e| e.to_string())?;
+                next_anim.set_graph(Some(handle));
+                next_anim.set_inline_graph(None);
+                format!("Assigned SVG graph {vfs_str}")
+            } else {
+                next_anim.set_graph(None);
+                next_anim.set_inline_graph(None);
+                "Cleared SVG graph".to_string()
+            };
+            (old_anim, next_anim, status)
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgAnimator>::new(entity, Some(old_anim), Some(next_anim))
+                .with_label("Set SVG Graph"),
+        ))?;
+        self.last_status = Some(status);
+        Ok(())
+    }
+
+    /// Updates initial playback settings (base clip, looping, speed, paused) on `entity`'s
+    /// [`SvgAnimator`] via an undoable command.
+    pub fn set_svg_animator_playback(
+        &mut self,
+        entity: Entity,
+        clip: Option<ClipId>,
+        looping: bool,
+        speed: f32,
+        paused: bool,
+    ) -> Result<(), String> {
+        let (old_anim, mut next_anim) = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            let old_anim = app
+                .world()
+                .get::<SvgAnimator>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgAnimator component".to_string())?;
+            let next_anim = old_anim.clone();
+            (old_anim, next_anim)
+        };
+        if let Some(cid) = clip {
+            next_anim.play(cid, looping);
+        } else if let Some(base) = next_anim.layers.first_mut() {
+            base.playback = None;
+            base.transition = None;
+        }
+        next_anim.speed = speed.max(0.0);
+        next_anim.paused = paused;
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgAnimator>::new(entity, Some(old_anim), Some(next_anim))
+                .with_label("Set SVG Animator Playback"),
+        ))?;
+        Ok(())
+    }
+
+    /// Toggles inline playback preview in Edit mode (non-undoable transient preview flag).
+    pub fn set_svg_animator_preview_playing(&mut self, entity: Entity, playing: bool) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(anim) = app.world_mut().get_mut::<SvgAnimator>(entity)
+        {
+            anim.preview_playing = playing;
+        }
+    }
+
+    /// Resets inline playback preview time to 0.0 on `entity`.
+    pub fn reset_svg_animator_preview(&mut self, entity: Entity) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(anim) = app.world_mut().get_mut::<SvgAnimator>(entity)
+        {
+            anim.reset_playback();
+        }
+    }
+
+    /// Scrubs inline playback preview to `time` seconds on `entity`.
+    pub fn scrub_svg_animator_preview(&mut self, entity: Entity, time: f32) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(anim) = app.world_mut().get_mut::<SvgAnimator>(entity)
+        {
+            anim.seek_base_layer(time);
+        }
+    }
+
+    /// Clears all runtime entries on `entity`'s [`SvgNodeOverrides`] via an undoable command.
+    pub fn clear_svg_node_overrides(&mut self, entity: Entity) -> Result<(), String> {
+        let old_ovs = {
+            let app = self
+                .app
+                .as_ref()
+                .ok_or_else(|| "EngineHost not initialized".to_string())?;
+            app.world()
+                .get::<SvgNodeOverrides>(entity)
+                .cloned()
+                .ok_or_else(|| "Entity does not have an SvgNodeOverrides component".to_string())?
+        };
+        self.execute_command(Box::new(
+            SetComponentCommand::<SvgNodeOverrides>::new(
+                entity,
+                Some(old_ovs),
+                Some(SvgNodeOverrides::new()),
+            )
+            .with_label("Clear SVG Node Overrides"),
+        ))?;
         Ok(())
     }
 
@@ -5954,6 +6503,34 @@ fn collect_svg_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn collect_files_with_suffixes(
+    dir: &Path,
+    root: &Path,
+    suffixes: &[&str],
+    out: &mut Vec<String>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_with_suffixes(&path, root, suffixes, out);
+        } else {
+            let lower = name.to_ascii_lowercase();
+            if suffixes.iter().any(|s| lower.ends_with(s))
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
         }
     }
 }

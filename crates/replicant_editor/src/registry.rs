@@ -13,12 +13,13 @@ use replicant::scene::{
     TYPE_NAME_CAMERA_2D, TYPE_NAME_DIRECTIONAL_LIGHT, TYPE_NAME_LIGHT_OCCLUDER_2D,
     TYPE_NAME_PARTICLE_EMITTER_2D, TYPE_NAME_POINT_LIGHT, TYPE_NAME_POINT_LIGHT_2D,
     TYPE_NAME_SORT_ORDER_2D, TYPE_NAME_SPOT_LIGHT, TYPE_NAME_SPRITE, TYPE_NAME_SPRITE_ANIMATION,
-    TYPE_NAME_SPRITE_SLICE,
+    TYPE_NAME_SPRITE_SLICE, TYPE_NAME_SVG_ANIMATOR, TYPE_NAME_SVG_NODE_OVERRIDES,
+    TYPE_NAME_SVG_RIG_INSTANCE,
 };
 use replicant::{
     Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d,
-    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, TYPE_NAME_COLLIDER_2D,
-    TYPE_NAME_COLLIDER_3D,
+    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, SvgAnimator, SvgNodeOverrides,
+    SvgRigInstance, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
 
 use crate::commands::{EditorCommand, SetComponentCommand};
@@ -207,6 +208,47 @@ impl EditorComponentRegistry {
                         Some(ParticleEmitter2d::new(ParticleEffect2d::default())),
                     )
                     .with_label("Add ParticleEmitter2d"),
+                )
+            },
+        });
+
+        // 2D SVG animation
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_RIG_INSTANCE,
+            display_name: "SvgRigInstance",
+            category: "2D SVG Animation",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<SvgRigInstance>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(SvgRigInstance::default()))
+                        .with_label("Add SvgRigInstance"),
+                )
+            },
+        });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_ANIMATOR,
+            display_name: "SvgAnimator",
+            category: "2D SVG Animation",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<SvgAnimator>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(SvgAnimator::new()))
+                        .with_label("Add SvgAnimator"),
+                )
+            },
+        });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_SVG_NODE_OVERRIDES,
+            display_name: "SvgNodeOverrides",
+            category: "2D SVG Animation",
+            domain: ComponentDomain::Only2D,
+            is_present: |w, e| w.has::<SvgNodeOverrides>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(SvgNodeOverrides::new()))
+                        .with_label("Add SvgNodeOverrides"),
                 )
             },
         });
@@ -589,5 +631,36 @@ mod tests {
             .add_default_cmd)(e3, &world);
         cmd3.apply(&mut world).unwrap();
         assert!(world.has::<Collider3d>(e3));
+    }
+
+    #[test]
+    fn registry_exposes_svg_anim_components_in_2d_mode() {
+        let reg = EditorComponentRegistry::with_builtins();
+        let mut world = World::new();
+        let entity = spawn_spatial(&mut world, Transform::IDENTITY);
+
+        let avail_2d = reg.available_for_mode(&world, entity, ViewportMode::Mode2D);
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SVG_RIG_INSTANCE));
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SVG_ANIMATOR));
+        assert!(avail_2d.iter().any(|e| e.type_name == TYPE_NAME_SVG_NODE_OVERRIDES));
+
+        let mut undo = UndoStack::default();
+        for type_name in [
+            TYPE_NAME_SVG_RIG_INSTANCE,
+            TYPE_NAME_SVG_ANIMATOR,
+            TYPE_NAME_SVG_NODE_OVERRIDES,
+        ] {
+            let desc = reg.get(type_name).unwrap();
+            let cmd = (desc.add_default_cmd)(entity, &world);
+            undo.execute(cmd, &mut world).unwrap();
+        }
+        assert!(world.has::<SvgRigInstance>(entity));
+        assert!(world.has::<SvgAnimator>(entity));
+        assert!(world.has::<SvgNodeOverrides>(entity));
+
+        let avail_after = reg.available_for_mode(&world, entity, ViewportMode::Mode2D);
+        assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_RIG_INSTANCE));
+        assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_ANIMATOR));
+        assert!(!avail_after.iter().any(|e| e.type_name == TYPE_NAME_SVG_NODE_OVERRIDES));
     }
 }
