@@ -13,8 +13,12 @@ use super::entity_map::{
     DeserializeContext, EntityMap, PersistentId, SceneEntityId, SerializeContext, Transient,
 };
 use super::error::SceneError;
-use super::format::{PrefabRef, SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity};
-use super::prefab::{PrefabInstance, instantiate_prefab_recursive};
+use super::format::{
+    PrefabNodeOverride, PrefabRef, SCENE_FORMAT_VERSION, SceneDocument, SerializedEntity,
+};
+use super::prefab::{
+    PrefabInstance, evaluate_prefab_components_recursive, instantiate_prefab_recursive,
+};
 use super::registry::{SceneTypeRegistry, UnknownTypePolicy};
 use super::value::{SceneValue, to_scene_value};
 use crate::scene::manager::{
@@ -223,14 +227,22 @@ pub fn save_world(
             .and_then(|p| entity_map.get_scene_id(p));
 
         if let Some(prefab_inst) = world.get::<PrefabInstance>(entity) {
+            let (root_overrides, overrides) = compute_prefab_instance_overrides(
+                world,
+                registry,
+                prefab_inst,
+                entity,
+                saved_scene_layer,
+                &ser_ctx,
+            )?;
             entities.push(SerializedEntity {
                 id: scene_id,
                 parent,
                 prefab: Some(PrefabRef {
                     path: prefab_inst.source_path.to_string(),
-                    overrides: prefab_inst.overrides.clone(),
+                    overrides,
                 }),
-                components: prefab_inst.root_overrides.clone(),
+                components: root_overrides,
             });
         } else {
             let mut components = registry.serialize_entity(world, entity, &ser_ctx)?;
@@ -484,6 +496,164 @@ fn spawn_scene_inner(
     }
 
     Ok(SpawnedScene { roots, entity_map })
+}
+
+/// Computes live root and per-node overrides for a [`PrefabInstance`] by diffing its live ECS
+/// components against the loaded base [`super::PrefabAsset`].
+///
+/// Falls back to the stored `prefab_inst.root_overrides` / `prefab_inst.overrides` when no
+/// [`AssetServer`] is present, the base prefab asset is not currently loaded, or evaluation fails.
+/// Any previously stored overrides for component types not registered in `registry` are preserved
+/// verbatim.
+fn compute_prefab_instance_overrides(
+    world: &World,
+    registry: &SceneTypeRegistry,
+    prefab_inst: &PrefabInstance,
+    root_entity: Entity,
+    saved_scene_layer: Option<IsolationLayer>,
+    ser_ctx: &SerializeContext<'_>,
+) -> Result<(BTreeMap<String, SceneValue>, Vec<PrefabNodeOverride>), SceneError> {
+    let Some(asset_server) = world.resource::<AssetServer>() else {
+        return Ok((
+            prefab_inst.root_overrides.clone(),
+            prefab_inst.overrides.clone(),
+        ));
+    };
+    let Some(base_asset) = asset_server.get(prefab_inst.handle.id()) else {
+        return Ok((
+            prefab_inst.root_overrides.clone(),
+            prefab_inst.overrides.clone(),
+        ));
+    };
+
+    let empty_root = BTreeMap::new();
+    let mut base_components = HashMap::new();
+    let mut cycle_stack = HashSet::new();
+    if evaluate_prefab_components_recursive(
+        asset_server,
+        base_asset,
+        &empty_root,
+        &[],
+        &mut cycle_stack,
+        &[],
+        &mut base_components,
+    )
+    .is_err()
+    {
+        return Ok((
+            prefab_inst.root_overrides.clone(),
+            prefab_inst.overrides.clone(),
+        ));
+    }
+
+    let root_path = vec![base_asset.document.root];
+    let mut root_overrides = BTreeMap::new();
+    // Preserve any stored root overrides for component types unknown to this registry.
+    for (type_name, val) in &prefab_inst.root_overrides {
+        if registry.component_by_name(type_name).is_none() {
+            root_overrides.insert(type_name.clone(), val.clone());
+        }
+    }
+
+    let mut overrides_by_path: BTreeMap<Vec<SceneEntityId>, PrefabNodeOverride> = BTreeMap::new();
+    // Preserve any stored per-node overrides for component types unknown to this registry.
+    for ov in &prefab_inst.overrides {
+        let mut entry = PrefabNodeOverride::new(ov.target.clone());
+        for (type_name, val) in &ov.set {
+            if registry.component_by_name(type_name).is_none() {
+                entry.set.insert(type_name.clone(), val.clone());
+            }
+        }
+        for type_name in &ov.remove {
+            if registry.component_by_name(type_name).is_none() {
+                entry.remove.push(type_name.clone());
+            }
+        }
+        if !entry.set.is_empty() || !entry.remove.is_empty() {
+            overrides_by_path
+                .entry(ov.target.clone())
+                .and_modify(|existing| {
+                    existing.set.extend(entry.set.clone());
+                    for r in &entry.remove {
+                        if !existing.remove.contains(r) {
+                            existing.remove.push(r.clone());
+                        }
+                    }
+                })
+                .or_insert(entry);
+        }
+    }
+
+    let mut node_paths: Vec<Vec<SceneEntityId>> = base_components.keys().cloned().collect();
+    node_paths.sort();
+
+    for node_path in node_paths {
+        let base_comps = &base_components[&node_path];
+        let live_entity = if node_path == root_path {
+            root_entity
+        } else if let Some(&e) = prefab_inst.node_map.get(&node_path) {
+            e
+        } else {
+            continue;
+        };
+        if !world.is_alive(live_entity) {
+            continue;
+        }
+
+        let mut live_comps = registry.serialize_entity(world, live_entity, ser_ctx)?;
+        if let Some(scene_layer) = saved_scene_layer {
+            normalize_serialized_camera_layers(&mut live_comps, scene_layer);
+        }
+
+        let mut set_patches = BTreeMap::new();
+        for (type_name, live_val) in &live_comps {
+            match base_comps.get(type_name) {
+                Some(base_val) => {
+                    if let Some(diff) = base_val.diff(live_val) {
+                        set_patches.insert(type_name.clone(), diff);
+                    }
+                }
+                None => {
+                    set_patches.insert(type_name.clone(), live_val.clone());
+                }
+            }
+        }
+
+        let mut removes = Vec::new();
+        for type_name in base_comps.keys() {
+            if !live_comps.contains_key(type_name) && registry.component_by_name(type_name).is_some()
+            {
+                removes.push(type_name.clone());
+            }
+        }
+
+        if node_path == root_path {
+            root_overrides.extend(set_patches);
+            if !removes.is_empty() {
+                let entry = overrides_by_path
+                    .entry(node_path)
+                    .or_insert_with_key(|k| PrefabNodeOverride::new(k.clone()));
+                for r in removes {
+                    if !entry.remove.contains(&r) {
+                        entry.remove.push(r);
+                    }
+                }
+            }
+        } else if !set_patches.is_empty() || !removes.is_empty() {
+            let entry = overrides_by_path
+                .entry(node_path)
+                .or_insert_with_key(|k| PrefabNodeOverride::new(k.clone()));
+            entry.set.extend(set_patches);
+            for r in removes {
+                if !entry.remove.contains(&r) {
+                    entry.remove.push(r);
+                }
+            }
+        }
+    }
+
+    let overrides: Vec<PrefabNodeOverride> = overrides_by_path.into_values().collect();
+    Ok((root_overrides, overrides))
 }
 
 /// Replaces only the scene's transient `scene_layer` bit with `IsolationLayer::DEFAULT`

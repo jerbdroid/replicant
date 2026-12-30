@@ -435,7 +435,7 @@ fn instantiate_prefab_inner(
 /// Computes the flattened effective component map (`node_path -> (type_name -> SceneValue)`) for
 /// a [`PrefabAsset`] with `root_overrides` and `overrides`, used by [`prefab_hot_reload_system`]
 /// to update live instances in place.
-fn evaluate_prefab_components_recursive(
+pub(crate) fn evaluate_prefab_components_recursive(
     asset_server: &AssetServer,
     asset: &PrefabAsset,
     root_overrides: &BTreeMap<String, SceneValue>,

@@ -75,6 +75,55 @@ impl SceneValue {
         }
     }
 
+    /// Computes a compact field-level patch transforming `self` (base) into `live`, returning
+    /// `None` when both values are equal.
+    #[must_use]
+    pub fn diff(&self, live: &SceneValue) -> Option<SceneValue> {
+        if self == live {
+            return None;
+        }
+        match (self, live) {
+            (SceneValue::Map(base_map), SceneValue::Map(live_map)) => {
+                // `merge_patch` cannot delete keys, so emit the full live map if a key vanished.
+                if base_map.keys().any(|k| !live_map.contains_key(k)) {
+                    return Some(live.clone());
+                }
+                let mut patch = BTreeMap::new();
+                for (k, live_v) in live_map {
+                    match base_map.get(k) {
+                        Some(base_v) => {
+                            if let Some(sub_diff) = base_v.diff(live_v) {
+                                patch.insert(k.clone(), sub_diff);
+                            }
+                        }
+                        None => {
+                            patch.insert(k.clone(), live_v.clone());
+                        }
+                    }
+                }
+                if patch.is_empty() {
+                    None
+                } else {
+                    Some(SceneValue::Map(patch))
+                }
+            }
+            (
+                SceneValue::Enum {
+                    variant: base_var,
+                    value: base_val,
+                },
+                SceneValue::Enum {
+                    variant: live_var,
+                    value: live_val,
+                },
+            ) if base_var == live_var => base_val.diff(live_val).map(|value| SceneValue::Enum {
+                variant: live_var.clone(),
+                value: Box::new(value),
+            }),
+            _ => Some(live.clone()),
+        }
+    }
+
     /// Returns `true` if this value is [`SceneValue::Unit`].
     #[inline]
     #[must_use]

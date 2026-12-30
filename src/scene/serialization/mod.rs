@@ -1343,4 +1343,155 @@ mod tests {
         assert_eq!(light_v2.range, 40.0);
         assert_eq!(light_v2.intensity, 99.0);
     }
+
+    #[test]
+    fn save_world_captures_live_prefab_instance_root_and_child_edits() {
+        use std::collections::HashMap;
+
+        use cerberus::ecs::World;
+        use glam::Vec3;
+        use replicant_assets::{AssetPath, AssetServer};
+
+        use crate::scene::{Name, Transform};
+
+        let mut world = World::new();
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+        world.insert_resource(reg.clone());
+
+        let mut server = AssetServer::new();
+        server.register_asset::<PrefabAsset>();
+
+        let base_pos = Vec3::new(-6.0, 1.0, 0.0);
+        let moved_pos = Vec3::new(3.5, -2.0, 0.0);
+
+        let prefab_doc = PrefabDocument {
+            version: SCENE_FORMAT_VERSION,
+            root: SceneEntityId(1),
+            entities: vec![
+                SerializedEntity {
+                    id: SceneEntityId(1),
+                    parent: None,
+                    prefab: None,
+                    components: BTreeMap::from([
+                        (
+                            TYPE_NAME_NAME.to_string(),
+                            to_scene_value(&Name::new("Froind")).unwrap(),
+                        ),
+                        (
+                            TYPE_NAME_TRANSFORM.to_string(),
+                            to_scene_value(&Transform::from_translation(base_pos)).unwrap(),
+                        ),
+                    ]),
+                },
+                SerializedEntity {
+                    id: SceneEntityId(2),
+                    parent: Some(SceneEntityId(1)),
+                    prefab: None,
+                    components: BTreeMap::from([(
+                        TYPE_NAME_NAME.to_string(),
+                        to_scene_value(&Name::new("BodyCollider")).unwrap(),
+                    )]),
+                },
+            ],
+        };
+
+        let prefab_path = AssetPath::assets("prefabs/froind.rprefab.ron").unwrap();
+        let handle = server.add(PrefabAsset {
+            path: prefab_path.clone(),
+            document: prefab_doc,
+            dependencies: HashMap::new(),
+        });
+        world.insert_resource(server);
+
+        let empty_overrides = BTreeMap::new();
+        let (inst_a, inst_b) = {
+            let server = world.remove_resource::<AssetServer>().unwrap();
+            let a = spawn_prefab_asset(
+                &mut world,
+                &reg,
+                &server,
+                &handle,
+                &empty_overrides,
+                &[],
+                UnknownTypePolicy::Error,
+            )
+            .unwrap();
+            let b = spawn_prefab_asset(
+                &mut world,
+                &reg,
+                &server,
+                &handle,
+                &empty_overrides,
+                &[],
+                UnknownTypePolicy::Error,
+            )
+            .unwrap();
+            world.insert_resource(server);
+            (a, b)
+        };
+
+        // Mutate live ECS components directly on the second instance without touching PrefabInstance.
+        world.get_mut::<Transform>(inst_b.root).unwrap().translation = moved_pos;
+        let child_b = inst_b.node_map[&vec![SceneEntityId(2)]];
+        *world.get_mut::<Name>(child_b).unwrap() = Name::new("CustomCollider");
+
+        let saved = save_world(&world, &reg, &SaveOptions::default()).unwrap();
+        assert_eq!(saved.entities.len(), 2);
+
+        // First instance matches the base prefab: no overrides emitted.
+        assert!(saved.entities[0].components.is_empty());
+        assert!(
+            saved.entities[0]
+                .prefab
+                .as_ref()
+                .unwrap()
+                .overrides
+                .is_empty()
+        );
+
+        // Second instance emits only the changed Transform.translation and child Name.
+        let second_tf_patch = saved.entities[1]
+            .components
+            .get(TYPE_NAME_TRANSFORM)
+            .expect("moved prefab instance must emit a Transform override");
+        assert!(
+            matches!(second_tf_patch, SceneValue::Map(m) if m.len() == 1 && m.contains_key("translation")),
+            "expected compact translation-only patch, got {second_tf_patch:?}"
+        );
+        let second_overrides = &saved.entities[1].prefab.as_ref().unwrap().overrides;
+        assert_eq!(second_overrides.len(), 1);
+        assert_eq!(second_overrides[0].target, vec![SceneEntityId(2)]);
+        assert!(second_overrides[0].set.contains_key(TYPE_NAME_NAME));
+
+        // Respawn from the saved document (like Play mode / editor restart) and verify positions.
+        let server = world.remove_resource::<AssetServer>().unwrap();
+        let mut deps = HashMap::new();
+        deps.insert(prefab_path, handle.untyped().clone());
+        let respawned = spawn_scene_with_assets(
+            &mut world,
+            &reg,
+            &saved,
+            &SpawnOptions::replace(),
+            &server,
+            Some(&deps),
+            None,
+        )
+        .unwrap();
+        world.insert_resource(server);
+
+        let _ = inst_a;
+        assert_eq!(respawned.roots.len(), 2);
+        let r0_pos = world.get::<Transform>(respawned.roots[0]).unwrap().translation;
+        let r1_pos = world.get::<Transform>(respawned.roots[1]).unwrap().translation;
+        assert_eq!(r0_pos, base_pos);
+        assert_eq!(r1_pos, moved_pos);
+
+        let r1_inst = world.get::<PrefabInstance>(respawned.roots[1]).unwrap();
+        let r1_child = r1_inst.entity_at(&[SceneEntityId(2)]).unwrap();
+        assert_eq!(
+            world.get::<Name>(r1_child).unwrap().as_str(),
+            "CustomCollider"
+        );
+    }
 }
