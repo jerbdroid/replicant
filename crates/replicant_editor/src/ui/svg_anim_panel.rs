@@ -154,6 +154,7 @@ pub struct SvgAnimStudioPanel {
     scrubbing_timeline: bool,
     active_rename: Option<ActiveInlineRename>,
     rename_focus: Option<FocusHandle>,
+    panel_focus: Option<FocusHandle>,
     parent_picker_open: bool,
     _playback_task: Option<Task<()>>,
 }
@@ -172,9 +173,26 @@ impl SvgAnimStudioPanel {
             scrubbing_timeline: false,
             active_rename: None,
             rename_focus: None,
+            panel_focus: None,
             parent_picker_open: false,
             _playback_task: None,
         }
+    }
+
+    /// Returns `true` when an inline rename text input inside the SVG Animator has keyboard focus.
+    #[must_use]
+    pub fn is_text_input_focused(&self, window: &Window) -> bool {
+        self.active_rename.is_some()
+            && self
+                .rename_focus
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window))
+    }
+
+    fn ensure_rename_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.rename_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone()
     }
 
     fn start_component_rename(
@@ -191,11 +209,10 @@ impl SvgAnimStudioPanel {
         else {
             return;
         };
-        let fh = cx.focus_handle();
+        let fh = self.ensure_rename_focus(cx);
         window.focus(&fh, cx);
         let mut input = InlineTextInput::new(current_label);
         input.select_all();
-        self.rename_focus = Some(fh);
         self.active_rename = Some(ActiveInlineRename {
             target: InlineRenameTarget::Component(comp_id),
             input,
@@ -210,11 +227,10 @@ impl SvgAnimStudioPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fh = cx.focus_handle();
+        let fh = self.ensure_rename_focus(cx);
         window.focus(&fh, cx);
         let mut input = InlineTextInput::new(current_name);
         input.select_all();
-        self.rename_focus = Some(fh);
         self.active_rename = Some(ActiveInlineRename {
             target: InlineRenameTarget::Event(event_index),
             input,
@@ -223,10 +239,13 @@ impl SvgAnimStudioPanel {
     }
 
     fn handle_inline_rename_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let clipboard_read = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text());
         let Some(ref mut ren) = self.active_rename else {
             return;
         };
-        let (action, copied) = ren.input.handle_key_down(ev, None);
+        let (action, copied) = ren.input.handle_key_down(ev, clipboard_read);
         if let Some(txt) = copied {
             cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
         }
@@ -366,7 +385,7 @@ impl SvgAnimStudioPanel {
         if file_name.ends_with(".svgrig.ron") {
             let text = fs::read_to_string(path)
                 .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let rig = SvgRigAsset::from_ron_str(&text).map_err(|e| e.to_string())?;
+            let mut rig = SvgRigAsset::from_ron_str(&text).map_err(|e| e.to_string())?;
             let svg_candidate = path
                 .parent()
                 .map(|dir| dir.join(&rig.primary_svg))
@@ -374,7 +393,10 @@ impl SvgAnimStudioPanel {
             let doc = if let Some(ref sp) = svg_candidate {
                 let bytes = fs::read(sp)
                     .map_err(|e| format!("Failed to read {}: {e}", sp.display()))?;
-                Some(parse_svg(&bytes, &SvgLoadLimits::default()).map_err(|e| e.to_string())?)
+                let parsed =
+                    parse_svg(&bytes, &SvgLoadLimits::default()).map_err(|e| e.to_string())?;
+                rig.sync_from_svg_document(&parsed);
+                Some(parsed)
             } else {
                 None
             };
@@ -414,8 +436,9 @@ impl SvgAnimStudioPanel {
 
         let mut session = if sibling_rig.exists()
             && let Ok(text) = fs::read_to_string(&sibling_rig)
-            && let Ok(rig) = SvgRigAsset::from_ron_str(&text)
+            && let Ok(mut rig) = SvgRigAsset::from_ron_str(&text)
         {
+            rig.sync_from_svg_document(&doc);
             SvgAnimEditorSession::new(rig, Some(doc))
         } else {
             SvgAnimEditorSession::from_svg_document(stem, file_name, doc)
@@ -475,10 +498,11 @@ impl SvgAnimStudioPanel {
         {
             Ok(doc) => {
                 let next_gen = self.session.svg_generation.saturating_add(1);
-                self.session.hot_reload_document(doc, next_gen);
+                let (updated_labels, added_components) =
+                    self.session.hot_reload_document(doc, next_gen);
                 let health = self.session.binding_health();
                 self.status_message = Some(format!(
-                    "Reloaded SVG (gen {next_gen}): {}/{} bound",
+                    "Reloaded SVG (gen {next_gen}): {}/{} bound (+{added_components} new, {updated_labels} labels synced)",
                     health.bound_components, health.total_components
                 ));
             }
@@ -607,6 +631,35 @@ impl SvgAnimStudioPanel {
                                 }),
                             )
                             .child("Reload"),
+                    )
+                    .when(
+                        mode == SvgAnimEditorMode::Setup && self.session.doc.is_some(),
+                        |bar| {
+                            bar.child(
+                                div()
+                                    .id("svg_reimport_rig")
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x2c2e36))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.session.reimport_rig_from_svg() {
+                                                this.active_rename = None;
+                                                this.parent_picker_open = false;
+                                                this.status_message = Some(format!(
+                                                    "Reimported rig from SVG ({} components)",
+                                                    this.session.rig.components.len()
+                                                ));
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("Reimport Rig"),
+                            )
+                        },
                     )
                     .child(
                         div()
@@ -952,6 +1005,7 @@ impl SvgAnimStudioPanel {
 
         // Labeled SVG components in SVG painter's order with draw-order index, inline rename,
         // drag-to-reparent (Setup Mode), and Eye / Solo / Lock icons.
+        let missing_ids = self.session.missing_component_ids();
         let mut prev_visible_cid: Option<ComponentId> = None;
         for (comp_idx, comp) in self.session.rig.components.iter().enumerate() {
             if active_only && !comp.default_visible {
@@ -965,6 +1019,7 @@ impl SvgAnimStudioPanel {
             let is_visible = comp.default_visible;
             let is_locked = self.session.locked_components.contains(&cid);
             let is_solo = self.session.solo_components.contains(&cid);
+            let is_missing = missing_ids.contains(&cid);
             let has_children = self.session.component_has_children(cid);
             let is_collapsed = self.session.collapsed_components.contains(&cid);
             let label = comp.label.clone();
@@ -1039,8 +1094,10 @@ impl SvgAnimStudioPanel {
                     .text_color(rgb(0xffffff))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            let fh = this.ensure_rename_focus(cx);
+                            window.focus(&fh, cx);
                             if let Some(ref mut ren) = this.active_rename {
                                 ren.input.set_cursor_from_mouse(
                                     ev.position,
@@ -1050,6 +1107,10 @@ impl SvgAnimStudioPanel {
                             }
                         }),
                     )
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.active_rename = None;
+                        cx.notify();
+                    }))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.handle_inline_rename_key(ev, cx);
@@ -1067,13 +1128,26 @@ impl SvgAnimStudioPanel {
                     .child(
                         div()
                             .overflow_hidden()
-                            .text_color(if is_visible {
+                            .text_color(if is_missing {
+                                rgb(0xfca5a5)
+                            } else if is_visible {
                                 rgb(0xe5e7eb)
                             } else {
                                 rgb(0x6b7280)
                             })
                             .child(label.clone()),
                     )
+                    .when(is_missing, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(0x7f1d1d))
+                                .text_color(rgb(0xfecaca))
+                                .child("Missing"),
+                        )
+                    })
                     .when_some(cross_layer_parent_label, |row, p_name| {
                         row.child(
                             div()
@@ -1116,6 +1190,7 @@ impl SvgAnimStudioPanel {
                         this.session.selected_component = Some(cid);
                         this.parent_picker_open = false;
                         if ev.click_count == 2 {
+                            cx.stop_propagation();
                             this.start_component_rename(cid, window, cx);
                         } else {
                             if this
@@ -1124,6 +1199,10 @@ impl SvgAnimStudioPanel {
                                 .is_some_and(|r| r.target != InlineRenameTarget::Component(cid))
                             {
                                 this.active_rename = None;
+                            }
+                            if let Some(ref pf) = this.panel_focus {
+                                cx.stop_propagation();
+                                window.focus(pf, cx);
                             }
                             cx.notify();
                         }
@@ -1435,41 +1514,81 @@ impl SvgAnimStudioPanel {
         );
         let available_ids = self.session.available_svg_ids();
 
+        let mut missing_diag_count = 0usize;
         let mut diag_box = div().flex().flex_col().gap(px(4.0));
         for (idx, d) in health.diagnostics.iter().enumerate() {
             if let RigBindingDiagnostic::MissingSvgId { component, svg_id } = d {
+                missing_diag_count += 1;
                 let comp_id = *component;
+                let svg_id_label = svg_id.clone();
                 let fallback_target = available_ids.first().cloned();
                 diag_box = diag_box.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(4.0))
                         .px(px(6.0))
                         .py(px(4.0))
                         .rounded(px(4.0))
                         .bg(rgb(0x3f1d1d))
                         .text_xs()
-                        .child(format!("Missing: #{svg_id}"))
-                        .when_some(fallback_target, |row, target_id| {
-                            row.child(
-                                div()
-                                    .id(("svg_rebind_btn", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(3.0))
-                                    .bg(rgb(0x2563eb))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.session.rebind_component(comp_id, target_id.clone());
-                                            cx.notify();
-                                        }),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(format!("Missing: #{svg_id}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .flex_shrink_0()
+                                .when_some(fallback_target, |btns, target_id| {
+                                    btns.child(
+                                        div()
+                                            .id(("svg_rebind_btn", idx))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(0x2563eb))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.session
+                                                        .rebind_component(comp_id, target_id.clone());
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Rebind"),
                                     )
-                                    .child("Rebind"),
-                            )
-                        }),
+                                })
+                                .child(
+                                    div()
+                                        .id(("svg_remove_missing_btn", idx))
+                                        .px(px(5.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(0x7f1d1d))
+                                        .text_color(rgb(0xfecaca))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.session.remove_component(comp_id) {
+                                                    this.status_message = Some(format!(
+                                                        "Removed missing component #{svg_id_label}"
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child("Remove"),
+                                ),
+                        ),
                 );
             }
         }
@@ -1577,6 +1696,7 @@ impl SvgAnimStudioPanel {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.start_component_rename(sel_cid, window, cx);
                                     }),
                                 )
@@ -1929,8 +2049,35 @@ impl SvgAnimStudioPanel {
                     .pt(px(6.0))
                     .border_t_1()
                     .border_color(rgb(0x2d3039))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Binding Health"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Binding Health"))
+                    .when(missing_diag_count > 0, |hdr| {
+                        hdr.child(
+                            div()
+                                .id("svg_prune_missing_btn")
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(0x7f1d1d))
+                                .text_color(rgb(0xfecaca))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let pruned = this.session.prune_missing_components();
+                                        if pruned > 0 {
+                                            this.status_message = Some(format!(
+                                                "Pruned {pruned} missing component(s)"
+                                            ));
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child("Prune Missing"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -3537,6 +3684,10 @@ fn load_sibling_clips(dir: &Path, rig_stem: &str, session: &mut SvgAnimEditorSes
 
 impl Render for SvgAnimStudioPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel_focus = self
+            .panel_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         let tool = self.session.tool;
         let status = self
             .status_message
@@ -3544,15 +3695,19 @@ impl Render for SvgAnimStudioPanel {
             .unwrap_or_else(|| format!("Rig: {}", self.session.rig.name));
 
         div()
+            .track_focus(&panel_focus)
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x111217))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.active_rename.is_none()
-                    && ev.keystroke.key.as_str() == "f2"
+                if this.active_rename.is_some() {
+                    cx.stop_propagation();
+                    this.handle_inline_rename_key(ev, cx);
+                } else if ev.keystroke.key.as_str() == "f2"
                     && let Some(cid) = this.session.selected_component
                 {
+                    cx.stop_propagation();
                     this.start_component_rename(cid, window, cx);
                 }
             }))

@@ -117,6 +117,12 @@ pub enum SvgAnimCommand {
         before: Vec<SvgSkin>,
         after: Vec<SvgSkin>,
     },
+    /// Snapshot-based reversible whole-rig edit (remove/prune missing components, reimport from SVG).
+    ModifyRig {
+        description: String,
+        before: SvgRigAsset,
+        after: SvgRigAsset,
+    },
 }
 
 impl SvgAnimCommand {
@@ -128,9 +134,9 @@ impl SvgAnimCommand {
             Self::RenameComponentLabel { .. } => "Rename Component Label",
             Self::ReparentComponent { .. } => "Reparent Component",
             Self::SetComponentDefaultVisible { .. } => "Toggle Default Visibility",
-            Self::ModifyClip { description, .. } | Self::ModifySkins { description, .. } => {
-                description.as_str()
-            }
+            Self::ModifyClip { description, .. }
+            | Self::ModifySkins { description, .. }
+            | Self::ModifyRig { description, .. } => description.as_str(),
             Self::AddClip { .. } => "Create Animation Clip",
             Self::RemoveClip { .. } => "Delete Animation Clip",
         }
@@ -195,6 +201,9 @@ impl SvgAnimCommand {
             Self::ModifySkins { after, .. } => {
                 rig.skins = after.clone();
             }
+            Self::ModifyRig { after, .. } => {
+                *rig = after.clone();
+            }
         }
     }
 
@@ -258,6 +267,9 @@ impl SvgAnimCommand {
             }
             Self::ModifySkins { before, .. } => {
                 rig.skins = before.clone();
+            }
+            Self::ModifyRig { before, .. } => {
+                *rig = before.clone();
             }
         }
     }
@@ -427,10 +439,15 @@ impl SvgAnimEditorSession {
     }
 
     /// Hot-reloads the underlying [`SvgDocument`] at `new_generation` while preserving
-    /// playhead, active clip, skin, selection, and undo history.
-    pub fn hot_reload_document(&mut self, doc: SvgDocument, new_generation: u64) {
+    /// playhead, active clip, skin, selection, user-renamed labels, and undo history,
+    /// and syncing any newly added SVG nodes or newly populated SVG labels.
+    ///
+    /// Returns `(updated_labels, added_components)`.
+    pub fn hot_reload_document(&mut self, doc: SvgDocument, new_generation: u64) -> (usize, usize) {
+        let sync = self.rig.sync_from_svg_document(&doc);
         self.doc = Some(doc);
         self.svg_generation = new_generation.max(self.svg_generation.saturating_add(1));
+        sync
     }
 
     /// Switches between Setup Mode and Animate Mode (clears transient unkeyed edits).
@@ -568,6 +585,124 @@ impl SvgAnimEditorSession {
             &mut self.clips,
         );
         true
+    }
+
+    /// Removes a component from the rig (undoable), reparenting any surviving children
+    /// to its parent and cleaning up slot/skin/socket references.
+    pub fn remove_component(&mut self, comp_id: ComponentId) -> bool {
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        if !after.remove_component(comp_id) {
+            return false;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Remove Component".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self.selected_component == Some(comp_id) {
+            self.selected_component = self.rig.components.first().map(|c| c.id);
+        }
+        self.locked_components.remove(&comp_id);
+        self.collapsed_components.remove(&comp_id);
+        self.solo_components.retain(|&c| c != comp_id);
+        self.unkeyed_transforms.remove(&comp_id);
+        true
+    }
+
+    /// Removes all components whose `BySvgId` binding is missing from the loaded [`SvgDocument`]
+    /// in a single undoable command. Returns the number of pruned components.
+    pub fn prune_missing_components(&mut self) -> usize {
+        let missing = self.missing_component_ids();
+        if missing.is_empty() {
+            return 0;
+        }
+        let before = self.rig.clone();
+        let mut after = before.clone();
+        let mut removed = 0usize;
+        for cid in &missing {
+            if after.remove_component(*cid) {
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            return 0;
+        }
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: format!("Prune {removed} Missing Component(s)"),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        if self
+            .selected_component
+            .is_some_and(|sel| missing.contains(&sel))
+        {
+            self.selected_component = self.rig.components.first().map(|c| c.id);
+        }
+        for cid in &missing {
+            self.locked_components.remove(cid);
+            self.collapsed_components.remove(cid);
+            self.unkeyed_transforms.remove(cid);
+        }
+        self.solo_components.retain(|c| !missing.contains(c));
+        removed
+    }
+
+    /// Setup Mode: rebuilds the rig from the currently loaded [`SvgDocument`] (undoable),
+    /// resetting labels, components, slots, and hierarchy to match the SVG file cleanly.
+    pub fn reimport_rig_from_svg(&mut self) -> bool {
+        if self.mode != SvgAnimEditorMode::Setup {
+            return false;
+        }
+        let Some(ref doc) = self.doc else {
+            return false;
+        };
+        let before = self.rig.clone();
+        let mut after = SvgRigAsset::from_svg_document(
+            self.rig.name.clone(),
+            self.rig.primary_svg.clone(),
+            doc,
+        );
+        after.skins = self.rig.skins.clone();
+        self.undo.execute(
+            SvgAnimCommand::ModifyRig {
+                description: "Reimport Rig from SVG".into(),
+                before,
+                after,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        self.selected_component = self.rig.components.first().map(|c| c.id);
+        self.locked_components.clear();
+        self.collapsed_components.clear();
+        self.solo_components.clear();
+        self.unkeyed_transforms.clear();
+        true
+    }
+
+    /// Returns the set of `ComponentId`s whose `BySvgId` binding is missing in the loaded SVG.
+    #[must_use]
+    pub fn missing_component_ids(&self) -> HashSet<ComponentId> {
+        let Some(ref doc) = self.doc else {
+            return HashSet::new();
+        };
+        self.rig
+            .components
+            .iter()
+            .filter_map(|comp| {
+                let SvgNodeBinding::BySvgId(ref svg_id) = comp.binding;
+                doc.node_index(svg_id).is_none().then_some(comp.id)
+            })
+            .collect()
     }
 
     /// Binding Health one-click rebind: updates ONLY `SvgRigComponent::binding`,

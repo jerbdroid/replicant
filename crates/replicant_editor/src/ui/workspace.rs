@@ -2193,6 +2193,7 @@ impl EditorWorkspace {
             || self.script_editor.read(cx).is_text_input_focused(window)
             || self.asset_browser.read(cx).is_text_input_focused(window)
             || self.action_map_editor.read(cx).is_text_input_focused(window)
+            || self.svg_anim_studio.read(cx).is_text_input_focused(window)
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

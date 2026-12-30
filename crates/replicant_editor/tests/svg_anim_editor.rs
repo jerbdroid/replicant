@@ -327,3 +327,71 @@ fn rename_component_label_and_reparent_undo_redo_and_cycle_prevention() {
     assert!(!session.can_reparent_component(sword_id, Some(arm_id)));
     assert!(!session.reparent_component(sword_id, Some(arm_id)));
 }
+
+#[test]
+fn hot_reload_layer_removal_reorder_prune_and_reimport() {
+    let svg_v1 = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <g id="layer1" inkscape:label="Layer 1">
+                <rect id="rect_a" x="0" y="0" width="10" height="10" fill="#ff0000"/>
+            </g>
+            <g id="layer3" inkscape:label="Layer 3">
+                <rect id="rect_b" x="20" y="0" width="10" height="10" fill="#00ff00"/>
+            </g>
+        </svg>
+    "##;
+    let doc_v1 = parse_svg(svg_v1.as_bytes(), &SvgLoadLimits::default()).expect("v1");
+    let mut session = SvgAnimEditorSession::from_svg_document("Char", "char.svg", doc_v1);
+    let layer1_id = session.rig.component_by_label("Layer 1").unwrap().id;
+    let layer3_id = session.rig.component_by_label("Layer 3").unwrap().id;
+    let rect_b_id = session
+        .rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("rect_b".into()))
+        .unwrap()
+        .id;
+    assert_eq!(session.rig.component(rect_b_id).unwrap().parent, Some(layer3_id));
+
+    // In v2, Inkscape removes `layer3`, moves `rect_b` to root BEFORE `layer1` (reordered!).
+    let svg_v2 = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <rect id="rect_b" inkscape:label="Moved B" x="20" y="0" width="10" height="10" fill="#00ff00"/>
+            <g id="layer1" inkscape:label="Layer 1">
+                <rect id="rect_a" x="0" y="0" width="10" height="10" fill="#ff0000"/>
+            </g>
+        </svg>
+    "##;
+    let doc_v2 = parse_svg(svg_v2.as_bytes(), &SvgLoadLimits::default()).expect("v2");
+    session.hot_reload_document(doc_v2, 2);
+
+    // `layer3` is reported missing; bound components are reordered to live SVG painter's order (`rect_b` before `layer1`).
+    let missing = session.missing_component_ids();
+    assert!(missing.contains(&layer3_id));
+    let pos_b = session.rig.component_index(rect_b_id).unwrap();
+    let pos_l1 = session.rig.component_index(layer1_id).unwrap();
+    assert!(pos_b < pos_l1);
+    assert_eq!(session.rig.component(rect_b_id).unwrap().label, "Moved B");
+
+    // Prune missing removes `layer3` and reparents `rect_b` to `layer3`'s old parent (None), with undo.
+    assert_eq!(session.prune_missing_components(), 1);
+    assert!(session.rig.component(layer3_id).is_none());
+    assert_eq!(session.rig.component(rect_b_id).unwrap().parent, None);
+    assert!(session.missing_component_ids().is_empty());
+    assert!(session.undo().is_some());
+    assert!(session.rig.component(layer3_id).is_some());
+    assert!(session.redo().is_some());
+    assert!(session.rig.component(layer3_id).is_none());
+
+    // Reimport rig from SVG is Setup Mode only and undoable.
+    session.set_mode(SvgAnimEditorMode::Animate);
+    assert!(!session.reimport_rig_from_svg());
+    session.set_mode(SvgAnimEditorMode::Setup);
+    assert!(session.reimport_rig_from_svg());
+    assert_eq!(session.rig.components.len(), 3);
+    assert!(session.undo().is_some());
+}

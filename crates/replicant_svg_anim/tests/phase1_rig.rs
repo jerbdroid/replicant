@@ -812,3 +812,89 @@ fn reparented_rig_hierarchy_inherits_transforms_with_zero_rest_jump() {
     assert!(hat_out.transform.matrix2.x_axis.is_finite());
     assert!(hat_out.transform.matrix2.y_axis.is_finite());
 }
+
+#[test]
+fn sync_from_svg_document_updates_raw_id_labels_and_adds_new_layers() {
+    let svg_v1 = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <g id="layer1">
+                <g id="g30">
+                    <rect id="path1" x="10" y="10" width="10" height="10" fill="#ff0000"/>
+                </g>
+            </g>
+        </svg>
+    "##;
+    let doc_v1 =
+        replicant_svg::parse_svg(svg_v1.as_bytes(), &replicant_svg::SvgLoadLimits::default())
+            .expect("parse v1");
+    let mut rig = SvgRigAsset::from_svg_document("Froind", "Froind.svg", &doc_v1);
+    // Simulate a user renaming `path1` manually in the editor.
+    rig.components
+        .iter_mut()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("path1".into()))
+        .unwrap()
+        .label = "Custom Hand".into();
+
+    // User labels `layer1` & `g30` in Inkscape and adds a new `layer2` (`RightEye`).
+    let svg_v2 = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <g id="layer1" inkscape:label="Layer 1">
+                <g id="g30" inkscape:label="LeftArm">
+                    <rect id="path1" inkscape:label="IgnoredOverCustom" x="10" y="10" width="10" height="10" fill="#ff0000"/>
+                </g>
+            </g>
+            <g id="layer2" inkscape:label="RightEye">
+                <rect id="path2" x="40" y="10" width="8" height="8" fill="#00ff00"/>
+            </g>
+        </svg>
+    "##;
+    let doc_v2 =
+        replicant_svg::parse_svg(svg_v2.as_bytes(), &replicant_svg::SvgLoadLimits::default())
+            .expect("parse v2");
+
+    let (updated, added) = rig.sync_from_svg_document(&doc_v2);
+    assert_eq!(updated, 2); // `layer1` -> "Layer 1", `g30` -> "LeftArm"
+    assert_eq!(added, 2); // `layer2` ("RightEye") and `path2`
+
+    assert_eq!(
+        rig.components
+            .iter()
+            .find(|c| c.binding == SvgNodeBinding::BySvgId("layer1".into()))
+            .unwrap()
+            .label,
+        "Layer 1"
+    );
+    assert_eq!(
+        rig.components
+            .iter()
+            .find(|c| c.binding == SvgNodeBinding::BySvgId("g30".into()))
+            .unwrap()
+            .label,
+        "LeftArm"
+    );
+    // User-customized label is preserved.
+    assert_eq!(
+        rig.components
+            .iter()
+            .find(|c| c.binding == SvgNodeBinding::BySvgId("path1".into()))
+            .unwrap()
+            .label,
+        "Custom Hand"
+    );
+    let right_eye = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("layer2".into()))
+        .unwrap();
+    assert_eq!(right_eye.label, "RightEye");
+    let path2 = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("path2".into()))
+        .unwrap();
+    assert_eq!(path2.parent, Some(right_eye.id));
+}

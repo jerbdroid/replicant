@@ -432,6 +432,171 @@ impl SvgRigAsset {
         rig
     }
 
+    /// Reconciles an existing rig against a newly parsed [`SvgDocument`]:
+    /// - Updates any component whose `label` still equals its raw XML `id` to the node's
+    ///   human-readable SVG label (`inkscape:label` / `data-name`) when present, preserving
+    ///   any user-customized labels.
+    /// - Appends newly added `id`-bearing SVG nodes in painter's order with their SVG parent
+    ///   and label, preserving all existing `ComponentId`s, reparented hierarchy, pivots, and clips.
+    ///
+    /// Returns `(updated_labels, added_components)`.
+    pub fn sync_from_svg_document(&mut self, doc: &SvgDocument) -> (usize, usize) {
+        let mut updated_labels = 0usize;
+        let mut added_components = 0usize;
+
+        let mut existing_by_svg_id: HashMap<String, ComponentId> =
+            HashMap::with_capacity(self.components.len());
+        let mut node_to_comp: HashMap<u32, ComponentId> =
+            HashMap::with_capacity(self.components.len());
+
+        for comp in &mut self.components {
+            let SvgNodeBinding::BySvgId(ref svg_id) = comp.binding;
+            existing_by_svg_id.insert(svg_id.clone(), comp.id);
+            if let Some(node_idx) = doc.node_index(svg_id) {
+                node_to_comp.insert(node_idx, comp.id);
+                let xml_label = doc.nodes[node_idx as usize]
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(lbl) = xml_label {
+                    let target_label = if svg_id.starts_with("slot:") {
+                        lbl.strip_prefix("slot:").unwrap_or(lbl)
+                    } else {
+                        lbl
+                    };
+                    if comp.label == *svg_id && target_label != comp.label {
+                        comp.label = target_label.to_string();
+                        updated_labels += 1;
+                    }
+                }
+            }
+        }
+
+        let mut next_comp_id = self
+            .components
+            .iter()
+            .map(|c| c.id.raw())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        let mut last_seen_comp: Option<ComponentId> = None;
+
+        for (idx, node) in doc.nodes.iter().enumerate() {
+            let Some(ref svg_id) = node.id else {
+                continue;
+            };
+            if svg_id.is_empty() {
+                continue;
+            }
+            if let Some(&existing_cid) = existing_by_svg_id.get(svg_id) {
+                last_seen_comp = Some(existing_cid);
+                continue;
+            }
+
+            let comp_id = ComponentId::new(next_comp_id);
+            next_comp_id = next_comp_id.saturating_add(1);
+
+            let mut parent_comp = None;
+            let mut cur_parent = node.parent;
+            while let Some(p_idx) = cur_parent {
+                if let Some(&p_cid) = node_to_comp.get(&p_idx) {
+                    parent_comp = Some(p_cid);
+                    break;
+                }
+                cur_parent = doc.nodes.get(p_idx as usize).and_then(|n| n.parent);
+            }
+
+            let local_pivot = if !node.local_bounds.is_empty() {
+                (node.local_bounds.min + node.local_bounds.max) * 0.5
+            } else {
+                Vec2::ZERO
+            };
+            let xml_label = node
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut default_visible = node.visible;
+            let label = if svg_id.starts_with("pivot:") {
+                default_visible = false;
+                xml_label.unwrap_or(svg_id).to_string()
+            } else if let Some(rest) = svg_id.strip_prefix("slot:")
+                && let Some((slot_name, variant_name)) = rest.split_once('/')
+                && !slot_name.is_empty()
+                && !variant_name.is_empty()
+            {
+                match xml_label {
+                    Some(lbl) if lbl != svg_id => {
+                        lbl.strip_prefix("slot:").unwrap_or(lbl).to_string()
+                    }
+                    _ => format!("{slot_name}/{variant_name}"),
+                }
+            } else {
+                xml_label.unwrap_or(svg_id).to_string()
+            };
+
+            let new_comp = SvgRigComponent {
+                id: comp_id,
+                label,
+                binding: SvgNodeBinding::BySvgId(svg_id.clone()),
+                parent: parent_comp,
+                pivot: local_pivot,
+                default_visible,
+                tags: Vec::new(),
+            };
+
+            // Insert right after the nearest preceding bound SVG component to preserve painter's order.
+            let insert_pos = last_seen_comp
+                .and_then(|prev_cid| self.component_index(prev_cid))
+                .map_or(0, |pos| pos + 1);
+            self.components.insert(insert_pos, new_comp);
+
+            node_to_comp.insert(idx as u32, comp_id);
+            existing_by_svg_id.insert(svg_id.clone(), comp_id);
+            last_seen_comp = Some(comp_id);
+            added_components += 1;
+        }
+
+        // Keep bound components ordered in live SVG painter's order so the outliner matches
+        // the current SVG document after layer reordering in Inkscape; unbound/missing
+        // components remain at the end in their relative order.
+        self.components.sort_by_key(|comp| {
+            let SvgNodeBinding::BySvgId(ref svg_id) = comp.binding;
+            doc.node_index(svg_id).unwrap_or(u32::MAX)
+        });
+
+        (updated_labels, added_components)
+    }
+
+    /// Removes `comp_id` from the rig, reparenting any direct children to the removed
+    /// component's parent and pruning dangling references in slots, skins, and sockets.
+    pub fn remove_component(&mut self, comp_id: ComponentId) -> bool {
+        let Some(pos) = self.component_index(comp_id) else {
+            return false;
+        };
+        let removed_parent = self.components[pos].parent;
+        self.components.remove(pos);
+
+        for child in &mut self.components {
+            if child.parent == Some(comp_id) {
+                child.parent = removed_parent;
+            }
+        }
+        for slot in &mut self.slots {
+            for variant in &mut slot.variants {
+                variant.components.retain(|&id| id != comp_id);
+            }
+        }
+        for skin in &mut self.skins {
+            skin.component_visibility.retain(|&(id, _)| id != comp_id);
+            skin.component_tints.retain(|&(id, _)| id != comp_id);
+        }
+        self.sockets.retain(|s| s.component != comp_id);
+        true
+    }
+
     #[must_use]
     pub fn component_index(&self, id: ComponentId) -> Option<usize> {
         self.components.iter().position(|c| c.id == id)
