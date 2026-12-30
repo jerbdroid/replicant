@@ -169,7 +169,7 @@ pub use scene::{
     PARALLEL_TRANSFORM_CHUNK_SIZE, PackedTile, Parent, Particle2dStats, ParticleBlendMode,
     ParticleBurst2d, ParticleEffect2d, ParticleEffect2dFile, ParticleEffect2dLoader,
     ParticleEffectSource, ParticleEmitter2d, ParticleFilter, PendingPrefabInstance,
-    PendingSceneInstance, PersistentId, PixelSnapMode, PointLight2d, PrefabAsset,
+    PendingSceneInstance, PersistentId, PixelSnapMode, PointLight2d, PointLightDebugConfig, PrefabAsset,
     PrefabAssetLoader, PrefabDocument, PrefabInstance, PrefabNodeOverride, PrefabRef, Projection,
     RangeF32, RangeU32, RangeVec2, RayTracedLighting2dSettings, RayTracedQualityPreset2d, Rect2d,
     RenderAssetBinding, ResourceRegistration, ScalingMode2d,

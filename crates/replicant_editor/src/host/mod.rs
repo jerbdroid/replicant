@@ -44,8 +44,10 @@ use replicant::{
     GraphicsPlugin, InputEvent,
     InputState,
     IntoSystemConfigs, IntoSystemSetConfigs, IsolationPolicy, LayerMask, Light2dExtractionStats,
-    LightOccluder2d, Lighting2dDebugState, LightingDebugView2d, MountId, Name, NativeFsBackend,
-    Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PostUpdateSet, PrefabAsset,
+    LightOccluder2d, LightOccluderDebugConfig, Lighting2dDebugDrawPlugin, Lighting2dDebugState,
+    LightingDebugView2d, MountId, Name, NativeFsBackend,
+    Parent, PlaySessionId, Plugin, PluginGroup, PointLight2d, PointLightDebugConfig, PostUpdateSet,
+    PrefabAsset,
     PrefabDocument, PrefabInstance, RenderSet,
     SaveOptions, SceneAssignment, SceneDocument, SceneEntityId, SceneEvent, SceneId, SceneManager,
     SceneMember, SceneTypeRegistry, SceneValue, ScheduleLabel, ScriptAttachment, ScriptBuildConfig,
@@ -71,7 +73,10 @@ use crate::commands::{
     RecenterOriginCommand, ReparentEntityCommand, ResizeSpriteCommand, SetComponentCommand,
     SetTransformCommand, SpawnEntityCommand, SpawnPrefabCommand, UndoStack,
 };
-use crate::project::{LoadedProject, ProjectSession, ProjectTemplate};
+use crate::project::{
+    DebugGizmoCategory, DebugGizmoMode, DebugGizmoPrefs, LoadedProject, ProjectSession,
+    ProjectTemplate, ResolvedDebugGizmos,
+};
 use crate::registry::{AddableComponentEntry, ComponentDomain, EditorComponentRegistry};
 use crate::viewport::{
     EditorCamera2d, EditorCamera2dTag, EditorGizmoState, GizmoAxis, GizmoFrame2d, GizmoSpace,
@@ -653,8 +658,7 @@ pub struct EngineHost {
     gamepad_poller: GamepadPoller,
     gamepad_event_scratch: Vec<InputEvent>,
     pie_window_active: bool,
-    show_colliders_in_play: bool,
-    edit_collision_debug_enabled: Option<bool>,
+    debug_gizmos: DebugGizmoPrefs,
 }
 
 impl EngineHost {
@@ -682,6 +686,7 @@ impl EngineHost {
                 })
                 .add(CollisionPlugin)
                 .add(CollisionDebugPlugin::enabled())
+                .add(Lighting2dDebugDrawPlugin::enabled())
                 .add(ConsolePlugin {
                     install_logger: false,
                     ..ConsolePlugin::default()
@@ -779,10 +784,10 @@ impl EngineHost {
             gamepad_poller: GamepadPoller::new(),
             gamepad_event_scratch: Vec::new(),
             pie_window_active: true,
-            show_colliders_in_play: true,
-            edit_collision_debug_enabled: None,
+            debug_gizmos: DebugGizmoPrefs::default(),
         };
 
+        host.apply_debug_gizmos_for_mode();
         if let Some(project) = config.initial_project {
             if let Err(err) = host.open_project(project) {
                 log::error!("Failed to open initial project: {err}");
@@ -2676,27 +2681,89 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .is_some_and(|c| c.show_grid)
     }
 
-    fn apply_collision_debug_draw(world: &mut World, enabled: bool) {
+    fn apply_bool_cvar(world: &mut World, name: &str, enabled: bool) {
         let raw = if enabled { "true" } else { "false" };
-        if set_cvar_in_world(world, "collision.debug_draw", raw).is_err()
-            && let Some(cfg) = world.resource_mut::<CollisionDebugConfig>()
-        {
-            cfg.enabled = enabled;
+        let _ = set_cvar_in_world(world, name, raw);
+    }
+
+    fn apply_debug_gizmos_to_world(world: &mut World, resolved: ResolvedDebugGizmos) {
+        Self::apply_bool_cvar(world, "collision.debug_draw", resolved.colliders);
+        if let Some(cfg) = world.resource_mut::<CollisionDebugConfig>() {
+            cfg.enabled = resolved.colliders;
+        }
+        Self::apply_bool_cvar(world, "lighting.occluder_debug_draw", resolved.light_occluders);
+        if let Some(cfg) = world.resource_mut::<LightOccluderDebugConfig>() {
+            cfg.enabled = resolved.light_occluders;
+        }
+        Self::apply_bool_cvar(world, "lighting.light_debug_draw", resolved.lights);
+        if let Some(cfg) = world.resource_mut::<PointLightDebugConfig>() {
+            cfg.enabled = resolved.lights;
+        }
+        if let Some(gizmo) = world.resource_mut::<EditorGizmoState>() {
+            gizmo.show_camera_gizmos = resolved.cameras;
+            gizmo.show_selected_occluder_highlight = resolved.light_occluders;
+            gizmo.show_selected_light_highlight = resolved.lights;
+        }
+    }
+
+    fn active_debug_gizmo_mode(&self) -> DebugGizmoMode {
+        if self.editor_mode().is_playing_or_paused() {
+            DebugGizmoMode::Play
+        } else {
+            DebugGizmoMode::Edit
+        }
+    }
+
+    pub fn apply_debug_gizmos_for_mode(&mut self) {
+        let resolved = self.debug_gizmos.resolve(self.active_debug_gizmo_mode());
+        if let Some(app) = self.app.as_mut() {
+            Self::apply_debug_gizmos_to_world(app.world_mut(), resolved);
         }
     }
 
     #[must_use]
+    pub const fn debug_gizmo_prefs(&self) -> DebugGizmoPrefs {
+        self.debug_gizmos
+    }
+
+    #[must_use]
+    pub const fn effective_debug_gizmos(&self, mode: DebugGizmoMode) -> ResolvedDebugGizmos {
+        self.debug_gizmos.resolve(mode)
+    }
+
+    pub fn set_debug_gizmo_prefs(&mut self, prefs: DebugGizmoPrefs) {
+        self.debug_gizmos = prefs;
+        self.apply_debug_gizmos_for_mode();
+    }
+
+    pub fn set_debug_gizmo_shared(&mut self, category: DebugGizmoCategory, enabled: bool) {
+        self.debug_gizmos.set_shared(category, enabled);
+        self.apply_debug_gizmos_for_mode();
+    }
+
+    pub fn set_debug_gizmo_override(
+        &mut self,
+        mode: DebugGizmoMode,
+        category: DebugGizmoCategory,
+        value: Option<bool>,
+    ) {
+        self.debug_gizmos.overrides_mut(mode).set(category, value);
+        self.apply_debug_gizmos_for_mode();
+    }
+
+    pub fn clear_debug_gizmo_overrides(&mut self, mode: DebugGizmoMode) {
+        *self.debug_gizmos.overrides_mut(mode) = Default::default();
+        self.apply_debug_gizmos_for_mode();
+    }
+
+    #[must_use]
     pub const fn show_colliders_in_play(&self) -> bool {
-        self.show_colliders_in_play
+        self.debug_gizmos.resolve(DebugGizmoMode::Play).colliders
     }
 
     pub fn set_show_colliders_in_play(&mut self, enabled: bool) {
-        self.show_colliders_in_play = enabled;
-        if self.editor_mode().is_playing_or_paused()
-            && let Some(app) = self.app.as_mut()
-        {
-            Self::apply_collision_debug_draw(app.world_mut(), enabled);
-        }
+        self.debug_gizmos.play_overrides.colliders = Some(enabled);
+        self.apply_debug_gizmos_for_mode();
         self.last_status = Some(if enabled {
             "Collision boxes in Play mode: shown".to_string()
         } else {
@@ -2705,7 +2772,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     }
 
     pub fn toggle_show_colliders_in_play(&mut self) {
-        self.set_show_colliders_in_play(!self.show_colliders_in_play);
+        self.set_show_colliders_in_play(!self.show_colliders_in_play());
     }
 
     #[must_use]
@@ -4288,11 +4355,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             time.unpause();
             time.reset_clock();
         }
-        self.edit_collision_debug_enabled = app
-            .world()
-            .resource::<CollisionDebugConfig>()
-            .map(|c| c.enabled);
-        Self::apply_collision_debug_draw(app.world_mut(), self.show_colliders_in_play);
+        self.apply_debug_gizmos_for_mode();
         self.gamepad_poller.on_focus_changed(false);
         self.gamepad_poller.on_focus_changed(self.pie_window_active);
         self.gamepad_poller.request_rescan();
@@ -4420,9 +4483,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(time) = app.world_mut().resource_mut::<replicant::Time>() {
             time.pause();
         }
-        if let Some(prev) = self.edit_collision_debug_enabled.take() {
-            Self::apply_collision_debug_draw(app.world_mut(), prev);
-        }
+        self.apply_debug_gizmos_for_mode();
         self.gamepad_poller.on_focus_changed(false);
         self.sync_editor_camera_layers();
         self.sync_gizmo_selection();
@@ -8584,6 +8645,47 @@ mod tests {
 
         host.stop_play_mode().expect("stop_play_mode");
         assert!(debug_enabled(&host));
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn debug_gizmo_shared_toggles_and_mode_overrides_apply_across_edit_and_play() {
+        let mut host = EngineHost::new(EditorConfig {
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        let flags = |h: &EngineHost| {
+            let w = h.app.as_ref().unwrap().world();
+            (
+                w.resource::<CollisionDebugConfig>().unwrap().enabled,
+                w.resource::<LightOccluderDebugConfig>().unwrap().enabled,
+                w.resource::<PointLightDebugConfig>().unwrap().enabled,
+                w.resource::<EditorGizmoState>().unwrap().show_camera_gizmos,
+            )
+        };
+
+        assert_eq!(flags(&host), (true, true, true, true));
+
+        // Shared toggle updates current mode immediately and propagates to Play mode.
+        host.set_debug_gizmo_shared(DebugGizmoCategory::LightOccluders, false);
+        assert_eq!(flags(&host), (true, false, true, true));
+
+        // Play override turns lights off in Play only.
+        host.set_debug_gizmo_override(DebugGizmoMode::Play, DebugGizmoCategory::Lights, Some(false));
+        assert_eq!(flags(&host), (true, false, true, true));
+
+        host.enter_play_mode().expect("enter_play_mode");
+        assert_eq!(flags(&host), (true, false, false, false));
+
+        // Clearing Play overrides restores inheritance from Shared (lights back on, occluders still off).
+        host.clear_debug_gizmo_overrides(DebugGizmoMode::Play);
+        assert_eq!(flags(&host), (true, false, true, false));
+
+        host.stop_play_mode().expect("stop_play_mode");
+        assert_eq!(flags(&host), (true, false, true, true));
 
         host.shutdown();
     }

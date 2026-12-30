@@ -130,6 +130,221 @@ pub struct RecentProject {
     pub last_opened_unix_secs: u64,
 }
 
+/// Individual debug gizmo categories controllable in the editor toolbar popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DebugGizmoCategory {
+    Master,
+    Colliders,
+    LightOccluders,
+    Lights,
+    Cameras,
+}
+
+/// Scope for debug gizmo settings (Edit or Play override targeting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DebugGizmoMode {
+    Edit,
+    Play,
+}
+
+/// Optional per-mode overrides for debug gizmos; `None` inherits the shared default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugGizmoOverrides {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub colliders: Option<bool>,
+    #[serde(default)]
+    pub light_occluders: Option<bool>,
+    #[serde(default)]
+    pub lights: Option<bool>,
+    /// Edit-mode-only (`Camera2d` frame previews are never shown in Play mode).
+    #[serde(default)]
+    pub cameras: Option<bool>,
+}
+
+impl DebugGizmoOverrides {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.colliders.is_none()
+            && self.light_occluders.is_none()
+            && self.lights.is_none()
+            && self.cameras.is_none()
+    }
+
+    #[must_use]
+    pub const fn get(&self, category: DebugGizmoCategory) -> Option<bool> {
+        match category {
+            DebugGizmoCategory::Master => self.enabled,
+            DebugGizmoCategory::Colliders => self.colliders,
+            DebugGizmoCategory::LightOccluders => self.light_occluders,
+            DebugGizmoCategory::Lights => self.lights,
+            DebugGizmoCategory::Cameras => self.cameras,
+        }
+    }
+
+    pub fn set(&mut self, category: DebugGizmoCategory, value: Option<bool>) {
+        match category {
+            DebugGizmoCategory::Master => self.enabled = value,
+            DebugGizmoCategory::Colliders => self.colliders = value,
+            DebugGizmoCategory::LightOccluders => self.light_occluders = value,
+            DebugGizmoCategory::Lights => self.lights = value,
+            DebugGizmoCategory::Cameras => self.cameras = value,
+        }
+    }
+}
+
+/// Resolved effective debug gizmo visibility for a single mode (Edit or Play).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedDebugGizmos {
+    pub enabled: bool,
+    pub colliders: bool,
+    pub light_occluders: bool,
+    pub lights: bool,
+    pub cameras: bool,
+}
+
+/// Shared debug gizmo preferences with optional independent Edit / Play overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugGizmoPrefs {
+    /// Shared master toggle.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Shared `Collider2d` / `Collider3d` wireframe toggle.
+    #[serde(default = "default_true")]
+    pub colliders: bool,
+    /// Shared `LightOccluder2d` wireframe toggle.
+    #[serde(default = "default_true")]
+    pub light_occluders: bool,
+    /// Shared `PointLight2d` radius/cone wireframe toggle.
+    #[serde(default = "default_true")]
+    pub lights: bool,
+    /// `Camera2d` viewport frame preview toggle (Edit mode only).
+    #[serde(default = "default_true")]
+    pub cameras: bool,
+    /// Optional Edit-mode overrides (`None` inherits the shared value).
+    #[serde(default)]
+    pub edit_overrides: DebugGizmoOverrides,
+    /// Optional Play-mode overrides (`None` inherits the shared value).
+    #[serde(default)]
+    pub play_overrides: DebugGizmoOverrides,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for DebugGizmoPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            colliders: true,
+            light_occluders: true,
+            lights: true,
+            cameras: true,
+            edit_overrides: DebugGizmoOverrides::default(),
+            play_overrides: DebugGizmoOverrides::default(),
+        }
+    }
+}
+
+impl DebugGizmoPrefs {
+    #[must_use]
+    pub const fn shared(&self, category: DebugGizmoCategory) -> bool {
+        match category {
+            DebugGizmoCategory::Master => self.enabled,
+            DebugGizmoCategory::Colliders => self.colliders,
+            DebugGizmoCategory::LightOccluders => self.light_occluders,
+            DebugGizmoCategory::Lights => self.lights,
+            DebugGizmoCategory::Cameras => self.cameras,
+        }
+    }
+
+    pub fn set_shared(&mut self, category: DebugGizmoCategory, enabled: bool) {
+        match category {
+            DebugGizmoCategory::Master => self.enabled = enabled,
+            DebugGizmoCategory::Colliders => self.colliders = enabled,
+            DebugGizmoCategory::LightOccluders => self.light_occluders = enabled,
+            DebugGizmoCategory::Lights => self.lights = enabled,
+            DebugGizmoCategory::Cameras => self.cameras = enabled,
+        }
+    }
+
+    #[must_use]
+    pub const fn overrides(&self, mode: DebugGizmoMode) -> &DebugGizmoOverrides {
+        match mode {
+            DebugGizmoMode::Edit => &self.edit_overrides,
+            DebugGizmoMode::Play => &self.play_overrides,
+        }
+    }
+
+    pub fn overrides_mut(&mut self, mode: DebugGizmoMode) -> &mut DebugGizmoOverrides {
+        match mode {
+            DebugGizmoMode::Edit => &mut self.edit_overrides,
+            DebugGizmoMode::Play => &mut self.play_overrides,
+        }
+    }
+
+    /// Resolves effective per-category visibility for `mode`, applying master gating
+    /// and ensuring `cameras` is always `false` in Play mode.
+    #[must_use]
+    pub const fn resolve(&self, mode: DebugGizmoMode) -> ResolvedDebugGizmos {
+        let ov = self.overrides(mode);
+        let master = match ov.enabled {
+            Some(v) => v,
+            None => self.enabled,
+        };
+        let colliders = master
+            && match ov.colliders {
+                Some(v) => v,
+                None => self.colliders,
+            };
+        let light_occluders = master
+            && match ov.light_occluders {
+                Some(v) => v,
+                None => self.light_occluders,
+            };
+        let lights = master
+            && match ov.lights {
+                Some(v) => v,
+                None => self.lights,
+            };
+        let cameras = match mode {
+            DebugGizmoMode::Edit => {
+                master
+                    && match ov.cameras {
+                        Some(v) => v,
+                        None => self.cameras,
+                    }
+            }
+            DebugGizmoMode::Play => false,
+        };
+        ResolvedDebugGizmos {
+            enabled: master,
+            colliders,
+            light_occluders,
+            lights,
+            cameras,
+        }
+    }
+
+    /// Resolves the raw (non-master-gated) value of a single category for `mode`.
+    #[must_use]
+    pub const fn resolve_raw(&self, mode: DebugGizmoMode, category: DebugGizmoCategory) -> bool {
+        let ov = self.overrides(mode);
+        match ov.get(category) {
+            Some(v) => v,
+            None => self.shared(category),
+        }
+    }
+
+    #[must_use]
+    pub const fn has_overrides(&self, mode: DebugGizmoMode) -> bool {
+        !self.overrides(mode).is_empty()
+    }
+}
+
 /// Global editor state persisted in the user's OS config directory (`editor_session.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditorSession {
@@ -145,6 +360,8 @@ pub struct EditorSession {
     pub format_on_save: bool,
     #[serde(default = "default_show_colliders_in_play")]
     pub show_colliders_in_play: bool,
+    #[serde(default)]
+    pub debug_gizmos: DebugGizmoPrefs,
     #[serde(default)]
     pub recent_commands: Vec<String>,
 }
@@ -170,6 +387,7 @@ impl Default for EditorSession {
             layout: EditorLayoutPrefs::default(),
             format_on_save: default_format_on_save(),
             show_colliders_in_play: default_show_colliders_in_play(),
+            debug_gizmos: DebugGizmoPrefs::default(),
             recent_commands: Vec::new(),
         }
     }
@@ -242,6 +460,13 @@ impl EditorSession {
         match serde_json::from_str::<Self>(&contents) {
             Ok(mut session) => {
                 session.layout = session.layout.clamped();
+                // Migrate legacy `show_colliders_in_play` when `debug_gizmos` was not yet saved.
+                if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&contents)
+                    && raw.get("debug_gizmos").is_none()
+                    && !session.show_colliders_in_play
+                {
+                    session.debug_gizmos.play_overrides.colliders = Some(false);
+                }
                 session
             }
             Err(err) => {
@@ -559,6 +784,44 @@ mod tests {
         assert_eq!(legacy.right_panel.as_deref(), Some("inspector"));
         assert_eq!(legacy.bottom_tab, "hidden");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_gizmos_prefs_overrides_and_legacy_migration() {
+        let mut prefs = DebugGizmoPrefs::default();
+        assert_eq!(prefs.resolve(DebugGizmoMode::Edit).cameras, true);
+        assert_eq!(prefs.resolve(DebugGizmoMode::Play).cameras, false);
+
+        // Shared toggle affects both modes unless overridden.
+        prefs.set_shared(DebugGizmoCategory::LightOccluders, false);
+        assert!(!prefs.resolve(DebugGizmoMode::Edit).light_occluders);
+        assert!(!prefs.resolve(DebugGizmoMode::Play).light_occluders);
+
+        // Override turns occluders back on in Play only.
+        prefs
+            .overrides_mut(DebugGizmoMode::Play)
+            .set(DebugGizmoCategory::LightOccluders, Some(true));
+        assert!(!prefs.resolve(DebugGizmoMode::Edit).light_occluders);
+        assert!(prefs.resolve(DebugGizmoMode::Play).light_occluders);
+        assert!(prefs.has_overrides(DebugGizmoMode::Play));
+        assert!(!prefs.has_overrides(DebugGizmoMode::Edit));
+
+        // Master override false gates every category in that mode.
+        prefs
+            .overrides_mut(DebugGizmoMode::Play)
+            .set(DebugGizmoCategory::Master, Some(false));
+        let play = prefs.resolve(DebugGizmoMode::Play);
+        assert!(!play.enabled && !play.colliders && !play.light_occluders && !play.lights);
+
+        // Legacy session JSON with `show_colliders_in_play: false` migrates into play override.
+        let dir = temp_dir("legacy_gizmos");
+        let path = dir.join("editor_session.json");
+        std::fs::write(&path, r#"{"show_colliders_in_play": false}"#).unwrap();
+        let migrated = EditorSession::load_from_path(&path);
+        assert_eq!(migrated.debug_gizmos.play_overrides.colliders, Some(false));
+        assert!(!migrated.debug_gizmos.resolve(DebugGizmoMode::Play).colliders);
+        assert!(migrated.debug_gizmos.resolve(DebugGizmoMode::Edit).colliders);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

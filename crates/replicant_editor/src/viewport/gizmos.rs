@@ -1,24 +1,21 @@
 //! 2D selection bounds, game `Camera2d` frame preview, `PointLight2d` radius rings,
 //! and interactive 2D Translate / Rotate / Scale gizmos rendered via [`DebugDraw`].
 
-use std::f32::consts::TAU;
-
 use cerberus::ecs::{Entity, World};
 use cerberus::scheduler::{Res, ResMut};
 use glam::{Mat4, Quat, Vec2, Vec3};
-use replicant::collision_core::{ColliderMobility, ColliderRole, Pose2d, Shape2d, ShapeSource2d};
-use replicant::scene::scene_2d::{FRUSTUM_MAX_OUTER_ANGLE_RAD, FRUSTUM_MIN_OUTER_ANGLE_RAD};
+use replicant::scene::scene_2d::{
+    draw_occluder_segments_2d, draw_screen_circle_2d, draw_spot_cone_2d, light_gizmo_color_2d,
+};
 use replicant::{
-    AssetServer, Camera2d, Collider2d, CollisionBridge2d, Color, DebugDraw, EditorVisibilityFilter,
-    GlobalTransform, LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember,
-    ShadowCullMode2d, Sprite, Svg2d, SvgNodeOverrides, Transform, ViewportScale,
-    entity_visible_to_view,
+    AssetServer, Camera2d, Color, DebugDraw, EditorVisibilityFilter, GlobalTransform,
+    LightOccluder2d, OptRes, PointLight2d, ScalingMode2d, SceneMember, ShadowCullMode2d, Sprite,
+    Svg2d, SvgNodeOverrides, Transform, ViewportScale, entity_visible_to_view,
 };
 
 use super::{EditorCamera2d, ViewportMode, resolve_sprite_world_size};
 use crate::host::focus::EditorFocusState;
 use crate::host::mode::EditorMode;
-use crate::ui::color_util::light_gizmo_color;
 
 /// Active 2D viewport manipulation tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,14 +185,32 @@ fn sprite_size_handles_world(gtf: &GlobalTransform, sprite: &Sprite) -> [(GizmoA
 }
 
 /// ECS resource tracking active gizmo tool, coordinate space, selection mirror, hovered entity,
-/// and drag/hover handle.
-#[derive(Debug, Clone, Default)]
+/// drag/hover handle, and Edit-mode debug gizmo presentation flags.
+#[derive(Debug, Clone)]
 pub struct EditorGizmoState {
     pub tool: GizmoTool,
     pub space: GizmoSpace,
     pub selected: Option<Entity>,
     pub hovered: Option<Entity>,
     pub active_axis: GizmoAxis,
+    pub show_camera_gizmos: bool,
+    pub show_selected_occluder_highlight: bool,
+    pub show_selected_light_highlight: bool,
+}
+
+impl Default for EditorGizmoState {
+    fn default() -> Self {
+        Self {
+            tool: GizmoTool::default(),
+            space: GizmoSpace::default(),
+            selected: None,
+            hovered: None,
+            active_axis: GizmoAxis::default(),
+            show_camera_gizmos: true,
+            show_selected_occluder_highlight: true,
+            show_selected_light_highlight: true,
+        }
+    }
 }
 
 /// Logical pixel length of the X/Y gizmo axes in screen space.
@@ -482,8 +497,12 @@ pub fn apply_gizmo_drag_2d(
     next
 }
 
-/// Draws 2D selection bounds, game `Camera2d` frame previews, `PointLight2d` radius rings,
-/// and interactive TRS gizmos via [`DebugDraw`].
+/// Draws Edit-mode `Camera2d` frame previews, selected `PointLight2d` / `LightOccluder2d`
+/// highlight strokes, selection bounds, and interactive TRS gizmos via [`DebugDraw`].
+///
+/// Full-scene `Collider2d`/`Collider3d`, `LightOccluder2d`, and `PointLight2d` wireframes are
+/// rendered by the engine's `CollisionDebugPlugin` and `Lighting2dDebugDrawPlugin` for parity
+/// between Edit and Play modes.
 #[allow(clippy::type_complexity)]
 pub fn draw_editor_2d_gizmos_system(
     (mode, editor_mode, editor_cam, gizmo, scale, assets, visibility_filter, focus_state): (
@@ -496,8 +515,8 @@ pub fn draw_editor_2d_gizmos_system(
         OptRes<EditorVisibilityFilter>,
         OptRes<EditorFocusState>,
     ),
-    (mut debug_draw, collision_bridge): (ResMut<DebugDraw>, OptRes<CollisionBridge2d>),
-    (world_cam_query, light_query, occluder_query, collider_query, mut sprite_query, mut gtf_query): (
+    mut debug_draw: ResMut<DebugDraw>,
+    (world_cam_query, light_query, occluder_query, mut sprite_query, mut gtf_query): (
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Camera2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(Entity, &GlobalTransform, &PointLight2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(
@@ -508,7 +527,6 @@ pub fn draw_editor_2d_gizmos_system(
             Option<&SvgNodeOverrides>,
             Option<&SceneMember>,
         )>,
-        cerberus::ecs::QueryView<(Entity, &GlobalTransform, &Collider2d, Option<&SceneMember>)>,
         cerberus::ecs::QueryView<(&GlobalTransform, &Sprite)>,
         cerberus::ecs::QueryView<(&GlobalTransform, Option<&SceneMember>)>,
     ),
@@ -523,168 +541,110 @@ pub fn draw_editor_2d_gizmos_system(
 
     let vis_filter = visibility_filter.get();
 
-    // 1. Game Camera2d viewport frame previews (skipping the active transient editor camera).
-    let cam_color = Color::rgba(90, 210, 240, 200);
-    for (entity, gtf, cam, member) in world_cam_query.iter() {
-        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
-            continue;
-        }
-        if gizmo.selected != Some(entity) && cam.active {
-            continue;
-        }
-        let half_world = estimate_camera_half_extents(cam, logical);
-        let center = gtf.translation().truncate();
-        draw_world_rect(&mut debug_draw, &editor_cam, logical, center, half_world, cam_color);
-    }
-
-    // 2. PointLight2d radius rings and spotlight cone wedges.
-    for (entity, gtf, light, member) in light_query.iter() {
-        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
-            continue;
-        }
-        let is_sel = gizmo.selected == Some(entity);
-        let alpha = if is_sel { 230 } else { 110 };
-        let color = if !light.enabled {
-            Color::rgba(148, 163, 184, if is_sel { 180 } else { 80 })
-        } else {
-            light_gizmo_color(light.color, alpha)
-        };
-        let origin_world = gtf.translation().truncate();
-        if light.is_spot() {
-            let inner_alpha = if is_sel { 150 } else { 70 };
-            let inner_color = if !light.enabled {
-                Color::rgba(148, 163, 184, inner_alpha)
-            } else {
-                light_gizmo_color(light.color, inner_alpha)
-            };
-            let dir = gtf.right().truncate().normalize_or(Vec2::X);
-            draw_world_spot_cone(
-                &mut debug_draw,
-                &editor_cam,
-                logical,
-                origin_world,
-                dir,
-                light.radius,
-                light.inner_angle_rad,
-                light.outer_angle_rad,
-                light.aperture_width,
-                color,
-                inner_color,
-            );
-        } else {
-            let center_px = editor_cam.world_to_screen(origin_world, logical);
-            let radius_px = light.radius * editor_cam.pixels_per_unit();
-            draw_screen_circle(&mut debug_draw, center_px, radius_px, 32, color);
-        }
-    }
-
-    // 2b. LightOccluder2d segment wireframes.
-    let mut resolved_segments = Vec::new();
-    for (entity, gtf, occluder, svg, overrides, member) in occluder_query.iter() {
-        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
-            continue;
-        }
-        let sprite = sprite_query.get(entity).map(|(_, s)| s);
-        occluder.resolve_segments_with_assets_and_overrides(
-            sprite,
-            svg,
-            overrides,
-            Some(&assets),
-            &mut resolved_segments,
-        );
-        if resolved_segments.is_empty() {
-            continue;
-        }
-        let is_sel = gizmo.selected == Some(entity);
-        let color = if !occluder.enabled {
-            Color::rgba(148, 163, 184, 90)
-        } else if is_sel {
-            Color::rgba(251, 146, 60, 240)
-        } else {
-            Color::rgba(56, 189, 248, 150)
-        };
-        let mat = gtf.to_mat4();
-        let flipped = (mat.x_axis.x * mat.y_axis.y - mat.x_axis.y * mat.y_axis.x) < 0.0;
-        let show_normals = occluder.cull_mode != ShadowCullMode2d::Both;
-        let normal_color = if !occluder.enabled {
-            Color::rgba(148, 163, 184, 70)
-        } else if is_sel {
-            Color::rgba(253, 186, 116, 220)
-        } else {
-            Color::rgba(125, 211, 252, 160)
-        };
-        let tick_len_world = 7.0 / editor_cam.pixels_per_unit().max(1e-3);
-        for &[la, lb] in &resolved_segments {
-            let mut wa = mat.transform_point3(Vec3::new(la.x, la.y, 0.0)).truncate();
-            let mut wb = mat.transform_point3(Vec3::new(lb.x, lb.y, 0.0)).truncate();
-            if flipped {
-                std::mem::swap(&mut wa, &mut wb);
+    // 1. Game Camera2d viewport frame previews (Edit mode only).
+    if gizmo.show_camera_gizmos {
+        let cam_color = Color::rgba(90, 210, 240, 200);
+        for (entity, gtf, cam, member) in world_cam_query.iter() {
+            if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
+                continue;
             }
-            let pa = editor_cam.world_to_screen(wa, logical);
-            let pb = editor_cam.world_to_screen(wb, logical);
-            debug_draw.line_2d(pa, pb, color);
-            if show_normals && (pb - pa).length_squared() >= 16.0 {
-                let ws = wb - wa;
-                let outward_n = Vec2::new(ws.y, -ws.x).normalize_or_zero();
-                if outward_n != Vec2::ZERO {
-                    let mid_w = (wa + wb) * 0.5;
-                    let tip_w = mid_w + outward_n * tick_len_world;
-                    let p_mid = editor_cam.world_to_screen(mid_w, logical);
-                    let p_tip = editor_cam.world_to_screen(tip_w, logical);
-                    debug_draw.line_2d(p_mid, p_tip, normal_color);
+            if gizmo.selected != Some(entity) && cam.active {
+                continue;
+            }
+            let half_world = estimate_camera_half_extents(cam, logical);
+            let center = gtf.translation().truncate();
+            draw_world_rect(&mut debug_draw, &editor_cam, logical, center, half_world, cam_color);
+        }
+    }
+
+    // 2. Selected entity highlight overlays for PointLight2d and LightOccluder2d.
+    if let Some(selected) = gizmo.selected {
+        let project = |world_pt: Vec2| editor_cam.world_to_screen(world_pt, logical);
+
+        if gizmo.show_selected_light_highlight {
+            for (entity, gtf, light, member) in light_query.iter() {
+                if entity != selected
+                    || !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter)
+                {
+                    continue;
                 }
+                let color = if !light.enabled {
+                    Color::rgba(148, 163, 184, 180)
+                } else {
+                    light_gizmo_color_2d(light.color, 230)
+                };
+                let origin_world = gtf.translation().truncate();
+                if light.is_spot() {
+                    let inner_color = if !light.enabled {
+                        Color::rgba(148, 163, 184, 150)
+                    } else {
+                        light_gizmo_color_2d(light.color, 150)
+                    };
+                    let dir = gtf.right().truncate().normalize_or(Vec2::X);
+                    draw_spot_cone_2d(
+                        &mut debug_draw,
+                        origin_world,
+                        dir,
+                        light.radius,
+                        light.inner_angle_rad,
+                        light.outer_angle_rad,
+                        light.aperture_width,
+                        color,
+                        inner_color,
+                        &project,
+                    );
+                } else {
+                    let center_px = project(origin_world);
+                    let radius_px = light.radius * editor_cam.pixels_per_unit();
+                    draw_screen_circle_2d(&mut debug_draw, center_px, radius_px, 32, color);
+                }
+                break;
             }
         }
-    }
 
-    // 2b2. Collider2d wireframes in Edit mode (allows aligning hitboxes/hurtboxes with
-    // sprites, standalone SVGs, and socket-attached children before entering Play mode).
-    let shared_shapes = collision_bridge.get().map(|b| b.world.shapes());
-    let project_world = |world_pt: Vec2| editor_cam.world_to_screen(world_pt, logical);
-    for (entity, gtf, collider, member) in collider_query.iter() {
-        if !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter) {
-            continue;
-        }
-        let sprite = sprite_query.get(entity).map(|(_, s)| s);
-        let mat = gtf.to_mat4();
-        let world_scale = Vec2::new(
-            mat.x_axis.truncate().length().abs(),
-            mat.y_axis.truncate().length().abs(),
-        );
-        let rot = mat.x_axis.y.atan2(mat.x_axis.x);
-        let world_pose = Pose2d::new(gtf.translation().truncate(), rot);
-        let (resolved_shape, local_pose) =
-            collider.resolve_shape_and_pose_with_assets(sprite, Some(&assets), world_scale);
-        let shape = match &resolved_shape {
-            ShapeSource2d::Inline(s) => Some(s),
-            ShapeSource2d::Shared(id) => shared_shapes.and_then(|st| st.get(*id)),
-        };
-        let Some(shape) = shape else {
-            continue;
-        };
-        let is_sel = gizmo.selected == Some(entity);
-        let alpha = if is_sel { 235 } else { 135 };
-        let color = if !collider.enabled {
-            Color::rgba(148, 163, 184, if is_sel { 150 } else { 75 })
-        } else if collider.role == ColliderRole::Sensor {
-            Color::rgba(250, 204, 21, alpha)
-        } else if collider.one_way.is_some() {
-            Color::rgba(56, 189, 248, alpha)
-        } else {
-            match collider.mobility {
-                ColliderMobility::Kinematic => Color::rgba(74, 222, 128, alpha),
-                ColliderMobility::Static => Color::rgba(34, 197, 94, alpha),
+        if gizmo.show_selected_occluder_highlight {
+            let mut resolved_segments = Vec::new();
+            for (entity, gtf, occluder, svg, overrides, member) in occluder_query.iter() {
+                if entity != selected
+                    || !entity_visible_to_view(entity, member, editor_cam.render_layers, vis_filter)
+                {
+                    continue;
+                }
+                let sprite = sprite_query.get(entity).map(|(_, s)| s);
+                occluder.resolve_segments_with_assets_and_overrides(
+                    sprite,
+                    svg,
+                    overrides,
+                    Some(&assets),
+                    &mut resolved_segments,
+                );
+                if resolved_segments.is_empty() {
+                    break;
+                }
+                let color = if occluder.enabled {
+                    Color::rgba(251, 146, 60, 240)
+                } else {
+                    Color::rgba(148, 163, 184, 90)
+                };
+                let normal_color = if occluder.enabled {
+                    Color::rgba(253, 186, 116, 220)
+                } else {
+                    Color::rgba(148, 163, 184, 70)
+                };
+                let show_normals = occluder.cull_mode != ShadowCullMode2d::Both;
+                draw_occluder_segments_2d(
+                    &mut debug_draw,
+                    &gtf.to_mat4(),
+                    &resolved_segments,
+                    color,
+                    normal_color,
+                    show_normals,
+                    editor_cam.pixels_per_unit(),
+                    &project,
+                );
+                break;
             }
-        };
-        let pose = world_pose.compose(local_pose);
-        draw_collider_shape_2d_gizmo(
-            &mut debug_draw,
-            shared_shapes,
-            shape,
-            pose,
-            color,
-            &project_world,
-        );
+        }
     }
 
     // 2c. Fallback hover indicator for non-sprite entities (regular 2D sprites and SVG-backed
@@ -697,7 +657,7 @@ pub fn draw_editor_2d_gizmos_system(
     {
         let hover_color = Color::rgba(56, 189, 248, 220);
         let center_px = editor_cam.world_to_screen(hov_gtf.translation().truncate(), logical);
-        draw_screen_circle(&mut debug_draw, center_px, 14.0, 24, hover_color);
+        draw_screen_circle_2d(&mut debug_draw, center_px, 14.0, 24, hover_color);
     }
 
     // 3. Selected entity bounding box + TRS gizmo.
@@ -855,7 +815,7 @@ fn draw_trs_gizmo(
             draw_screen_rect(debug_draw, origin, Vec2::splat(GIZMO_CENTER_BOX_PX), xy_color);
         }
         GizmoTool::Rotate => {
-            draw_screen_circle(debug_draw, origin, GIZMO_ROTATE_RADIUS_PX, 36, rot_color);
+            draw_screen_circle_2d(debug_draw, origin, GIZMO_ROTATE_RADIUS_PX, 36, rot_color);
             debug_draw.line_2d(
                 origin,
                 origin + x_dir_px * GIZMO_ROTATE_RADIUS_PX,
@@ -926,238 +886,6 @@ fn draw_screen_rect(debug_draw: &mut DebugDraw, center: Vec2, half: Vec2, color:
     ];
     for i in 0..4 {
         debug_draw.line_2d(pts[i], pts[(i + 1) % 4], color);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_world_spot_cone(
-    debug_draw: &mut DebugDraw,
-    editor_cam: &EditorCamera2d,
-    logical: Vec2,
-    origin: Vec2,
-    dir: Vec2,
-    radius: f32,
-    inner_angle_rad: f32,
-    outer_angle_rad: f32,
-    aperture_width: f32,
-    outer_color: Color,
-    inner_color: Color,
-) {
-    if radius <= 1e-4 || outer_angle_rad <= 1e-4 {
-        return;
-    }
-    let is_frustum = aperture_width > 1e-4;
-    let outer = if is_frustum {
-        outer_angle_rad.clamp(FRUSTUM_MIN_OUTER_ANGLE_RAD, FRUSTUM_MAX_OUTER_ANGLE_RAD)
-    } else {
-        outer_angle_rad.clamp(1e-4, std::f32::consts::PI)
-    };
-    let inner = inner_angle_rad.clamp(0.0, outer);
-    let base_angle = dir.y.atan2(dir.x);
-    let a_min = base_angle - outer;
-    let a_max = base_angle + outer;
-
-    let (apex, far_radius, apex_offset) = if is_frustum {
-        let offset = (0.5 * aperture_width) / outer.tan();
-        (origin - dir * offset, radius + offset, offset)
-    } else {
-        (origin, radius, 0.0)
-    };
-
-    let origin_px = editor_cam.world_to_screen(origin, logical);
-    let p_min_px = editor_cam.world_to_screen(
-        apex + Vec2::new(a_min.cos(), a_min.sin()) * far_radius,
-        logical,
-    );
-    let p_max_px = editor_cam.world_to_screen(
-        apex + Vec2::new(a_max.cos(), a_max.sin()) * far_radius,
-        logical,
-    );
-
-    let right = Vec2::new(-dir.y, dir.x);
-    if is_frustum {
-        let half_w = 0.5 * aperture_width;
-        let n_min_px = editor_cam.world_to_screen(origin - right * half_w, logical);
-        let n_max_px = editor_cam.world_to_screen(origin + right * half_w, logical);
-        // Flat near emitter aperture edge + outer frustum side rays.
-        debug_draw.line_2d(n_min_px, n_max_px, outer_color);
-        debug_draw.line_2d(n_min_px, p_min_px, outer_color);
-        debug_draw.line_2d(n_max_px, p_max_px, outer_color);
-    } else {
-        // Outer cone boundary rays from apex.
-        debug_draw.line_2d(origin_px, p_min_px, outer_color);
-        debug_draw.line_2d(origin_px, p_max_px, outer_color);
-    }
-
-    // Outer circular arc.
-    let segments = ((outer / std::f32::consts::PI) * 32.0)
-        .ceil()
-        .clamp(6.0, 32.0) as usize;
-    let mut prev = p_min_px;
-    for i in 1..=segments {
-        let t = i as f32 / segments as f32;
-        let angle = a_min + t * (a_max - a_min);
-        let next = editor_cam.world_to_screen(
-            apex + Vec2::new(angle.cos(), angle.sin()) * far_radius,
-            logical,
-        );
-        debug_draw.line_2d(prev, next, outer_color);
-        prev = next;
-    }
-
-    // Inner cone boundary rays when distinct from outer cone.
-    if inner > 1e-3 && inner < outer - 1e-3 {
-        let ia_min = base_angle - inner;
-        let ia_max = base_angle + inner;
-        let ip_min_px = editor_cam.world_to_screen(
-            apex + Vec2::new(ia_min.cos(), ia_min.sin()) * far_radius,
-            logical,
-        );
-        let ip_max_px = editor_cam.world_to_screen(
-            apex + Vec2::new(ia_max.cos(), ia_max.sin()) * far_radius,
-            logical,
-        );
-        if is_frustum {
-            let inner_half_w = apex_offset * inner.tan();
-            let in_min_px = editor_cam.world_to_screen(origin - right * inner_half_w, logical);
-            let in_max_px = editor_cam.world_to_screen(origin + right * inner_half_w, logical);
-            debug_draw.line_2d(in_min_px, ip_min_px, inner_color);
-            debug_draw.line_2d(in_max_px, ip_max_px, inner_color);
-        } else {
-            debug_draw.line_2d(origin_px, ip_min_px, inner_color);
-            debug_draw.line_2d(origin_px, ip_max_px, inner_color);
-        }
-    }
-
-    // Center aim direction arrow along local +X.
-    let tip_world = origin + dir * (radius * 0.35).min(2.0);
-    let tip_px = editor_cam.world_to_screen(tip_world, logical);
-    debug_draw.line_2d(origin_px, tip_px, outer_color);
-    let seg = tip_px - origin_px;
-    let seg_len = seg.length();
-    if seg_len > 6.0 {
-        let fwd = seg / seg_len;
-        let perp = Vec2::new(-fwd.y, fwd.x);
-        debug_draw.line_2d(tip_px, tip_px - fwd * 7.0 + perp * 4.0, outer_color);
-        debug_draw.line_2d(tip_px, tip_px - fwd * 7.0 - perp * 4.0, outer_color);
-    }
-}
-
-fn draw_screen_circle(
-    debug_draw: &mut DebugDraw,
-    center: Vec2,
-    radius: f32,
-    segments: usize,
-    color: Color,
-) {
-    if radius <= 1.0 || segments < 3 {
-        return;
-    }
-    let mut prev = center + Vec2::new(radius, 0.0);
-    for i in 1..=segments {
-        let angle = (i as f32 / segments as f32) * TAU;
-        let next = center + Vec2::new(angle.cos() * radius, angle.sin() * radius);
-        debug_draw.line_2d(prev, next, color);
-        prev = next;
-    }
-}
-
-fn draw_world_circle_2d_gizmo(
-    dd: &mut DebugDraw,
-    center: Vec2,
-    radius: f32,
-    color: Color,
-    project: &impl Fn(Vec2) -> Vec2,
-) {
-    const SEGMENTS: u32 = 24;
-    let step = TAU / (SEGMENTS as f32);
-    let mut prev = project(Vec2::new(center.x + radius, center.y));
-    for i in 1..=SEGMENTS {
-        let (s, c) = (step * i as f32).sin_cos();
-        let next = project(Vec2::new(center.x + c * radius, center.y + s * radius));
-        dd.line_2d(prev, next, color);
-        prev = next;
-    }
-}
-
-fn draw_collider_shape_2d_gizmo(
-    dd: &mut DebugDraw,
-    store: Option<&replicant::collision_core::ShapeStore2d>,
-    shape: &Shape2d,
-    pose: Pose2d,
-    color: Color,
-    project: &impl Fn(Vec2) -> Vec2,
-) {
-    match shape {
-        Shape2d::Circle(c) => {
-            draw_world_circle_2d_gizmo(dd, pose.translation, c.radius, color, project);
-        }
-        Shape2d::Box { half_extents } => {
-            let he = half_extents.abs();
-            let corners = [
-                project(pose.transform_point(Vec2::new(-he.x, -he.y))),
-                project(pose.transform_point(Vec2::new(he.x, -he.y))),
-                project(pose.transform_point(Vec2::new(he.x, he.y))),
-                project(pose.transform_point(Vec2::new(-he.x, he.y))),
-            ];
-            for i in 0..4 {
-                dd.line_2d(corners[i], corners[(i + 1) % 4], color);
-            }
-        }
-        Shape2d::Capsule(cap) => {
-            let (a, b) = cap.world_endpoints(pose);
-            draw_world_circle_2d_gizmo(dd, a, cap.radius, color, project);
-            draw_world_circle_2d_gizmo(dd, b, cap.radius, color, project);
-            let right = pose.rotate_vec(Vec2::new(cap.radius, 0.0));
-            dd.line_2d(project(a + right), project(b + right), color);
-            dd.line_2d(project(a - right), project(b - right), color);
-        }
-        Shape2d::Segment(seg) => {
-            let (a, b) = seg.world_endpoints(pose);
-            dd.line_2d(project(a), project(b), color);
-        }
-        Shape2d::ConvexPolygon(poly) => {
-            let verts = poly.vertices();
-            for i in 0..verts.len() {
-                let a = project(pose.transform_point(verts[i]));
-                let b = project(pose.transform_point(verts[(i + 1) % verts.len()]));
-                dd.line_2d(a, b, color);
-            }
-        }
-        Shape2d::Compound(children) => {
-            if let Some(st) = store {
-                for child in children {
-                    if let Some(s) = st.get(child.shape_id) {
-                        draw_collider_shape_2d_gizmo(
-                            dd,
-                            store,
-                            s,
-                            pose.compose(child.pose),
-                            color,
-                            project,
-                        );
-                    }
-                }
-            }
-        }
-        Shape2d::Tilemap(tm) => {
-            for edge in tm.boundary_edges() {
-                let a = project(pose.transform_point(edge.a));
-                let b = project(pose.transform_point(edge.b));
-                dd.line_2d(a, b, color);
-            }
-        }
-        Shape2d::HalfSpace(hs) => {
-            if let Some(n) = hs.world_normal(&pose) {
-                let tangent = Vec2::new(-n.y, n.x);
-                let a = project(pose.translation - tangent * 10.0);
-                let b = project(pose.translation + tangent * 10.0);
-                dd.line_2d(a, b, color);
-                let mid = project(pose.translation);
-                let tip = project(pose.translation + n * 0.5);
-                dd.line_2d(mid, tip, color);
-            }
-        }
     }
 }
 
@@ -1751,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_draws_collider_2d_wireframes() {
+    fn camera_gizmo_flag_gates_edit_mode_camera_previews() {
         use cerberus::scheduler::Schedule;
 
         let mut world = World::new();
@@ -1766,10 +1494,10 @@ mod tests {
         world.insert_resource(AssetServer::new());
         world.insert_resource(DebugDraw::default());
 
-        let e = spawn_spatial(&mut world, Transform::from_translation(Vec3::new(1.0, 2.0, 0.0)));
-        world
-            .add_component(e, Collider2d::new(Shape2d::box_half_extents(Vec2::new(1.0, 0.5))))
-            .unwrap();
+        let e = spawn_spatial(&mut world, Transform::IDENTITY);
+        let mut cam = Camera2d::default();
+        cam.active = false;
+        world.add_component(e, cam).unwrap();
 
         let mut builder = Schedule::builder();
         builder.add_system(draw_editor_2d_gizmos_system);
@@ -1779,17 +1507,26 @@ mod tests {
         assert_eq!(
             world.resource::<DebugDraw>().unwrap().segment_count(),
             4,
-            "Box Collider2d should draw 4 wireframe edges in Edit mode"
+            "Inactive Camera2d should draw 4 frame preview edges in Edit mode"
         );
 
-        // In Play mode, edit-mode gizmos must not draw.
+        // Turning off show_camera_gizmos hides the preview.
         world.insert_resource(DebugDraw::default());
+        world
+            .resource_mut::<EditorGizmoState>()
+            .unwrap()
+            .show_camera_gizmos = false;
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<DebugDraw>().unwrap().segment_count(), 0);
+
+        // In Play mode, Camera2d frame previews never draw.
+        world.insert_resource(DebugDraw::default());
+        world
+            .resource_mut::<EditorGizmoState>()
+            .unwrap()
+            .show_camera_gizmos = true;
         world.insert_resource(EditorMode::Play);
         schedule.run(&mut world);
-        assert_eq!(
-            world.resource::<DebugDraw>().unwrap().segment_count(),
-            0,
-            "Edit-mode Collider2d gizmos must not run in Play mode"
-        );
+        assert_eq!(world.resource::<DebugDraw>().unwrap().segment_count(), 0);
     }
 }

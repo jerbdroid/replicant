@@ -10,7 +10,8 @@ pub use manifest::{
 };
 pub use session::{
     DEFAULT_BOTTOM_HEIGHT, DEFAULT_HIERARCHY_WIDTH, DEFAULT_INSPECTOR_WIDTH, DEFAULT_SPLIT_RATIO,
-    EditorLayoutPrefs, EditorSession, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH, MAX_INSPECTOR_WIDTH,
-    MAX_SPLIT_RATIO, MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO,
-    ProjectSession, RecentProject,
+    DebugGizmoCategory, DebugGizmoMode, DebugGizmoOverrides, DebugGizmoPrefs, EditorLayoutPrefs,
+    EditorSession, MAX_BOTTOM_HEIGHT, MAX_HIERARCHY_WIDTH, MAX_INSPECTOR_WIDTH, MAX_SPLIT_RATIO,
+    MIN_BOTTOM_HEIGHT, MIN_HIERARCHY_WIDTH, MIN_INSPECTOR_WIDTH, MIN_SPLIT_RATIO, ProjectSession,
+    RecentProject, ResolvedDebugGizmos,
 };
