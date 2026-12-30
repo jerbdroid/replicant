@@ -44,6 +44,7 @@ fn make_test_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
     let nodes = vec![
         SvgNode {
             id: Some("torso".into()),
+            label: None,
             parent: None,
             rest_transform: Affine2::IDENTITY,
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 20.0, 30.0),
@@ -56,6 +57,7 @@ fn make_test_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
         },
         SvgNode {
             id: Some("arm_r".into()),
+            label: None,
             parent: Some(0),
             rest_transform: Affine2::from_translation(Vec2::new(10.0, 5.0)),
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 10.0, 20.0),
@@ -65,6 +67,7 @@ fn make_test_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
         },
         SvgNode {
             id: Some("mouth_idle".into()),
+            label: None,
             parent: Some(0),
             rest_transform: Affine2::IDENTITY,
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 5.0, 5.0),
@@ -74,6 +77,7 @@ fn make_test_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
         },
         SvgNode {
             id: Some("mouth_shout".into()),
+            label: None,
             parent: Some(0),
             rest_transform: Affine2::IDENTITY,
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 5.0, 5.0),

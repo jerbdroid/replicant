@@ -35,8 +35,42 @@ fn usvg_spread_to_ir(spread: usvg::SpreadMethod) -> SvgSpreadMethod {
     }
 }
 
+/// Inkscape XML namespace URI used to extract `inkscape:label` attributes.
+const INKSCAPE_NS: &str = "http://www.inkscape.org/namespaces/inkscape";
+
+/// Pre-scans raw SVG XML with `roxmltree` to extract human-readable element labels
+/// keyed by XML `id` (`inkscape:label` preferred, falling back to `data-name`).
+fn extract_xml_labels(bytes: &[u8]) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return labels;
+    };
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return labels;
+    };
+
+    for node in doc.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        let Some(id) = node.attribute("id").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label = node
+            .attribute((INKSCAPE_NS, "label"))
+            .or_else(|| node.attribute("data-name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(label) = label {
+            labels.entry(id.to_string()).or_insert_with(|| label.to_string());
+        }
+    }
+    labels
+}
+
 struct ParseBuilder<'a> {
     limits: &'a SvgLoadLimits,
+    xml_labels: HashMap<String, String>,
     nodes: Vec<SvgNode>,
     node_id_map: HashMap<String, u32>,
     paints: Vec<SvgPaintDef>,
@@ -48,9 +82,10 @@ struct ParseBuilder<'a> {
 }
 
 impl<'a> ParseBuilder<'a> {
-    fn new(limits: &'a SvgLoadLimits) -> Self {
+    fn new(limits: &'a SvgLoadLimits, xml_labels: HashMap<String, String>) -> Self {
         Self {
             limits,
+            xml_labels,
             nodes: Vec::new(),
             node_id_map: HashMap::new(),
             paints: Vec::new(),
@@ -251,8 +286,14 @@ impl<'a> ParseBuilder<'a> {
             });
         }
 
+        let label_opt = id_opt
+            .as_deref()
+            .and_then(|id| self.xml_labels.get(id))
+            .cloned();
+
         let group_idx = self.alloc_node(SvgNode {
             id: id_opt,
+            label: label_opt,
             parent,
             rest_transform,
             local_bounds: SvgRect::EMPTY,
@@ -477,8 +518,14 @@ impl<'a> ParseBuilder<'a> {
 
         let parent_local_bounds = local_bounds.transform_aabb(rest_transform);
 
+        let label_opt = id_opt
+            .as_deref()
+            .and_then(|id| self.xml_labels.get(id))
+            .cloned();
+
         self.alloc_node(SvgNode {
             id: id_opt,
+            label: label_opt,
             parent,
             rest_transform,
             local_bounds,
@@ -661,7 +708,8 @@ pub fn parse_svg(bytes: &[u8], limits: &SvgLoadLimits) -> Result<SvgDocument, Sv
     let size = tree.size();
     let view_box = SvgRect::from_xywh(0.0, 0.0, size.width(), size.height());
 
-    let mut builder = ParseBuilder::new(limits);
+    let xml_labels = extract_xml_labels(bytes);
+    let mut builder = ParseBuilder::new(limits, xml_labels);
     builder.walk_group(tree.root(), None, Affine2::IDENTITY, 0)?;
 
     Ok(SvgDocument {
@@ -672,4 +720,37 @@ pub fn parse_svg(bytes: &[u8], limits: &SvgLoadLimits) -> Result<SvgDocument, Sv
         paints: builder.paints,
         diagnostics: builder.diagnostics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_svg_extracts_inkscape_label_and_data_name() {
+        let svg = r##"
+            <svg xmlns="http://www.w3.org/2000/svg"
+                 xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+                 viewBox="0 0 100 100">
+                <g id="layer1" inkscape:label="Character Body">
+                    <rect id="rect_head" inkscape:label="Head" data-name="FallbackHead" x="10" y="10" width="20" height="20" fill="#ff0000"/>
+                    <rect id="rect_arm" data-name="Left Arm" x="30" y="10" width="10" height="30" fill="#00ff00"/>
+                    <rect id="rect_plain" inkscape:label="   " x="50" y="10" width="10" height="10" fill="#0000ff"/>
+                </g>
+            </svg>
+        "##;
+        let doc = parse_svg(svg.as_bytes(), &SvgLoadLimits::default()).expect("parse svg");
+
+        let layer = &doc.nodes[doc.node_index("layer1").expect("layer1") as usize];
+        assert_eq!(layer.label.as_deref(), Some("Character Body"));
+
+        let head = &doc.nodes[doc.node_index("rect_head").expect("rect_head") as usize];
+        assert_eq!(head.label.as_deref(), Some("Head"));
+
+        let arm = &doc.nodes[doc.node_index("rect_arm").expect("rect_arm") as usize];
+        assert_eq!(arm.label.as_deref(), Some("Left Arm"));
+
+        let plain = &doc.nodes[doc.node_index("rect_plain").expect("rect_plain") as usize];
+        assert_eq!(plain.label, None);
+    }
 }

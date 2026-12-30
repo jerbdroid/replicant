@@ -4,7 +4,7 @@ use replicant_editor::svg_anim::{
     drag_pivot_in_local_space, pick_svg_components_at_doc_point,
 };
 use replicant_svg::{SvgLoadLimits, parse_svg};
-use replicant_svg_anim::{ClipId, ResolvedRigCache, SvgAnimClip, Transform2D};
+use replicant_svg_anim::{ClipId, ResolvedRigCache, SvgAnimClip, SvgNodeBinding, Transform2D};
 
 const SAMPLE_SVG: &[u8] = br##"
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
@@ -268,4 +268,62 @@ fn collapse_skins_multiclip_and_event_keyframe_editing() {
     assert_eq!(session.clips[&c1].events[0].kind, EventKind::EditorMarker);
     assert!(session.delete_event(0));
     assert!(session.clips[&c1].events.is_empty());
+}
+
+#[test]
+fn rename_component_label_and_reparent_undo_redo_and_cycle_prevention() {
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <g id="g_body" inkscape:label="Body">
+                <rect id="rect_arm" data-name="Arm" x="10" y="10" width="15" height="15" fill="#ff0000"/>
+            </g>
+            <rect id="rect_sword" inkscape:label="Sword" x="30" y="10" width="10" height="20" fill="#00ff00"/>
+        </svg>
+    "##;
+    let doc = parse_svg(svg.as_bytes(), &SvgLoadLimits::default()).expect("parse svg");
+    let mut session = SvgAnimEditorSession::from_svg_document("Knight", "knight.svg", doc);
+
+    let body_id = session.rig.component_by_label("Body").unwrap().id;
+    let arm_id = session.rig.component_by_label("Arm").unwrap().id;
+    let sword_id = session.rig.component_by_label("Sword").unwrap().id;
+
+    // Rename label: preserves ComponentId and BySvgId binding, supports undo/redo.
+    assert!(!session.rename_component_label(sword_id, "   "));
+    assert!(session.rename_component_label(sword_id, "Broadsword"));
+    assert_eq!(session.rig.component(sword_id).unwrap().label, "Broadsword");
+    assert_eq!(
+        session.rig.component(sword_id).unwrap().binding,
+        SvgNodeBinding::BySvgId("rect_sword".into())
+    );
+    assert!(session.undo().is_some());
+    assert_eq!(session.rig.component(sword_id).unwrap().label, "Sword");
+    assert!(session.redo().is_some());
+    assert_eq!(session.rig.component(sword_id).unwrap().label, "Broadsword");
+
+    // Reparent in Setup Mode: sword -> arm -> body.
+    assert_eq!(session.mode, SvgAnimEditorMode::Setup);
+    assert!(session.can_reparent_component(sword_id, Some(arm_id)));
+    assert!(session.reparent_component(sword_id, Some(arm_id)));
+    assert_eq!(session.rig.component(sword_id).unwrap().parent, Some(arm_id));
+
+    // Cycle prevention: cannot parent to self, direct child, or deep descendant.
+    assert!(!session.can_reparent_component(arm_id, Some(arm_id)));
+    assert!(!session.can_reparent_component(body_id, Some(arm_id)));
+    assert!(!session.can_reparent_component(body_id, Some(sword_id)));
+    assert!(!session.reparent_component(body_id, Some(sword_id)));
+
+    // Unparent to root, then undo/redo.
+    assert!(session.reparent_component(sword_id, None));
+    assert_eq!(session.rig.component(sword_id).unwrap().parent, None);
+    assert!(session.undo().is_some());
+    assert_eq!(session.rig.component(sword_id).unwrap().parent, Some(arm_id));
+    assert!(session.redo().is_some());
+    assert_eq!(session.rig.component(sword_id).unwrap().parent, None);
+
+    // Animate Mode rejects reparenting (Setup Mode only).
+    session.set_mode(SvgAnimEditorMode::Animate);
+    assert!(!session.can_reparent_component(sword_id, Some(arm_id)));
+    assert!(!session.reparent_component(sword_id, Some(arm_id)));
 }

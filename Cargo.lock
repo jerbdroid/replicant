@@ -4421,6 +4421,7 @@ dependencies = [
  "kurbo",
  "lyon_geom",
  "lyon_tessellation",
+ "roxmltree",
  "serde",
  "usvg",
 ]

@@ -61,7 +61,8 @@ impl BindingHealthSummary {
     #[inline]
     #[must_use]
     pub fn is_healthy(&self) -> bool {
-        self.total_components == self.bound_components && self.diagnostics.is_empty()
+        self.total_components == self.bound_components
+            && !self.diagnostics.iter().any(RigBindingDiagnostic::is_error)
     }
 }
 
@@ -86,6 +87,12 @@ pub enum SvgAnimCommand {
         component: ComponentId,
         old_label: String,
         new_label: String,
+    },
+    /// Setup Mode: change a component's rig hierarchy parent.
+    ReparentComponent {
+        component: ComponentId,
+        old_parent: Option<ComponentId>,
+        new_parent: Option<ComponentId>,
     },
     /// Setup Mode: toggle a component's default visibility.
     SetComponentDefaultVisible {
@@ -119,6 +126,7 @@ impl SvgAnimCommand {
             Self::SetComponentPivot { .. } => "Move Component Pivot",
             Self::RebindComponent { .. } => "Rebind SVG Component",
             Self::RenameComponentLabel { .. } => "Rename Component Label",
+            Self::ReparentComponent { .. } => "Reparent Component",
             Self::SetComponentDefaultVisible { .. } => "Toggle Default Visibility",
             Self::ModifyClip { description, .. } | Self::ModifySkins { description, .. } => {
                 description.as_str()
@@ -155,6 +163,15 @@ impl SvgAnimCommand {
             } => {
                 if let Some(c) = rig.components.iter_mut().find(|c| c.id == *component) {
                     c.label = new_label.clone();
+                }
+            }
+            Self::ReparentComponent {
+                component,
+                new_parent,
+                ..
+            } => {
+                if let Some(c) = rig.components.iter_mut().find(|c| c.id == *component) {
+                    c.parent = *new_parent;
                 }
             }
             Self::SetComponentDefaultVisible {
@@ -208,6 +225,15 @@ impl SvgAnimCommand {
             } => {
                 if let Some(c) = rig.components.iter_mut().find(|c| c.id == *component) {
                     c.label = old_label.clone();
+                }
+            }
+            Self::ReparentComponent {
+                component,
+                old_parent,
+                ..
+            } => {
+                if let Some(c) = rig.components.iter_mut().find(|c| c.id == *component) {
+                    c.parent = *old_parent;
                 }
             }
             Self::SetComponentDefaultVisible {
@@ -445,6 +471,98 @@ impl SvgAnimEditorSession {
                 component: comp_id,
                 old_pivot,
                 new_pivot,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Renames a component's presentation-only display label (undoable, preserves
+    /// `ComponentId` animation tracks and `SvgNodeBinding`).
+    pub fn rename_component_label(
+        &mut self,
+        comp_id: ComponentId,
+        new_label: impl Into<String>,
+    ) -> bool {
+        let trimmed = new_label.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(old_label) = self.rig.component(comp_id).map(|c| c.label.clone()) else {
+            return false;
+        };
+        if old_label == trimmed {
+            return false;
+        }
+        self.undo.execute(
+            SvgAnimCommand::RenameComponentLabel {
+                component: comp_id,
+                old_label,
+                new_label: trimmed,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
+    /// Returns `true` if `child` can be reparented under `new_parent` (Setup Mode only,
+    /// prevents self-parenting, cycles, and no-ops).
+    #[must_use]
+    pub fn can_reparent_component(
+        &self,
+        child: ComponentId,
+        new_parent: Option<ComponentId>,
+    ) -> bool {
+        if self.mode != SvgAnimEditorMode::Setup {
+            return false;
+        }
+        let Some(comp) = self.rig.component(child) else {
+            return false;
+        };
+        if comp.parent == new_parent {
+            return false;
+        }
+        if let Some(parent_id) = new_parent {
+            if parent_id == child || self.rig.component(parent_id).is_none() {
+                return false;
+            }
+            // Walk ancestor chain of `parent_id` to prevent cycles.
+            let mut cur = Some(parent_id);
+            let mut guard = 0usize;
+            while let Some(anc) = cur {
+                if anc == child {
+                    return false;
+                }
+                guard += 1;
+                if guard > self.rig.components.len() {
+                    return false;
+                }
+                cur = self.rig.component(anc).and_then(|c| c.parent);
+            }
+        }
+        true
+    }
+
+    /// Setup Mode: reparents `child` under `new_parent` (or `None` to unparent to root),
+    /// rejecting invalid hierarchies and recording an undoable command.
+    pub fn reparent_component(
+        &mut self,
+        child: ComponentId,
+        new_parent: Option<ComponentId>,
+    ) -> bool {
+        if !self.can_reparent_component(child, new_parent) {
+            return false;
+        }
+        let Some(old_parent) = self.rig.component(child).map(|c| c.parent) else {
+            return false;
+        };
+        self.undo.execute(
+            SvgAnimCommand::ReparentComponent {
+                component: child,
+                old_parent,
+                new_parent,
             },
             &mut self.rig,
             &mut self.clips,

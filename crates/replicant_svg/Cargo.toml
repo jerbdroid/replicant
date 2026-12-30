@@ -8,5 +8,6 @@ glam.workspace = true
 kurbo.workspace = true
 lyon_geom.workspace = true
 lyon_tessellation.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 usvg.workspace = true

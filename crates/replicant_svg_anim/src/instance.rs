@@ -7,7 +7,9 @@ use replicant_svg::SvgDocument;
 use crate::binding::{RigBindingDiagnostic, ResolvedRigCache};
 use crate::ids::{ComponentId, SkinId, SlotId, VariantId};
 use crate::rig::{RgbaColor, SvgRigAsset, Transform2D};
-use crate::transform::{compose_local_animation_transform, conjugate_to_document_delta};
+use crate::transform::{
+    compose_local_animation_transform, conjugate_to_document_delta, invert_affine2_checked,
+};
 use crate::visibility::{SvgComponentTint, SvgComponentVisibility, SvgSlotSelection};
 
 /// Renderer-agnostic resolved node override ready to sync 1:1 into Replicant's
@@ -67,6 +69,12 @@ pub struct SvgRigRuntimeState {
     binding_cache: ResolvedRigCache,
     /// Pre-allocated scratch buffer marking slot-owned component visibility during resolution.
     slot_active_scratch: Vec<Option<bool>>,
+    /// Pre-allocated scratch buffer holding per-component conjugated local deltas `D_local(c)`.
+    local_delta_scratch: Vec<Affine2>,
+    /// Pre-allocated scratch buffer holding rig-hierarchy accumulated deltas `E_rig(c)`.
+    rig_world_delta_scratch: Vec<Affine2>,
+    /// Pre-allocated scratch buffer holding rig-hierarchy accumulated visibility.
+    rig_vis_scratch: Vec<bool>,
     /// Pre-allocated reusable output buffer for renderer synchronization.
     resolved_outputs: Vec<ResolvedNodeOutput>,
     outputs_dirty: bool,
@@ -99,6 +107,9 @@ impl SvgRigRuntimeState {
             slots,
             binding_cache: ResolvedRigCache::new(),
             slot_active_scratch: vec![None; comp_len],
+            local_delta_scratch: vec![Affine2::IDENTITY; comp_len],
+            rig_world_delta_scratch: vec![Affine2::IDENTITY; comp_len],
+            rig_vis_scratch: vec![true; comp_len],
             resolved_outputs: Vec::with_capacity(comp_len),
             outputs_dirty: true,
         }
@@ -484,18 +495,25 @@ impl SvgRigRuntimeState {
             }
         }
 
-        // 2. Materialize resolved outputs for all bound components.
-        self.resolved_outputs.clear();
-        for (c_idx, comp) in rig.components.iter().enumerate() {
-            let Some(binding) = self.binding_cache.bindings.get(c_idx) else {
-                continue;
+        // 2. Evaluate rig-hierarchy transforms & visibility in topological order (parent before child).
+        let comp_count = rig.components.len();
+        self.local_delta_scratch.resize(comp_count, Affine2::IDENTITY);
+        self.rig_world_delta_scratch
+            .resize(comp_count, Affine2::IDENTITY);
+        self.rig_vis_scratch.resize(comp_count, true);
+
+        let use_topo = self.binding_cache.rig_topo_order.len() == comp_count;
+        for step in 0..comp_count {
+            let c_idx = if use_topo {
+                self.binding_cache.rig_topo_order[step]
+            } else {
+                step
             };
-            let Some(node_index) = binding.node_index else {
-                continue;
-            };
+            let comp = &rig.components[c_idx];
+            let rig_parent_idx = comp.parent.and_then(|pid| rig.component_index(pid));
 
             let vis_state = self.visibility[c_idx];
-            let visible = if let Some(slot_active) = self.slot_active_scratch[c_idx] {
+            let local_visible = if let Some(slot_active) = self.slot_active_scratch[c_idx] {
                 let editor_vis = vis_state.editor_override.unwrap_or(true);
                 let resolved = vis_state
                     .animation_override
@@ -505,21 +523,60 @@ impl SvgRigRuntimeState {
             } else {
                 vis_state.resolve()
             };
+            let parent_visible = rig_parent_idx.map_or(true, |p| self.rig_vis_scratch[p]);
+            self.rig_vis_scratch[c_idx] = parent_visible && local_visible;
 
-            let local_anim =
-                compose_local_animation_transform(comp.pivot, self.local_transforms[c_idx]);
-            let doc_delta = conjugate_to_document_delta(
-                binding.rest_world,
-                binding.rest_world_inv,
-                local_anim,
-            );
+            let d_local = if let Some(binding) = self.binding_cache.bindings.get(c_idx)
+                && binding.node_index.is_some()
+            {
+                let local_anim =
+                    compose_local_animation_transform(comp.pivot, self.local_transforms[c_idx]);
+                conjugate_to_document_delta(binding.rest_world, binding.rest_world_inv, local_anim)
+            } else {
+                Affine2::IDENTITY
+            };
+            self.local_delta_scratch[c_idx] = d_local;
+
+            let parent_delta = rig_parent_idx
+                .map_or(Affine2::IDENTITY, |p| self.rig_world_delta_scratch[p]);
+            self.rig_world_delta_scratch[c_idx] = parent_delta * d_local;
+        }
+
+        // 3. Materialize resolved outputs for all bound components, compensating when
+        //    rig parent differs from the nearest bound SVG XML ancestor.
+        self.resolved_outputs.clear();
+        for (c_idx, comp) in rig.components.iter().enumerate() {
+            let Some(binding) = self.binding_cache.bindings.get(c_idx) else {
+                continue;
+            };
+            let Some(node_index) = binding.node_index else {
+                continue;
+            };
+
+            let rig_parent_idx = comp.parent.and_then(|pid| rig.component_index(pid));
+            let svg_parent_idx = self
+                .binding_cache
+                .svg_parent_comp
+                .get(c_idx)
+                .copied()
+                .flatten();
+
+            let doc_delta = if svg_parent_idx == rig_parent_idx {
+                self.local_delta_scratch[c_idx]
+            } else {
+                let svg_anc_delta = svg_parent_idx
+                    .map_or(Affine2::IDENTITY, |a| self.rig_world_delta_scratch[a]);
+                invert_affine2_checked(svg_anc_delta).map_or(Affine2::IDENTITY, |inv| {
+                    inv * self.rig_world_delta_scratch[c_idx]
+                })
+            };
 
             self.resolved_outputs.push(ResolvedNodeOutput {
                 node_index,
                 transform: doc_delta,
                 tint: self.tints[c_idx].resolve(),
                 opacity: self.opacities[c_idx],
-                visible,
+                visible: self.rig_vis_scratch[c_idx],
             });
             self.dirty[c_idx].clear();
         }

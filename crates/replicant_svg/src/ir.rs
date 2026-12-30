@@ -494,6 +494,9 @@ pub enum SvgNodeKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SvgNode {
     pub id: Option<String>,
+    /// Human-readable editor label (e.g. `inkscape:label` or `data-name`), if present.
+    #[serde(default)]
+    pub label: Option<String>,
     pub parent: Option<u32>,
     /// Local transform relative to `parent` (or document root if `parent` is `None`).
     pub rest_transform: Affine2,

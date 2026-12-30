@@ -28,6 +28,7 @@ fn make_limb_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
     let nodes = vec![
         SvgNode {
             id: Some("upper_arm".into()),
+            label: None,
             parent: None,
             rest_transform: Affine2::IDENTITY,
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 10.0, 2.0),
@@ -37,6 +38,7 @@ fn make_limb_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
         },
         SvgNode {
             id: Some("lower_arm".into()),
+            label: None,
             parent: Some(0),
             rest_transform: Affine2::from_translation(Vec2::new(10.0, 0.0)),
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 10.0, 2.0),
@@ -46,6 +48,7 @@ fn make_limb_rig_and_doc() -> (SvgRigAsset, SvgDocument) {
         },
         SvgNode {
             id: Some("head".into()),
+            label: None,
             parent: None,
             rest_transform: Affine2::IDENTITY,
             local_bounds: SvgRect::from_xywh(0.0, 0.0, 8.0, 8.0),

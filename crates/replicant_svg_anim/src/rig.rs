@@ -128,7 +128,7 @@ pub struct SvgRigComponent {
     pub label: String,
     /// Source SVG document binding.
     pub binding: SvgNodeBinding,
-    /// Organizational parent for editor hierarchy and tag inheritance (does NOT double-multiply transforms).
+    /// Rig hierarchy parent driving transform/visibility inheritance, editor nesting, and tag inheritance.
     #[serde(default)]
     pub parent: Option<ComponentId>,
     /// Rotation and scale pivot in **node-local** coordinate space.
@@ -335,7 +335,12 @@ impl SvgRigAsset {
             };
 
             let mut default_visible = node.visible;
-            let mut label = svg_id.clone();
+            let xml_label = node
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut label = xml_label.unwrap_or(svg_id).to_string();
 
             if let Some(target_id) = svg_id.strip_prefix("pivot:") {
                 if !target_id.is_empty() {
@@ -348,7 +353,12 @@ impl SvgRigAsset {
                 && !slot_name.is_empty()
                 && !variant_name.is_empty()
             {
-                label = format!("{slot_name}/{variant_name}");
+                label = match xml_label {
+                    Some(lbl) if lbl != svg_id => {
+                        lbl.strip_prefix("slot:").unwrap_or(lbl).to_string()
+                    }
+                    _ => format!("{slot_name}/{variant_name}"),
+                };
                 if !slot_entries.contains_key(slot_name) {
                     slot_order.push(slot_name.to_string());
                 }

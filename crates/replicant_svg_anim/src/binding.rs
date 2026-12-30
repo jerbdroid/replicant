@@ -40,6 +40,16 @@ pub enum RigBindingDiagnostic {
     },
 }
 
+impl RigBindingDiagnostic {
+    /// Returns `true` for binding errors (`MissingSvgId`, `DuplicateSvgId`, `SingularRestTransform`),
+    /// and `false` for informational diagnostics (`GroupBecameLeafPath`).
+    #[inline]
+    #[must_use]
+    pub const fn is_error(&self) -> bool {
+        !matches!(self, Self::GroupBecameLeafPath { .. })
+    }
+}
+
 /// Cached per-component resolution against a specific `SvgAsset` generation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedComponentBinding {
@@ -71,6 +81,10 @@ pub struct ResolvedRigCache {
     pub svg_generation: u64,
     /// Dense-indexed parallel to `SvgRigAsset::components`.
     pub bindings: Vec<ResolvedComponentBinding>,
+    /// Nearest bound SVG ancestor's dense component index for each component (`None` if root).
+    pub svg_parent_comp: Vec<Option<usize>>,
+    /// Topological evaluation order of dense component indices (`rig.components[i].parent` before child).
+    pub rig_topo_order: Vec<usize>,
     /// Diagnostics emitted during the most recent rebuild.
     pub diagnostics: Vec<RigBindingDiagnostic>,
 }
@@ -101,22 +115,27 @@ impl ResolvedRigCache {
         self.bindings.get(component_idx).and_then(|b| b.node_index)
     }
 
-    /// Returns `true` if every component in the rig resolved cleanly with no errors.
+    /// Returns `true` if every component in the rig resolved cleanly with no binding errors.
     #[inline]
     #[must_use]
     pub fn is_healthy(&self) -> bool {
-        self.diagnostics.is_empty()
+        !self.diagnostics.iter().any(RigBindingDiagnostic::is_error)
     }
 
     /// Rebuilds the binding cache against `doc` at `svg_generation`, reusing internal capacity.
     ///
     /// - Scans `doc.nodes` directly to detect duplicate SVG `id`s accurately.
     /// - Missing or duplicate IDs fail closed (`node_index = None`) and emit diagnostics.
-    /// - Computes and caches `W_i` and checked `W_i^-1` for every resolved component.
+    /// - Computes and caches `W_i`, checked `W_i^-1`, nearest bound SVG ancestor component,
+    ///   and topological rig evaluation order.
     pub fn rebuild(&mut self, rig: &SvgRigAsset, doc: &SvgDocument, svg_generation: u64) {
         self.bindings.clear();
+        self.svg_parent_comp.clear();
+        self.rig_topo_order.clear();
         self.diagnostics.clear();
         self.bindings.reserve(rig.components.len());
+        self.svg_parent_comp.reserve(rig.components.len());
+        self.rig_topo_order.reserve(rig.components.len());
 
         // Scan document nodes once to detect both presence and duplicate IDs.
         let mut id_counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(doc.nodes.len());
@@ -194,5 +213,59 @@ impl ResolvedRigCache {
         }
 
         self.svg_generation = svg_generation;
+
+        // Map SVG node_index -> dense component index for nearest bound SVG ancestor lookup.
+        let mut node_to_comp: Vec<Option<usize>> = vec![None; doc.nodes.len()];
+        for (c_idx, binding) in self.bindings.iter().enumerate() {
+            if let Some(n_idx) = binding.node_index
+                && let Some(slot) = node_to_comp.get_mut(n_idx as usize)
+            {
+                *slot = Some(c_idx);
+            }
+        }
+
+        for binding in &self.bindings {
+            let mut svg_anc = None;
+            if let Some(n_idx) = binding.node_index {
+                let mut cur = doc.nodes.get(n_idx as usize).and_then(|n| n.parent);
+                while let Some(p_idx) = cur {
+                    if let Some(anc_comp) = node_to_comp.get(p_idx as usize).copied().flatten() {
+                        svg_anc = Some(anc_comp);
+                        break;
+                    }
+                    cur = doc.nodes.get(p_idx as usize).and_then(|n| n.parent);
+                }
+            }
+            self.svg_parent_comp.push(svg_anc);
+        }
+
+        // Compute cycle-safe topological order of rig components (parent before child).
+        let comp_count = rig.components.len();
+        let parent_indices: Vec<Option<usize>> = rig
+            .components
+            .iter()
+            .map(|c| c.parent.and_then(|pid| rig.component_index(pid)))
+            .collect();
+        // 0 = unvisited, 1 = visiting (on stack), 2 = visited.
+        let mut visit_state = vec![0u8; comp_count];
+        for start in 0..comp_count {
+            if visit_state[start] != 0 {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut cur = Some(start);
+            while let Some(idx) = cur {
+                if visit_state[idx] != 0 {
+                    break;
+                }
+                visit_state[idx] = 1;
+                chain.push(idx);
+                cur = parent_indices[idx];
+            }
+            while let Some(idx) = chain.pop() {
+                visit_state[idx] = 2;
+                self.rig_topo_order.push(idx);
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use glam::{Affine2, Vec2};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Bounds, ClipboardItem, ClipboardKind, Context, FocusHandle, FontWeight, Hsla,
+    AppContext, Bounds, ClipboardItem, ClipboardKind, Context, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Render, Rgba,
     StatefulInteractiveElement, Styled, Task, Window, canvas, div, point, px, rgb, svg,
@@ -22,8 +22,8 @@ use replicant_svg::{
 };
 use replicant_svg_anim::{
     ClipId, ComponentId, EventKind, Interpolation, ResolvedNodeOutput, ResolvedRigCache,
-    RigBindingDiagnostic, SvgAnimClip, SvgAnimEvent, SvgRigAsset, SvgTrackData, SvgTrackTarget,
-    Transform2D, invert_affine2_checked, sample_rotation, sample_vec2,
+    RigBindingDiagnostic, SvgAnimClip, SvgAnimEvent, SvgNodeBinding, SvgRigAsset, SvgTrackData,
+    SvgTrackTarget, Transform2D, invert_affine2_checked, sample_rotation, sample_vec2,
 };
 
 use crate::svg_anim::{
@@ -108,9 +108,38 @@ struct CanvasGizmoDrag {
 }
 
 /// Active inline rename target in [`SvgAnimStudioPanel`].
-struct InlineEventRename {
-    event_index: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineRenameTarget {
+    Event(usize),
+    Component(ComponentId),
+}
+
+struct ActiveInlineRename {
+    target: InlineRenameTarget,
     input: InlineTextInput,
+}
+
+/// Drag payload carried when reparenting a component in the SVG outliner (Setup Mode).
+#[derive(Clone)]
+struct DraggedSvgComponent {
+    component_id: ComponentId,
+    current_parent: Option<ComponentId>,
+    label: String,
+}
+
+impl Render for DraggedSvgComponent {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(rgb(0x2d4a7c))
+            .border_1()
+            .border_color(rgb(0x60a5fa))
+            .text_xs()
+            .text_color(rgb(0xffffff))
+            .child(self.label.clone())
+    }
 }
 
 /// GPUI panel hosting an interactive [`SvgAnimEditorSession`].
@@ -123,8 +152,9 @@ pub struct SvgAnimStudioPanel {
     active_drag: Option<CanvasGizmoDrag>,
     last_timeline_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     scrubbing_timeline: bool,
-    renaming_event: Option<InlineEventRename>,
+    active_rename: Option<ActiveInlineRename>,
     rename_focus: Option<FocusHandle>,
+    parent_picker_open: bool,
     _playback_task: Option<Task<()>>,
 }
 
@@ -140,9 +170,96 @@ impl SvgAnimStudioPanel {
             active_drag: None,
             last_timeline_bounds: Rc::new(RefCell::new(None)),
             scrubbing_timeline: false,
-            renaming_event: None,
+            active_rename: None,
             rename_focus: None,
+            parent_picker_open: false,
             _playback_task: None,
+        }
+    }
+
+    fn start_component_rename(
+        &mut self,
+        comp_id: ComponentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_label) = self
+            .session
+            .rig
+            .component(comp_id)
+            .map(|c| c.label.clone())
+        else {
+            return;
+        };
+        let fh = cx.focus_handle();
+        window.focus(&fh, cx);
+        let mut input = InlineTextInput::new(current_label);
+        input.select_all();
+        self.rename_focus = Some(fh);
+        self.active_rename = Some(ActiveInlineRename {
+            target: InlineRenameTarget::Component(comp_id),
+            input,
+        });
+        cx.notify();
+    }
+
+    fn start_event_rename(
+        &mut self,
+        event_index: usize,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fh = cx.focus_handle();
+        window.focus(&fh, cx);
+        let mut input = InlineTextInput::new(current_name);
+        input.select_all();
+        self.rename_focus = Some(fh);
+        self.active_rename = Some(ActiveInlineRename {
+            target: InlineRenameTarget::Event(event_index),
+            input,
+        });
+        cx.notify();
+    }
+
+    fn handle_inline_rename_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(ref mut ren) = self.active_rename else {
+            return;
+        };
+        let (action, copied) = ren.input.handle_key_down(ev, None);
+        if let Some(txt) = copied {
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
+        }
+        match action {
+            InlineInputAction::Commit => {
+                let target = ren.target;
+                let text = ren.input.text().to_string();
+                self.active_rename = None;
+                match target {
+                    InlineRenameTarget::Event(idx) => {
+                        self.session.rename_event(idx, text);
+                    }
+                    InlineRenameTarget::Component(cid) => {
+                        if self.session.rename_component_label(cid, text) {
+                            let updated = self
+                                .session
+                                .rig
+                                .component(cid)
+                                .map(|c| c.label.clone())
+                                .unwrap_or_default();
+                            self.status_message = Some(format!("Renamed component to '{updated}'"));
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            InlineInputAction::Cancel => {
+                self.active_rename = None;
+                cx.notify();
+            }
+            InlineInputAction::Changed | InlineInputAction::None => {
+                cx.notify();
+            }
         }
     }
 
@@ -784,8 +901,59 @@ impl SvgAnimStudioPanel {
             );
         }
 
-        // Labeled SVG components with collapsible hierarchy indentation and Eye / Solo / Lock icons.
-        for comp in &self.session.rig.components {
+        let is_setup_mode = self.session.mode == SvgAnimEditorMode::Setup;
+
+        // Draw-order top cue (also acts as Root drop target in Setup Mode).
+        if !self.session.rig.components.is_empty() {
+            let mut back_cue = div()
+                .id("svg_outliner_back_cue")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x14151a))
+                .border_1()
+                .border_color(rgb(0x23252e))
+                .text_xs()
+                .text_color(rgb(0x6b7280))
+                .child("↑ Back · drawn first")
+                .when(is_setup_mode, |d| {
+                    d.child(div().text_color(rgb(0x4b5563)).child("Drop: Root"))
+                });
+
+            if is_setup_mode {
+                back_cue = back_cue
+                    .can_drop(|any, _, _| {
+                        any.downcast_ref::<DraggedSvgComponent>()
+                            .is_some_and(|p| p.current_parent.is_some())
+                    })
+                    .drag_over::<DraggedSvgComponent>(|style, payload, _, _| {
+                        if payload.current_parent.is_some() {
+                            style
+                                .bg(rgb(0x1f355c))
+                                .border_color(rgb(0x60a5fa))
+                                .text_color(rgb(0xe0f2fe))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(|this, payload: &DraggedSvgComponent, _, cx| {
+                        if this.session.reparent_component(payload.component_id, None) {
+                            this.status_message =
+                                Some(format!("Unparented '{}' to Root", payload.label));
+                            cx.notify();
+                        }
+                    }));
+            }
+            list = list.child(back_cue);
+        }
+
+        // Labeled SVG components in SVG painter's order with draw-order index, inline rename,
+        // drag-to-reparent (Setup Mode), and Eye / Solo / Lock icons.
+        let mut prev_visible_cid: Option<ComponentId> = None;
+        for (comp_idx, comp) in self.session.rig.components.iter().enumerate() {
             if active_only && !comp.default_visible {
                 continue;
             }
@@ -800,194 +968,408 @@ impl SvgAnimStudioPanel {
             let has_children = self.session.component_has_children(cid);
             let is_collapsed = self.session.collapsed_components.contains(&cid);
             let label = comp.label.clone();
+            let draw_order_badge = format!("#{}", comp_idx + 1);
+            let is_renaming = self
+                .active_rename
+                .as_ref()
+                .is_some_and(|r| r.target == InlineRenameTarget::Component(cid));
 
-            // Compute organizational nesting depth for clean indentation.
-            let mut depth = 0u32;
+            // Collect ancestors for indentation depth and cycle-free drag-over validation.
+            let mut ancestors = Vec::new();
             let mut cur_p = comp.parent;
             while let Some(p_id) = cur_p {
-                depth += 1;
-                if depth >= 8 {
+                if ancestors.len() >= 16 || ancestors.contains(&p_id) {
                     break;
                 }
+                ancestors.push(p_id);
                 cur_p = self.session.rig.component(p_id).and_then(|c| c.parent);
             }
+            let depth = ancestors.len().min(8) as u32;
             let indent_px = 4.0 + (depth as f32) * 10.0;
 
-            list = list.child(
+            // Show subtle parent pill when reparented across draw order (i.e., parent is not
+            // the immediately preceding visible row or one of its ancestors).
+            let cross_layer_parent_label = comp.parent.and_then(|pid| {
+                let follows_parent_visually = prev_visible_cid.is_some_and(|prev| {
+                    if prev == pid {
+                        return true;
+                    }
+                    let mut c = self.session.rig.component(prev).and_then(|x| x.parent);
+                    let mut g = 0usize;
+                    while let Some(a) = c {
+                        if a == pid {
+                            return true;
+                        }
+                        g += 1;
+                        if g > 16 {
+                            break;
+                        }
+                        c = self.session.rig.component(a).and_then(|x| x.parent);
+                    }
+                    false
+                });
+                if follows_parent_visually {
+                    None
+                } else {
+                    self.session.rig.component(pid).map(|p| p.label.clone())
+                }
+            });
+            prev_visible_cid = Some(cid);
+
+            let label_el = if is_renaming {
+                let fh = self
+                    .rename_focus
+                    .clone()
+                    .unwrap_or_else(|| cx.focus_handle());
+                let styled = self
+                    .active_rename
+                    .as_ref()
+                    .map(|r| r.input.styled_text());
                 div()
-                    .id(("svg_comp_row", cid.raw()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.0))
-                    .pl(px(indent_px))
-                    .pr(px(4.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        rgb(0x3b4252)
-                    } else {
-                        rgb(0x1f2128)
-                    })
+                    .id(("svg_comp_rename_input", cid.raw()))
+                    .track_focus(&fh)
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(0x0f172a))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6))
+                    .text_color(rgb(0xffffff))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.session.selected_component = Some(cid);
-                            cx.notify();
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(ref mut ren) = this.active_rename {
+                                ren.input.set_cursor_from_mouse(
+                                    ev.position,
+                                    ev.modifiers.shift,
+                                );
+                                cx.notify();
+                            }
                         }),
                     )
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.handle_inline_rename_key(ev, cx);
+                    }))
+                    .when_some(styled, |d, s| d.child(s))
+            } else {
+                div()
+                    .id(("svg_comp_label", cid.raw()))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .flex_1()
-                            .min_w_0()
-                            .child(if has_children {
-                                div()
-                                    .id(("svg_comp_collapse", cid.raw()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .rounded(px(2.0))
-                                    .text_color(rgb(0x9ca3af))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.session.toggle_collapsed(cid);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if is_collapsed { "▸" } else { "▾" })
+                            .overflow_hidden()
+                            .text_color(if is_visible {
+                                rgb(0xe5e7eb)
                             } else {
-                                div().id(("svg_comp_leaf", cid.raw())).w(px(14.0))
+                                rgb(0x6b7280)
                             })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_color(if is_visible {
-                                        rgb(0xe5e7eb)
-                                    } else {
-                                        rgb(0x6b7280)
-                                    })
-                                    .child(label),
-                            ),
+                            .child(label.clone()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id(("svg_comp_vis", cid.raw()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(3.0))
-                                    .bg(if is_visible {
-                                        rgb(0x2c2e36)
-                                    } else {
-                                        rgb(0x1a1c22)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.session.toggle_component_visible(cid);
-                                            cx.notify();
+                    .when_some(cross_layer_parent_label, |row, p_name| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(0x252834))
+                                .text_color(rgb(0x93c5fd))
+                                .child(format!("↳ {p_name}")),
+                        )
+                    })
+            };
+
+            let mut row = div()
+                .id(("svg_comp_row", cid.raw()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .pl(px(indent_px))
+                .pr(px(4.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if is_selected {
+                    rgb(0x60a5fa)
+                } else {
+                    rgb(0x1f2128)
+                })
+                .text_xs()
+                .cursor_pointer()
+                .bg(if is_selected {
+                    rgb(0x3b4252)
+                } else {
+                    rgb(0x1f2128)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.session.selected_component = Some(cid);
+                        this.parent_picker_open = false;
+                        if ev.click_count == 2 {
+                            this.start_component_rename(cid, window, cx);
+                        } else {
+                            if this
+                                .active_rename
+                                .as_ref()
+                                .is_some_and(|r| r.target != InlineRenameTarget::Component(cid))
+                            {
+                                this.active_rename = None;
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(0x6b7280))
+                                .child(draw_order_badge),
+                        )
+                        .child(if has_children {
+                            div()
+                                .id(("svg_comp_collapse", cid.raw()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(2.0))
+                                .text_color(rgb(0x9ca3af))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session.toggle_collapsed(cid);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if is_collapsed { "▸" } else { "▾" })
+                        } else {
+                            div().id(("svg_comp_leaf", cid.raw())).w(px(14.0))
+                        })
+                        .child(label_el),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(("svg_comp_vis", cid.raw()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(3.0))
+                                .bg(if is_visible {
+                                    rgb(0x2c2e36)
+                                } else {
+                                    rgb(0x1a1c22)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session.toggle_component_visible(cid);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path(if is_visible { ICON_EYE } else { ICON_EYE_OFF })
+                                        .size(px(12.0))
+                                        .text_color(if is_visible {
+                                            rgb(0xd1d5db)
+                                        } else {
+                                            rgb(0x6b7280)
                                         }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path(if is_visible { ICON_EYE } else { ICON_EYE_OFF })
-                                            .size(px(12.0))
-                                            .text_color(if is_visible {
-                                                rgb(0xd1d5db)
-                                            } else {
-                                                rgb(0x6b7280)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("svg_comp_solo", cid.raw()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(3.0))
-                                    .bg(if is_solo {
-                                        rgb(0xca8a04)
-                                    } else {
-                                        rgb(0x2c2e36)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.session.toggle_solo(cid);
-                                            cx.notify();
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("svg_comp_solo", cid.raw()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(3.0))
+                                .bg(if is_solo {
+                                    rgb(0xca8a04)
+                                } else {
+                                    rgb(0x2c2e36)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session.toggle_solo(cid);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path(ICON_SOLO)
+                                        .size(px(12.0))
+                                        .text_color(if is_solo {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgb(0x9ca3af)
                                         }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path(ICON_SOLO)
-                                            .size(px(12.0))
-                                            .text_color(if is_solo {
-                                                rgb(0xffffff)
-                                            } else {
-                                                rgb(0x9ca3af)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("svg_comp_lock", cid.raw()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(3.0))
-                                    .bg(if is_locked {
-                                        rgb(0x991b1b)
-                                    } else {
-                                        rgb(0x2c2e36)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.session.toggle_lock(cid);
-                                            cx.notify();
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("svg_comp_lock", cid.raw()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(3.0))
+                                .bg(if is_locked {
+                                    rgb(0x991b1b)
+                                } else {
+                                    rgb(0x2c2e36)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session.toggle_lock(cid);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path(if is_locked { ICON_LOCK } else { ICON_UNLOCK })
+                                        .size(px(12.0))
+                                        .text_color(if is_locked {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgb(0x9ca3af)
                                         }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path(if is_locked { ICON_LOCK } else { ICON_UNLOCK })
-                                            .size(px(12.0))
-                                            .text_color(if is_locked {
-                                                rgb(0xffffff)
-                                            } else {
-                                                rgb(0x9ca3af)
-                                            }),
-                                    ),
-                            ),
-                    ),
-            );
+                                ),
+                        ),
+                );
+
+            if is_setup_mode && !is_renaming {
+                let ancestors_can = ancestors.clone();
+                let ancestors_over = ancestors;
+                let drag_label = label.clone();
+                let target_label = label;
+                row = row
+                    .on_drag(
+                        DraggedSvgComponent {
+                            component_id: cid,
+                            current_parent: comp.parent,
+                            label: drag_label,
+                        },
+                        |payload, _pos, _window, cx| cx.new(|_| payload.clone()),
+                    )
+                    .can_drop(move |any, _, _| {
+                        any.downcast_ref::<DraggedSvgComponent>().is_some_and(|p| {
+                            p.component_id != cid
+                                && p.current_parent != Some(cid)
+                                && !ancestors_can.contains(&p.component_id)
+                        })
+                    })
+                    .drag_over::<DraggedSvgComponent>(move |style, p, _, _| {
+                        if p.component_id != cid
+                            && p.current_parent != Some(cid)
+                            && !ancestors_over.contains(&p.component_id)
+                        {
+                            style.bg(rgb(0x1f355c)).border_color(rgb(0x60a5fa))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(
+                        move |this, payload: &DraggedSvgComponent, _, cx| {
+                            if this
+                                .session
+                                .reparent_component(payload.component_id, Some(cid))
+                            {
+                                this.session.collapsed_components.remove(&cid);
+                                this.status_message = Some(format!(
+                                    "Parented '{}' under '{}'",
+                                    payload.label, target_label
+                                ));
+                                cx.notify();
+                            }
+                        },
+                    ));
+            }
+
+            list = list.child(row);
+        }
+
+        // Draw-order bottom cue (also acts as Root drop target in Setup Mode).
+        if !self.session.rig.components.is_empty() {
+            let mut front_cue = div()
+                .id("svg_outliner_front_cue")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(rgb(0x14151a))
+                .border_1()
+                .border_color(rgb(0x23252e))
+                .text_xs()
+                .text_color(rgb(0x9ca3af))
+                .child("↓ Front · drawn last (on top)")
+                .when(is_setup_mode, |d| {
+                    d.child(div().text_color(rgb(0x4b5563)).child("Drop: Root"))
+                });
+
+            if is_setup_mode {
+                front_cue = front_cue
+                    .can_drop(|any, _, _| {
+                        any.downcast_ref::<DraggedSvgComponent>()
+                            .is_some_and(|p| p.current_parent.is_some())
+                    })
+                    .drag_over::<DraggedSvgComponent>(|style, payload, _, _| {
+                        if payload.current_parent.is_some() {
+                            style
+                                .bg(rgb(0x1f355c))
+                                .border_color(rgb(0x60a5fa))
+                                .text_color(rgb(0xe0f2fe))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(|this, payload: &DraggedSvgComponent, _, cx| {
+                        if this.session.reparent_component(payload.component_id, None) {
+                            this.status_message =
+                                Some(format!("Unparented '{}' to Root", payload.label));
+                            cx.notify();
+                        }
+                    }));
+            }
+            list = list.child(front_cue);
         }
 
         div()
@@ -1092,19 +1474,214 @@ impl SvgAnimStudioPanel {
             }
         }
 
-        let selected_summary = self
-            .session
-            .selected_component
-            .and_then(|cid| self.session.rig.component(cid))
-            .map_or_else(
-                || "No component selected".to_string(),
-                |c| {
-                    format!(
-                        "{} (pivot: {:.1}, {:.1})",
-                        c.label, c.pivot.x, c.pivot.y
+        let is_setup_mode = self.session.mode == SvgAnimEditorMode::Setup;
+        let selected_comp_section = if let Some(sel_cid) = self.session.selected_component
+            && let Some(comp) = self.session.rig.component(sel_cid)
+        {
+            let comp_label = comp.label.clone();
+            let SvgNodeBinding::BySvgId(ref svg_id) = comp.binding;
+            let svg_id_str = svg_id.clone();
+            let pivot = comp.pivot;
+            let cur_parent = comp.parent;
+            let parent_name = cur_parent
+                .and_then(|pid| self.session.rig.component(pid))
+                .map_or_else(|| "None (Root)".to_string(), |p| p.label.clone());
+
+            let mut parent_picker = div().flex().flex_col().gap(px(2.0)).pt(px(3.0));
+            if self.parent_picker_open && is_setup_mode {
+                if cur_parent.is_some() {
+                    parent_picker = parent_picker.child(
+                        div()
+                            .id("svg_insp_parent_root")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x23252e))
+                            .text_color(rgb(0xd1d5db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.session.reparent_component(sel_cid, None) {
+                                        this.parent_picker_open = false;
+                                        this.status_message = Some("Unparented to Root".into());
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("None (Root)"),
+                    );
+                }
+                for cand in &self.session.rig.components {
+                    let cand_id = cand.id;
+                    if !self.session.can_reparent_component(sel_cid, Some(cand_id)) {
+                        continue;
+                    }
+                    let cand_label = cand.label.clone();
+                    let cand_label_status = cand_label.clone();
+                    parent_picker = parent_picker.child(
+                        div()
+                            .id(("svg_insp_parent_cand", cand_id.raw()))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x23252e))
+                            .text_color(rgb(0xe5e7eb))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.session.reparent_component(sel_cid, Some(cand_id)) {
+                                        this.session.collapsed_components.remove(&cand_id);
+                                        this.parent_picker_open = false;
+                                        this.status_message = Some(format!(
+                                            "Parented under '{cand_label_status}'"
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(cand_label),
+                    );
+                }
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_color(rgb(0xf3f4f6))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(comp_label),
+                        )
+                        .child(
+                            div()
+                                .id("svg_insp_rename_comp")
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(0x2c2e36))
+                                .text_color(rgb(0xd1d5db))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.start_component_rename(sel_cid, window, cx);
+                                    }),
+                                )
+                                .child("Rename"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x9ca3af))
+                        .child(format!("SVG ID: #{svg_id_str}")),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x9ca3af))
+                        .child(format!("Pivot: ({:.1}, {:.1})", pivot.x, pivot.y)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_color(rgb(0xd1d5db))
+                                .child(format!("Parent: {parent_name}")),
+                        )
+                        .when(is_setup_mode, |row| {
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .when(cur_parent.is_some(), |btns| {
+                                        btns.child(
+                                            div()
+                                                .id("svg_insp_unparent")
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(rgb(0x374151))
+                                                .text_color(rgb(0xe5e7eb))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if this
+                                                            .session
+                                                            .reparent_component(sel_cid, None)
+                                                        {
+                                                            this.parent_picker_open = false;
+                                                            this.status_message = Some(
+                                                                "Unparented to Root".into(),
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                                .child("Unparent"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("svg_insp_change_parent")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(if self.parent_picker_open {
+                                                rgb(0x2563eb)
+                                            } else {
+                                                rgb(0x2c2e36)
+                                            })
+                                            .text_color(rgb(0xe5e7eb))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.parent_picker_open =
+                                                        !this.parent_picker_open;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Set"),
+                                    ),
+                            )
+                        }),
+                )
+                .when(!is_setup_mode, |d| {
+                    d.child(
+                        div()
+                            .text_color(rgb(0x6b7280))
+                            .child("Switch to Setup Mode to reparent"),
                     )
-                },
-            );
+                })
+                .when(self.parent_picker_open && is_setup_mode, |d| {
+                    d.child(parent_picker)
+                })
+        } else {
+            div()
+                .text_color(rgb(0x9ca3af))
+                .child("No component selected")
+        };
 
         let mut skins_box = div().flex().flex_col().gap(px(3.0));
         for skin in &self.session.rig.skins {
@@ -1166,19 +1743,19 @@ impl SvgAnimStudioPanel {
                 let ev_name = ev.name.clone();
                 let ev_kind = ev.kind;
                 let is_renaming = self
-                    .renaming_event
+                    .active_rename
                     .as_ref()
-                    .is_some_and(|r| r.event_index == ev_idx);
+                    .is_some_and(|r| r.target == InlineRenameTarget::Event(ev_idx));
 
                 let name_el = if is_renaming {
                     let fh = self
                         .rename_focus
                         .clone()
                         .unwrap_or_else(|| cx.focus_handle());
-                    let text_val = self
-                        .renaming_event
+                    let styled = self
+                        .active_rename
                         .as_ref()
-                        .map_or_else(String::new, |r| r.input.text().to_string());
+                        .map(|r| r.input.styled_text());
                     div()
                         .id(("svg_ev_rename_input", ev_idx))
                         .track_focus(&fh)
@@ -1193,27 +1770,9 @@ impl SvgAnimStudioPanel {
                         .text_color(rgb(0xffffff))
                         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                             cx.stop_propagation();
-                            if let Some(ref mut ren) = this.renaming_event {
-                                let (action, _) = ren.input.handle_key_down(ev, None);
-                                match action {
-                                    InlineInputAction::Commit => {
-                                        let idx = ren.event_index;
-                                        let new_name = ren.input.text().to_string();
-                                        this.renaming_event = None;
-                                        this.session.rename_event(idx, new_name);
-                                        cx.notify();
-                                    }
-                                    InlineInputAction::Cancel => {
-                                        this.renaming_event = None;
-                                        cx.notify();
-                                    }
-                                    InlineInputAction::Changed | InlineInputAction::None => {
-                                        cx.notify();
-                                    }
-                                }
-                            }
+                            this.handle_inline_rename_key(ev, cx);
                         }))
-                        .child(text_val)
+                        .when_some(styled, |d, s| d.child(s))
                 } else {
                     let name_for_ren = ev_name.clone();
                     div()
@@ -1227,14 +1786,7 @@ impl SvgAnimStudioPanel {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let fh = cx.focus_handle();
-                                window.focus(&fh, cx);
-                                this.rename_focus = Some(fh);
-                                this.renaming_event = Some(InlineEventRename {
-                                    event_index: ev_idx,
-                                    input: InlineTextInput::new(name_for_ren.clone()),
-                                });
-                                cx.notify();
+                                this.start_event_rename(ev_idx, name_for_ren.clone(), window, cx);
                             }),
                         )
                         .child(ev_name)
@@ -1304,7 +1856,7 @@ impl SvgAnimStudioPanel {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.renaming_event = None;
+                                        this.active_rename = None;
                                         this.session.delete_event(ev_idx);
                                         cx.notify();
                                     }),
@@ -1334,7 +1886,7 @@ impl SvgAnimStudioPanel {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Component Inspector"),
             )
-            .child(div().text_color(rgb(0xd1d5db)).child(selected_summary))
+            .child(selected_comp_section)
             .child(
                 div()
                     .pt(px(6.0))
@@ -1657,7 +2209,7 @@ impl SvgAnimStudioPanel {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.renaming_event = None;
+                                this.active_rename = None;
                                 this.session.select_clip(cid);
                                 cx.notify();
                             }),
@@ -1674,7 +2226,7 @@ impl SvgAnimStudioPanel {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.renaming_event = None;
+                                            this.active_rename = None;
                                             this.session.delete_clip(cid);
                                             cx.notify();
                                         }),
@@ -1696,7 +2248,7 @@ impl SvgAnimStudioPanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.renaming_event = None;
+                        this.active_rename = None;
                         this.session.create_new_clip(None, 1.0, 24);
                         cx.notify();
                     }),
@@ -1945,7 +2497,7 @@ impl SvgAnimStudioPanel {
                 }
                 if let Some(c_idx) = self.session.rig.component_index(sel_cid)
                     && let Some(binding) = cache.bindings.get(c_idx)
-                    && let Some(node_idx) = binding.node_index
+                    && binding.node_index.is_some()
                 {
                     let start_tf = preview
                         .pose
@@ -1953,8 +2505,13 @@ impl SvgAnimStudioPanel {
                         .get(c_idx)
                         .map_or(Transform2D::IDENTITY, |cp| cp.transform);
                     let start_pivot = self.session.rig.components[c_idx].pivot;
-                    let parent_delta =
-                        eval_parent_accumulated_delta(&doc, &preview.outputs, node_idx);
+                    let parent_delta = self.session.rig.components[c_idx]
+                        .parent
+                        .and_then(|pid| self.session.rig.component_index(pid))
+                        .and_then(|p_idx| cache.node_index(p_idx))
+                        .map_or(Affine2::IDENTITY, |p_node_idx| {
+                            eval_node_accumulated_delta(&doc, &preview.outputs, p_node_idx)
+                        });
                     let doc_to_local = invert_affine2_checked(parent_delta * binding.rest_world);
 
                     self.active_drag = Some(CanvasGizmoDrag {
@@ -2192,13 +2749,13 @@ impl SvgAnimStudioPanel {
     }
 }
 
-fn eval_parent_accumulated_delta(
+fn eval_node_accumulated_delta(
     doc: &SvgDocument,
     outputs: &[ResolvedNodeOutput],
     node_idx: u32,
 ) -> Affine2 {
     let mut chain = Vec::with_capacity(8);
-    let mut cur = doc.nodes.get(node_idx as usize).and_then(|n| n.parent);
+    let mut cur = Some(node_idx);
     while let Some(idx) = cur {
         chain.push(idx);
         cur = doc.nodes.get(idx as usize).and_then(|n| n.parent);
@@ -2991,6 +3548,14 @@ impl Render for SvgAnimStudioPanel {
             .flex_col()
             .size_full()
             .bg(rgb(0x111217))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.active_rename.is_none()
+                    && ev.keystroke.key.as_str() == "f2"
+                    && let Some(cid) = this.session.selected_component
+                {
+                    this.start_component_rename(cid, window, cx);
+                }
+            }))
             .child(self.render_top_toolbar(cx))
             .child(
                 div()

@@ -65,6 +65,7 @@ fn make_node(
 ) -> SvgNode {
     SvgNode {
         id: id.map(str::to_string),
+        label: None,
         parent,
         rest_transform,
         local_bounds: SvgRect::from_xywh(0.0, 0.0, 10.0, 10.0),
@@ -654,4 +655,160 @@ fn editor_solo_keeps_ancestors_and_descendants_visible() {
     assert!(out[1].visible); // g_arm (soloed)
     assert!(out[2].visible); // path_hand (descendant)
     assert!(!out[3].visible); // path_other (hidden)
+}
+
+#[test]
+fn from_svg_document_uses_original_labels_while_preserving_bindings_and_conventions() {
+    let svg = r##"
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+             viewBox="0 0 100 100">
+            <g id="g_body" inkscape:label="Hero Torso">
+                <rect id="rect_arm" data-name="Right Arm" x="10" y="10" width="20" height="20" fill="#ff0000"/>
+                <circle id="pivot:rect_arm" cx="12" cy="12" r="1" fill="#00ff00"/>
+                <rect id="slot:mouth/happy" inkscape:label="Happy Smile" x="20" y="20" width="5" height="5" fill="#0000ff"/>
+                <rect id="slot:mouth/sad" x="20" y="20" width="5" height="5" fill="#0000ff"/>
+            </g>
+        </svg>
+    "##;
+    let doc = replicant_svg::parse_svg(svg.as_bytes(), &replicant_svg::SvgLoadLimits::default())
+        .expect("parse svg");
+    let rig = SvgRigAsset::from_svg_document("Hero", "hero.svg", &doc);
+
+    let body = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("g_body".into()))
+        .expect("g_body");
+    assert_eq!(body.label, "Hero Torso");
+
+    let arm = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("rect_arm".into()))
+        .expect("rect_arm");
+    assert_eq!(arm.label, "Right Arm");
+    assert!((arm.pivot - Vec2::new(12.0, 12.0)).length() < 1e-2);
+
+    let mouth_happy = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("slot:mouth/happy".into()))
+        .expect("slot:mouth/happy");
+    assert_eq!(mouth_happy.label, "Happy Smile");
+
+    let mouth_sad = rig
+        .components
+        .iter()
+        .find(|c| c.binding == SvgNodeBinding::BySvgId("slot:mouth/sad".into()))
+        .expect("slot:mouth/sad");
+    assert_eq!(mouth_sad.label, "mouth/sad");
+
+    let slot = rig.slot_by_name("mouth").expect("mouth slot");
+    assert_eq!(slot.variants.len(), 2);
+}
+
+#[test]
+fn reparented_rig_hierarchy_inherits_transforms_with_zero_rest_jump() {
+    // SVG XML: `torso` (idx 0) and `arm` (idx 1) are siblings; `group_a` (idx 2) contains `hat` (idx 3).
+    let doc = make_doc(vec![
+        make_node(
+            Some("torso"),
+            None,
+            Affine2::from_translation(Vec2::new(10.0, 20.0)),
+            dummy_path_kind(),
+        ),
+        make_node(
+            Some("arm"),
+            None,
+            Affine2::from_translation(Vec2::new(30.0, 20.0)),
+            dummy_path_kind(),
+        ),
+        make_node(
+            Some("group_a"),
+            None,
+            Affine2::IDENTITY,
+            SvgNodeKind::Group {
+                has_isolation: false,
+                clip_path: None,
+            },
+        ),
+        make_node(
+            Some("hat"),
+            Some(2),
+            Affine2::from_translation(Vec2::new(10.0, 5.0)),
+            dummy_path_kind(),
+        ),
+    ]);
+
+    let mut rig = SvgRigAsset::from_svg_document("Hero", "hero.svg", &doc);
+    let c_torso = rig.components[0].id;
+    let c_arm = rig.components[1].id;
+    let c_group_a = rig.components[2].id;
+    let c_hat = rig.components[3].id;
+
+    // Reparent sibling `arm` under `torso`, and unparent `hat` from `group_a` to root.
+    rig.components[1].parent = Some(c_torso);
+    rig.components[3].parent = None;
+
+    // Round-trip through RON to verify persistence.
+    let ron = rig.to_ron_string().expect("serialize");
+    let rig = SvgRigAsset::from_ron_str(&ron).expect("deserialize");
+    assert_eq!(rig.component(c_arm).unwrap().parent, Some(c_torso));
+    assert_eq!(rig.component(c_hat).unwrap().parent, None);
+
+    let mut state = SvgRigRuntimeState::new(&rig);
+    state.sync_svg_generation(&rig, &doc, 1);
+    assert!(state.binding_cache().is_healthy());
+
+    // 1. Rest pose: zero visual jump (all emitted deltas are Identity).
+    let rest_out = state.resolve_to_outputs(&rig);
+    for out in rest_out {
+        assert!((out.transform.translation - Vec2::ZERO).length() < 1e-5);
+        assert!((out.transform.matrix2.x_axis - Vec2::X).length() < 1e-5);
+        assert!((out.transform.matrix2.y_axis - Vec2::Y).length() < 1e-5);
+    }
+
+    // 2. Translate `torso` by (+15, -5) and `group_a` by (+100, +50).
+    state.set_component_transform(&rig, c_torso, Transform2D::from_translation(Vec2::new(15.0, -5.0)));
+    state.set_component_transform(
+        &rig,
+        c_group_a,
+        Transform2D::from_translation(Vec2::new(100.0, 50.0)),
+    );
+    let outputs = state.resolve_to_outputs(&rig);
+
+    // Helper: simulate renderer's SVG-tree accumulation `E_svg(n) = E_svg(svg_parent) * O(n)`.
+    let eval_svg_eff = |node_idx: u32| -> Affine2 {
+        let mut chain = Vec::new();
+        let mut cur = Some(node_idx);
+        while let Some(i) = cur {
+            chain.push(i);
+            cur = doc.nodes[i as usize].parent;
+        }
+        chain.reverse();
+        let mut acc = Affine2::IDENTITY;
+        for i in chain {
+            if let Some(o) = outputs.iter().find(|o| o.node_index == i) {
+                acc *= o.transform;
+            }
+        }
+        acc
+    };
+
+    // `arm` (reparented under `torso`) inherits `torso`'s (+15, -5) delta!
+    let arm_eff = eval_svg_eff(1);
+    assert!((arm_eff.translation - Vec2::new(15.0, -5.0)).length() < 1e-4);
+
+    // `hat` (unparented from `group_a`) stays at (0, 0) despite `group_a` moving (+100, +50)!
+    let hat_eff = eval_svg_eff(3);
+    assert!((hat_eff.translation - Vec2::ZERO).length() < 1e-4);
+
+    // 3. Singular SVG parent (`group_a` scaled to 0) does not produce NaN/Inf on unparented `hat`.
+    state.set_component_transform(&rig, c_group_a, Transform2D::from_scale(Vec2::ZERO));
+    let singular_out = state.resolve_to_outputs(&rig);
+    let hat_out = singular_out.iter().find(|o| o.node_index == 3).unwrap();
+    assert!(hat_out.transform.translation.is_finite());
+    assert!(hat_out.transform.matrix2.x_axis.is_finite());
+    assert!(hat_out.transform.matrix2.y_axis.is_finite());
 }
