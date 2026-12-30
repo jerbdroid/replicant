@@ -4054,11 +4054,68 @@ impl EditorWorkspace {
     }
 
     fn render_play_config_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_colliders_in_play = self.host.borrow().show_colliders_in_play();
+        let (show_colliders_in_play, show_light_occluders_in_play, show_lights_in_play) = {
+            let h = self.host.borrow();
+            let resolved = h.debug_gizmo_prefs().resolve(DebugGizmoMode::Play);
+            (resolved.colliders, resolved.light_occluders, resolved.lights)
+        };
         let right_offset = if cfg!(target_os = "windows") || cfg!(target_os = "linux") {
             px(144.0)
         } else {
             px(10.0)
+        };
+
+        let render_toggle_row = |id: &'static str,
+                                 label: &'static str,
+                                 checked: bool,
+                                 on_toggle: Box<dyn Fn(&mut Self, &mut Context<Self>)>,
+                                 cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .mx(px(4.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x2d3544)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_toggle(this, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if checked {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x475569)
+                                })
+                                .bg(if checked {
+                                    rgb(0x3b82f6)
+                                } else {
+                                    rgb(0x161922)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .child(div().text_xs().text_color(rgb(0xe5e9f0)).child(label)),
+                )
         };
 
         div()
@@ -4076,59 +4133,55 @@ impl EditorWorkspace {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(menu_section_label("Play Configuration"))
-            .child(
-                div()
-                    .id("play-config-show-collision-debug")
-                    .mx(px(4.0))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x2d3544)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_play_colliders(cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .rounded(px(3.0))
-                                    .border_1()
-                                    .border_color(if show_colliders_in_play {
-                                        rgb(0x3b82f6)
-                                    } else {
-                                        rgb(0x475569)
-                                    })
-                                    .bg(if show_colliders_in_play {
-                                        rgb(0x3b82f6)
-                                    } else {
-                                        rgb(0x161922)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(rgb(0xffffff))
-                                    .child(if show_colliders_in_play { "✓" } else { "" }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xe5e9f0))
-                                    .child("Show Collision Debug"),
-                            ),
-                    ),
-            )
+            .child(render_toggle_row(
+                "play-config-show-collision-debug",
+                "Show Collision Debug",
+                show_colliders_in_play,
+                Box::new(|this, cx| {
+                    this.toggle_play_colliders(cx);
+                }),
+                cx,
+            ))
+            .child(render_toggle_row(
+                "play-config-show-light-occluders",
+                "Show Light Occluders",
+                show_light_occluders_in_play,
+                Box::new(|this, cx| {
+                    let current = this
+                        .host
+                        .borrow()
+                        .debug_gizmo_prefs()
+                        .resolve_raw(DebugGizmoMode::Play, DebugGizmoCategory::LightOccluders);
+                    this.host.borrow_mut().set_debug_gizmo_override(
+                        DebugGizmoMode::Play,
+                        DebugGizmoCategory::LightOccluders,
+                        Some(!current),
+                    );
+                    this.sync_debug_gizmos_session();
+                    this.notify_all(cx);
+                }),
+                cx,
+            ))
+            .child(render_toggle_row(
+                "play-config-show-lights",
+                "Show Lights",
+                show_lights_in_play,
+                Box::new(|this, cx| {
+                    let current = this
+                        .host
+                        .borrow()
+                        .debug_gizmo_prefs()
+                        .resolve_raw(DebugGizmoMode::Play, DebugGizmoCategory::Lights);
+                    this.host.borrow_mut().set_debug_gizmo_override(
+                        DebugGizmoMode::Play,
+                        DebugGizmoCategory::Lights,
+                        Some(!current),
+                    );
+                    this.sync_debug_gizmos_session();
+                    this.notify_all(cx);
+                }),
+                cx,
+            ))
     }
 
     fn render_hierarchy_context_menu(
