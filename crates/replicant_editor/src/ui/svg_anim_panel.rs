@@ -11,20 +11,26 @@ use glam::{Affine2, Vec2};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Bounds, ClipboardItem, ClipboardKind, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, PathPromptOptions,
-    Pixels, Render, Rgba, Styled, Window, canvas, div, point, px, rgb,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PathPromptOptions, Pixels, Render, Rgba, StatefulInteractiveElement, Styled,
+    Window, canvas, div, point, px, rgb, svg,
 };
 use replicant_svg::{
-    SvgContour, SvgDocument, SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgSegment,
-    parse_svg,
+    SvgContour, SvgDocument, SvgLoadLimits, SvgNodeKind, SvgPaintDef, SvgPaintOrder, SvgRect,
+    SvgSegment, parse_svg,
 };
 use replicant_svg_anim::{
-    ClipId, ResolvedNodeOutput, ResolvedRigCache, RigBindingDiagnostic, SvgAnimClip, SvgRigAsset,
+    ClipId, ComponentId, ResolvedNodeOutput, ResolvedRigCache, RigBindingDiagnostic, SvgAnimClip,
+    SvgRigAsset, Transform2D, invert_affine2_checked,
 };
 
 use crate::svg_anim::{
     SvgAnimEditorMode, SvgAnimEditorSession, SvgAnimTool, TimelineViewMode,
-    compute_component_gizmo_frame, pick_svg_components_at_doc_point,
+    compute_component_gizmo_frame, drag_pivot_in_local_space, pick_svg_components_at_doc_point,
+};
+use crate::ui::assets::{
+    ICON_EYE, ICON_EYE_OFF, ICON_LOCK, ICON_MOVE, ICON_PIVOT, ICON_ROTATE, ICON_SCALE, ICON_SELECT,
+    ICON_SOLO, ICON_UNLOCK,
 };
 
 /// Cached screen-to-SVG mapping from the most recent canvas layout pass (for click-to-pick).
@@ -72,6 +78,32 @@ impl CanvasViewportTransform {
     }
 }
 
+/// Axis lock for on-canvas Move / Scale gizmo drags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragAxis {
+    Free,
+    X,
+    Y,
+}
+
+/// Active interactive gizmo drag state on the SVG canvas.
+#[derive(Debug, Clone, Copy)]
+struct CanvasGizmoDrag {
+    component_id: ComponentId,
+    tool: SvgAnimTool,
+    axis: DragAxis,
+    start_doc_pt: Vec2,
+    pivot_doc: Vec2,
+    start_transform: Transform2D,
+    start_pivot: Vec2,
+    /// Inverse of the node's parent+rest transform (`(parent_eff_tf * rest_world)^-1`) for
+    /// converting document-space drag deltas into node-local coordinates.
+    doc_to_local: Option<Affine2>,
+    rest_world_inv: Option<Affine2>,
+    current_transform: Transform2D,
+    current_pivot: Vec2,
+}
+
 /// GPUI panel hosting an interactive [`SvgAnimEditorSession`].
 pub struct SvgAnimStudioPanel {
     pub session: SvgAnimEditorSession,
@@ -79,6 +111,7 @@ pub struct SvgAnimStudioPanel {
     rig_path: Option<PathBuf>,
     status_message: Option<String>,
     last_canvas_tf: Rc<RefCell<Option<CanvasViewportTransform>>>,
+    active_drag: Option<CanvasGizmoDrag>,
 }
 
 impl SvgAnimStudioPanel {
@@ -90,6 +123,7 @@ impl SvgAnimStudioPanel {
             rig_path: None,
             status_message: None,
             last_canvas_tf: Rc::new(RefCell::new(None)),
+            active_drag: None,
         }
     }
 
@@ -611,16 +645,29 @@ impl SvgAnimStudioPanel {
             );
         }
 
-        // Labeled SVG components with Solo & Lock controls.
+        // Labeled SVG components with hierarchy indentation and Eye / Solo / Lock icons.
         for comp in &self.session.rig.components {
             if active_only && !comp.default_visible {
                 continue;
             }
             let cid = comp.id;
             let is_selected = selected == Some(cid);
+            let is_visible = comp.default_visible;
             let is_locked = self.session.locked_components.contains(&cid);
             let is_solo = self.session.solo_components.contains(&cid);
             let label = comp.label.clone();
+
+            // Compute organizational nesting depth for clean indentation.
+            let mut depth = 0u32;
+            let mut cur_p = comp.parent;
+            while let Some(p_id) = cur_p {
+                depth += 1;
+                if depth >= 8 {
+                    break;
+                }
+                cur_p = self.session.rig.component(p_id).and_then(|c| c.parent);
+            }
+            let indent_px = 6.0 + (depth as f32) * 10.0;
 
             list = list.child(
                 div()
@@ -628,7 +675,9 @@ impl SvgAnimStudioPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(6.0))
+                    .gap(px(4.0))
+                    .pl(px(indent_px))
+                    .pr(px(4.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
                     .text_xs()
@@ -645,15 +694,65 @@ impl SvgAnimStudioPanel {
                             cx.notify();
                         }),
                     )
-                    .child(div().text_color(rgb(0xe5e7eb)).child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(if is_visible {
+                                rgb(0xe5e7eb)
+                            } else {
+                                rgb(0x6b7280)
+                            })
+                            .child(label),
+                    )
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.0))
+                            .items_center()
+                            .gap(px(3.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(("svg_comp_vis", cid.raw()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .bg(if is_visible {
+                                        rgb(0x2c2e36)
+                                    } else {
+                                        rgb(0x1a1c22)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.session.toggle_component_visible(cid);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(if is_visible { ICON_EYE } else { ICON_EYE_OFF })
+                                            .size(px(12.0))
+                                            .text_color(if is_visible {
+                                                rgb(0xd1d5db)
+                                            } else {
+                                                rgb(0x6b7280)
+                                            }),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id(("svg_comp_solo", cid.raw()))
-                                    .px(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
                                     .rounded(px(3.0))
                                     .bg(if is_solo {
                                         rgb(0xca8a04)
@@ -663,16 +762,30 @@ impl SvgAnimStudioPanel {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.session.toggle_solo(cid);
                                             cx.notify();
                                         }),
                                     )
-                                    .child("S"),
+                                    .child(
+                                        svg()
+                                            .path(ICON_SOLO)
+                                            .size(px(12.0))
+                                            .text_color(if is_solo {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x9ca3af)
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id(("svg_comp_lock", cid.raw()))
-                                    .px(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
                                     .rounded(px(3.0))
                                     .bg(if is_locked {
                                         rgb(0x991b1b)
@@ -682,11 +795,21 @@ impl SvgAnimStudioPanel {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.session.toggle_lock(cid);
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if is_locked { "L" } else { "U" }),
+                                    .child(
+                                        svg()
+                                            .path(if is_locked { ICON_LOCK } else { ICON_UNLOCK })
+                                            .size(px(12.0))
+                                            .text_color(if is_locked {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0x9ca3af)
+                                            }),
+                                    ),
                             ),
                     ),
             );
@@ -695,7 +818,7 @@ impl SvgAnimStudioPanel {
         div()
             .flex()
             .flex_col()
-            .w(px(230.0))
+            .w(px(250.0))
             .h_full()
             .bg(rgb(0x18191e))
             .border_r_1()
@@ -735,7 +858,14 @@ impl SvgAnimStudioPanel {
                             .child("Active"),
                     ),
             )
-            .child(list)
+            .child(
+                div()
+                    .id("svg_outliner_scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -968,24 +1098,93 @@ impl SvgAnimStudioPanel {
             .child(slot_lanes)
     }
 
-    fn handle_canvas_click(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn handle_canvas_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let Some(tf) = *self.last_canvas_tf.borrow() else {
             return;
         };
-        let Some(ref doc) = self.session.doc else {
+        let Some(doc) = self.session.doc.clone() else {
             return;
         };
         let Some(preview) = self.session.evaluate_preview() else {
             return;
         };
         let mut cache = ResolvedRigCache::new();
-        cache.rebuild(&self.session.rig, doc, self.session.svg_generation);
+        cache.rebuild(&self.session.rig, &doc, self.session.svg_generation);
 
-        let locked: Vec<_> = self.session.locked_components.iter().copied().collect();
         let doc_pt = tf.screen_to_doc(event.position);
+        let screen_pt = Vec2::new(f32::from(event.position.x), f32::from(event.position.y));
+        let tool = self.session.tool;
+
+        // If a transform/pivot tool is active and a component is selected, check gizmo handles first.
+        if tool != SvgAnimTool::Select
+            && let Some(sel_cid) = self.session.selected_component
+            && !self.session.locked_components.contains(&sel_cid)
+            && let Some(gizmo) =
+                compute_component_gizmo_frame(&self.session.rig, &doc, &cache, &preview.outputs, sel_cid)
+        {
+            let pivot_screen = {
+                let p = tf.doc_to_screen(gizmo.pivot_doc);
+                Vec2::new(f32::from(p.x), f32::from(p.y))
+            };
+            let hit_axis = hit_test_gizmo_handle(tool, pivot_screen, gizmo.axis_x, gizmo.axis_y, screen_pt);
+
+            // Start drag if user clicked on a gizmo handle OR clicked inside the selected component.
+            let locked: Vec<_> = self.session.locked_components.iter().copied().collect();
+            let clicked_selected = pick_svg_components_at_doc_point(
+                &self.session.rig,
+                &doc,
+                &cache,
+                &preview.outputs,
+                &locked,
+                doc_pt,
+            )
+            .iter()
+            .any(|h| h.component_id == sel_cid);
+
+            if let Some(axis) = hit_axis.or_else(|| clicked_selected.then_some(DragAxis::Free)) {
+                if tool == SvgAnimTool::Pivot {
+                    self.session.set_mode(SvgAnimEditorMode::Setup);
+                } else {
+                    self.session.set_mode(SvgAnimEditorMode::Animate);
+                }
+                if let Some(c_idx) = self.session.rig.component_index(sel_cid)
+                    && let Some(binding) = cache.bindings.get(c_idx)
+                    && let Some(node_idx) = binding.node_index
+                {
+                    let start_tf = preview
+                        .pose
+                        .components
+                        .get(c_idx)
+                        .map_or(Transform2D::IDENTITY, |cp| cp.transform);
+                    let start_pivot = self.session.rig.components[c_idx].pivot;
+                    let parent_delta =
+                        eval_parent_accumulated_delta(&doc, &preview.outputs, node_idx);
+                    let doc_to_local = invert_affine2_checked(parent_delta * binding.rest_world);
+
+                    self.active_drag = Some(CanvasGizmoDrag {
+                        component_id: sel_cid,
+                        tool,
+                        axis,
+                        start_doc_pt: doc_pt,
+                        pivot_doc: gizmo.pivot_doc,
+                        start_transform: start_tf,
+                        start_pivot,
+                        doc_to_local,
+                        rest_world_inv: binding.rest_world_inv,
+                        current_transform: start_tf,
+                        current_pivot: start_pivot,
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // Otherwise perform click-to-pick selection.
+        let locked: Vec<_> = self.session.locked_components.iter().copied().collect();
         let hits = pick_svg_components_at_doc_point(
             &self.session.rig,
-            doc,
+            &doc,
             &cache,
             &preview.outputs,
             &locked,
@@ -1000,11 +1199,141 @@ impl SvgAnimStudioPanel {
         }
     }
 
+    fn handle_canvas_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.active_drag else {
+            return;
+        };
+        let Some(tf) = *self.last_canvas_tf.borrow() else {
+            return;
+        };
+        let cur_doc = tf.screen_to_doc(event.position);
+        let doc_delta = cur_doc - drag.start_doc_pt;
+
+        match drag.tool {
+            SvgAnimTool::Pivot => {
+                let new_pivot =
+                    drag_pivot_in_local_space(drag.rest_world_inv, drag.start_pivot, doc_delta);
+                drag.current_pivot = new_pivot;
+                if let Some(c) = self
+                    .session
+                    .rig
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == drag.component_id)
+                {
+                    c.pivot = new_pivot;
+                }
+                self.status_message =
+                    Some(format!("Pivot: ({:.1}, {:.1})", new_pivot.x, new_pivot.y));
+            }
+            SvgAnimTool::Move => {
+                let local_delta = drag
+                    .doc_to_local
+                    .map_or(doc_delta, |inv| inv.transform_vector2(doc_delta));
+                let constrained = match drag.axis {
+                    DragAxis::Free => local_delta,
+                    DragAxis::X => Vec2::new(local_delta.x, 0.0),
+                    DragAxis::Y => Vec2::new(0.0, local_delta.y),
+                };
+                let mut next = drag.start_transform;
+                next.translation = drag.start_transform.translation + constrained;
+                drag.current_transform = next;
+                self.session
+                    .unkeyed_transforms
+                    .insert(drag.component_id, next);
+                self.status_message = Some(format!(
+                    "Move: ({:.1}, {:.1})",
+                    next.translation.x, next.translation.y
+                ));
+            }
+            SvgAnimTool::Rotate => {
+                let a0 = drag.start_doc_pt - drag.pivot_doc;
+                let a1 = cur_doc - drag.pivot_doc;
+                let delta_angle = if a0.length_squared() > 1e-6 && a1.length_squared() > 1e-6 {
+                    a1.y.atan2(a1.x) - a0.y.atan2(a0.x)
+                } else {
+                    0.0
+                };
+                let mut next = drag.start_transform;
+                next.rotation = drag.start_transform.rotation + delta_angle;
+                drag.current_transform = next;
+                self.session
+                    .unkeyed_transforms
+                    .insert(drag.component_id, next);
+                self.status_message =
+                    Some(format!("Rotate: {:.1}°", next.rotation.to_degrees()));
+            }
+            SvgAnimTool::Scale => {
+                let start_len = (drag.start_doc_pt - drag.pivot_doc).length().max(4.0);
+                let cur_len = (cur_doc - drag.pivot_doc).length().max(0.2);
+                let ratio = (cur_len / start_len).clamp(0.05, 10.0);
+                let mut next = drag.start_transform;
+                next.scale = match drag.axis {
+                    DragAxis::Free => drag.start_transform.scale * ratio,
+                    DragAxis::X => Vec2::new(
+                        drag.start_transform.scale.x * ratio,
+                        drag.start_transform.scale.y,
+                    ),
+                    DragAxis::Y => Vec2::new(
+                        drag.start_transform.scale.x,
+                        drag.start_transform.scale.y * ratio,
+                    ),
+                };
+                drag.current_transform = next;
+                self.session
+                    .unkeyed_transforms
+                    .insert(drag.component_id, next);
+                self.status_message =
+                    Some(format!("Scale: ({:.2}, {:.2})", next.scale.x, next.scale.y));
+            }
+            SvgAnimTool::Select => {}
+        }
+
+        self.active_drag = Some(drag);
+        cx.notify();
+    }
+
+    fn handle_canvas_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        match drag.tool {
+            SvgAnimTool::Pivot => {
+                // Restore start_pivot briefly so `set_component_pivot` records the full undo delta.
+                if let Some(c) = self
+                    .session
+                    .rig
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == drag.component_id)
+                {
+                    c.pivot = drag.start_pivot;
+                }
+                self.session
+                    .set_component_pivot(drag.component_id, drag.current_pivot);
+            }
+            SvgAnimTool::Move | SvgAnimTool::Rotate | SvgAnimTool::Scale => {
+                if self.session.auto_key {
+                    self.session.unkeyed_transforms.remove(&drag.component_id);
+                    self.session
+                        .edit_component_transform(drag.component_id, drag.current_transform);
+                } else {
+                    self.session
+                        .unkeyed_transforms
+                        .insert(drag.component_id, drag.current_transform);
+                }
+            }
+            SvgAnimTool::Select => {}
+        }
+        cx.notify();
+    }
+
     fn render_svg_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let doc = self.session.doc.clone();
         let doc_for_layout = doc.clone();
         let rig = self.session.rig.clone();
         let selected = self.session.selected_component;
+        let active_tool = self.session.tool;
         let svg_gen = self.session.svg_generation;
         let preview = self.session.evaluate_preview();
         let tf_slot = Rc::clone(&self.last_canvas_tf);
@@ -1022,7 +1351,16 @@ impl SvgAnimStudioPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev, _, cx| {
-                    this.handle_canvas_click(ev, cx);
+                    this.handle_canvas_mouse_down(ev, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev, _, cx| {
+                this.handle_canvas_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, _, cx| {
+                    this.handle_canvas_mouse_up(ev, cx);
                 }),
             )
             .child(
@@ -1049,12 +1387,87 @@ impl SvgAnimStudioPanel {
                             svg_gen,
                             outputs,
                             selected,
+                            active_tool,
                         );
                     },
                 )
                 .size_full(),
             )
     }
+}
+
+fn eval_parent_accumulated_delta(
+    doc: &SvgDocument,
+    outputs: &[ResolvedNodeOutput],
+    node_idx: u32,
+) -> Affine2 {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = doc.nodes.get(node_idx as usize).and_then(|n| n.parent);
+    while let Some(idx) = cur {
+        chain.push(idx);
+        cur = doc.nodes.get(idx as usize).and_then(|n| n.parent);
+    }
+    chain.reverse();
+    let mut acc = Affine2::IDENTITY;
+    for idx in chain {
+        if let Some(out) = outputs.iter().find(|o| o.node_index == idx) {
+            acc *= out.transform;
+        }
+    }
+    acc
+}
+
+fn hit_test_gizmo_handle(
+    tool: SvgAnimTool,
+    pivot_px: Vec2,
+    axis_x: Vec2,
+    axis_y: Vec2,
+    cursor_px: Vec2,
+) -> Option<DragAxis> {
+    let rel = cursor_px - pivot_px;
+    let dist = rel.length();
+    match tool {
+        SvgAnimTool::Move | SvgAnimTool::Scale => {
+            if dist <= 12.0 {
+                return Some(DragAxis::Free);
+            }
+            let stem_len = 48.0f32;
+            let x_end = pivot_px + axis_x * stem_len;
+            let y_end = pivot_px + axis_y * stem_len;
+            if dist_point_to_segment(cursor_px, pivot_px, x_end) <= 9.0 {
+                return Some(DragAxis::X);
+            }
+            if dist_point_to_segment(cursor_px, pivot_px, y_end) <= 9.0 {
+                return Some(DragAxis::Y);
+            }
+            None
+        }
+        SvgAnimTool::Rotate => {
+            if (dist - 40.0).abs() <= 14.0 || dist <= 48.0 {
+                Some(DragAxis::Free)
+            } else {
+                None
+            }
+        }
+        SvgAnimTool::Pivot => {
+            if dist <= 22.0 {
+                Some(DragAxis::Free)
+            } else {
+                None
+            }
+        }
+        SvgAnimTool::Select => None,
+    }
+}
+
+fn dist_point_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
 }
 
 fn resolve_paint_rgba(doc: &SvgDocument, paint_index: u16, opacity: f32) -> Option<[f32; 4]> {
@@ -1136,6 +1549,7 @@ fn paint_svg_document_preview(
     svg_gen: u64,
     outputs: &[ResolvedNodeOutput],
     selected: Option<replicant_svg_anim::ComponentId>,
+    active_tool: SvgAnimTool,
 ) {
     // 1. Paint subtle viewBox artboard backdrop & border.
     let vb = if !doc.view_box.is_empty() {
@@ -1266,21 +1680,153 @@ fn paint_svg_document_preview(
         }
     }
 
-    // 3. Draw selected component highlight & node-local pivot crosshair.
+    // 3. Draw selected component bounding box & interactive tool gizmo.
     if let Some(sel_cid) = selected {
         let mut cache = ResolvedRigCache::new();
         cache.rebuild(rig, doc, svg_gen);
-        if let Some(gizmo) = compute_component_gizmo_frame(rig, doc, &cache, outputs, sel_cid) {
-            let pivot_px = tf.doc_to_screen(gizmo.pivot_doc);
-            let arm = px(8.0);
-            let mut cross = PathBuilder::stroke(px(1.5));
-            cross.move_to(point(pivot_px.x - arm, pivot_px.y));
-            cross.line_to(point(pivot_px.x + arm, pivot_px.y));
-            cross.move_to(point(pivot_px.x, pivot_px.y - arm));
-            cross.line_to(point(pivot_px.x, pivot_px.y + arm));
-            if let Ok(path) = cross.build() {
-                window.paint_path(path, rgba_to_hsla([0.98, 0.75, 0.14, 1.0]));
+
+        // Selection bounding box (including descendants if a `<g>` group is selected).
+        if let Some(c_idx) = rig.component_index(sel_cid)
+            && let Some(sel_node_idx) = cache.node_index(c_idx)
+        {
+            let mut sel_bounds = SvgRect::EMPTY;
+            for (i, node) in nodes.iter().enumerate() {
+                let mut cur = Some(i as u32);
+                let mut in_subtree = false;
+                while let Some(idx) = cur {
+                    if idx == sel_node_idx {
+                        in_subtree = true;
+                        break;
+                    }
+                    cur = nodes.get(idx as usize).and_then(|n| n.parent);
+                }
+                if in_subtree && !node.local_bounds.is_empty() {
+                    let b = node
+                        .local_bounds
+                        .transform_aabb(eff_tf[i] * rest_world[i]);
+                    sel_bounds.include_rect(b);
+                }
             }
+            if !sel_bounds.is_empty() {
+                let p0 = tf.doc_to_screen(sel_bounds.min);
+                let p1 = tf.doc_to_screen(sel_bounds.max);
+                let mut rect = PathBuilder::stroke(px(1.25));
+                rect.move_to(p0);
+                rect.line_to(point(p1.x, p0.y));
+                rect.line_to(p1);
+                rect.line_to(point(p0.x, p1.y));
+                rect.close();
+                if let Ok(path) = rect.build() {
+                    window.paint_path(path, rgba_to_hsla([0.22, 0.74, 0.97, 0.85]));
+                }
+            }
+        }
+
+        if let Some(gizmo) = compute_component_gizmo_frame(rig, doc, &cache, outputs, sel_cid) {
+            paint_active_tool_gizmo(window, tf, gizmo.pivot_doc, gizmo.axis_x, gizmo.axis_y, active_tool);
+        }
+    }
+}
+
+fn paint_active_tool_gizmo(
+    window: &mut Window,
+    tf: CanvasViewportTransform,
+    pivot_doc: Vec2,
+    axis_x: Vec2,
+    axis_y: Vec2,
+    tool: SvgAnimTool,
+) {
+    let p_pt = tf.doc_to_screen(pivot_doc);
+    let p = Vec2::new(f32::from(p_pt.x), f32::from(p_pt.y));
+
+    let paint_line = |window: &mut Window, a: Vec2, b: Vec2, width: f32, color: [f32; 4]| {
+        let mut pb = PathBuilder::stroke(px(width));
+        pb.move_to(point(px(a.x), px(a.y)));
+        pb.line_to(point(px(b.x), px(b.y)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, rgba_to_hsla(color));
+        }
+    };
+
+    let paint_square = |window: &mut Window, center: Vec2, half: f32, color: [f32; 4]| {
+        let mut pb = PathBuilder::fill();
+        pb.move_to(point(px(center.x - half), px(center.y - half)));
+        pb.line_to(point(px(center.x + half), px(center.y - half)));
+        pb.line_to(point(px(center.x + half), px(center.y + half)));
+        pb.line_to(point(px(center.x - half), px(center.y + half)));
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, rgba_to_hsla(color));
+        }
+    };
+
+    let paint_circle = |window: &mut Window, center: Vec2, radius: f32, width: f32, color: [f32; 4]| {
+        const SEGS: usize = 36;
+        let mut pb = PathBuilder::stroke(px(width));
+        for s in 0..=SEGS {
+            let a = (s as f32 / SEGS as f32) * std::f32::consts::TAU;
+            let pt = center + Vec2::new(a.cos(), a.sin()) * radius;
+            if s == 0 {
+                pb.move_to(point(px(pt.x), px(pt.y)));
+            } else {
+                pb.line_to(point(px(pt.x), px(pt.y)));
+            }
+        }
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, rgba_to_hsla(color));
+        }
+    };
+
+    let red = [0.94, 0.27, 0.27, 1.0];
+    let green = [0.20, 0.83, 0.45, 1.0];
+    let yellow = [0.98, 0.78, 0.16, 1.0];
+    let cyan = [0.22, 0.74, 0.97, 1.0];
+    let magenta = [0.92, 0.35, 0.85, 1.0];
+
+    match tool {
+        SvgAnimTool::Move => {
+            let len = 48.0;
+            let x_end = p + axis_x * len;
+            let y_end = p + axis_y * len;
+            paint_line(window, p, x_end, 2.5, red);
+            paint_line(window, p, y_end, 2.5, green);
+            // Arrowheads.
+            let x_perp = Vec2::new(-axis_x.y, axis_x.x);
+            let y_perp = Vec2::new(-axis_y.y, axis_y.x);
+            paint_line(window, x_end, x_end - axis_x * 9.0 + x_perp * 4.5, 2.0, red);
+            paint_line(window, x_end, x_end - axis_x * 9.0 - x_perp * 4.5, 2.0, red);
+            paint_line(window, y_end, y_end - axis_y * 9.0 + y_perp * 4.5, 2.0, green);
+            paint_line(window, y_end, y_end - axis_y * 9.0 - y_perp * 4.5, 2.0, green);
+            paint_square(window, p, 4.5, yellow);
+        }
+        SvgAnimTool::Rotate => {
+            let radius = 40.0;
+            paint_circle(window, p, radius, 2.2, cyan);
+            paint_line(window, p, p + axis_x * radius, 2.0, yellow);
+            paint_square(window, p + axis_x * radius, 3.5, yellow);
+            paint_square(window, p, 3.0, cyan);
+        }
+        SvgAnimTool::Scale => {
+            let len = 44.0;
+            let x_end = p + axis_x * len;
+            let y_end = p + axis_y * len;
+            paint_line(window, p, x_end, 2.5, red);
+            paint_line(window, p, y_end, 2.5, green);
+            paint_square(window, x_end, 4.5, red);
+            paint_square(window, y_end, 4.5, green);
+            paint_square(window, p, 4.5, yellow);
+        }
+        SvgAnimTool::Pivot => {
+            paint_circle(window, p, 10.0, 2.0, magenta);
+            paint_circle(window, p, 4.0, 1.5, yellow);
+            paint_line(window, p - Vec2::new(16.0, 0.0), p + Vec2::new(16.0, 0.0), 1.5, yellow);
+            paint_line(window, p - Vec2::new(0.0, 16.0), p + Vec2::new(0.0, 16.0), 1.5, yellow);
+        }
+        SvgAnimTool::Select => {
+            paint_circle(window, p, 4.5, 1.5, yellow);
+            paint_line(window, p - Vec2::new(7.0, 0.0), p + Vec2::new(7.0, 0.0), 1.2, yellow);
+            paint_line(window, p - Vec2::new(0.0, 7.0), p + Vec2::new(0.0, 7.0), 1.2, yellow);
         }
     }
 }
@@ -1321,17 +1867,20 @@ impl Render for SvgAnimStudioPanel {
                                     .text_color(rgb(0xe5e7eb))
                                     .children(
                                         [
-                                            ("Select", SvgAnimTool::Select),
-                                            ("Move", SvgAnimTool::Move),
-                                            ("Rotate", SvgAnimTool::Rotate),
-                                            ("Scale", SvgAnimTool::Scale),
-                                            ("Pivot (P)", SvgAnimTool::Pivot),
+                                            ("Select", ICON_SELECT, SvgAnimTool::Select),
+                                            ("Move", ICON_MOVE, SvgAnimTool::Move),
+                                            ("Rotate", ICON_ROTATE, SvgAnimTool::Rotate),
+                                            ("Scale", ICON_SCALE, SvgAnimTool::Scale),
+                                            ("Pivot", ICON_PIVOT, SvgAnimTool::Pivot),
                                         ]
                                         .into_iter()
                                         .enumerate()
-                                        .map(|(idx, (name, t))| {
+                                        .map(|(idx, (name, icon_path, t))| {
                                             div()
                                                 .id(("svg_tool", idx))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
                                                 .px(px(7.0))
                                                 .py(px(3.0))
                                                 .rounded(px(4.0))
@@ -1345,8 +1894,18 @@ impl Render for SvgAnimStudioPanel {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
                                                         this.session.tool = t;
+                                                        if t == SvgAnimTool::Pivot {
+                                                            this.session
+                                                                .set_mode(SvgAnimEditorMode::Setup);
+                                                        }
                                                         cx.notify();
                                                     }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path(icon_path)
+                                                        .size(px(12.0))
+                                                        .text_color(rgb(0xe5e7eb)),
                                                 )
                                                 .child(name)
                                         }),

@@ -305,12 +305,52 @@ impl SvgRigRuntimeState {
         true
     }
 
-    /// Activates non-destructive editor Solo mode: only `solo_components` have
-    /// `editor_override = Some(true)` and all others have `Some(false)`.
+    /// Activates non-destructive editor Solo mode: keeps every soloed component,
+    /// its ancestors (so SVG hierarchy propagation does not clip a soloed child),
+    /// and its descendants (so soloing a `<g>` group displays its contents) visible,
+    /// while hiding all other components via `editor_override = Some(false)`.
     pub fn set_editor_solo(&mut self, rig: &SvgRigAsset, solo_components: &[ComponentId]) {
-        for (c_idx, comp) in rig.components.iter().enumerate() {
-            let is_solo = solo_components.contains(&comp.id);
-            let target = Some(is_solo);
+        let mut keep_visible = vec![false; rig.components.len()];
+
+        // 1. Mark soloed components and their ancestors.
+        for &solo_id in solo_components {
+            let mut cur = Some(solo_id);
+            let mut guard = 0usize;
+            while let Some(cid) = cur {
+                guard += 1;
+                if guard > rig.components.len() {
+                    break;
+                }
+                let Some(idx) = rig.component_index(cid) else {
+                    break;
+                };
+                keep_visible[idx] = true;
+                cur = rig.components[idx].parent;
+            }
+        }
+
+        // 2. Mark descendants of any soloed component.
+        for (idx, comp) in rig.components.iter().enumerate() {
+            if keep_visible[idx] {
+                continue;
+            }
+            let mut cur = comp.parent;
+            let mut guard = 0usize;
+            while let Some(p_id) = cur {
+                guard += 1;
+                if guard > rig.components.len() {
+                    break;
+                }
+                if solo_components.contains(&p_id) {
+                    keep_visible[idx] = true;
+                    break;
+                }
+                cur = rig.component(p_id).and_then(|c| c.parent);
+            }
+        }
+
+        for (c_idx, keep) in keep_visible.into_iter().enumerate() {
+            let target = Some(keep);
             if self.visibility[c_idx].editor_override != target {
                 self.visibility[c_idx].editor_override = target;
                 self.dirty[c_idx].insert(ComponentDirtyFlags::VISIBILITY);

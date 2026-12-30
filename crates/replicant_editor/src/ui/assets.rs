@@ -28,6 +28,12 @@ pub const ICON_SCENE: &str = "icons/scene.svg";
 pub const ICON_CODE: &str = "icons/code.svg";
 pub const ICON_SPLIT: &str = "icons/split.svg";
 pub const ICON_INPUT: &str = "icons/input.svg";
+pub const ICON_EYE: &str = "icons/eye.svg";
+pub const ICON_EYE_OFF: &str = "icons/eye-off.svg";
+pub const ICON_SOLO: &str = "icons/solo.svg";
+pub const ICON_LOCK: &str = "icons/lock.svg";
+pub const ICON_UNLOCK: &str = "icons/unlock.svg";
+pub const ICON_PIVOT: &str = "icons/pivot.svg";
 pub const ICON_REPLICANT_LOGO: &str = "replicant_logo.png";
 
 const HIERARCHY_SVG: &[u8] = include_bytes!("../../assets/icons/hierarchy.svg");
@@ -54,6 +60,12 @@ const SCENE_SVG: &[u8] = include_bytes!("../../assets/icons/scene.svg");
 const CODE_SVG: &[u8] = include_bytes!("../../assets/icons/code.svg");
 const SPLIT_SVG: &[u8] = include_bytes!("../../assets/icons/split.svg");
 const INPUT_SVG: &[u8] = include_bytes!("../../assets/icons/input.svg");
+const EYE_SVG: &[u8] = include_bytes!("../../assets/icons/eye.svg");
+const EYE_OFF_SVG: &[u8] = include_bytes!("../../assets/icons/eye-off.svg");
+const SOLO_SVG: &[u8] = include_bytes!("../../assets/icons/solo.svg");
+const LOCK_SVG: &[u8] = include_bytes!("../../assets/icons/lock.svg");
+const UNLOCK_SVG: &[u8] = include_bytes!("../../assets/icons/unlock.svg");
+const PIVOT_SVG: &[u8] = include_bytes!("../../assets/icons/pivot.svg");
 const REPLICANT_LOGO_PNG: &[u8] = include_bytes!("../../assets/replicant_logo.png");
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
@@ -81,6 +93,12 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_CODE, CODE_SVG),
     (ICON_SPLIT, SPLIT_SVG),
     (ICON_INPUT, INPUT_SVG),
+    (ICON_EYE, EYE_SVG),
+    (ICON_EYE_OFF, EYE_OFF_SVG),
+    (ICON_SOLO, SOLO_SVG),
+    (ICON_LOCK, LOCK_SVG),
+    (ICON_UNLOCK, UNLOCK_SVG),
+    (ICON_PIVOT, PIVOT_SVG),
 ];
 
 /// In-memory [`AssetSource`] serving compile-time embedded editor SVG icons.

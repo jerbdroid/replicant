@@ -581,3 +581,77 @@ fn rig_validation_catches_slot_skin_and_hierarchy_errors() {
         component: c_missing,
     }));
 }
+
+#[test]
+fn editor_solo_keeps_ancestors_and_descendants_visible() {
+    let doc = make_doc(vec![
+        make_node(Some("layer1"), None, Affine2::IDENTITY, dummy_group_kind()),
+        make_node(Some("g_arm"), Some(0), Affine2::IDENTITY, dummy_group_kind()),
+        make_node(Some("path_hand"), Some(1), Affine2::IDENTITY, dummy_path_kind()),
+        make_node(Some("path_other"), Some(0), Affine2::IDENTITY, dummy_path_kind()),
+    ]);
+
+    let c_layer = ComponentId::new(1);
+    let c_arm = ComponentId::new(2);
+    let c_hand = ComponentId::new(3);
+    let c_other = ComponentId::new(4);
+
+    let mut rig = SvgRigAsset::new("Nested", "nested.svg");
+    rig.components = vec![
+        SvgRigComponent {
+            id: c_layer,
+            label: "layer1".into(),
+            binding: SvgNodeBinding::BySvgId("layer1".into()),
+            parent: None,
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_arm,
+            label: "g_arm".into(),
+            binding: SvgNodeBinding::BySvgId("g_arm".into()),
+            parent: Some(c_layer),
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_hand,
+            label: "path_hand".into(),
+            binding: SvgNodeBinding::BySvgId("path_hand".into()),
+            parent: Some(c_arm),
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+        SvgRigComponent {
+            id: c_other,
+            label: "path_other".into(),
+            binding: SvgNodeBinding::BySvgId("path_other".into()),
+            parent: Some(c_layer),
+            pivot: Vec2::ZERO,
+            default_visible: true,
+            tags: Vec::new(),
+        },
+    ];
+
+    let mut state = SvgRigRuntimeState::new(&rig);
+    state.sync_svg_generation(&rig, &doc, 1);
+
+    // Soloing leaf `path_hand` keeps ancestors (`layer1`, `g_arm`) visible and hides `path_other`.
+    state.set_editor_solo(&rig, &[c_hand]);
+    let out = state.resolve_to_outputs(&rig);
+    assert!(out[0].visible); // layer1 (ancestor)
+    assert!(out[1].visible); // g_arm (ancestor)
+    assert!(out[2].visible); // path_hand (soloed)
+    assert!(!out[3].visible); // path_other (hidden)
+
+    // Soloing group `g_arm` keeps ancestor `layer1` AND descendant `path_hand` visible, hides `path_other`.
+    state.set_editor_solo(&rig, &[c_arm]);
+    let out = state.resolve_to_outputs(&rig);
+    assert!(out[0].visible); // layer1 (ancestor)
+    assert!(out[1].visible); // g_arm (soloed)
+    assert!(out[2].visible); // path_hand (descendant)
+    assert!(!out[3].visible); // path_other (hidden)
+}

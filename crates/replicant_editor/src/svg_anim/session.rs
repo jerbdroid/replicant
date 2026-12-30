@@ -8,8 +8,8 @@ use replicant_svg::SvgDocument;
 use replicant_svg_anim::{
     ClipId, ComponentId, Interpolation, LayerBlendMode, PreviewOutput, RigBindingDiagnostic,
     RotationMode, SkinId, SlotId, SvgAnimClip, SvgAnimEvent, SvgAnimLayer, SvgAnimTrack,
-    SvgKeyframe, SvgNodeBinding, SvgRigAsset, SvgTrackData, SvgTrackTarget, Transform2D, VariantId,
-    evaluate_preview,
+    SvgKeyframe, SvgNodeBinding, SvgPoseEvaluator, SvgRigAsset, SvgRigRuntimeState, SvgTrackData,
+    SvgTrackTarget, Transform2D, VariantId, apply_pose_to_runtime_state,
 };
 
 /// Active authoring mode (Setup edits rig only; Animate edits clips only).
@@ -574,6 +574,24 @@ impl SvgAnimEditorSession {
         true
     }
 
+    /// Toggles a component's default visibility (undoable in Setup Mode; keys visibility in Animate Mode).
+    pub fn toggle_component_visible(&mut self, comp_id: ComponentId) -> bool {
+        let Some(cur_vis) = self.rig.component(comp_id).map(|c| c.default_visible) else {
+            return false;
+        };
+        let next_vis = !cur_vis;
+        self.undo.execute(
+            SvgAnimCommand::SetComponentDefaultVisible {
+                component: comp_id,
+                old_visible: cur_vis,
+                new_visible: next_vis,
+            },
+            &mut self.rig,
+            &mut self.clips,
+        );
+        true
+    }
+
     /// Toggles non-destructive Solo isolation for `comp_id`.
     pub fn toggle_solo(&mut self, comp_id: ComponentId) {
         if let Some(pos) = self.solo_components.iter().position(|&c| c == comp_id) {
@@ -618,34 +636,45 @@ impl SvgAnimEditorSession {
             layers.push(base);
         }
 
-        let solo_slice = if self.solo_components.is_empty() {
-            None
-        } else {
-            Some(self.solo_components.as_slice())
-        };
+        let mut evaluator = SvgPoseEvaluator::new(&self.rig);
+        let mut pose = evaluator
+            .evaluate(
+                &self.rig,
+                &mut layers,
+                |id| self.clips.get(&id),
+                0.0,
+                false,
+                &[],
+            )
+            .clone();
 
-        let mut output = evaluate_preview(
-            &self.rig,
-            doc,
-            self.svg_generation,
-            &self.clips,
-            &mut layers,
-            0.0,
-            self.active_skin,
-            solo_slice,
-            &[],
-        );
-
-        // Overlay transient unkeyed preview transforms (when Auto-Key is OFF).
+        // Overlay transient unkeyed preview transforms BEFORE resolving outputs so
+        // live canvas dragging works smoothly even when Auto-Key is OFF.
         for (&cid, &tf) in &self.unkeyed_transforms {
             if let Some(c_idx) = self.rig.component_index(cid)
-                && let Some(cp) = output.pose.components.get_mut(c_idx)
+                && let Some(cp) = pose.components.get_mut(c_idx)
             {
                 cp.transform = tf;
             }
         }
 
-        Some(output)
+        let mut state = SvgRigRuntimeState::new(&self.rig);
+        state.sync_svg_generation(&self.rig, doc, self.svg_generation);
+        state.apply_skin(&self.rig, self.active_skin);
+        if !self.solo_components.is_empty() {
+            state.set_editor_solo(&self.rig, &self.solo_components);
+        }
+        apply_pose_to_runtime_state(&self.rig, &pose, &mut state);
+
+        let outputs = state.resolve_to_outputs(&self.rig).to_vec();
+        let diagnostics = state.binding_diagnostics().to_vec();
+
+        Some(PreviewOutput {
+            pose,
+            outputs,
+            diagnostics,
+            events: evaluator.fired_events().to_vec(),
+        })
     }
 
     /// Computes binding health summary against the loaded [`SvgDocument`].
