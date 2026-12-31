@@ -658,7 +658,7 @@ impl SvgAnimStudioPanel {
                 .strip_suffix(".svgrig.ron")
                 .unwrap_or("rig");
             if let Some(dir) = path.parent() {
-                load_sibling_clips(dir, rig_stem, &mut session);
+                load_sibling_clips(dir, rig_stem, true, &mut session);
             }
             if session.clips.is_empty() {
                 session.add_clip(SvgAnimClip::new(ClipId::new(1), "Default", 1.0, 24));
@@ -686,8 +686,9 @@ impl SvgAnimStudioPanel {
             .and_then(|s| s.to_str())
             .unwrap_or("Character");
         let sibling_rig = path.with_file_name(format!("{stem}.svgrig.ron"));
+        let has_sibling_rig = sibling_rig.exists();
 
-        let mut session = if sibling_rig.exists()
+        let mut session = if has_sibling_rig
             && let Ok(text) = fs::read_to_string(&sibling_rig)
             && let Ok(mut rig) = SvgRigAsset::from_ron_str(&text)
         {
@@ -697,7 +698,7 @@ impl SvgAnimStudioPanel {
             SvgAnimEditorSession::from_svg_document(stem, file_name, doc)
         };
         if let Some(dir) = path.parent() {
-            load_sibling_clips(dir, stem, &mut session);
+            load_sibling_clips(dir, stem, has_sibling_rig, &mut session);
         }
         if session.clips.is_empty() {
             session.add_clip(SvgAnimClip::new(ClipId::new(1), "Default", 1.0, 24));
@@ -5317,9 +5318,15 @@ fn sanitize_clip_filename(name: &str) -> String {
 
 /// Loads sibling `.svganim.ron` clips for `rig_stem` from `dir`.
 ///
-/// Prefers namespaced `<rig_stem>.<clip>.svganim.ron` files, and also falls back to
-/// legacy un-namespaced `<clip>.svganim.ron` files in `dir` if no namespaced files exist.
-fn load_sibling_clips(dir: &Path, rig_stem: &str, session: &mut SvgAnimEditorSession) {
+/// Prefers namespaced `<rig_stem>.<clip>.svganim.ron` files. When `allow_legacy_fallback`
+/// is `true` and no namespaced files exist, falls back to un-namespaced `<clip>.svganim.ron`
+/// files, excluding namespaced clips belonging to other rigs (`<other_stem>.<clip>.svganim.ron`).
+fn load_sibling_clips(
+    dir: &Path,
+    rig_stem: &str,
+    allow_legacy_fallback: bool,
+    session: &mut SvgAnimEditorSession,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -5335,12 +5342,12 @@ fn load_sibling_clips(dir: &Path, rig_stem: &str, session: &mut SvgAnimEditorSes
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(".svganim.ron") {
+        let Some(base) = name.strip_suffix(".svganim.ron") else {
             continue;
-        }
+        };
         if name.starts_with(&prefix) {
             namespaced.push(p);
-        } else {
+        } else if allow_legacy_fallback && !base.contains('.') {
             unnamespaced.push(p);
         }
     }
@@ -5622,5 +5629,74 @@ impl Render for SvgDopesheetPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.studio
             .update(cx, |studio, studio_cx| studio.render_timeline(studio_cx).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("replicant_svg_anim_{label}_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_clip(dir: &Path, file_name: &str, id: u32, name: &str) {
+        let clip = SvgAnimClip::new(ClipId::new(id), name, 1.0, 24);
+        fs::write(dir.join(file_name), clip.to_ron_string().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn load_sibling_clips_ignores_other_rigs_namespaced_clips() {
+        let dir = make_temp_dir("ignore_other_rig");
+        write_clip(&dir, "svg_a.idle.svganim.ron", 1, "Idle");
+
+        let mut session_no_legacy = SvgAnimEditorSession::new(SvgRigAsset::new("svg_b", ""), None);
+        load_sibling_clips(&dir, "svg_b", false, &mut session_no_legacy);
+        assert!(session_no_legacy.clips.is_empty());
+
+        let mut session_with_legacy =
+            SvgAnimEditorSession::new(SvgRigAsset::new("svg_b", ""), None);
+        load_sibling_clips(&dir, "svg_b", true, &mut session_with_legacy);
+        assert!(session_with_legacy.clips.is_empty());
+
+        let mut session_owner = SvgAnimEditorSession::new(SvgRigAsset::new("svg_a", ""), None);
+        load_sibling_clips(&dir, "svg_a", false, &mut session_owner);
+        assert_eq!(session_owner.clips.len(), 1);
+        assert_eq!(session_owner.clips.values().next().unwrap().name, "Idle");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_sibling_clips_legacy_fallback_respects_flag_and_preference() {
+        let dir = make_temp_dir("legacy_fallback");
+        write_clip(&dir, "walk.svganim.ron", 1, "Walk");
+        write_clip(&dir, "svg_a.idle.svganim.ron", 2, "Idle");
+
+        // Without legacy fallback (e.g., SVG with no .svgrig.ron), ignore legacy clip too.
+        let mut session_unrigged = SvgAnimEditorSession::new(SvgRigAsset::new("svg_b", ""), None);
+        load_sibling_clips(&dir, "svg_b", false, &mut session_unrigged);
+        assert!(session_unrigged.clips.is_empty());
+
+        // With legacy fallback and no namespaced clips for svg_b, load only un-namespaced legacy clip.
+        let mut session_rigged = SvgAnimEditorSession::new(SvgRigAsset::new("svg_b", ""), None);
+        load_sibling_clips(&dir, "svg_b", true, &mut session_rigged);
+        assert_eq!(session_rigged.clips.len(), 1);
+        assert_eq!(session_rigged.clips.values().next().unwrap().name, "Walk");
+
+        // When namespaced clips exist for svg_a, prefer them over legacy clip.
+        let mut session_owner = SvgAnimEditorSession::new(SvgRigAsset::new("svg_a", ""), None);
+        load_sibling_clips(&dir, "svg_a", true, &mut session_owner);
+        assert_eq!(session_owner.clips.len(), 1);
+        assert_eq!(session_owner.clips.values().next().unwrap().name, "Idle");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
