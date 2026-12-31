@@ -1124,3 +1124,229 @@ fn socketed_colliders_inherit_parent_owner_id_and_ignore_self_collisions_only() 
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn script_component_transform_override_and_clear() {
+    use replicant::plugins::ScriptPlugin;
+    use replicant::ScriptData;
+    use replicant_assets::SvgAsset;
+    use replicant_script_sdk::prelude::*;
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, ScriptProperties)]
+    struct ProceduralArmDriver {
+        step: u32,
+    }
+
+    impl ScriptBehavior for ProceduralArmDriver {
+        fn on_update(&mut self, ctx: &mut ScriptContext<'_>, _dt: f32) {
+            self.step += 1;
+            let me = ctx.entity();
+            match self.step {
+                1 => {
+                    ctx.emit_event(
+                        SVG_ANIM_COMMAND_CHANNEL,
+                        &ScriptSvgAnimCommand::SetComponentTransform {
+                            entity: me,
+                            component_id: 1,
+                            translation: Vec2::new(12.0, -4.0),
+                            rotation: 0.75,
+                            scale: Vec2::new(1.5, 2.0),
+                        },
+                    );
+                }
+                2 => {
+                    ctx.emit_event(
+                        SVG_ANIM_COMMAND_CHANNEL,
+                        &ScriptSvgAnimCommand::SetComponentTransform {
+                            entity: me,
+                            component_id: 1,
+                            translation: Vec2::new(20.0, 5.0),
+                            rotation: 0.0,
+                            scale: Vec2::ONE,
+                        },
+                    );
+                }
+                3 => {
+                    ctx.emit_event(
+                        SVG_ANIM_COMMAND_CHANNEL,
+                        &ScriptSvgAnimCommand::ClearComponentTransform {
+                            entity: me,
+                            component_id: 1,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (rig, clip) = build_sample_rig_and_clip();
+
+    // Verify ScriptValue roundtrip for both commands.
+    let set_cmd = ScriptSvgAnimCommand::SetComponentTransform {
+        entity: ScriptEntity(42),
+        component_id: 1,
+        translation: Vec2::new(3.0, -7.0),
+        rotation: 0.5,
+        scale: Vec2::new(2.0, 0.5),
+    };
+    let encoded = set_cmd.to_value().expect("encode SetComponentTransform");
+    let decoded: ScriptSvgAnimCommand =
+        from_script_value(&encoded).expect("decode SetComponentTransform");
+    assert_eq!(decoded, set_cmd);
+
+    let clear_cmd = ScriptSvgAnimCommand::ClearComponentTransform {
+        entity: ScriptEntity(42),
+        component_id: 1,
+    };
+    let encoded_clear = clear_cmd.to_value().expect("encode ClearComponentTransform");
+    let decoded_clear: ScriptSvgAnimCommand =
+        from_script_value(&encoded_clear).expect("decode ClearComponentTransform");
+    assert_eq!(decoded_clear, clear_cmd);
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(TaskPoolPlugin::with_threads(Some(2)))
+            .set(AssetPlugin::inline())
+            .set(WindowPlugin::disabled())
+            .disable::<ViewportRenderPlugin>()
+            .add(SvgAnim2dPlugin)
+            .add(ScriptPlugin::new().with_static_module("svg_tf_test", |s| {
+                s.register_behavior::<ProceduralArmDriver>("test::ProceduralArmDriver");
+            })),
+    );
+    let mut built = app.build().unwrap();
+
+    let svg_xml = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+        <g id="torso"><rect width="10" height="10" fill="#ff0000"/></g>
+        <g id="sword"><rect width="4" height="20" fill="#00ff00"/></g>
+        <g id="bow"><rect width="4" height="20" fill="#0000ff"/></g>
+    </svg>"##;
+    let svg_handle = {
+        use replicant_rhi::{BindlessStorageBufferIndex, BufferId};
+        use replicant_svg::{
+            LoopBlinnQuadraticBackend, SvgFallbackPolicy, SvgGeometryBackend, SvgLoadLimits,
+            parse_svg,
+        };
+        let limits = SvgLoadLimits::default();
+        let doc = parse_svg(svg_xml, &limits).unwrap();
+        let decoded = LoopBlinnQuadraticBackend::default()
+            .build(&doc, &limits, SvgFallbackPolicy::FirstStop)
+            .unwrap();
+        let svg_asset = SvgAsset {
+            document: doc,
+            gpu: replicant_gfx::SvgAssetGpu {
+                generation: 1,
+                vertex_buffer: BufferId::new(0, 1),
+                vertex_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                index_buffer: BufferId::new(0, 1),
+                index_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                paint_buffer: BufferId::new(0, 1),
+                paint_buf_bindless: BindlessStorageBufferIndex::INVALID,
+                gradient_stop_buffer: None,
+                gradient_stop_buf_bindless: None,
+                gradient_xform_buffer: None,
+                gradient_xform_buf_bindless: None,
+                index_count: decoded.indices.len() as u32,
+                vertex_count: decoded.vertices.len() as u32,
+            },
+            view_box: decoded.view_box,
+            content_bounds: decoded.content_bounds,
+            geometry_bounds: decoded.geometry_bounds,
+            occluder_data: decoded.occluder_data,
+            isolation_groups: decoded.isolation_groups,
+            diagnostics: decoded.diagnostics,
+            stats: decoded.stats,
+        };
+        let server = built.world_mut().resource_mut::<AssetServer>().unwrap();
+        server.add(svg_asset)
+    };
+
+    let e = spawn_spatial(built.world_mut(), Transform::IDENTITY);
+    built
+        .world_mut()
+        .add_component(e, Svg2d::from_handle(svg_handle))
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgNodeOverrides::new())
+        .unwrap();
+    built
+        .world_mut()
+        .add_component(e, SvgRigInstance::from_inline(rig.clone()))
+        .unwrap();
+    let mut anim = SvgAnimator::new();
+    anim.register_inline_clip(clip);
+    anim.play(ClipId::new(1), true);
+    built.world_mut().add_component(e, anim).unwrap();
+
+    let sd = ScriptData::new()
+        .with_behavior("test::ProceduralArmDriver", &ProceduralArmDriver::default())
+        .unwrap();
+    built.world_mut().add_component(e, sd).unwrap();
+
+    built.run_startup().unwrap();
+
+    // Step 1: script sets runtime transform override; must win over playing clip.
+    built.update_with_delta(Duration::from_millis(100)).unwrap();
+    {
+        let inst = built.world().get::<SvgRigInstance>(e).unwrap();
+        let resolved = inst
+            .state
+            .resolved_component_transform(&rig, ComponentId::new(1))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            Transform2D::new(Vec2::new(12.0, -4.0), 0.75, Vec2::new(1.5, 2.0))
+        );
+        let ovs = built.world().get::<SvgNodeOverrides>(e).unwrap();
+        assert!(!ovs.overrides.is_empty());
+        assert!((ovs.overrides[0].transform.translation - Vec2::new(12.0, -4.0)).length() < 1e-4);
+    }
+
+    // Step 2: script animates component transform to a new value.
+    built.update_with_delta(Duration::from_millis(100)).unwrap();
+    {
+        let inst = built.world().get::<SvgRigInstance>(e).unwrap();
+        let resolved = inst
+            .state
+            .resolved_component_transform(&rig, ComponentId::new(1))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            Transform2D::new(Vec2::new(20.0, 5.0), 0.0, Vec2::ONE)
+        );
+        let ovs = built.world().get::<SvgNodeOverrides>(e).unwrap();
+        assert!((ovs.overrides[0].transform.translation - Vec2::new(20.0, 5.0)).length() < 1e-4);
+    }
+
+    // Step 3: script clears override; playing clip's rotation resumes (translation back to 0).
+    built.update_with_delta(Duration::from_millis(100)).unwrap();
+    {
+        let inst = built.world().get::<SvgRigInstance>(e).unwrap();
+        let resolved = inst
+            .state
+            .resolved_component_transform(&rig, ComponentId::new(1))
+            .unwrap();
+        assert!(resolved.translation.length() < 1e-5);
+        assert!(resolved.rotation > 0.1, "clip rotation should resume after clear");
+        assert!((resolved.scale - Vec2::ONE).length() < 1e-5);
+    }
+
+    // Unknown component ID returns false cleanly.
+    let raw_e = ScriptEntity(((e.generation() as u64) << 32) | (e.index() as u64));
+    assert!(!apply_script_svg_anim_command(
+        built.world_mut(),
+        e,
+        &ScriptSvgAnimCommand::SetComponentTransform {
+            entity: raw_e,
+            component_id: 999,
+            translation: Vec2::ZERO,
+            rotation: 0.0,
+            scale: Vec2::ONE,
+        }
+    ));
+
+    built.shutdown().unwrap();
+}

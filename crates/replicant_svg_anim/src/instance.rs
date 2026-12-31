@@ -61,6 +61,7 @@ impl ComponentDirtyFlags {
 pub struct SvgRigRuntimeState {
     active_skin: Option<SkinId>,
     local_transforms: Vec<Transform2D>,
+    runtime_transform_overrides: Vec<Option<Transform2D>>,
     opacities: Vec<f32>,
     visibility: Vec<SvgComponentVisibility>,
     tints: Vec<SvgComponentTint>,
@@ -100,6 +101,7 @@ impl SvgRigRuntimeState {
         Self {
             active_skin: None,
             local_transforms: vec![Transform2D::IDENTITY; comp_len],
+            runtime_transform_overrides: vec![None; comp_len],
             opacities: vec![1.0; comp_len],
             visibility,
             tints: vec![SvgComponentTint::default(); comp_len],
@@ -399,6 +401,42 @@ impl SvgRigRuntimeState {
         true
     }
 
+    /// Sets or clears a gameplay runtime transform override for `comp_id`.
+    ///
+    /// When `Some(transform)`, this override takes precedence over the animation-evaluated
+    /// local transform until cleared with `None`.
+    pub fn set_component_transform_runtime(
+        &mut self,
+        rig: &SvgRigAsset,
+        comp_id: ComponentId,
+        transform: Option<Transform2D>,
+    ) -> bool {
+        let Some(c_idx) = rig.component_index(comp_id) else {
+            return false;
+        };
+        if self.runtime_transform_overrides[c_idx] != transform {
+            self.runtime_transform_overrides[c_idx] = transform;
+            self.dirty[c_idx].insert(ComponentDirtyFlags::TRANSFORM);
+            self.outputs_dirty = true;
+        }
+        true
+    }
+
+    /// Returns the resolved node-local transform for `comp_id`
+    /// (`runtime_override ?? local_transform`).
+    #[must_use]
+    pub fn resolved_component_transform(
+        &self,
+        rig: &SvgRigAsset,
+        comp_id: ComponentId,
+    ) -> Option<Transform2D> {
+        let c_idx = rig.component_index(comp_id)?;
+        Some(
+            self.runtime_transform_overrides[c_idx]
+                .unwrap_or(self.local_transforms[c_idx]),
+        )
+    }
+
     /// Sets or clears a gameplay runtime tint override for `comp_id`.
     pub fn set_component_tint_runtime(
         &mut self,
@@ -529,8 +567,14 @@ impl SvgRigRuntimeState {
             let d_local = if let Some(binding) = self.binding_cache.bindings.get(c_idx)
                 && binding.node_index.is_some()
             {
+                let resolved_tf = self
+                    .runtime_transform_overrides
+                    .get(c_idx)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(self.local_transforms[c_idx]);
                 let local_anim =
-                    compose_local_animation_transform(comp.pivot, self.local_transforms[c_idx]);
+                    compose_local_animation_transform(comp.pivot, resolved_tf);
                 conjugate_to_document_delta(binding.rest_world, binding.rest_world_inv, local_anim)
             } else {
                 Affine2::IDENTITY

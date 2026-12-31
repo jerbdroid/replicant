@@ -1415,6 +1415,44 @@ pub fn apply_script_svg_anim_command(
                 false
             }
         }
+        ScriptSvgAnimCommand::SetComponentTransform {
+            component_id,
+            translation,
+            rotation,
+            scale,
+            ..
+        } => {
+            let rig_clone = extract_rig_clone(world, target);
+            let Some(rig) = rig_clone else {
+                return false;
+            };
+            if let Some(inst) = world.get_mut::<SvgRigInstance>(target) {
+                inst.ensure_initialized(&rig);
+                inst.state.set_component_transform_runtime(
+                    &rig,
+                    ComponentId::new(component_id),
+                    Some(Transform2D::new(translation, rotation, scale)),
+                )
+            } else {
+                false
+            }
+        }
+        ScriptSvgAnimCommand::ClearComponentTransform { component_id, .. } => {
+            let rig_clone = extract_rig_clone(world, target);
+            let Some(rig) = rig_clone else {
+                return false;
+            };
+            if let Some(inst) = world.get_mut::<SvgRigInstance>(target) {
+                inst.ensure_initialized(&rig);
+                inst.state.set_component_transform_runtime(
+                    &rig,
+                    ComponentId::new(component_id),
+                    None,
+                )
+            } else {
+                false
+            }
+        }
     }
 }
 

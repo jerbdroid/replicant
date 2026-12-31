@@ -852,6 +852,8 @@ fn script_svg_anim_command_entity(cmd: &ScriptSvgAnimCommand) -> ScriptEntity {
         | ScriptSvgAnimCommand::ApplySkin { entity, .. }
         | ScriptSvgAnimCommand::SetSlot { entity, .. }
         | ScriptSvgAnimCommand::SetComponentVisible { entity, .. }
+        | ScriptSvgAnimCommand::SetComponentTransform { entity, .. }
+        | ScriptSvgAnimCommand::ClearComponentTransform { entity, .. }
         | ScriptSvgAnimCommand::SetPaused { entity, .. }
         | ScriptSvgAnimCommand::SetSpeed { entity, .. } => entity,
     }

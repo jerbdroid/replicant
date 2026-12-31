@@ -1,5 +1,6 @@
 //! Guest-facing Wasm/Native scripting bindings for Replicant's 2D SVG Animation Engine.
 
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::types::ScriptEntity;
@@ -64,6 +65,26 @@ pub enum ScriptSvgAnimCommand {
     SetSpeed {
         entity: ScriptEntity,
         speed: f32,
+    },
+    /// Sets a gameplay runtime transform override for `component_id` in node-local space.
+    ///
+    /// Takes precedence over animation-evaluated transforms until cleared via
+    /// [`Self::ClearComponentTransform`].
+    SetComponentTransform {
+        entity: ScriptEntity,
+        component_id: u32,
+        /// Node-local translation in SVG document units.
+        translation: Vec2,
+        /// Node-local rotation in radians around the component's pivot.
+        rotation: f32,
+        /// Node-local scale factor (use `Vec2::ONE` for unscaled).
+        scale: Vec2,
+    },
+    /// Clears a gameplay runtime transform override for `component_id`, returning control
+    /// to animation evaluation (or the rest pose).
+    ClearComponentTransform {
+        entity: ScriptEntity,
+        component_id: u32,
     },
 }
 
