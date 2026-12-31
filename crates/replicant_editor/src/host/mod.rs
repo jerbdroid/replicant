@@ -279,6 +279,14 @@ pub struct InspectedSvgRig {
     pub binding_diagnostics: Vec<String>,
 }
 
+/// Candidate `.svgrig.ron` / `.svgrig.postcard` entry annotated with compatibility for an entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgRigCandidate {
+    pub path: String,
+    pub primary_svg: Option<String>,
+    pub compatible: bool,
+}
+
 /// Single clip registration entry inside [`InspectedSvgAnimator`].
 #[derive(Debug, Clone)]
 pub struct InspectedSvgClipEntry {
@@ -6126,6 +6134,133 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.list_assets_with_suffixes(&[".svgrig.ron", ".svgrig.postcard"])
     }
 
+    /// Monotonically increasing epoch bumped whenever the active project changes.
+    #[must_use]
+    pub fn project_epoch(&self) -> u64 {
+        self.project_epoch
+    }
+
+    /// Returns the VFS-relative `.svg` asset path bound to `entity` (via `Svg2d` or `Sprite`),
+    /// if any.
+    #[must_use]
+    pub fn entity_svg_path(&self, entity: Entity) -> Option<String> {
+        let app = self.app.as_ref()?;
+        let world = app.world();
+        let srv = world.resource::<AssetServer>()?;
+        let svg_handle = world
+            .get::<Svg2d>(entity)
+            .and_then(|s| s.asset.as_ref())
+            .or_else(|| world.get::<Sprite>(entity).and_then(|sp| sp.svg.as_ref()))?;
+        srv.path(svg_handle.id())
+            .and_then(|p| normalize_vfs_rel_path(p.path().as_str()))
+    }
+
+    /// Reads the `primary_svg` field from a `.svgrig.ron` or `.svgrig.postcard` file on disk.
+    /// Returns `None` if the file cannot be read/parsed or `primary_svg` is empty.
+    fn read_rig_primary_svg(&self, rel_path: &str) -> Option<String> {
+        let root = self.assets_root.as_deref()?;
+        let full_path = root.join(rel_path);
+        if rel_path.to_ascii_lowercase().ends_with(".svgrig.postcard") {
+            let bytes = std::fs::read(&full_path).ok()?;
+            replicant_svg_anim::decode_compiled_rig(&bytes)
+                .ok()
+                .and_then(|r| normalize_vfs_rel_path(&r.rig.primary_svg))
+        } else {
+            let text = std::fs::read_to_string(&full_path).ok()?;
+            replicant_svg_anim::SvgRigAsset::from_ron_str(&text)
+                .ok()
+                .and_then(|r| normalize_vfs_rel_path(&r.primary_svg))
+        }
+    }
+
+    /// Lists all SVG rig assets annotated with compatibility against `entity`'s SVG artwork.
+    /// Exact `primary_svg` path matches are sorted first, followed by bare-filename / stem
+    /// compatible matches, then incompatible rigs.
+    #[must_use]
+    pub fn list_svg_rig_candidates(&self, entity: Entity) -> Vec<SvgRigCandidate> {
+        let entity_svg = self.entity_svg_path(entity);
+        let entity_lower = entity_svg.as_deref().map(str::to_ascii_lowercase);
+        let entity_svg_name = entity_svg
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .map(|s| s.to_string_lossy().to_ascii_lowercase());
+        let entity_stem = entity_svg
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .map(|s| s.to_string_lossy().to_ascii_lowercase());
+
+        // Rank: 0 = exact primary_svg match, 1 = compatible (bare filename, stem, or no entity SVG),
+        // 2 = incompatible.
+        let mut ranked: Vec<(u8, SvgRigCandidate)> = self
+            .list_svg_rig_assets()
+            .into_iter()
+            .map(|path| {
+                let primary_svg = self.read_rig_primary_svg(&path);
+                let rank: u8 = match entity_lower.as_deref() {
+                    None => 1,
+                    Some(ent_lower) => {
+                        if let Some(ref rig_svg) = primary_svg {
+                            let rig_lower = rig_svg.to_ascii_lowercase();
+                            if rig_lower == ent_lower {
+                                0
+                            } else if !rig_lower.contains('/') || !ent_lower.contains('/') {
+                                let rig_name = std::path::Path::new(&rig_lower)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned());
+                                if rig_name.is_some() && rig_name == entity_svg_name {
+                                    1
+                                } else {
+                                    2
+                                }
+                            } else {
+                                2
+                            }
+                        } else {
+                            let rig_stem = strip_svg_rig_suffix(&path)
+                                .and_then(|p| std::path::Path::new(p).file_stem())
+                                .map(|s| s.to_string_lossy().to_ascii_lowercase());
+                            if rig_stem.is_some() && rig_stem == entity_stem {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                    }
+                };
+                (
+                    rank,
+                    SvgRigCandidate {
+                        path,
+                        primary_svg,
+                        compatible: rank < 2,
+                    },
+                )
+            })
+            .collect();
+
+        ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.path.cmp(&b.path)));
+        ranked.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// Finds the best matching `.svgrig.ron` / `.svgrig.postcard` path for `entity`'s SVG artwork.
+    #[must_use]
+    pub fn find_matching_svg_rig(&self, entity: Entity) -> Option<String> {
+        let _entity_svg = self.entity_svg_path(entity)?;
+        self.list_svg_rig_candidates(entity)
+            .into_iter()
+            .find(|c| c.compatible)
+            .map(|c| c.path)
+    }
+
+    /// Automatically assigns a matching SVG rig to `entity` if one is found.
+    pub fn auto_assign_svg_rig(&mut self, entity: Entity) -> Result<Option<String>, String> {
+        let Some(path) = self.find_matching_svg_rig(entity) else {
+            return Ok(None);
+        };
+        self.set_svg_rig_asset(entity, Some(&path))?;
+        Ok(Some(path))
+    }
+
     /// Lists all SVG animation clip assets (`.svganim.ron`, `.svganim.postcard`) under `assets_root`.
     #[must_use]
     pub fn list_svg_clip_assets(&self) -> Vec<String> {
@@ -6880,6 +7015,35 @@ fn collect_svg_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
+    }
+}
+
+fn normalize_vfs_rel_path(raw: &str) -> Option<String> {
+    let mut normalized = raw.trim().replace('\\', "/");
+    loop {
+        if let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_string();
+        } else if let Some(rest) = normalized.strip_prefix('/') {
+            normalized = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn strip_svg_rig_suffix(path: &str) -> Option<&str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".svgrig.ron") {
+        Some(&path[..path.len() - ".svgrig.ron".len()])
+    } else if lower.ends_with(".svgrig.postcard") {
+        Some(&path[..path.len() - ".svgrig.postcard".len()])
+    } else {
+        None
     }
 }
 
@@ -11065,6 +11229,146 @@ mod tests {
         assert!(
             pie_has_new_torso_movement,
             "added component movement in hot-reloaded clip must reflect in Play Mode (PIE)"
+        );
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn svg_rig_candidate_matching_and_auto_assign() {
+        use replicant_svg_anim::SvgRigAsset;
+
+        let tmp_assets = std::env::temp_dir().join(format!(
+            "replicant_svg_rig_match_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_assets);
+        let chars_dir = tmp_assets.join("characters");
+        let enemies_dir = tmp_assets.join("enemies");
+        std::fs::create_dir_all(&chars_dir).expect("mkdir characters");
+        std::fs::create_dir_all(&enemies_dir).expect("mkdir enemies");
+
+        let minimal_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>"#;
+        std::fs::write(chars_dir.join("hero.svg"), minimal_svg).expect("write hero.svg");
+
+        // 1. Exact path match (with leading "./" and backslashes to verify normalization)
+        let rig_exact = SvgRigAsset::new("HeroExact", ".\\characters\\hero.svg");
+        std::fs::write(
+            chars_dir.join("z_hero_exact.svgrig.ron"),
+            rig_exact.to_ron_string().unwrap(),
+        )
+        .expect("write exact rig");
+
+        // 2. Bare-filename primary_svg match
+        let rig_bare = SvgRigAsset::new("HeroBare", "hero.svg");
+        std::fs::write(
+            chars_dir.join("a_hero_bare.svgrig.ron"),
+            rig_bare.to_ron_string().unwrap(),
+        )
+        .expect("write bare rig");
+
+        // 3. Empty primary_svg — should fall back to stem match ("hero") and expose primary_svg: None
+        let rig_empty = SvgRigAsset::new("HeroEmpty", "   ");
+        std::fs::write(
+            chars_dir.join("hero.svgrig.ron"),
+            rig_empty.to_ron_string().unwrap(),
+        )
+        .expect("write empty primary_svg rig");
+
+        // 4. Same basename in a different directory — should be incompatible
+        let rig_enemy = SvgRigAsset::new("EnemyHero", "enemies/hero.svg");
+        std::fs::write(
+            enemies_dir.join("hero.svgrig.ron"),
+            rig_enemy.to_ron_string().unwrap(),
+        )
+        .expect("write enemy rig");
+
+        // 5. Unrelated rig — incompatible
+        let rig_other = SvgRigAsset::new("Other", "characters/villager.svg");
+        std::fs::write(
+            chars_dir.join("villager.svgrig.ron"),
+            rig_other.to_ron_string().unwrap(),
+        )
+        .expect("write other rig");
+
+        let mut host = EngineHost::new(EditorConfig {
+            initial_viewport_size: (160, 120),
+            assets_root: Some(tmp_assets.clone()),
+            spawn_demo_scene: false,
+            ..EditorConfig::default()
+        })
+        .expect("EngineHost::new");
+
+        let entity = host
+            .spawn_preset(EntityPreset::Sprite2d, None)
+            .expect("spawn")
+            .expect("entity");
+        {
+            let world = host.app.as_mut().unwrap().world_mut();
+            world
+                .add_component(entity, SvgRigInstance::default())
+                .unwrap();
+        }
+
+        // Before assigning an SVG, entity_svg_path and find_matching_svg_rig return None.
+        assert_eq!(host.entity_svg_path(entity), None);
+        assert_eq!(host.find_matching_svg_rig(entity), None);
+
+        host.set_sprite_texture(entity, Some("characters/hero.svg"))
+            .expect("assign svg");
+        assert_eq!(
+            host.entity_svg_path(entity).as_deref(),
+            Some("characters/hero.svg")
+        );
+
+        let candidates = host.list_svg_rig_candidates(entity);
+        let paths: Vec<(&str, bool, Option<&str>)> = candidates
+            .iter()
+            .map(|c| (c.path.as_str(), c.compatible, c.primary_svg.as_deref()))
+            .collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                // Exact match ranks first even though its filename starts with 'z'
+                (
+                    "characters/z_hero_exact.svgrig.ron",
+                    true,
+                    Some("characters/hero.svg")
+                ),
+                // Bare-filename and empty-primary_svg stem matches are compatible, sorted by path
+                ("characters/a_hero_bare.svgrig.ron", true, Some("hero.svg")),
+                ("characters/hero.svgrig.ron", true, None),
+                // Incompatible rigs sorted last by path
+                (
+                    "characters/villager.svgrig.ron",
+                    false,
+                    Some("characters/villager.svg")
+                ),
+                ("enemies/hero.svgrig.ron", false, Some("enemies/hero.svg")),
+            ]
+        );
+
+        assert_eq!(
+            host.find_matching_svg_rig(entity).as_deref(),
+            Some("characters/z_hero_exact.svgrig.ron")
+        );
+
+        let assigned = host
+            .auto_assign_svg_rig(entity)
+            .expect("auto_assign_svg_rig");
+        assert_eq!(
+            assigned.as_deref(),
+            Some("characters/z_hero_exact.svgrig.ron")
+        );
+        let inspected = host
+            .inspect_selected()
+            .and_then(|e| e.svg_rig_instance)
+            .expect("svg_rig_instance");
+        assert_eq!(
+            inspected.rig_path.as_deref(),
+            Some("characters/z_hero_exact.svgrig.ron")
         );
 
         host.shutdown();

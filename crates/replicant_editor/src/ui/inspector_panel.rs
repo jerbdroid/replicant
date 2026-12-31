@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use cerberus::ecs::Entity;
 use glam::{Quat, Vec2, Vec3};
@@ -37,7 +38,7 @@ use crate::commands::{
     SetSpriteCommand, SetTransformCommand,
 };
 use crate::host::{
-    EngineHost, InspectedSvgAnimator, InspectedSvgRig, SocketAttachmentSpawnKind,
+    EngineHost, InspectedSvgAnimator, InspectedSvgRig, SocketAttachmentSpawnKind, SvgRigCandidate,
 };
 use crate::ui::EditorChanged;
 use crate::ui::cursor::{CursorBlink, render_text_with_block_cursor};
@@ -260,6 +261,16 @@ impl ActiveEdit {
     }
 }
 
+const SVG_RIG_CANDIDATES_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct SvgRigCandidatesCache {
+    entity: Entity,
+    entity_svg: Option<String>,
+    project_epoch: u64,
+    fetched_at: Instant,
+    candidates: Vec<SvgRigCandidate>,
+}
+
 /// GPUI view inspecting and editing the currently selected entity.
 pub struct InspectorPanel {
     host: Rc<RefCell<EngineHost>>,
@@ -279,6 +290,7 @@ pub struct InspectorPanel {
     sprite_texture_picker_entity: Option<Entity>,
     svg_2d_picker_entity: Option<Entity>,
     svg_rig_picker_entity: Option<Entity>,
+    svg_rig_candidates_cache: RefCell<Option<SvgRigCandidatesCache>>,
     svg_clip_picker_entity: Option<Entity>,
     svg_graph_picker_entity: Option<Entity>,
     svg_socket_picker_entity: Option<Entity>,
@@ -306,6 +318,7 @@ impl InspectorPanel {
             sprite_texture_picker_entity: None,
             svg_2d_picker_entity: None,
             svg_rig_picker_entity: None,
+            svg_rig_candidates_cache: RefCell::new(None),
             svg_clip_picker_entity: None,
             svg_graph_picker_entity: None,
             svg_socket_picker_entity: None,
@@ -6590,6 +6603,33 @@ impl InspectorPanel {
         card.into_any_element()
     }
 
+    fn cached_svg_rig_candidates(&self, entity: Entity) -> (bool, Vec<SvgRigCandidate>) {
+        let host = self.host.borrow();
+        let entity_svg = host.entity_svg_path(entity);
+        let has_entity_svg = entity_svg.is_some();
+        let project_epoch = host.project_epoch();
+        let now = Instant::now();
+
+        if let Some(cache) = self.svg_rig_candidates_cache.borrow().as_ref()
+            && cache.entity == entity
+            && cache.entity_svg == entity_svg
+            && cache.project_epoch == project_epoch
+            && now.duration_since(cache.fetched_at) < SVG_RIG_CANDIDATES_CACHE_TTL
+        {
+            return (has_entity_svg, cache.candidates.clone());
+        }
+
+        let candidates = host.list_svg_rig_candidates(entity);
+        *self.svg_rig_candidates_cache.borrow_mut() = Some(SvgRigCandidatesCache {
+            entity,
+            entity_svg,
+            project_epoch,
+            fetched_at: now,
+            candidates: candidates.clone(),
+        });
+        (has_entity_svg, candidates)
+    }
+
     fn render_svg_rig_card(
         &self,
         entity: Entity,
@@ -6688,11 +6728,18 @@ impl InspectorPanel {
                             if this.svg_rig_picker_entity == Some(entity) {
                                 None
                             } else {
+                                *this.svg_rig_candidates_cache.borrow_mut() = None;
                                 Some(entity)
                             };
                         cx.notify();
                     })),
             );
+
+        let rig_candidates = if !has_rig || picker_open {
+            Some(self.cached_svg_rig_candidates(entity))
+        } else {
+            None
+        };
 
         if has_rig {
             rig_row = rig_row.child(small_chip(
@@ -6701,8 +6748,33 @@ impl InspectorPanel {
                 false,
                 cx.listener(move |this, _, _, cx| {
                     this.svg_rig_picker_entity = None;
+                    *this.svg_rig_candidates_cache.borrow_mut() = None;
                     if let Err(err) = this.host.borrow_mut().set_svg_rig_asset(entity, None) {
                         log::error!("Failed to clear SVG rig asset: {err}");
+                    }
+                    cx.emit(EditorChanged);
+                    cx.notify();
+                }),
+            ));
+        } else if let Some(auto_path) = rig_candidates.as_ref().and_then(|(has_svg, list)| {
+            if *has_svg {
+                list.iter().find(|c| c.compatible).map(|c| c.path.clone())
+            } else {
+                None
+            }
+        }) {
+            rig_row = rig_row.child(small_chip(
+                "svg-rig-auto",
+                "Auto",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.svg_rig_picker_entity = None;
+                    if let Err(err) = this
+                        .host
+                        .borrow_mut()
+                        .set_svg_rig_asset(entity, Some(&auto_path))
+                    {
+                        log::error!("Failed to auto-assign SVG rig asset: {err}");
                     }
                     cx.emit(EditorChanged);
                     cx.notify();
@@ -6713,7 +6785,9 @@ impl InspectorPanel {
         card = card.child(rig_row);
 
         if picker_open {
-            let candidates = self.host.borrow().list_svg_rig_assets();
+            let candidates = rig_candidates
+                .map(|(_, list)| list)
+                .unwrap_or_default();
             let mut list = div()
                 .flex()
                 .flex_col()
@@ -6731,9 +6805,16 @@ impl InspectorPanel {
                         .child("No .svgrig.ron / .svgrig.postcard files in assets/"),
                 );
             } else {
-                for (idx, rel_path) in candidates.into_iter().enumerate() {
-                    let is_selected = rig.rig_path.as_deref() == Some(rel_path.as_str());
-                    let path_for_click = rel_path.clone();
+                for (idx, candidate) in candidates.into_iter().enumerate() {
+                    let is_selected = rig.rig_path.as_deref() == Some(candidate.path.as_str());
+                    let path_for_click = candidate.path.clone();
+                    let label = if candidate.compatible {
+                        candidate.path
+                    } else if let Some(ref primary) = candidate.primary_svg {
+                        format!("{} (for {primary})", candidate.path)
+                    } else {
+                        format!("{} (incompatible)", candidate.path)
+                    };
                     list = list.child(
                         div()
                             .id(("svg-rig-opt", idx))
@@ -6748,8 +6829,12 @@ impl InspectorPanel {
                             })
                             .hover(|s| s.bg(rgb(0x334155)))
                             .text_xs()
-                            .text_color(rgb(0xe2e8f0))
-                            .child(rel_path)
+                            .text_color(if candidate.compatible {
+                                rgb(0xe2e8f0)
+                            } else {
+                                rgb(0x64748b)
+                            })
+                            .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.svg_rig_picker_entity = None;
                                 if let Err(err) = this
