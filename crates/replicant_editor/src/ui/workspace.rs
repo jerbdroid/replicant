@@ -8,16 +8,17 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, ClipboardItem, ClipboardKind, Context, CursorStyle, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, img, px, rgb, rgba, svg,
+    App, AppContext, ClipboardItem, ClipboardKind, Context, CursorStyle, Div, Entity, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, img, px, relative, rgb,
+    rgba, svg,
 };
 
 use cerberus::ecs::Entity as EcsEntity;
 use replicant::SceneId;
 use replicant_project::AssetBundleMode;
-use replicant_publish::PublishOptions;
+use replicant_publish::{PublishOptions, PublishProgress, PublishStage};
 
 use crate::commands::EntityPreset;
 use crate::editor::{DocumentSymbolItem, filter_document_symbols, parse_symbol_item_id};
@@ -283,6 +284,7 @@ pub struct EditorWorkspace {
     publish_modal: Option<PublishModalState>,
     project_error: Option<String>,
     last_asset_loading: bool,
+    last_publish_progress: Option<PublishProgress>,
     _subscriptions: Vec<Subscription>,
     _build_poll_task: Task<()>,
 }
@@ -539,6 +541,11 @@ impl EditorWorkspace {
                             this.last_asset_loading = asset_loading;
                             changed = true;
                         }
+                        let publish_progress = this.host.borrow().publish_progress();
+                        if publish_progress != this.last_publish_progress {
+                            this.last_publish_progress = publish_progress;
+                            changed = true;
+                        }
                         if changed {
                             this.notify_all(cx);
                         }
@@ -600,6 +607,7 @@ impl EditorWorkspace {
             publish_modal: None,
             project_error: startup_error,
             last_asset_loading: false,
+            last_publish_progress: None,
             _subscriptions: vec![
                 sub_t,
                 sub_ta,
@@ -2909,7 +2917,7 @@ impl Render for EditorWorkspace {
                         stats.frame_count,
                     )),
             )
-            // Right cluster: asset loading status + sink info + center-bottom dock icons + right dock icons
+            // Right cluster: publish progress + asset loading status + sink info + center-bottom dock icons + right dock icons
             .child(
                 div()
                     .flex_1()
@@ -2918,10 +2926,39 @@ impl Render for EditorWorkspace {
                     .items_center()
                     .justify_end()
                     .gap(px(4.0))
+                    .when_some(stats.publish_progress, |el, progress| {
+                        let pct = (progress.fraction() * 100.0).round() as u32;
+                        el.child(
+                            div()
+                                .id("status-publish-progress")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(6.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x262b36)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.publish_modal.is_none() {
+                                        this.open_publish_modal(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_color(rgb(0x93c5fd))
+                                        .whitespace_nowrap()
+                                        .child(format!(
+                                            "Publishing: {} ({pct}%)",
+                                            progress.stage.label()
+                                        )),
+                                )
+                                .child(status_progress_bar(64.0, progress.fraction())),
+                        )
+                        .child(status_bar_divider())
+                    })
                     .when(stats.asset_progress.is_loading(), |el| {
                         let progress = stats.asset_progress;
-                        let bar_width = 64.0_f32;
-                        let fill_width = (bar_width * progress.fraction()).max(6.0);
                         el.child(
                             div()
                                 .id("status-asset-loading")
@@ -2939,21 +2976,7 @@ impl Render for EditorWorkspace {
                                             progress.completed, progress.total
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .w(px(bar_width))
-                                        .h(px(4.0))
-                                        .bg(rgb(0x2e3340))
-                                        .rounded_full()
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(px(fill_width))
-                                                .bg(rgb(0x38bdf8))
-                                                .rounded_full(),
-                                        ),
-                                ),
+                                .child(status_progress_bar(64.0, progress.fraction())),
                         )
                         .child(status_bar_divider())
                     })
@@ -6054,6 +6077,7 @@ impl EditorWorkspace {
         };
         let host = self.host.borrow();
         let is_publishing = host.is_publishing();
+        let publish_progress = host.publish_progress();
         let last_result = host.last_publish_result().cloned();
         let project_name = host
             .active_project()
@@ -6262,15 +6286,47 @@ impl EditorWorkspace {
                     )
                     // Status / Result banner
                     .when(is_publishing, |el| {
+                        let progress = publish_progress.unwrap_or_default();
+                        let pct = (progress.fraction() * 100.0).round() as u32;
+                        let stage_label = progress.stage.label();
+                        let step_idx = progress.stage.step_index();
+                        let total_steps = PublishStage::TOTAL_STEPS;
                         el.child(
                             div()
                                 .px(px(10.0))
                                 .py(px(8.0))
                                 .rounded(px(4.0))
                                 .bg(rgb(0x1e293b))
-                                .text_xs()
-                                .text_color(rgb(0x93c5fd))
-                                .child("Building standalone binary & bundling assets... (check Console for progress)"),
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(rgb(0x93c5fd))
+                                        .child(format!(
+                                            "Step {step_idx}/{total_steps}: {stage_label}..."
+                                        ))
+                                        .child(format!("{pct}%")),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.0))
+                                        .bg(rgb(0x2e3340))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(progress.fraction().clamp(0.03, 1.0)))
+                                                .bg(rgb(0x38bdf8))
+                                                .rounded_full(),
+                                        ),
+                                ),
                         )
                     })
                     .when_some(modal.error.clone(), |el, err| {
@@ -6734,6 +6790,23 @@ fn status_bar_divider() -> impl IntoElement {
         .h(px(14.0))
         .mx(px(2.0))
         .bg(rgb(0x2e3340))
+}
+
+fn status_progress_bar(bar_width: f32, fraction: f32) -> Div {
+    let fill_width = (bar_width * fraction.clamp(0.0, 1.0)).max(6.0);
+    div()
+        .w(px(bar_width))
+        .h(px(4.0))
+        .bg(rgb(0x2e3340))
+        .rounded_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(px(fill_width))
+                .bg(rgb(0x38bdf8))
+                .rounded_full(),
+        )
 }
 
 fn dock_icon_btn(

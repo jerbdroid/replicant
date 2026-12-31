@@ -64,8 +64,8 @@ use replicant::{
 use replicant_svg_anim::{ClipId, SkinId, SlotId, SocketId, VariantId};
 
 use replicant_publish::{
-    PublishDiagnosticLevel, PublishError, PublishHandle, PublishOptions, PublishResult,
-    PublishRunner,
+    PublishDiagnosticLevel, PublishError, PublishHandle, PublishOptions, PublishProgress,
+    PublishResult, PublishRunner,
 };
 
 use crate::commands::{
@@ -570,6 +570,7 @@ pub struct EditorStats {
     pub mode: ViewportMode,
     pub sink_name: &'static str,
     pub asset_progress: AssetLoadProgress,
+    pub publish_progress: Option<PublishProgress>,
 }
 
 impl Default for EditorStats {
@@ -588,6 +589,7 @@ impl Default for EditorStats {
             mode: ViewportMode::Mode2D,
             sink_name: "Readback",
             asset_progress: AssetLoadProgress::default(),
+            publish_progress: None,
         }
     }
 }
@@ -2072,6 +2074,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             .is_some_and(|h| !h.is_finished())
     }
 
+    /// Returns the live progress snapshot of any in-flight background publish job.
+    #[must_use]
+    pub fn publish_progress(&self) -> Option<PublishProgress> {
+        self.publish_handle
+            .as_ref()
+            .filter(|h| !h.is_finished())
+            .map(PublishHandle::progress)
+    }
+
     #[must_use]
     pub fn last_publish_result(&self) -> Option<&Result<PublishResult, String>> {
         self.last_publish_result.as_ref()
@@ -2852,8 +2863,12 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
 
     #[must_use]
     pub fn stats(&self) -> EditorStats {
+        let publish_progress = self.publish_progress();
         let Some(app) = self.app.as_ref() else {
-            return EditorStats::default();
+            return EditorStats {
+                publish_progress,
+                ..EditorStats::default()
+            };
         };
         let world = app.world();
         let frame_count = world
@@ -2903,6 +2918,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             mode: self.viewport_mode(),
             sink_name,
             asset_progress,
+            publish_progress,
         }
     }
 

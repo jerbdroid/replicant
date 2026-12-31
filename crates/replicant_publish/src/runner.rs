@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use replicant_player::{DEFAULT_SIDECAR_PAK_NAME, PlayerConfig};
@@ -25,6 +26,79 @@ pub enum PublishStage {
     CompilingPlayer,
     BundlingOutput,
     Completed,
+}
+
+impl PublishStage {
+    /// Human-readable short label for UI status bars and progress banners.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Validating => "Validating",
+            Self::PackingAssets => "Packing assets",
+            Self::GeneratingLauncher => "Generating launcher",
+            Self::CompilingPlayer => "Compiling",
+            Self::BundlingOutput => "Bundling",
+            Self::Completed => "Published",
+        }
+    }
+
+    /// 1-based stage index for display (`1..=TOTAL_STEPS`).
+    #[must_use]
+    pub const fn step_index(self) -> usize {
+        match self {
+            Self::Validating => 1,
+            Self::PackingAssets => 2,
+            Self::GeneratingLauncher => 3,
+            Self::CompilingPlayer => 4,
+            Self::BundlingOutput | Self::Completed => 5,
+        }
+    }
+
+    /// Total number of active stages in the publish pipeline.
+    pub const TOTAL_STEPS: usize = 5;
+}
+
+/// Progress snapshot reported during a background or synchronous publish run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishProgress {
+    pub stage: PublishStage,
+    /// Number of Cargo artifacts observed during [`PublishStage::CompilingPlayer`].
+    pub compiled_crates: u32,
+}
+
+impl Default for PublishProgress {
+    fn default() -> Self {
+        Self {
+            stage: PublishStage::Validating,
+            compiled_crates: 0,
+        }
+    }
+}
+
+impl PublishProgress {
+    /// Returns a monotonic progress fraction in `0.0..=1.0`.
+    #[must_use]
+    pub fn fraction(self) -> f32 {
+        match self.stage {
+            PublishStage::Validating => 0.05,
+            PublishStage::PackingAssets => 0.15,
+            PublishStage::GeneratingLauncher => 0.25,
+            PublishStage::CompilingPlayer => {
+                // Cargo compilation dominates wall-clock time; advance smoothly in [0.30, 0.88)
+                // as Cargo emits `compiler-artifact` messages.
+                let n = self.compiled_crates as f32;
+                0.30 + 0.58 * (n / (n + 20.0))
+            }
+            PublishStage::BundlingOutput => 0.92,
+            PublishStage::Completed => 1.0,
+        }
+    }
+
+    /// Returns `true` while the publish pipeline is still in progress.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self.stage, PublishStage::Completed)
+    }
 }
 
 /// Diagnostic severity parsed from Cargo compiler output.
@@ -81,10 +155,17 @@ pub struct PublishResult {
 /// Handle to a non-blocking background publish operation (for Editor UI integration).
 pub struct PublishHandle {
     rx: Receiver<Result<PublishResult, PublishError>>,
+    progress: Arc<Mutex<PublishProgress>>,
     finished: bool,
 }
 
 impl PublishHandle {
+    /// Returns the latest progress snapshot reported by the background publish thread.
+    #[must_use]
+    pub fn progress(&self) -> PublishProgress {
+        self.progress.lock().map(|p| *p).unwrap_or_default()
+    }
+
     pub fn try_recv(&mut self) -> Option<Result<PublishResult, PublishError>> {
         if self.finished {
             return None;
@@ -127,13 +208,34 @@ impl PublishRunner {
         project: &LoadedProject,
         options: &PublishOptions,
     ) -> Result<PublishResult, PublishError> {
+        Self::publish_sync_with_progress(project, options, |_| {})
+    }
+
+    /// Executes the full publishing pipeline synchronously, invoking `on_progress` as stages
+    /// and Cargo compilation artifacts advance.
+    pub fn publish_sync_with_progress<F>(
+        project: &LoadedProject,
+        options: &PublishOptions,
+        mut on_progress: F,
+    ) -> Result<PublishResult, PublishError>
+    where
+        F: FnMut(PublishProgress),
+    {
         let start = Instant::now();
         let mut warnings = Vec::new();
 
         // 1. Validate project layout & script crate.
+        on_progress(PublishProgress {
+            stage: PublishStage::Validating,
+            compiled_crates: 0,
+        });
         validate_project(project)?;
 
         // 2. Stage project assets into deterministic .rpak writer.
+        on_progress(PublishProgress {
+            stage: PublishStage::PackingAssets,
+            compiled_crates: 0,
+        });
         let staged_pak = stage_assets_dir(&project.assets_dir(), &PakBuildOptions::default())?;
 
         // 3. Resolve effective AssetBundleMode with size-threshold & signed macOS .app guard.
@@ -155,19 +257,42 @@ impl PublishRunner {
         );
 
         // 4. Generate thin launcher crate with embedded PlayerConfig.
+        on_progress(PublishProgress {
+            stage: PublishStage::GeneratingLauncher,
+            compiled_crates: 0,
+        });
         let staging_dir = project.publish_staging_dir();
         let player_config = PlayerConfig::from_project(project, effective_bundle_mode);
         let launcher = generate_launcher_crate(project, &staging_dir, &player_config)?;
 
         // 5. Compile standalone player binary via Cargo.
+        on_progress(PublishProgress {
+            stage: PublishStage::CompilingPlayer,
+            compiled_crates: 0,
+        });
         let target_dir = options
             .target_dir_override
             .clone()
             .unwrap_or_else(|| project.publish_target_dir());
-        let (built_exe, diagnostics) =
-            compile_launcher(&launcher.manifest_path, &target_dir, options.dev_profile)?;
+        let mut compiled_crates: u32 = 0;
+        let (built_exe, diagnostics) = compile_launcher(
+            &launcher.manifest_path,
+            &target_dir,
+            options.dev_profile,
+            |count| {
+                compiled_crates = count;
+                on_progress(PublishProgress {
+                    stage: PublishStage::CompilingPlayer,
+                    compiled_crates: count,
+                });
+            },
+        )?;
 
         // 6. Copy executable to dist/ and bundle .rpak (SingleBinary append, SidecarPak, or macOS .app).
+        on_progress(PublishProgress {
+            stage: PublishStage::BundlingOutput,
+            compiled_crates,
+        });
         let output_dir = options
             .output_dir
             .clone()
@@ -236,6 +361,11 @@ impl PublishRunner {
             }
         };
 
+        on_progress(PublishProgress {
+            stage: PublishStage::Completed,
+            compiled_crates,
+        });
+
         Ok(PublishResult {
             executable_path,
             sidecar_pak_path,
@@ -255,15 +385,22 @@ impl PublishRunner {
         options: PublishOptions,
     ) -> PublishHandle {
         let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(Mutex::new(PublishProgress::default()));
+        let progress_tx = Arc::clone(&progress);
         std::thread::Builder::new()
             .name("replicant-publish".into())
             .spawn(move || {
-                let res = Self::publish_sync(&project, &options);
+                let res = Self::publish_sync_with_progress(&project, &options, |update| {
+                    if let Ok(mut guard) = progress_tx.lock() {
+                        *guard = update;
+                    }
+                });
                 let _ = tx.send(res);
             })
             .expect("failed to spawn publish thread");
         PublishHandle {
             rx,
+            progress,
             finished: false,
         }
     }
@@ -339,11 +476,15 @@ pub fn resolve_bundle_mode(
     AssetBundleMode::SingleBinary
 }
 
-fn compile_launcher(
+fn compile_launcher<F>(
     manifest_path: &Path,
     target_dir: &Path,
     dev_profile: bool,
-) -> Result<(PathBuf, Vec<PublishDiagnostic>), PublishError> {
+    mut on_artifact: F,
+) -> Result<(PathBuf, Vec<PublishDiagnostic>), PublishError>
+where
+    F: FnMut(u32),
+{
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--message-format=json", "--manifest-path"])
         .arg(manifest_path)
@@ -367,11 +508,15 @@ fn compile_launcher(
 
     let mut diagnostics = Vec::new();
     let mut executable: Option<PathBuf> = None;
+    let mut compiled_crates: u32 = 0;
 
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            parse_cargo_json_line(&line, &mut diagnostics, &mut executable);
+            if parse_cargo_json_line(&line, &mut diagnostics, &mut executable) {
+                compiled_crates = compiled_crates.saturating_add(1);
+                on_artifact(compiled_crates);
+            }
         }
     }
 
@@ -484,13 +629,15 @@ struct CargoSpan {
     is_primary: bool,
 }
 
+/// Parses a single line of Cargo `--message-format=json` output.
+/// Returns `true` when the line represents a `"compiler-artifact"` message.
 fn parse_cargo_json_line(
     line: &str,
     diagnostics: &mut Vec<PublishDiagnostic>,
     executable: &mut Option<PathBuf>,
-) {
+) -> bool {
     let Ok(msg) = serde_json::from_str::<CargoMessage>(line) else {
-        return;
+        return false;
     };
 
     match msg.reason.as_str() {
@@ -498,6 +645,7 @@ fn parse_cargo_json_line(
             if let Some(exe) = msg.executable {
                 *executable = Some(PathBuf::from(exe));
             }
+            true
         }
         "compiler-message" => {
             if let Some(cm) = msg.message {
@@ -515,8 +663,9 @@ fn parse_cargo_json_line(
                     line: primary.map(|s| s.line_start),
                 });
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -564,5 +713,89 @@ mod tests {
         );
         assert_eq!(kept, AssetBundleMode::SingleBinary);
         assert_eq!(keep_warnings.len(), 1);
+    }
+
+    #[test]
+    fn publish_progress_fraction_is_monotonic_and_bounded() {
+        let samples = [
+            PublishProgress {
+                stage: PublishStage::Validating,
+                compiled_crates: 0,
+            },
+            PublishProgress {
+                stage: PublishStage::PackingAssets,
+                compiled_crates: 0,
+            },
+            PublishProgress {
+                stage: PublishStage::GeneratingLauncher,
+                compiled_crates: 0,
+            },
+            PublishProgress {
+                stage: PublishStage::CompilingPlayer,
+                compiled_crates: 0,
+            },
+            PublishProgress {
+                stage: PublishStage::CompilingPlayer,
+                compiled_crates: 5,
+            },
+            PublishProgress {
+                stage: PublishStage::CompilingPlayer,
+                compiled_crates: 40,
+            },
+            PublishProgress {
+                stage: PublishStage::CompilingPlayer,
+                compiled_crates: 1000,
+            },
+            PublishProgress {
+                stage: PublishStage::BundlingOutput,
+                compiled_crates: 1000,
+            },
+            PublishProgress {
+                stage: PublishStage::Completed,
+                compiled_crates: 1000,
+            },
+        ];
+
+        for pair in samples.windows(2) {
+            let prev = pair[0].fraction();
+            let next = pair[1].fraction();
+            assert!(
+                prev < next,
+                "expected {:?} ({prev}) < {:?} ({next})",
+                pair[0],
+                pair[1]
+            );
+            assert!((0.0..=1.0).contains(&prev));
+            assert!((0.0..=1.0).contains(&next));
+        }
+        assert_eq!(samples.last().unwrap().fraction(), 1.0);
+        assert!(!samples.last().unwrap().is_active());
+        assert!(samples[0].is_active());
+    }
+
+    #[test]
+    fn parse_cargo_json_line_identifies_artifacts_and_executable() {
+        let mut diags = Vec::new();
+        let mut exe = None;
+
+        assert!(parse_cargo_json_line(
+            r#"{"reason":"compiler-artifact","executable":null}"#,
+            &mut diags,
+            &mut exe
+        ));
+        assert!(exe.is_none());
+
+        assert!(parse_cargo_json_line(
+            r#"{"reason":"compiler-artifact","executable":"/tmp/my_game"}"#,
+            &mut diags,
+            &mut exe
+        ));
+        assert_eq!(exe, Some(PathBuf::from("/tmp/my_game")));
+
+        assert!(!parse_cargo_json_line(
+            r#"{"reason":"build-finished","success":true}"#,
+            &mut diags,
+            &mut exe
+        ));
     }
 }

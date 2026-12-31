@@ -12,8 +12,8 @@ use std::fmt;
 
 pub use packer::{PakBuildOptions, PakBuildStats, StagedPak, stage_assets_dir};
 pub use runner::{
-    PublishDiagnostic, PublishDiagnosticLevel, PublishHandle, PublishOptions, PublishResult,
-    PublishRunner, PublishStage,
+    PublishDiagnostic, PublishDiagnosticLevel, PublishHandle, PublishOptions, PublishProgress,
+    PublishResult, PublishRunner, PublishStage,
 };
 pub use svg_anim::{SvgAnimCompileStats, compile_svg_anim_assets_dir};
 
