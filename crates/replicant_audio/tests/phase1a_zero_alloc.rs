@@ -92,6 +92,7 @@ fn rt_step_protocol_performs_zero_allocations_across_all_scenarios() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         });
@@ -116,6 +117,7 @@ fn rt_step_protocol_performs_zero_allocations_across_all_scenarios() {
         group,
         bus: AudioBusId::SFX,
         params: VoiceParams::default(),
+        spatial: Default::default(),
         looping: true,
         priority: 10,
     });

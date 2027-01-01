@@ -8,7 +8,10 @@ pub mod system;
 pub use asset::{
     AudioClipAsset, AudioClipAssetLoader, DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip,
 };
-pub use components::{AudioSource, AudioTimeDomain, TYPE_NAME_AUDIO_SOURCE};
+pub use components::{
+    AudioListener, AudioSource, AudioTimeDomain, TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE,
+    TYPE_NAME_AUDIO_WORLD_SETTINGS,
+};
 pub use system::{
     AudioBackendMode, AudioEvent, AudioSystem, apply_script_audio_command,
     forward_script_audio_events,

@@ -93,6 +93,7 @@ fn real_time_mixer_and_output_adapter_perform_zero_allocations() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         });
@@ -122,6 +123,7 @@ fn real_time_mixer_and_output_adapter_perform_zero_allocations() {
         group,
         bus: AudioBusId::SFX,
         params: VoiceParams::default(),
+        spatial: Default::default(),
         looping: true,
         priority: 10,
     });

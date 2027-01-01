@@ -15,6 +15,7 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
+use crate::spatial::{AudioWorldSettings, SpatialSourceState};
 use crate::types::{
     AudioBusId, AudioClock, AudioGroupId, AudioRequestId, AudioResourceHandle, BusParams,
     ListenerState, PlayRequest, RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
@@ -121,17 +122,19 @@ impl<T: Copy> CoalescedSlot<T> {
     }
 }
 
-/// Generation-tagged coalesced voice parameter update.
+/// Generation-tagged coalesced voice parameter + spatial state update.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CoalescedVoiceUpdate {
     pub generation: u32,
-    pub params: VoiceParams,
+    pub params: Option<VoiceParams>,
+    pub spatial: Option<SpatialSourceState>,
 }
 
 /// Shared coalesced state table (Main writes, RT reads).
 pub struct SharedCoalescedState {
     pub master_volume: CoalescedSlot<f32>,
     pub listener: CoalescedSlot<ListenerState>,
+    pub world_settings: CoalescedSlot<AudioWorldSettings>,
     pub buses: Box<[CoalescedSlot<BusParams>]>,
     pub voices: Box<[CoalescedSlot<CoalescedVoiceUpdate>]>,
 }
@@ -150,6 +153,7 @@ impl SharedCoalescedState {
         Arc::new(Self {
             master_volume: CoalescedSlot::new(1.0),
             listener: CoalescedSlot::new(ListenerState::default()),
+            world_settings: CoalescedSlot::new(AudioWorldSettings::default()),
             buses: buses.into_boxed_slice(),
             voices: voices.into_boxed_slice(),
         })
@@ -166,7 +170,12 @@ impl SharedCoalescedState {
     }
 
     #[inline]
-    pub fn write_voice(&self, voice: VoiceId, params: VoiceParams) -> bool {
+    pub fn write_voice(
+        &self,
+        voice: VoiceId,
+        params: Option<VoiceParams>,
+        spatial: Option<SpatialSourceState>,
+    ) -> bool {
         if !voice.is_valid() {
             return false;
         }
@@ -174,6 +183,7 @@ impl SharedCoalescedState {
             slot.write(CoalescedVoiceUpdate {
                 generation: voice.generation,
                 params,
+                spatial,
             });
             true
         } else {

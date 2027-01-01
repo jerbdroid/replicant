@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::spatial::SpatialSourceState;
+
 /// Pure-Rust scene identity mirroring `SceneId` (`index`, `generation`) without coupling
 /// `replicant_audio` to the engine's ECS crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -203,6 +205,8 @@ pub struct AudioEngineConfig {
     pub output_channels: u16,
     pub max_physical_voices: usize,
     pub max_logical_voices: usize,
+    /// Physical voice slots reserved exclusively for `SystemUi` and critical-priority voices.
+    pub reserved_ui_physical_voices: usize,
     pub max_buses: usize,
     pub max_dsp_nodes_per_bus: usize,
     pub max_streams: usize,
@@ -229,6 +233,7 @@ impl Default for AudioEngineConfig {
             output_channels: 2,
             max_physical_voices: 64,
             max_logical_voices: 128,
+            reserved_ui_physical_voices: 4,
             max_buses: 16,
             max_dsp_nodes_per_bus: 4,
             max_streams: 16,
@@ -337,6 +342,7 @@ pub struct PlayRequest {
     pub group: AudioGroupId,
     pub bus: AudioBusId,
     pub params: VoiceParams,
+    pub spatial: SpatialSourceState,
     pub looping: bool,
     pub priority: u8,
 }

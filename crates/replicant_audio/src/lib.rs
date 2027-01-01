@@ -27,6 +27,7 @@ pub mod engine;
 pub mod mixer;
 pub mod resource;
 pub mod rt_core;
+pub mod spatial;
 pub mod transport;
 pub mod types;
 
@@ -55,6 +56,11 @@ pub use resource::{
     ResourceState, RtPcmView,
 };
 pub use rt_core::{RtProtocolCore, RtVoiceState};
+pub use spatial::{
+    AttenuationModel, AudioWorldSettings, BeyondMaxDistancePolicy, DirectionalCone,
+    Spatial2dSettings, Spatial3dSettings, SpatialEvaluation, SpatialMode, SpatialSourceState,
+    evaluate_spatial,
+};
 pub use transport::{
     CoalescedSlot, CoalescedVoiceUpdate, CriticalControlCmd, CriticalFeedback,
     MainTransportEndpoints, PlayCmd, RtTransportEndpoints, SharedCoalescedState, SharedTelemetry,

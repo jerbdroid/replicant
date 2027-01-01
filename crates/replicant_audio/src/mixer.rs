@@ -6,11 +6,12 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::atomic::Ordering;
 
 use crate::resource::ResourceReader;
+use crate::spatial::{AudioWorldSettings, SpatialSourceState, evaluate_spatial};
 use crate::transport::{
     CriticalControlCmd, CriticalFeedback, PlayCmd, RtTransportEndpoints, VoiceCompletionRecord,
 };
 use crate::types::{
-    AudioBusId, AudioEngineConfig, AudioGroupId, AudioGroupScope, AudioRequestId,
+    AudioBusId, AudioEngineConfig, AudioGroupId, AudioGroupKind, AudioGroupScope, AudioRequestId,
     AudioResourceHandle, AudioSceneKey, AudioWorkBudget, BusParams, ListenerState, RejectReason,
     VoiceFinishReason, VoiceId, VoiceParams,
 };
@@ -25,17 +26,27 @@ pub const MASTER_CEILING_LINEAR: f32 = 0.944_060_86;
 /// Soft-clipper knee threshold (`0.85 * ceiling`); signals below this pass linearly.
 const SOFT_CLIP_KNEE: f32 = MASTER_CEILING_LINEAR * 0.85;
 
-/// Default anti-click stop fade duration in milliseconds.
+/// Default anti-click stop/promotion fade duration in milliseconds.
 const DEFAULT_STOP_FADE_MS: f32 = 5.0;
 
 /// Parameter smoothing time constant (~10 ms exponential ramp).
 const PARAM_SMOOTH_SECS: f32 = 0.010;
+
+/// Minimum physical residency before equal-priority demotion (100 ms).
+const MIN_PHYSICAL_RESIDENCY_SECS: f32 = 0.100;
+
+/// +3 dB promotion hysteresis ratio (`10^(3/20)`).
+const VIRTUAL_PROMOTE_HYSTERESIS: f32 = 1.412_537_6;
+
+/// Priority threshold treated as critical (eligible for reserved UI/critical physical slots).
+const CRITICAL_PRIORITY_THRESHOLD: u8 = 240;
 
 /// Logical runtime state of a mixer voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixerVoiceState {
     Free,
     Playing,
+    Virtualized,
     Paused,
     FadingOut(VoiceFinishReason),
 }
@@ -49,12 +60,16 @@ struct MixerVoiceSlot {
     group: AudioGroupId,
     bus: AudioBusId,
     target_params: VoiceParams,
+    spatial: SpatialSourceState,
     smoothed_volume: f32,
     smoothed_pan: f32,
     fade_gain: f32,
     fade_step_per_frame: f32,
+    fading_in: bool,
+    physical_residency_frames: u64,
+    last_effective_gain: f32,
+    last_virtualize_hint: bool,
     looping: bool,
-    #[allow(dead_code)] // Consumed by Phase 3 voice virtualization & stealing
     priority: u8,
     cursor_frames: f64,
     total_frames: u64,
@@ -68,23 +83,40 @@ impl MixerVoiceSlot {
             state: MixerVoiceState::Free,
             request_id: AudioRequestId::INVALID,
             resource: AudioResourceHandle::INVALID,
-            group: AudioGroupId::application(crate::types::AudioGroupKind::Gameplay, 0),
+            group: AudioGroupId::application(AudioGroupKind::Gameplay, 0),
             bus: AudioBusId::MASTER,
             target_params: VoiceParams {
                 volume: 1.0,
                 pitch: 1.0,
                 pan: 0.0,
             },
+            spatial: SpatialSourceState {
+                mode: crate::spatial::SpatialMode::NonSpatial,
+                position: [0.0, 0.0, 0.0],
+                forward: [0.0, 0.0, -1.0],
+                velocity: [0.0, 0.0, 0.0],
+            },
             smoothed_volume: 1.0,
             smoothed_pan: 0.0,
             fade_gain: 1.0,
             fade_step_per_frame: 0.0,
+            fading_in: false,
+            physical_residency_frames: 0,
+            last_effective_gain: 0.0,
+            last_virtualize_hint: false,
             looping: false,
             priority: 0,
             cursor_frames: 0.0,
             total_frames: 0,
             source_sample_rate: 48_000,
         }
+    }
+
+    #[inline]
+    fn is_reserved_tier(&self) -> bool {
+        self.group.kind == AudioGroupKind::SystemUi
+            || self.bus == AudioBusId::UI
+            || self.priority >= CRITICAL_PRIORITY_THRESHOLD
     }
 }
 
@@ -230,6 +262,8 @@ pub fn soft_clip_master(x: f32) -> f32 {
 /// [`Self::step_null`] perform zero heap allocations, zero locks, and zero panics.
 pub struct RealTimeMixer {
     work_budget: AudioWorkBudget,
+    max_physical_voices: usize,
+    reserved_ui_physical_voices: usize,
     resources: ResourceReader,
     transport: RtTransportEndpoints,
     voices: Box<[MixerVoiceSlot]>,
@@ -245,6 +279,7 @@ pub struct RealTimeMixer {
     master_volume: f32,
     smoothed_master_volume: f32,
     listener: ListenerState,
+    world_settings: AudioWorldSettings,
     current_graph_generation: u64,
     shutting_down: bool,
     shutdown_fade_remaining_frames: u32,
@@ -260,12 +295,18 @@ impl RealTimeMixer {
         resources: ResourceReader,
         transport: RtTransportEndpoints,
     ) -> Self {
+        let max_logical = config.max_logical_voices.max(1);
+        let max_physical = config.max_physical_voices.clamp(1, max_logical);
+        let reserved_ui = config
+            .reserved_ui_physical_voices
+            .min(max_physical.saturating_sub(1));
         Self {
             work_budget: config.work_budget,
+            max_physical_voices: max_physical,
+            reserved_ui_physical_voices: reserved_ui,
             resources,
             transport,
-            voices: vec![MixerVoiceSlot::empty(); config.max_logical_voices.max(1)]
-                .into_boxed_slice(),
+            voices: vec![MixerVoiceSlot::empty(); max_logical].into_boxed_slice(),
             buses: vec![BusParams::default(); config.max_buses.max(1)].into_boxed_slice(),
             group_tombstones: MixerGroupTombstones::new(
                 config.max_group_tombstones,
@@ -281,6 +322,7 @@ impl RealTimeMixer {
             master_volume: 1.0,
             smoothed_master_volume: 1.0,
             listener: ListenerState::default(),
+            world_settings: AudioWorldSettings::default(),
             current_graph_generation: 0,
             shutting_down: false,
             shutdown_fade_remaining_frames: 0,
@@ -308,6 +350,24 @@ impl RealTimeMixer {
         self.voices
             .iter()
             .filter(|v| v.state != MixerVoiceState::Free)
+            .count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn physical_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| matches!(v.state, MixerVoiceState::Playing | MixerVoiceState::FadingOut(_)))
+            .count()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn virtual_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.state == MixerVoiceState::Virtualized)
             .count()
     }
 
@@ -419,6 +479,7 @@ impl RealTimeMixer {
         self.process_critical_commands();
         self.process_coalesced_state();
         self.process_play_commands();
+        self.rebalance_physical_and_virtual_voices();
     }
 
     fn process_critical_commands(&mut self) {
@@ -503,7 +564,10 @@ impl RealTimeMixer {
                 CriticalControlCmd::PauseVoice(voice_id) => {
                     if voice_id.is_valid()
                         && let Some(slot) = self.voices.get_mut(voice_id.index as usize)
-                        && slot.state == MixerVoiceState::Playing
+                        && matches!(
+                            slot.state,
+                            MixerVoiceState::Playing | MixerVoiceState::Virtualized
+                        )
                         && slot.generation == voice_id.generation
                     {
                         slot.state = MixerVoiceState::Paused;
@@ -540,6 +604,9 @@ impl RealTimeMixer {
         if let Some(listener) = self.transport.coalesced.listener.try_read_dirty() {
             self.listener = listener;
         }
+        if let Some(ws) = self.transport.coalesced.world_settings.try_read_dirty() {
+            self.world_settings = ws.sanitized();
+        }
         for (idx, bus_slot) in self.transport.coalesced.buses.iter().enumerate() {
             if let Some(params) = bus_slot.try_read_dirty()
                 && let Some(dst) = self.buses.get_mut(idx)
@@ -560,11 +627,21 @@ impl RealTimeMixer {
             if let Some(upd) = self.transport.coalesced.voices[idx].try_read_dirty() {
                 updates += 1;
                 let slot = &mut self.voices[idx];
-                if matches!(slot.state, MixerVoiceState::Playing | MixerVoiceState::Paused)
-                    && slot.generation == upd.generation
-                    && upd.params.is_valid()
+                if matches!(
+                    slot.state,
+                    MixerVoiceState::Playing
+                        | MixerVoiceState::Virtualized
+                        | MixerVoiceState::Paused
+                ) && slot.generation == upd.generation
                 {
-                    slot.target_params = upd.params;
+                    if let Some(params) = upd.params
+                        && params.is_valid()
+                    {
+                        slot.target_params = params;
+                    }
+                    if let Some(spatial) = upd.spatial {
+                        slot.spatial = spatial;
+                    }
                 }
             }
         }
@@ -649,24 +726,57 @@ impl RealTimeMixer {
                     };
 
                     let next_gen = next_nonzero_gen(self.voices[slot_idx].generation);
+                    let init_eval =
+                        evaluate_spatial(self.world_settings, self.listener, request.spatial);
+                    let init_pan = init_eval.pan_override.unwrap_or(request.params.pan);
+
                     self.voices[slot_idx] = MixerVoiceSlot {
                         generation: next_gen,
-                        state: MixerVoiceState::Playing,
+                        state: MixerVoiceState::Virtualized, // Rebalance promotes to Playing if eligible
                         request_id,
                         resource: request.resource,
                         group: request.group,
                         bus: request.bus,
                         target_params: request.params,
+                        spatial: request.spatial,
                         smoothed_volume: request.params.volume,
-                        smoothed_pan: request.params.pan,
+                        smoothed_pan: init_pan,
                         fade_gain: 1.0,
                         fade_step_per_frame: 0.0,
+                        fading_in: false,
+                        physical_residency_frames: 0,
+                        last_effective_gain: 0.0,
+                        last_virtualize_hint: init_eval.virtualize_hint,
                         looping: request.looping,
                         priority: request.priority,
                         cursor_frames: 0.0,
                         total_frames: pcm.frame_count,
                         source_sample_rate: pcm.sample_rate,
                     };
+
+                    // Immediately promote newly created voice if physical capacity allows
+                    // (without fade-in since it's a fresh start at frame 0).
+                    let is_reserved = self.voices[slot_idx].is_reserved_tier();
+                    let phys_count = self.physical_voice_count();
+                    let non_reserved_phys = self
+                        .voices
+                        .iter()
+                        .filter(|v| {
+                            matches!(v.state, MixerVoiceState::Playing | MixerVoiceState::FadingOut(_))
+                                && !v.is_reserved_tier()
+                        })
+                        .count();
+                    let non_reserved_cap = self
+                        .max_physical_voices
+                        .saturating_sub(self.reserved_ui_physical_voices);
+                    let has_room = if is_reserved {
+                        phys_count < self.max_physical_voices
+                    } else {
+                        phys_count < self.max_physical_voices && non_reserved_phys < non_reserved_cap
+                    };
+                    if !init_eval.virtualize_hint && has_room {
+                        self.voices[slot_idx].state = MixerVoiceState::Playing;
+                    }
 
                     let voice_id = VoiceId::new(slot_idx as u32, next_gen);
                     let _ = self
@@ -682,6 +792,139 @@ impl RealTimeMixer {
         }
     }
 
+    /// Evaluates effective audible gain for all active voices and balances physical vs.
+    /// virtual voice allocation using priority, +3 dB hysteresis, 100 ms residency, and
+    /// reserved UI/critical physical slots (Rev 3 §5.1).
+    fn rebalance_physical_and_virtual_voices(&mut self) {
+        let master_bus = self.buses.first().copied().unwrap_or_default();
+        let master_gain = if master_bus.muted {
+            0.0
+        } else {
+            self.master_volume * master_bus.gain
+        };
+        let min_residency_frames =
+            (MIN_PHYSICAL_RESIDENCY_SECS * self.mixer_sample_rate as f32).round() as u64;
+        let promote_fade_frames =
+            ((DEFAULT_STOP_FADE_MS / 1000.0) * self.mixer_sample_rate as f32).max(1.0);
+
+        // 1. Update effective_audible_gain and demote voices flagged BeyondMaxDistancePolicy::Virtualize.
+        for idx in 0..self.voices.len() {
+            let v = self.voices[idx];
+            if !matches!(v.state, MixerVoiceState::Playing | MixerVoiceState::Virtualized) {
+                continue;
+            }
+            let bus = self.buses.get(v.bus.0 as usize).copied().unwrap_or_default();
+            let bus_gain = if bus.muted { 0.0 } else { bus.gain };
+            let eval = evaluate_spatial(self.world_settings, self.listener, v.spatial);
+            let eff = v.target_params.volume * bus_gain * master_gain * eval.distance_gain * eval.cone_gain;
+
+            self.voices[idx].last_effective_gain = if eff.is_finite() { eff.max(0.0) } else { 0.0 };
+            self.voices[idx].last_virtualize_hint = eval.virtualize_hint;
+
+            if v.state == MixerVoiceState::Playing && eval.virtualize_hint {
+                self.voices[idx].state = MixerVoiceState::Virtualized;
+                self.voices[idx].physical_residency_frames = 0;
+            }
+        }
+
+        // 2. Promote eligible Virtualized voices into open slots or by displacing lower-ranked victims.
+        let non_reserved_cap = self
+            .max_physical_voices
+            .saturating_sub(self.reserved_ui_physical_voices);
+
+        for _ in 0..self.voices.len() {
+            // Pick highest-ranked eligible Virtualized challenger.
+            let mut best_challenger: Option<usize> = None;
+            for idx in 0..self.voices.len() {
+                let v = self.voices[idx];
+                if v.state != MixerVoiceState::Virtualized || v.last_virtualize_hint {
+                    continue;
+                }
+                let replace = match best_challenger {
+                    None => true,
+                    Some(prev) => challenger_outranks(&v, idx, &self.voices[prev], prev),
+                };
+                if replace {
+                    best_challenger = Some(idx);
+                }
+            }
+            let Some(c_idx) = best_challenger else {
+                break;
+            };
+
+            let c = self.voices[c_idx];
+            let c_reserved = c.is_reserved_tier();
+            let phys_count = self.physical_voice_count();
+            let non_reserved_phys = self
+                .voices
+                .iter()
+                .filter(|v| {
+                    matches!(v.state, MixerVoiceState::Playing | MixerVoiceState::FadingOut(_))
+                        && !v.is_reserved_tier()
+                })
+                .count();
+
+            let has_open_slot = if c_reserved {
+                phys_count < self.max_physical_voices
+            } else {
+                phys_count < self.max_physical_voices && non_reserved_phys < non_reserved_cap
+            };
+
+            if has_open_slot {
+                self.promote_voice_slot(c_idx, promote_fade_frames);
+                continue;
+            }
+
+            // No open slot: find lowest-ranked demotable Playing victim.
+            let mut worst_victim: Option<usize> = None;
+            for idx in 0..self.voices.len() {
+                let v = self.voices[idx];
+                if v.state != MixerVoiceState::Playing {
+                    continue;
+                }
+                // Non-reserved challenger may never displace a reserved UI/critical voice.
+                if !c_reserved && v.is_reserved_tier() {
+                    continue;
+                }
+                let replace = match worst_victim {
+                    None => true,
+                    Some(prev) => challenger_outranks(&self.voices[prev], prev, &v, idx),
+                };
+                if replace {
+                    worst_victim = Some(idx);
+                }
+            }
+
+            let Some(v_idx) = worst_victim else {
+                break;
+            };
+            let v = self.voices[v_idx];
+
+            // Enforce priority dominance, minimum residency, and +3 dB hysteresis.
+            let strictly_higher_tier = (c_reserved, c.priority) > (v.is_reserved_tier(), v.priority);
+            let same_tier_hysteresis = (c_reserved, c.priority) == (v.is_reserved_tier(), v.priority)
+                && v.physical_residency_frames >= min_residency_frames
+                && c.last_effective_gain >= v.last_effective_gain * VIRTUAL_PROMOTE_HYSTERESIS;
+
+            if strictly_higher_tier || same_tier_hysteresis {
+                self.voices[v_idx].state = MixerVoiceState::Virtualized;
+                self.voices[v_idx].physical_residency_frames = 0;
+                self.promote_voice_slot(c_idx, promote_fade_frames);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn promote_voice_slot(&mut self, idx: usize, fade_frames: f32) {
+        let slot = &mut self.voices[idx];
+        slot.state = MixerVoiceState::Playing;
+        slot.physical_residency_frames = 0;
+        slot.fade_gain = 0.0;
+        slot.fade_step_per_frame = 1.0 / fade_frames;
+        slot.fading_in = true;
+    }
+
     fn render_internal_sub_block_into_scratch(&mut self, frames: usize, produce_samples: bool) {
         if produce_samples {
             self.sub_block_buf[..frames * 2].fill(0.0);
@@ -694,10 +937,15 @@ impl RealTimeMixer {
             let voice = self.voices[idx];
             match voice.state {
                 MixerVoiceState::Free | MixerVoiceState::Paused => continue,
-                MixerVoiceState::Playing | MixerVoiceState::FadingOut(_) => {}
+                MixerVoiceState::Playing
+                | MixerVoiceState::Virtualized
+                | MixerVoiceState::FadingOut(_) => {}
             }
 
-            if matches!(voice.state, MixerVoiceState::Playing) && self.is_group_paused(voice.group)
+            if matches!(
+                voice.state,
+                MixerVoiceState::Playing | MixerVoiceState::Virtualized
+            ) && self.is_group_paused(voice.group)
             {
                 continue;
             }
@@ -707,15 +955,28 @@ impl RealTimeMixer {
                 .get(voice.bus.0 as usize)
                 .copied()
                 .unwrap_or_default();
-            if matches!(voice.state, MixerVoiceState::Playing) && (bus.paused || master_bus.paused)
+            if matches!(
+                voice.state,
+                MixerVoiceState::Playing | MixerVoiceState::Virtualized
+            ) && (bus.paused || master_bus.paused)
             {
                 continue;
             }
 
-            let muted = bus.muted || master_bus.muted;
-            let bus_gain = if muted { 0.0 } else { bus.gain * master_bus.gain };
+            // Evaluate 2D/3D spatialization against the latest coalesced listener!
+            let spatial_eval = evaluate_spatial(self.world_settings, self.listener, voice.spatial);
+            let target_pan = spatial_eval.pan_override.unwrap_or(voice.target_params.pan);
+            let spatial_gain = spatial_eval.distance_gain * spatial_eval.cone_gain;
 
-            let pcm_view = if produce_samples {
+            let is_virtual = voice.state == MixerVoiceState::Virtualized;
+            let muted = bus.muted || master_bus.muted;
+            let bus_gain = if muted || is_virtual {
+                0.0
+            } else {
+                bus.gain * master_bus.gain * spatial_gain
+            };
+
+            let pcm_view = if produce_samples && !is_virtual {
                 self.resources.get(voice.resource)
             } else {
                 None
@@ -725,54 +986,77 @@ impl RealTimeMixer {
             let mut sm_vol = voice.smoothed_volume;
             let mut sm_pan = voice.smoothed_pan;
             let mut fade_gain = voice.fade_gain;
+            let mut fading_in = voice.fading_in;
             let fade_step = voice.fade_step_per_frame;
             let total_frames = voice.total_frames;
             let step = (voice.source_sample_rate as f64 / self.mixer_sample_rate as f64)
-                * (voice.target_params.pitch as f64);
+                * (voice.target_params.pitch as f64)
+                * (spatial_eval.doppler_pitch as f64);
 
             let mut finished_reason: Option<VoiceFinishReason> = None;
 
-            for f in 0..frames {
+            if is_virtual {
+                // Virtualized voice: zero PCM reads or DSP; advance logical cursor in O(1)!
                 if total_frames == 0 {
                     finished_reason = Some(VoiceFinishReason::Completed);
-                    break;
-                }
-
-                sm_vol += (voice.target_params.volume - sm_vol) * smooth_alpha;
-                sm_pan += (voice.target_params.pan - sm_pan) * smooth_alpha;
-
-                if let MixerVoiceState::FadingOut(reason) = voice.state {
-                    fade_gain = (fade_gain - fade_step).max(0.0);
-                    if fade_gain <= 0.0 {
-                        finished_reason = Some(reason);
-                        break;
+                } else {
+                    cursor += step * (frames as f64);
+                    if cursor >= total_frames as f64 {
+                        if voice.looping {
+                            cursor %= total_frames as f64;
+                        } else {
+                            finished_reason = Some(VoiceFinishReason::Completed);
+                        }
                     }
                 }
-
-                if produce_samples
-                    && bus_gain > 0.0
-                    && let Some(ref view) = pcm_view
-                {
-                    let (s_l, s_r) = sample_linear(
-                        view.samples,
-                        view.frame_count,
-                        view.channels,
-                        cursor,
-                        voice.looping,
-                    );
-                    let (pan_l, pan_r) = equal_power_pan(sm_pan, view.channels);
-                    let g = sm_vol * fade_gain * bus_gain;
-                    self.sub_block_buf[f * 2] += s_l * pan_l * g;
-                    self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
-                }
-
-                cursor += step;
-                if cursor >= total_frames as f64 {
-                    if voice.looping {
-                        cursor %= total_frames as f64;
-                    } else {
+            } else {
+                for f in 0..frames {
+                    if total_frames == 0 {
                         finished_reason = Some(VoiceFinishReason::Completed);
                         break;
+                    }
+
+                    sm_vol += (voice.target_params.volume - sm_vol) * smooth_alpha;
+                    sm_pan += (target_pan - sm_pan) * smooth_alpha;
+
+                    if let MixerVoiceState::FadingOut(reason) = voice.state {
+                        fade_gain = (fade_gain - fade_step).max(0.0);
+                        if fade_gain <= 0.0 {
+                            finished_reason = Some(reason);
+                            break;
+                        }
+                    } else if fading_in {
+                        fade_gain = (fade_gain + fade_step).min(1.0);
+                        if fade_gain >= 1.0 {
+                            fading_in = false;
+                        }
+                    }
+
+                    if produce_samples
+                        && bus_gain > 0.0
+                        && let Some(ref view) = pcm_view
+                    {
+                        let (s_l, s_r) = sample_linear(
+                            view.samples,
+                            view.frame_count,
+                            view.channels,
+                            cursor,
+                            voice.looping,
+                        );
+                        let (pan_l, pan_r) = equal_power_pan(sm_pan, view.channels);
+                        let g = sm_vol * fade_gain * bus_gain;
+                        self.sub_block_buf[f * 2] += s_l * pan_l * g;
+                        self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
+                    }
+
+                    cursor += step;
+                    if cursor >= total_frames as f64 {
+                        if voice.looping {
+                            cursor %= total_frames as f64;
+                        } else {
+                            finished_reason = Some(VoiceFinishReason::Completed);
+                            break;
+                        }
                     }
                 }
             }
@@ -785,6 +1069,11 @@ impl RealTimeMixer {
                 slot.smoothed_volume = sm_vol;
                 slot.smoothed_pan = sm_pan;
                 slot.fade_gain = fade_gain;
+                slot.fading_in = fading_in;
+                if slot.state == MixerVoiceState::Playing {
+                    slot.physical_residency_frames =
+                        slot.physical_residency_frames.saturating_add(frames as u64);
+                }
             }
         }
 
@@ -835,13 +1124,17 @@ impl RealTimeMixer {
         if slot.state == MixerVoiceState::Free {
             return;
         }
-        // Paused voices are already silent; retire immediately.
-        if slot.state == MixerVoiceState::Paused {
+        // Paused or virtualized voices are already silent; retire immediately.
+        if matches!(
+            slot.state,
+            MixerVoiceState::Paused | MixerVoiceState::Virtualized
+        ) {
             self.finish_voice_slot(slot_idx, reason);
             return;
         }
         let fade_frames = ((DEFAULT_STOP_FADE_MS / 1000.0) * self.mixer_sample_rate as f32).max(1.0);
         slot.fade_step_per_frame = slot.fade_gain / fade_frames;
+        slot.fading_in = false;
         slot.state = MixerVoiceState::FadingOut(reason);
     }
 
@@ -973,8 +1266,25 @@ impl RealTimeMixer {
         t.mixer_frames.fetch_add(mixer_frames, Ordering::Release);
         t.output_frames.fetch_add(output_frames, Ordering::Release);
         t.active_physical_voices
-            .store(self.active_voice_count() as u32, Ordering::Relaxed);
+            .store(self.physical_voice_count() as u32, Ordering::Relaxed);
+        t.active_virtual_voices
+            .store(self.virtual_voice_count() as u32, Ordering::Relaxed);
     }
+}
+
+/// Deterministic ranking comparator: returns `true` if `a` outranks `b`.
+#[inline]
+fn challenger_outranks(a: &MixerVoiceSlot, a_idx: usize, b: &MixerVoiceSlot, b_idx: usize) -> bool {
+    let key_a = (a.is_reserved_tier(), a.priority);
+    let key_b = (b.is_reserved_tier(), b.priority);
+    if key_a != key_b {
+        return key_a > key_b;
+    }
+    if (a.last_effective_gain - b.last_effective_gain).abs() > 1e-6 {
+        return a.last_effective_gain > b.last_effective_gain;
+    }
+    // Deterministic tie-break by (slot_index, generation)
+    (a_idx, a.generation) < (b_idx, b.generation)
 }
 
 #[inline]

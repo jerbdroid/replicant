@@ -1,9 +1,63 @@
 //! ECS audio components and scene-serializable authoring types.
 
-use replicant_audio::{AudioBusId, VoiceParams};
+use replicant_audio::{AudioBusId, SpatialMode, VoiceParams};
 use serde::{Deserialize, Serialize};
 
+use crate::scene::LayerMask;
+
 pub const TYPE_NAME_AUDIO_SOURCE: &str = "replicant::AudioSource";
+pub const TYPE_NAME_AUDIO_LISTENER: &str = "replicant::AudioListener";
+pub const TYPE_NAME_AUDIO_WORLD_SETTINGS: &str = "replicant::AudioWorldSettings";
+
+/// Active audio listener component attached to a primary `Camera` / `Camera2d` or player entity.
+///
+/// v1 enforces a single active simulating listener per audio world (deterministic lowest-entity
+/// tie-break with a diagnostic warning if multiple are active simultaneously).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioListener {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional isolation layer mask controlling which scenes/layers this listener hears.
+    #[serde(default = "default_layer_mask_all")]
+    pub layer_mask: LayerMask,
+    /// Hint for debug gizmos and 2D-first worlds (listener orientation still reads `GlobalTransform`).
+    #[serde(default)]
+    pub is_2d: bool,
+}
+
+const fn default_layer_mask_all() -> LayerMask {
+    LayerMask::ALL
+}
+
+impl Default for AudioListener {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            layer_mask: LayerMask::ALL,
+            is_2d: false,
+        }
+    }
+}
+
+impl AudioListener {
+    #[must_use]
+    pub const fn new_3d() -> Self {
+        Self {
+            enabled: true,
+            layer_mask: LayerMask::ALL,
+            is_2d: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn new_2d() -> Self {
+        Self {
+            enabled: true,
+            layer_mask: LayerMask::ALL,
+            is_2d: true,
+        }
+    }
+}
 
 /// Time & pause domain governing how an [`AudioSource`] responds to scene pause and time scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -45,6 +99,8 @@ pub struct AudioSource {
     #[serde(default = "default_sfx_bus")]
     pub bus: AudioBusId,
     #[serde(default)]
+    pub spatial: SpatialMode,
+    #[serde(default)]
     pub time_domain: AudioTimeDomain,
     #[serde(default = "default_one")]
     pub volume: f32,
@@ -65,6 +121,7 @@ impl Default for AudioSource {
         Self {
             path: String::new(),
             bus: AudioBusId::SFX,
+            spatial: SpatialMode::NonSpatial,
             time_domain: AudioTimeDomain::Scene,
             volume: 1.0,
             pitch: 1.0,
@@ -112,6 +169,12 @@ impl AudioSource {
     #[must_use]
     pub fn with_time_domain(mut self, domain: AudioTimeDomain) -> Self {
         self.time_domain = domain;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spatial(mut self, spatial: SpatialMode) -> Self {
+        self.spatial = spatial;
         self
     }
 

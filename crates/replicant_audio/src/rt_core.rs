@@ -412,9 +412,10 @@ impl RtProtocolCore {
                 let slot = &mut self.voices[idx];
                 if slot.state != RtVoiceState::Free
                     && slot.generation == upd.generation
-                    && upd.params.is_valid()
+                    && let Some(params) = upd.params
+                    && params.is_valid()
                 {
-                    slot.params = upd.params;
+                    slot.params = params;
                 }
             }
         }

@@ -22,6 +22,7 @@ fn default_play(resource: AudioResourceHandle, group: AudioGroupId, looping: boo
         group,
         bus: AudioBusId::SFX,
         params: VoiceParams::default(),
+        spatial: Default::default(),
         looping,
         priority: 10,
     }

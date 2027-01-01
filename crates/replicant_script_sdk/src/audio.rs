@@ -108,6 +108,23 @@ pub enum ScriptAudioCommand {
         #[serde(default)]
         policy: ScriptUnloadedAssetPolicy,
     },
+    PlayAt {
+        voice: ScriptVoiceId,
+        path: String,
+        position: [f32; 3],
+        #[serde(default)]
+        bus: ScriptAudioBus,
+        #[serde(default = "default_one")]
+        volume: f32,
+        #[serde(default = "default_one")]
+        pitch: f32,
+        #[serde(default = "default_one")]
+        ref_distance: f32,
+        #[serde(default = "default_max_dist")]
+        max_distance: f32,
+        #[serde(default)]
+        policy: ScriptUnloadedAssetPolicy,
+    },
     StopVoice {
         voice: ScriptVoiceId,
     },
@@ -139,6 +156,10 @@ pub enum ScriptAudioCommand {
 
 const fn default_one() -> f32 {
     1.0
+}
+
+const fn default_max_dist() -> f32 {
+    50.0
 }
 
 impl ScriptAudioCommand {

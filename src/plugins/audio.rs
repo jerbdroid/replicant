@@ -4,18 +4,22 @@
 use cerberus::ecs::World;
 use cerberus::events::{EventReader, Events};
 use cerberus::scheduler::ResMut;
+use glam::Vec3;
 use replicant_app::{
     App, AppError, IntoSystemConfigs, Plugin, PostUpdateSet, PreUpdateSet, ScheduleLabel, Time,
 };
 use replicant_assets::AssetServer;
-use replicant_audio::AudioEngineConfig;
+use replicant_audio::{AudioEngineConfig, AudioWorldSettings, SpatialMode};
+use replicant_gfx::Color;
 use replicant_scripting::ScriptHost;
 
 use crate::audio::{
-    AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioSystem, forward_script_audio_events,
+    AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource, AudioSystem,
+    forward_script_audio_events,
 };
 use crate::console::{CVarRegistry, CVarValue, CommandRegistry};
-use crate::scene::SceneEvent;
+use crate::plugins::debug_draw::DebugDraw;
+use crate::scene::{GlobalTransform, SceneEvent};
 
 /// Registers [`AudioSystem`], [`AudioClipAssetLoader`], [`AudioEvent`], audio CVars/commands,
 /// and `PreUpdate`/`PostUpdate` synchronization systems.
@@ -59,7 +63,8 @@ impl AudioPlugin {
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_event::<AudioEvent>();
+        app.add_event::<AudioEvent>()
+            .init_resource::<AudioWorldSettings>();
 
         if !app.world().contains_resource::<AudioSystem>() {
             match AudioSystem::new(self.mode, self.config.clone()) {
@@ -85,7 +90,7 @@ impl Plugin for AudioPlugin {
         )
         .add_systems(
             ScheduleLabel::PostUpdate,
-            (audio_scene_events_system, audio_sync_system)
+            (audio_scene_events_system, audio_sync_system, audio_debug_draw_system)
                 .chain()
                 .after(PostUpdateSet::TransformPropagate),
         );
@@ -123,6 +128,18 @@ impl Plugin for AudioPlugin {
                     }
                 })),
             );
+            cvars.register_with_hook(
+                "audio.debug_draw",
+                false,
+                "Draw 2D/3D spatial audio attenuation and listener gizmos.",
+                Some(Box::new(|world: &mut World, val: &CVarValue| {
+                    if let Some(enabled) = val.as_bool()
+                        && let Some(audio) = world.resource_mut::<AudioSystem>()
+                    {
+                        audio.debug_draw_enabled = enabled;
+                    }
+                })),
+            );
         }
 
         if let Some(cmds) = app.world_mut().resource_mut::<CommandRegistry>() {
@@ -138,11 +155,13 @@ impl Plugin for AudioPlugin {
                     let stats = audio.stats();
                     let clock = audio.clock();
                     out.info(format!(
-                        "device='{}' rate={}Hz ch={} fmt={:?} | mixer_frames={} out_frames={} | submitted={} resolved={} rejected={} finished={} dropped_plays={}",
+                        "device='{}' rate={}Hz ch={} fmt={:?} | phys={} virt={} | mixer_frames={} out_frames={} | submitted={} resolved={} rejected={} finished={} dropped_plays={}",
                         info.device_name,
                         info.sample_rate,
                         info.channels,
                         info.sample_format,
+                        audio.active_physical_voices(),
+                        audio.active_virtual_voices(),
                         clock.mixer_frames,
                         clock.output_frames,
                         stats.total_requests_submitted,
@@ -243,4 +262,93 @@ pub fn audio_sync_system(world: &mut World) {
     };
     audio.sync_world(world, dt_secs, &[]);
     world.insert_resource(audio);
+}
+
+/// Renders spatial attenuation gizmos (`ref_distance` green, `max_distance` orange) and
+/// active [`AudioListener`] orientation via [`DebugDraw`] when `audio.debug_draw` is enabled.
+pub fn audio_debug_draw_system(world: &mut World) {
+    let enabled = world
+        .resource::<AudioSystem>()
+        .is_some_and(|a| a.debug_draw_enabled);
+    if !enabled || !world.contains_resource::<DebugDraw>() {
+        return;
+    }
+
+    let units_per_meter = world
+        .resource::<AudioWorldSettings>()
+        .copied()
+        .unwrap_or_default()
+        .sanitized()
+        .units_per_meter;
+
+    let mut circles_2d: Vec<(Vec3, f32, Color)> = Vec::new();
+    let mut spheres_3d: Vec<(Vec3, f32, Color)> = Vec::new();
+    let mut arrows: Vec<(Vec3, Vec3, Color)> = Vec::new();
+
+    for combo in world.combos() {
+        if combo.entities.is_empty() {
+            continue;
+        }
+        if world.combo_has::<AudioSource>(combo.combo_id) {
+            for &entity in &combo.entities {
+                let Some(src) = world.get::<AudioSource>(entity) else {
+                    continue;
+                };
+                let pos = world
+                    .get::<GlobalTransform>(entity)
+                    .map_or(Vec3::ZERO, GlobalTransform::translation);
+                match src.spatial {
+                    SpatialMode::NonSpatial => {}
+                    SpatialMode::Spatial2d(s) => {
+                        circles_2d.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
+                        circles_2d.push((
+                            pos,
+                            s.max_distance * units_per_meter,
+                            Color::rgba(255, 153, 25, 255),
+                        ));
+                    }
+                    SpatialMode::Spatial3d(s) => {
+                        spheres_3d.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
+                        spheres_3d.push((
+                            pos,
+                            s.max_distance * units_per_meter,
+                            Color::rgba(255, 153, 25, 255),
+                        ));
+                    }
+                }
+            }
+        }
+        if world.combo_has::<AudioListener>(combo.combo_id) {
+            for &entity in &combo.entities {
+                let Some(listener) = world.get::<AudioListener>(entity) else {
+                    continue;
+                };
+                if !listener.enabled {
+                    continue;
+                }
+                let tf = world
+                    .get::<GlobalTransform>(entity)
+                    .copied()
+                    .unwrap_or(GlobalTransform::IDENTITY);
+                let pos = tf.translation();
+                let mat = tf.to_mat4();
+                let fwd = (-mat.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
+                let right = mat.x_axis.truncate().normalize_or(Vec3::X);
+                arrows.push((pos, pos + fwd * (1.5 * units_per_meter), Color::CYAN));
+                arrows.push((pos, pos + right * (1.0 * units_per_meter), Color::YELLOW));
+            }
+        }
+    }
+
+    if let Some(dd) = world.resource_mut::<DebugDraw>() {
+        for (center, radius, color) in circles_2d {
+            dd.circle(center, Vec3::Z, radius, color);
+        }
+        for (center, radius, color) in spheres_3d {
+            dd.sphere(center, radius, color);
+        }
+        for (start, end, color) in arrows {
+            dd.arrow(start, end, color);
+        }
+    }
 }

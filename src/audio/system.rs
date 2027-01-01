@@ -9,8 +9,9 @@ use replicant_assets::{AssetId, AssetServer, Handle};
 use replicant_audio::{
     AudioBackend, AudioBusId, AudioClock, AudioControl, AudioControlEvent, AudioControlStats,
     AudioEngine, AudioEngineConfig, AudioError, AudioGroupId, AudioGroupKind, AudioRequestId,
-    AudioResourceHandle, AudioSceneKey, BusParams, NegotiatedDeviceInfo, NullAudioEngine,
-    OfflineAudioEngine, PlayRequest, RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
+    AudioResourceHandle, AudioSceneKey, AudioWorldSettings, BusParams, ListenerState,
+    NegotiatedDeviceInfo, NullAudioEngine, OfflineAudioEngine, PlayRequest, RejectReason,
+    Spatial3dSettings, SpatialMode, SpatialSourceState, VoiceFinishReason, VoiceId, VoiceParams,
 };
 use replicant_script_sdk::{
     AUDIO_EVENT_CHANNEL, ScriptAudioBus, ScriptAudioCommand, ScriptAudioEvent,
@@ -19,8 +20,11 @@ use replicant_script_sdk::{
 use replicant_scripting::ScriptHost;
 
 use crate::audio::asset::AudioClipAsset;
-use crate::audio::components::{AudioSource, AudioTimeDomain};
-use crate::scene::{ActivePlaySession, SceneEvent, SceneId, SceneManager, SceneMember, SceneState};
+use crate::audio::components::{AudioListener, AudioSource, AudioTimeDomain};
+use crate::scene::{
+    ActivePlaySession, GlobalTransform, LayerMask, Parent, SceneEvent, SceneId, SceneManager,
+    SceneMember, SceneState,
+};
 
 /// Maximum audio commands accepted from scripts per tick (defense against runaway loops).
 const MAX_SCRIPT_AUDIO_COMMANDS_PER_TICK: usize = 128;
@@ -131,12 +135,60 @@ impl EngineBackend {
     }
 }
 
+/// Maximum single-frame displacement (in meters) before velocity is treated as a teleport
+/// and reset to zero to prevent Doppler pitch spikes.
+const DOPPLER_TELEPORT_THRESHOLD_METERS: f32 = 50.0;
+
+#[derive(Debug, Clone, Copy)]
+struct VelocityTracker {
+    prev_pos: [f32; 3],
+    prev_parent: Option<Entity>,
+    initialized: bool,
+}
+
+impl VelocityTracker {
+    fn new(pos: [f32; 3], parent: Option<Entity>) -> Self {
+        Self {
+            prev_pos: pos,
+            prev_parent: parent,
+            initialized: true,
+        }
+    }
+
+    fn update(
+        &mut self,
+        pos: [f32; 3],
+        parent: Option<Entity>,
+        dt_secs: f32,
+        units_per_meter: f32,
+    ) -> [f32; 3] {
+        if !self.initialized || self.prev_parent != parent || dt_secs <= 1e-5 || !dt_secs.is_finite()
+        {
+            self.prev_pos = pos;
+            self.prev_parent = parent;
+            self.initialized = true;
+            return [0.0, 0.0, 0.0];
+        }
+        let dx = pos[0] - self.prev_pos[0];
+        let dy = pos[1] - self.prev_pos[1];
+        let dz = pos[2] - self.prev_pos[2];
+        self.prev_pos = pos;
+        let dist_m = (dx * dx + dy * dy + dz * dz).sqrt() / units_per_meter.max(1e-5);
+        if !dist_m.is_finite() || dist_m > DOPPLER_TELEPORT_THRESHOLD_METERS {
+            return [0.0, 0.0, 0.0];
+        }
+        [dx / dt_secs, dy / dt_secs, dz / dt_secs]
+    }
+}
+
 struct EntitySourceRuntime {
     path: String,
     handle: Handle<AudioClipAsset>,
     request_id: Option<AudioRequestId>,
     started_on_spawn: bool,
     last_params: VoiceParams,
+    last_spatial: SpatialSourceState,
+    velocity: VelocityTracker,
     manual_play_requested: bool,
 }
 
@@ -146,6 +198,7 @@ struct PendingScriptPlay {
     group: AudioGroupId,
     bus: AudioBusId,
     params: VoiceParams,
+    spatial: SpatialSourceState,
     looping: bool,
     remaining_wait_secs: f32,
 }
@@ -182,6 +235,14 @@ pub struct AudioSystem {
     /// Cached master volume and mute state (synced with CVars).
     master_volume: f32,
     muted: bool,
+    /// Active listener velocity/reparent tracker & dirty cache.
+    active_listener_entity: Option<Entity>,
+    listener_velocity: VelocityTracker,
+    last_listener_state: ListenerState,
+    last_world_settings: AudioWorldSettings,
+    warned_multiple_listeners: bool,
+    /// Whether `audio.debug_draw` gizmos are currently enabled.
+    pub debug_draw_enabled: bool,
 }
 
 impl AudioSystem {
@@ -227,6 +288,16 @@ impl AudioSystem {
             bus_params: HashMap::new(),
             master_volume: 1.0,
             muted: false,
+            active_listener_entity: None,
+            listener_velocity: VelocityTracker {
+                prev_pos: [0.0, 0.0, 0.0],
+                prev_parent: None,
+                initialized: false,
+            },
+            last_listener_state: ListenerState::default(),
+            last_world_settings: AudioWorldSettings::default(),
+            warned_multiple_listeners: false,
+            debug_draw_enabled: false,
         };
 
         sys.backend.get_mut().unwrap().control_mut().register_group(ui_group)?;
@@ -256,6 +327,26 @@ impl AudioSystem {
     #[must_use]
     pub fn stats(&self) -> AudioControlStats {
         self.backend.lock().unwrap().control().stats()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_physical_voices(&self) -> u32 {
+        self.backend
+            .lock()
+            .unwrap()
+            .control()
+            .active_physical_voices()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_virtual_voices(&self) -> u32 {
+        self.backend
+            .lock()
+            .unwrap()
+            .control()
+            .active_virtual_voices()
     }
 
     #[inline]
@@ -358,7 +449,7 @@ impl AudioSystem {
         self.pending_script_stops.clear();
     }
 
-    /// Plays a loaded [`AudioClipAsset`] directly as a one-shot in the given group.
+    /// Plays a loaded [`AudioClipAsset`] directly as a non-spatial one-shot in the given group.
     #[allow(clippy::too_many_arguments)]
     pub fn play_clip_handle(
         &mut self,
@@ -367,6 +458,31 @@ impl AudioSystem {
         group: AudioGroupId,
         bus: AudioBusId,
         params: VoiceParams,
+        looping: bool,
+        priority: u8,
+    ) -> Result<AudioRequestId, AudioError> {
+        self.play_clip_handle_spatial(
+            server,
+            handle,
+            group,
+            bus,
+            params,
+            SpatialSourceState::default(),
+            looping,
+            priority,
+        )
+    }
+
+    /// Plays a loaded [`AudioClipAsset`] with explicit [`SpatialSourceState`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_clip_handle_spatial(
+        &mut self,
+        server: &AssetServer,
+        handle: &Handle<AudioClipAsset>,
+        group: AudioGroupId,
+        bus: AudioBusId,
+        params: VoiceParams,
+        spatial: SpatialSourceState,
         looping: bool,
         priority: u8,
     ) -> Result<AudioRequestId, AudioError> {
@@ -382,6 +498,7 @@ impl AudioSystem {
                 group,
                 bus,
                 params,
+                spatial,
                 looping,
                 priority,
             })
@@ -638,8 +755,113 @@ impl AudioSystem {
         // 4. Advance pending script plays waiting on async asset load.
         self.tick_pending_script_plays(server, dt_secs);
 
-        // 5. Sync ECS AudioSource components (dirty-tracked updates only).
-        self.sync_entity_sources(world, server);
+        // 5. Sync AudioWorldSettings & single active AudioListener.
+        let world_settings = world
+            .resource::<AudioWorldSettings>()
+            .copied()
+            .unwrap_or_default()
+            .sanitized();
+        if world_settings != self.last_world_settings {
+            let _ = self
+                .backend
+                .get_mut()
+                .unwrap()
+                .control_mut()
+                .set_world_settings(world_settings);
+            self.last_world_settings = world_settings;
+        }
+        let listener_mask = self.sync_active_listener(world, dt_secs, world_settings.units_per_meter);
+
+        // 6. Sync ECS AudioSource components (dirty-tracked params + spatial state).
+        self.sync_entity_sources(
+            world,
+            server,
+            dt_secs,
+            world_settings.units_per_meter,
+            listener_mask,
+        );
+    }
+
+    fn sync_active_listener(
+        &mut self,
+        world: &World,
+        dt_secs: f32,
+        units_per_meter: f32,
+    ) -> LayerMask {
+        let mut active: Vec<(Entity, AudioListener, GlobalTransform)> = Vec::new();
+        for combo in world.combos() {
+            if combo.entities.is_empty() || !world.combo_has::<AudioListener>(combo.combo_id) {
+                continue;
+            }
+            for &entity in &combo.entities {
+                let Some(&listener) = world.get::<AudioListener>(entity) else {
+                    continue;
+                };
+                if !listener.enabled {
+                    continue;
+                }
+                let member = world.get::<SceneMember>(entity);
+                if !member.is_none_or(|m| m.simulating) {
+                    continue;
+                }
+                let tf = world
+                    .get::<GlobalTransform>(entity)
+                    .copied()
+                    .unwrap_or(GlobalTransform::IDENTITY);
+                active.push((entity, listener, tf));
+            }
+        }
+
+        if active.len() > 1 && !self.warned_multiple_listeners {
+            self.warned_multiple_listeners = true;
+            log::warn!(
+                "[audio] {} active AudioListeners detected; v1 enforces a single active listener (selecting lowest entity index deterministically)",
+                active.len()
+            );
+        } else if active.len() <= 1 {
+            self.warned_multiple_listeners = false;
+        }
+
+        active.sort_by_key(|(e, _, _)| (e.index(), e.generation()));
+
+        let Some((entity, listener, tf)) = active.first().copied() else {
+            self.active_listener_entity = None;
+            return LayerMask::ALL;
+        };
+
+        let pos = tf.translation().to_array();
+        let mat = tf.to_mat4();
+        let right = mat.x_axis.truncate().normalize_or(glam::Vec3::X).to_array();
+        let up = mat.y_axis.truncate().normalize_or(glam::Vec3::Y).to_array();
+        let forward = (-mat.z_axis.truncate())
+            .normalize_or(glam::Vec3::NEG_Z)
+            .to_array();
+        let parent = world.get::<Parent>(entity).map(|p| p.0);
+
+        if self.active_listener_entity != Some(entity) {
+            self.active_listener_entity = Some(entity);
+            self.listener_velocity = VelocityTracker::new(pos, parent);
+        }
+        let velocity = self
+            .listener_velocity
+            .update(pos, parent, dt_secs, units_per_meter);
+
+        let state = ListenerState {
+            position: pos,
+            forward,
+            right,
+            up,
+            velocity,
+        };
+        if state != self.last_listener_state {
+            self.backend
+                .get_mut()
+                .unwrap()
+                .control_mut()
+                .set_listener(state);
+            self.last_listener_state = state;
+        }
+        listener.layer_mask
     }
 
     fn tick_pending_script_plays(&mut self, server: &AssetServer, dt_secs: f32) {
@@ -653,12 +875,13 @@ impl AudioSystem {
             let asset_id = self.pending_script_plays[i].handle.id();
             if server.get(asset_id).is_some() {
                 let pending = self.pending_script_plays.swap_remove(i);
-                if let Ok(req_id) = self.play_clip_handle(
+                if let Ok(req_id) = self.play_clip_handle_spatial(
                     server,
                     &pending.handle,
                     pending.group,
                     pending.bus,
                     pending.params,
+                    pending.spatial,
                     pending.looping,
                     128,
                 ) {
@@ -676,7 +899,14 @@ impl AudioSystem {
         }
     }
 
-    fn sync_entity_sources(&mut self, world: &World, server: &AssetServer) {
+    fn sync_entity_sources(
+        &mut self,
+        world: &World,
+        server: &AssetServer,
+        dt_secs: f32,
+        units_per_meter: f32,
+        listener_mask: LayerMask,
+    ) {
         let mut seen_entities = HashSet::new();
         let scene_mgr = world.resource::<SceneManager>();
 
@@ -695,11 +925,23 @@ impl AudioSystem {
 
                 let is_ui = source.time_domain == AudioTimeDomain::Ui;
                 let member = world.get::<SceneMember>(entity);
-                let simulating = is_ui || member.is_none_or(|m| m.simulating);
+                let layer_audible =
+                    is_ui || member.is_none_or(|m| listener_mask.contains(m.layer));
+                let simulating = (is_ui || member.is_none_or(|m| m.simulating)) && layer_audible;
                 let scene_id = member.map_or(SceneId::PERSISTENT, |m| m.scene);
                 let scene_time_scale = scene_mgr
                     .and_then(|m| m.context(scene_id))
                     .map_or(1.0, |ctx| ctx.time.scale() as f32);
+
+                let tf = world
+                    .get::<GlobalTransform>(entity)
+                    .copied()
+                    .unwrap_or(GlobalTransform::IDENTITY);
+                let pos = tf.translation().to_array();
+                let forward = (-tf.to_mat4().z_axis.truncate())
+                    .normalize_or(glam::Vec3::NEG_Z)
+                    .to_array();
+                let parent = world.get::<Parent>(entity).map(|p| p.0);
 
                 // Ensure runtime entry exists and reload handle if path changed.
                 let needs_init = match self.entity_sources.get(&entity) {
@@ -718,6 +960,12 @@ impl AudioSystem {
                             .stop_request(req_id);
                     }
                     if let Ok(handle) = server.load_str::<AudioClipAsset>(&source.path) {
+                        let init_spatial = SpatialSourceState {
+                            mode: source.spatial,
+                            position: pos,
+                            forward,
+                            velocity: [0.0, 0.0, 0.0],
+                        };
                         self.entity_sources.insert(
                             entity,
                             EntitySourceRuntime {
@@ -726,6 +974,8 @@ impl AudioSystem {
                                 request_id: None,
                                 started_on_spawn: false,
                                 last_params: source.effective_voice_params(scene_time_scale),
+                                last_spatial: init_spatial,
+                                velocity: VelocityTracker::new(pos, parent),
                                 manual_play_requested: false,
                             },
                         );
@@ -735,6 +985,17 @@ impl AudioSystem {
                 }
 
                 let params = source.effective_voice_params(scene_time_scale);
+                let vel = if let Some(rt) = self.entity_sources.get_mut(&entity) {
+                    rt.velocity.update(pos, parent, dt_secs, units_per_meter)
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let spatial = SpatialSourceState {
+                    mode: source.spatial,
+                    position: pos,
+                    forward,
+                    velocity: vel,
+                };
 
                 if !simulating {
                     if let Some(rt) = self.entity_sources.get_mut(&entity)
@@ -759,21 +1020,28 @@ impl AudioSystem {
                     }
                 };
 
-                let (should_start, handle_clone, existing_req, last_params) = {
+                let (should_start, handle_clone, existing_req, last_params, last_spatial) = {
                     let rt = self.entity_sources.get(&entity).unwrap();
                     let should_start = rt.request_id.is_none()
                         && (rt.manual_play_requested
                             || (source.play_on_spawn && !rt.started_on_spawn));
-                    (should_start, rt.handle.clone(), rt.request_id, rt.last_params)
+                    (
+                        should_start,
+                        rt.handle.clone(),
+                        rt.request_id,
+                        rt.last_params,
+                        rt.last_spatial,
+                    )
                 };
 
                 if should_start {
-                    if let Ok(req_id) = self.play_clip_handle(
+                    if let Ok(req_id) = self.play_clip_handle_spatial(
                         server,
                         &handle_clone,
                         group,
                         source.bus,
                         params,
+                        spatial,
                         source.looping,
                         source.priority,
                     ) && let Some(rt) = self.entity_sources.get_mut(&entity)
@@ -782,21 +1050,47 @@ impl AudioSystem {
                         rt.started_on_spawn = true;
                         rt.manual_play_requested = false;
                         rt.last_params = params;
+                        rt.last_spatial = spatial;
                     }
-                } else if let Some(req_id) = existing_req
-                    && params != last_params
-                {
-                    // Dirty-tracked parameter sync: only send when parameters actually changed.
-                    if self
-                        .backend
-                        .get_mut()
-                        .unwrap()
-                        .control_mut()
-                        .set_request_params(req_id, params)
-                        .is_ok()
+                } else if let Some(req_id) = existing_req {
+                    let params_dirty = params != last_params;
+                    let spatial_dirty = spatial != last_spatial;
+                    if params_dirty && spatial_dirty {
+                        if self
+                            .backend
+                            .get_mut()
+                            .unwrap()
+                            .control_mut()
+                            .set_request_params_and_spatial(req_id, params, spatial)
+                            .is_ok()
+                            && let Some(rt) = self.entity_sources.get_mut(&entity)
+                        {
+                            rt.last_params = params;
+                            rt.last_spatial = spatial;
+                        }
+                    } else if params_dirty {
+                        if self
+                            .backend
+                            .get_mut()
+                            .unwrap()
+                            .control_mut()
+                            .set_request_params(req_id, params)
+                            .is_ok()
+                            && let Some(rt) = self.entity_sources.get_mut(&entity)
+                        {
+                            rt.last_params = params;
+                        }
+                    } else if spatial_dirty
+                        && self
+                            .backend
+                            .get_mut()
+                            .unwrap()
+                            .control_mut()
+                            .set_request_spatial(req_id, spatial)
+                            .is_ok()
                         && let Some(rt) = self.entity_sources.get_mut(&entity)
                     {
-                        rt.last_params = params;
+                        rt.last_spatial = spatial;
                     }
                 }
             }
@@ -911,7 +1205,105 @@ impl AudioSystem {
                         group,
                         bus: bus_id,
                         params,
+                        spatial: SpatialSourceState::default(),
                         looping: *looping,
+                        remaining_wait_secs: wait,
+                    });
+                }
+            }
+            ScriptAudioCommand::PlayAt {
+                voice,
+                path,
+                position,
+                bus,
+                volume,
+                pitch,
+                ref_distance,
+                max_distance,
+                policy,
+            } => {
+                if !voice.is_valid()
+                    || path.is_empty()
+                    || !position[0].is_finite()
+                    || !position[1].is_finite()
+                    || !position[2].is_finite()
+                {
+                    return;
+                }
+                let params = VoiceParams {
+                    volume: if volume.is_finite() {
+                        volume.clamp(0.0, 4.0)
+                    } else {
+                        1.0
+                    },
+                    pitch: if pitch.is_finite() && *pitch > 0.0 {
+                        pitch.clamp(0.05, 8.0)
+                    } else {
+                        1.0
+                    },
+                    pan: 0.0,
+                };
+                let d_ref = if ref_distance.is_finite() && *ref_distance > 1e-3 {
+                    *ref_distance
+                } else {
+                    1.0
+                };
+                let d_max = if max_distance.is_finite() && *max_distance > d_ref {
+                    *max_distance
+                } else {
+                    d_ref + 49.0
+                };
+                let spatial = SpatialSourceState {
+                    mode: SpatialMode::Spatial3d(Spatial3dSettings {
+                        ref_distance: d_ref,
+                        max_distance: d_max,
+                        ..Spatial3dSettings::default()
+                    }),
+                    position: *position,
+                    forward: [0.0, 0.0, -1.0],
+                    velocity: [0.0, 0.0, 0.0],
+                };
+                let bus_id = AudioBusId(bus.raw_id());
+                let scene = source_scene.unwrap_or(SceneId::PERSISTENT);
+                let Ok(group) = self.ensure_scene_group(scene) else {
+                    return;
+                };
+                let Some(server) = server else {
+                    return;
+                };
+                let Ok(handle) = server.load_str::<AudioClipAsset>(path) else {
+                    return;
+                };
+                if server.get(handle.id()).is_some() {
+                    if let Ok(req_id) = self.play_clip_handle_spatial(
+                        server,
+                        &handle,
+                        group,
+                        bus_id,
+                        params,
+                        spatial,
+                        false,
+                        128,
+                    ) {
+                        self.script_to_request.insert(*voice, req_id);
+                        self.request_to_script.insert(req_id, *voice);
+                    }
+                } else if let ScriptUnloadedAssetPolicy::QueueUntilLoaded { max_wait_secs } =
+                    *policy
+                {
+                    let wait = if max_wait_secs.is_finite() {
+                        max_wait_secs.clamp(0.0, 10.0)
+                    } else {
+                        0.25
+                    };
+                    self.pending_script_plays.push(PendingScriptPlay {
+                        voice: *voice,
+                        handle,
+                        group,
+                        bus: bus_id,
+                        params,
+                        spatial,
+                        looping: false,
                         remaining_wait_secs: wait,
                     });
                 }

@@ -166,6 +166,31 @@ impl ScriptWorld {
         )
     }
 
+    /// Allocates a [`crate::ScriptVoiceId`] and queues a 3D spatialized one-shot at `position`.
+    pub fn play_sound_at(
+        &mut self,
+        path: impl Into<String>,
+        position: Vec3,
+        volume: f32,
+    ) -> crate::ScriptVoiceId {
+        let id = self.next_script_voice_id;
+        self.next_script_voice_id = self.next_script_voice_id.wrapping_add(1).max(1);
+        let voice = crate::ScriptVoiceId(id);
+        crate::ScriptAudioCommand::PlayAt {
+            voice,
+            path: path.into(),
+            position: position.to_array(),
+            bus: crate::ScriptAudioBus::Sfx,
+            volume,
+            pitch: 1.0,
+            ref_distance: 1.0,
+            max_distance: 50.0,
+            policy: crate::ScriptUnloadedAssetPolicy::default(),
+        }
+        .emit(self);
+        voice
+    }
+
     /// Allocates a [`crate::ScriptVoiceId`] and queues playback with explicit bus/params/policy.
     #[allow(clippy::too_many_arguments)]
     pub fn play_sound_ex(

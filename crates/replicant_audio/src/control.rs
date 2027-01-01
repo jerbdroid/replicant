@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::mixer::RealTimeMixer;
 use crate::resource::{AudioResourceTable, PcmBuffer, ResourceReader, ResourceSlotMetadata};
 use crate::rt_core::RtProtocolCore;
+use crate::spatial::{AudioWorldSettings, SpatialSourceState};
 use crate::transport::{
     CriticalControlCmd, CriticalFeedback, MainTransportEndpoints, PlayCmd, VoiceCompletionRecord,
     create_transports,
@@ -56,6 +57,7 @@ pub enum RequestLifecycleState {
         pending_stop: bool,
         pending_pause: Option<bool>,
         pending_params: Option<VoiceParams>,
+        pending_spatial: Option<SpatialSourceState>,
     },
     Resolved {
         voice_id: VoiceId,
@@ -105,6 +107,7 @@ impl RequestTable {
             pending_stop: false,
             pending_pause: None,
             pending_params: None,
+            pending_spatial: None,
         });
         Ok(AudioRequestId::new(idx as u32, next_gen))
     }
@@ -383,6 +386,24 @@ impl AudioControl {
 
     #[inline]
     #[must_use]
+    pub fn active_physical_voices(&self) -> u32 {
+        self.transport
+            .telemetry
+            .active_physical_voices
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_virtual_voices(&self) -> u32 {
+        self.transport
+            .telemetry
+            .active_virtual_voices
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down
     }
@@ -479,6 +500,7 @@ impl AudioControl {
                 "voice parameters must be finite and within valid ranges",
             ));
         }
+        request.spatial.validate()?;
         if (request.bus.0 as usize) >= self.config.max_buses {
             return Err(AudioError::InvalidBus(request.bus));
         }
@@ -601,7 +623,79 @@ impl AudioControl {
                 }
             }
             RequestLifecycleState::Resolved { voice_id, .. } => {
-                self.transport.coalesced.write_voice(*voice_id, params);
+                self.transport
+                    .coalesced
+                    .write_voice(*voice_id, Some(params), None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates coalesced spatial state for a voice (stores pending override if not yet resolved).
+    pub fn set_request_spatial(
+        &mut self,
+        request_id: AudioRequestId,
+        spatial: SpatialSourceState,
+    ) -> Result<(), AudioError> {
+        spatial.validate()?;
+        let state = self
+            .requests
+            .get_mut(request_id)
+            .ok_or(AudioError::InvalidRequest(request_id))?;
+
+        match state {
+            RequestLifecycleState::Pending {
+                pending_stop,
+                pending_spatial,
+                ..
+            } => {
+                if !*pending_stop {
+                    *pending_spatial = Some(spatial);
+                }
+            }
+            RequestLifecycleState::Resolved { voice_id, .. } => {
+                self.transport
+                    .coalesced
+                    .write_voice(*voice_id, None, Some(spatial));
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates both coalesced voice parameters and spatial state in a single write.
+    pub fn set_request_params_and_spatial(
+        &mut self,
+        request_id: AudioRequestId,
+        params: VoiceParams,
+        spatial: SpatialSourceState,
+    ) -> Result<(), AudioError> {
+        if !params.is_valid() {
+            return Err(AudioError::InvalidParameters(
+                "voice parameters must be finite and within valid ranges",
+            ));
+        }
+        spatial.validate()?;
+        let state = self
+            .requests
+            .get_mut(request_id)
+            .ok_or(AudioError::InvalidRequest(request_id))?;
+
+        match state {
+            RequestLifecycleState::Pending {
+                pending_stop,
+                pending_params,
+                pending_spatial,
+                ..
+            } => {
+                if !*pending_stop {
+                    *pending_params = Some(params);
+                    *pending_spatial = Some(spatial);
+                }
+            }
+            RequestLifecycleState::Resolved { voice_id, .. } => {
+                self.transport
+                    .coalesced
+                    .write_voice(*voice_id, Some(params), Some(spatial));
             }
         }
         Ok(())
@@ -691,6 +785,13 @@ impl AudioControl {
         self.transport.coalesced.listener.write(listener);
     }
 
+    /// Writes validated coalesced acoustic world settings.
+    pub fn set_world_settings(&mut self, settings: AudioWorldSettings) -> Result<(), AudioError> {
+        settings.validate()?;
+        self.transport.coalesced.world_settings.write(settings);
+        Ok(())
+    }
+
     /// Writes coalesced bus parameters.
     pub fn set_bus_params(&mut self, bus: AudioBusId, params: BusParams) -> Result<(), AudioError> {
         if !params.gain.is_finite() || params.gain < 0.0 {
@@ -746,6 +847,7 @@ impl AudioControl {
                     let mut deferred_stop = false;
                     let mut deferred_pause = None;
                     let mut deferred_params = None;
+                    let mut deferred_spatial = None;
 
                     if let Some(entry) = self.requests.get_mut(request_id)
                         && let RequestLifecycleState::Pending {
@@ -753,12 +855,14 @@ impl AudioControl {
                             pending_stop,
                             pending_pause,
                             pending_params,
+                            pending_spatial,
                             ..
                         } = *entry
                     {
                         deferred_stop = pending_stop;
                         deferred_pause = pending_pause;
                         deferred_params = pending_params;
+                        deferred_spatial = pending_spatial;
                         *entry = RequestLifecycleState::Resolved {
                             voice_id,
                             resource,
@@ -774,8 +878,12 @@ impl AudioControl {
                     if deferred_stop {
                         self.send_critical(CriticalControlCmd::StopVoice(voice_id));
                     } else {
-                        if let Some(params) = deferred_params {
-                            self.transport.coalesced.write_voice(voice_id, params);
+                        if deferred_params.is_some() || deferred_spatial.is_some() {
+                            self.transport.coalesced.write_voice(
+                                voice_id,
+                                deferred_params,
+                                deferred_spatial,
+                            );
                         }
                         if let Some(paused) = deferred_pause {
                             let cmd = if paused {

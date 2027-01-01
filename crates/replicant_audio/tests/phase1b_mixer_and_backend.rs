@@ -55,6 +55,7 @@ fn offline_mixer_renders_equal_power_panning_and_looping() {
                 pitch: 1.0,
                 pan: 0.0,
             },
+            spatial: Default::default(),
             looping: true,
             priority: 10,
         })
@@ -93,6 +94,7 @@ fn offline_mixer_renders_equal_power_panning_and_looping() {
                 pitch: 1.0,
                 pan: -1.0,
             },
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
@@ -119,6 +121,7 @@ fn offline_mixer_variable_callback_frame_counts_match_fixed_blocks() {
                 group,
                 bus: AudioBusId::SFX,
                 params: VoiceParams::default(),
+                spatial: Default::default(),
                 looping: false,
                 priority: 10,
             })
@@ -166,6 +169,7 @@ fn offline_mixer_resamples_source_and_output_rates_and_tracks_dual_clock() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
@@ -233,6 +237,7 @@ fn bus_mute_keeps_cursor_advancing_while_bus_pause_freezes_cursor() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
@@ -270,6 +275,7 @@ fn bus_mute_keeps_cursor_advancing_while_bus_pause_freezes_cursor() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
@@ -308,6 +314,7 @@ fn null_backend_matches_offline_backend_lifecycle_and_clock() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
@@ -319,6 +326,7 @@ fn null_backend_matches_offline_backend_lifecycle_and_clock() {
             group,
             bus: AudioBusId::SFX,
             params: VoiceParams::default(),
+            spatial: Default::default(),
             looping: false,
             priority: 10,
         })
