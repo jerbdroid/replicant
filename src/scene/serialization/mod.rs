@@ -1494,4 +1494,78 @@ mod tests {
             "CustomCollider"
         );
     }
+
+    #[test]
+    fn audio_world_settings_round_trips_in_scene_document() {
+        use replicant_audio::AudioWorldSettings;
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let expected = AudioWorldSettings {
+            units_per_meter: 100.0,
+            speed_of_sound: 340.0,
+            doppler_factor: 0.5,
+        };
+
+        let mut src = World::new();
+        src.insert_resource(expected);
+
+        let ron = save_world_to_ron(&src, &reg, &SaveOptions::default()).unwrap();
+        assert!(ron.contains(crate::audio::TYPE_NAME_AUDIO_WORLD_SETTINGS));
+
+        let mut dst = World::new();
+        spawn_scene_from_ron(&mut dst, &reg, &ron, &SpawnOptions::replace()).unwrap();
+        assert_eq!(dst.resource::<AudioWorldSettings>().copied(), Some(expected));
+    }
+
+    #[test]
+    fn audio_source_dependencies_discovered_for_clip_stream_and_cue() {
+        use replicant_assets::{AssetDependency, AssetLoader, AssetPath, LoadContext};
+
+        use crate::audio::{AudioClipAsset, AudioSource, AudioStreamAsset, SoundCueAsset};
+
+        let mut reg = SceneTypeRegistry::new();
+        register_builtin_scene_types(&mut reg).unwrap();
+
+        let mut world = World::new();
+        let clip_ent = world.spawn();
+        world
+            .add_component(clip_ent, AudioSource::new("../audio/jump.wav"))
+            .unwrap();
+        // Duplicate clip path should be deduplicated.
+        let clip_dup_ent = world.spawn();
+        world
+            .add_component(clip_dup_ent, AudioSource::new("../audio/jump.wav"))
+            .unwrap();
+        let stream_ent = world.spawn();
+        world
+            .add_component(
+                stream_ent,
+                AudioSource::new("../audio/bgm.ogg").with_streaming(true),
+            )
+            .unwrap();
+        let cue_ent = world.spawn();
+        world
+            .add_component(cue_ent, AudioSource::new("../audio/footstep.rcue.ron"))
+            .unwrap();
+        let empty_ent = world.spawn();
+        world.add_component(empty_ent, AudioSource::new("")).unwrap();
+
+        let ron = save_world_to_ron(&world, &reg, &SaveOptions::default()).unwrap();
+        let loader = SceneAssetLoader::new();
+        let ctx = LoadContext::new(AssetPath::parse("assets://levels/audio_test.rscene.ron").unwrap());
+        let deps = loader.discover_dependencies(ron.as_bytes(), &ctx).unwrap();
+
+        assert_eq!(deps.len(), 3);
+        assert!(deps.contains(&AssetDependency::asset::<AudioClipAsset>(
+            AssetPath::parse("assets://audio/jump.wav").unwrap()
+        )));
+        assert!(deps.contains(&AssetDependency::asset::<AudioStreamAsset>(
+            AssetPath::parse("assets://audio/bgm.ogg").unwrap()
+        )));
+        assert!(deps.contains(&AssetDependency::asset::<SoundCueAsset>(
+            AssetPath::parse("assets://audio/footstep.rcue.ron").unwrap()
+        )));
+    }
 }

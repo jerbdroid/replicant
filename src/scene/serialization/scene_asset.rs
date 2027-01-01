@@ -20,6 +20,9 @@ use super::prefab::PrefabAsset;
 use super::registry::SceneTypeRegistry;
 use super::value::{SceneValue, from_scene_value};
 use super::world_io::{SpawnMode, SpawnOptions, SpawnedScene, spawn_scene_with_assets};
+use crate::audio::{
+    AudioClipAsset, AudioSource, AudioStreamAsset, SoundCueAsset, TYPE_NAME_AUDIO_SOURCE,
+};
 use crate::scene::{TextureAtlas, Transform};
 
 /// Managed ECS scene asset loaded asynchronously via [`AssetServer`].
@@ -123,6 +126,25 @@ pub(crate) fn collect_entities_dependencies(
             let dep = AssetDependency::asset::<TextureAsset>(AssetPath::from_uri(uri));
             if seen.insert(dep.clone()) {
                 deps.push(dep);
+            }
+        }
+        if let Some(val) = entity.components.get(TYPE_NAME_AUDIO_SOURCE) {
+            let source: AudioSource =
+                from_scene_value(val).map_err(|e| AssetError::Decode(e.to_string()))?;
+            if !source.path.is_empty() {
+                let uri = ctx.resolve_relative(&source.path)?;
+                let asset_path = AssetPath::from_uri(uri);
+                let lower = source.path.to_ascii_lowercase();
+                let dep = if lower.ends_with(".rcue.ron") || lower.ends_with(".rcue") {
+                    AssetDependency::asset::<SoundCueAsset>(asset_path)
+                } else if source.streaming {
+                    AssetDependency::asset::<AudioStreamAsset>(asset_path)
+                } else {
+                    AssetDependency::asset::<AudioClipAsset>(asset_path)
+                };
+                if seen.insert(dep.clone()) {
+                    deps.push(dep);
+                }
             }
         }
     }

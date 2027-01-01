@@ -184,6 +184,9 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
         deserialize: deserialize_scene_environment,
     })?;
     registry.register_resource::<AmbientLight2d>(TYPE_NAME_AMBIENT_LIGHT_2D)?;
+    registry.register_resource::<replicant_audio::AudioWorldSettings>(
+        crate::audio::TYPE_NAME_AUDIO_WORLD_SETTINGS,
+    )?;
 
     Ok(())
 }
