@@ -288,6 +288,7 @@ pub struct EditorWorkspace {
     publish_modal: Option<PublishModalState>,
     project_error: Option<String>,
     last_asset_loading: bool,
+    last_audio_preview_active: bool,
     last_publish_progress: Option<PublishProgress>,
     _subscriptions: Vec<Subscription>,
     _build_poll_task: Task<()>,
@@ -546,6 +547,11 @@ impl EditorWorkspace {
                             this.last_asset_loading = asset_loading;
                             changed = true;
                         }
+                        let audio_preview_active = this.host.borrow().is_audio_preview_active();
+                        if audio_preview_active != this.last_audio_preview_active {
+                            this.last_audio_preview_active = audio_preview_active;
+                            changed = true;
+                        }
                         let publish_progress = this.host.borrow().publish_progress();
                         if publish_progress != this.last_publish_progress {
                             this.last_publish_progress = publish_progress;
@@ -613,6 +619,7 @@ impl EditorWorkspace {
             publish_modal: None,
             project_error: startup_error,
             last_asset_loading: false,
+            last_audio_preview_active: false,
             last_publish_progress: None,
             _subscriptions: vec![
                 sub_t,

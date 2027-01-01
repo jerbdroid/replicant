@@ -35,7 +35,7 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
-    AppError, AssetLoadProgress, AssetPath, AssetServer, AudioSystem, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
+    AppError, AssetLoadProgress, AssetPath, AssetServer, AudioSource, AudioSystem, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
     SpriteColliderFit,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
@@ -137,6 +137,8 @@ pub enum AssetKind {
     Gltf,
     Shader,
     Script,
+    Audio,
+    SoundCue,
     Other,
 }
 
@@ -153,6 +155,8 @@ impl AssetKind {
             Self::Gltf => "GLTF",
             Self::Shader => "SLG",
             Self::Script => "SCR",
+            Self::Audio => "AUD",
+            Self::SoundCue => "CUE",
             Self::Other => "FILE",
         }
     }
@@ -173,6 +177,14 @@ impl AssetKind {
             Self::Prefab
         } else if name.ends_with(".rinput.ron") {
             Self::InputMap
+        } else if name.ends_with(".rcue.ron") || name.ends_with(".rcue") {
+            Self::SoundCue
+        } else if name.ends_with(".wav")
+            || name.ends_with(".ogg")
+            || name.ends_with(".flac")
+            || name.ends_with(".mp3")
+        {
+            Self::Audio
         } else if name.ends_with(".png")
             || name.ends_with(".jpg")
             || name.ends_with(".jpeg")
@@ -6142,6 +6154,76 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         Ok(Some(entity))
     }
 
+    /// Spawns a spatial entity with an [`AudioSource`] bound to the given VFS-relative
+    /// audio clip (`.wav`, `.ogg`, `.flac`, `.mp3`) or sound cue (`.rcue.ron`, `.rcue`).
+    pub fn spawn_audio_source_from_asset(
+        &mut self,
+        rel_path: &Path,
+    ) -> Result<Option<Entity>, String> {
+        let edit_scene = self.edit_scene_id();
+        let Some(app) = self.app.as_mut() else {
+            return Err("EngineHost is shut down".to_string());
+        };
+        let vfs_str = rel_path.to_string_lossy().replace('\\', "/");
+        let label = rel_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|n| {
+                let lower = n.to_ascii_lowercase();
+                if lower.ends_with(".rcue.ron") {
+                    Some(n[..n.len() - ".rcue.ron".len()].to_string())
+                } else if lower.ends_with(".rcue") {
+                    Some(n[..n.len() - ".rcue".len()].to_string())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                rel_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "AudioSource".to_string());
+
+        let world = app.world_mut();
+        let entity = spawn_spatial(world, Transform::IDENTITY);
+        let _ = world.add_component(entity, Name::new(label));
+        let _ = world.add_component(entity, AudioSource::new(vfs_str.clone()));
+        if let Some(mut mgr) = world.remove_resource::<SceneManager>() {
+            let _ = mgr.register_entity(world, entity, edit_scene);
+            world.insert_resource(mgr);
+        }
+
+        self.active_tab_mut().selected = Some(entity);
+        self.sync_gizmo_selection();
+        self.last_status = Some(format!("Spawned AudioSource from {vfs_str}"));
+        Ok(Some(entity))
+    }
+
+    /// Assigns an audio asset path to the currently selected entity's [`AudioSource`]
+    /// component (adding the component if not yet present) via Undo/Redo.
+    pub fn assign_audio_source_to_selected(&mut self, rel_path: &Path) -> Result<Entity, String> {
+        let Some(entity) = self.active_tab().selected else {
+            return Err("No entity selected".to_string());
+        };
+        let vfs_str = rel_path.to_string_lossy().replace('\\', "/");
+        let prev = {
+            let Some(app) = self.app.as_ref() else {
+                return Err("EngineHost is shut down".to_string());
+            };
+            app.world().get::<AudioSource>(entity).cloned()
+        };
+        let mut next = prev.clone().unwrap_or_default();
+        next.path = vfs_str.clone();
+        self.execute_command(Box::new(
+            SetComponentCommand::<AudioSource>::new(entity, prev, Some(next))
+                .with_label("Assign AudioSource Path"),
+        ))?;
+        self.last_status = Some(format!("Assigned audio '{vfs_str}' to selected entity"));
+        Ok(entity)
+    }
+
     /// Lists all SVG assets (`.svg`) under the active `assets_root` as sorted VFS-relative
     /// paths using forward slashes (e.g. `"icons/hero.svg"`).
     #[must_use]
@@ -7056,6 +7138,15 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         {
             audio.stop_editor_preview();
         }
+    }
+
+    /// Returns `true` if an `EditorPreview` audition voice is currently queued or playing.
+    #[must_use]
+    pub fn is_audio_preview_active(&self) -> bool {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().resource::<AudioSystem>())
+            .is_some_and(AudioSystem::is_editor_preview_active)
     }
 
     /// Returns a sorted snapshot of all registered CVars from [`CVarRegistry`].
@@ -11546,5 +11637,71 @@ mod tests {
 
         host.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_assets);
+    }
+
+    #[test]
+    fn audio_asset_kind_spawn_and_assign_workflow() {
+        assert_eq!(AssetKind::from_path(Path::new("sfx/jump.wav"), false), AssetKind::Audio);
+        assert_eq!(AssetKind::from_path(Path::new("bgm/theme.OGG"), false), AssetKind::Audio);
+        assert_eq!(AssetKind::from_path(Path::new("amb/wind.flac"), false), AssetKind::Audio);
+        assert_eq!(AssetKind::from_path(Path::new("vo/line.mp3"), false), AssetKind::Audio);
+        assert_eq!(AssetKind::Audio.badge(), "AUD");
+
+        assert_eq!(
+            AssetKind::from_path(Path::new("cues/footstep.rcue.ron"), false),
+            AssetKind::SoundCue
+        );
+        assert_eq!(
+            AssetKind::from_path(Path::new("cues/hit.rcue"), false),
+            AssetKind::SoundCue
+        );
+        assert_eq!(AssetKind::SoundCue.badge(), "CUE");
+
+        let mut host = EngineHost::new(EditorConfig {
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+
+        let entity = host
+            .spawn_audio_source_from_asset(Path::new("cues/footstep.rcue.ron"))
+            .expect("spawn_audio_source_from_asset")
+            .expect("entity spawned");
+        assert_eq!(host.selected_entity(), Some(entity));
+
+        let world = host.app.as_ref().unwrap().world();
+        assert_eq!(
+            world.get::<Name>(entity).map(|n| n.as_str()),
+            Some("footstep")
+        );
+        assert_eq!(
+            world.get::<AudioSource>(entity).map(|s| s.path.as_str()),
+            Some("cues/footstep.rcue.ron")
+        );
+
+        host.assign_audio_source_to_selected(Path::new("sfx/jump.wav"))
+            .expect("assign_audio_source_to_selected");
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .get::<AudioSource>(entity)
+                .map(|s| s.path.as_str()),
+            Some("sfx/jump.wav")
+        );
+
+        host.undo().expect("undo");
+        assert_eq!(
+            host.app
+                .as_ref()
+                .unwrap()
+                .world()
+                .get::<AudioSource>(entity)
+                .map(|s| s.path.as_str()),
+            Some("cues/footstep.rcue.ron")
+        );
+
+        host.shutdown();
     }
 }

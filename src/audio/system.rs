@@ -218,6 +218,16 @@ struct PendingScriptPlay {
     remaining_wait_secs: f32,
 }
 
+enum PendingEditorPreviewKind {
+    Clip(Handle<AudioClipAsset>),
+    Cue(Handle<SoundCueAsset>),
+}
+
+struct PendingEditorPreview {
+    kind: PendingEditorPreviewKind,
+    remaining_wait_secs: f32,
+}
+
 #[derive(Default)]
 struct CueRuntimeState {
     last_index: Option<usize>,
@@ -263,6 +273,8 @@ pub struct AudioSystem {
     bus_params: HashMap<AudioBusId, BusParams>,
     /// Active preview voice handle inside `EditorPreview` group (isolated from gameplay).
     active_preview_request: Option<AudioRequestId>,
+    /// Deferred editor preview waiting on async `AssetServer` decode/load completion.
+    pending_editor_preview: Option<PendingEditorPreview>,
     /// Cached gameplay mute toggle (mutes gameplay buses while keeping `EditorPreview` audible).
     gameplay_muted: bool,
     /// Cached master volume and mute state (synced with CVars).
@@ -323,6 +335,7 @@ impl AudioSystem {
             script_commands_this_tick: 0,
             bus_params: HashMap::new(),
             active_preview_request: None,
+            pending_editor_preview: None,
             gameplay_muted: false,
             master_volume: 1.0,
             muted: false,
@@ -624,6 +637,10 @@ impl AudioSystem {
 
     /// Auditions an audio asset path (`.wav`/`.ogg`/`.flac`/`.mp3` or `.rcue.ron`) in the
     /// isolated `EditorPreview` group routed to `AudioBusId::UI`.
+    ///
+    /// Because `AssetServer::load_str` loads asynchronously, if the clip or cue (and its
+    /// referenced clip dependencies) are not yet resident, playback is queued and started
+    /// automatically by [`Self::sync_world`] once loading finishes.
     pub fn play_editor_preview(
         &mut self,
         server: &AssetServer,
@@ -636,20 +653,39 @@ impl AudioSystem {
             let handle = server
                 .load_str::<SoundCueAsset>(path)
                 .map_err(|e| AudioError::Backend(e.to_string()))?;
-            self.play_cue_handle(server, &handle, group, SpatialSourceState::default(), 250)?
+            let ready = server.get(handle.id()).is_some_and(|cue| {
+                cue.clips.is_empty() || cue.clips.iter().all(|c| server.get(c.id()).is_some())
+            });
+            if ready {
+                self.play_cue_handle(server, &handle, group, SpatialSourceState::default(), 250)?
+            } else {
+                self.pending_editor_preview = Some(PendingEditorPreview {
+                    kind: PendingEditorPreviewKind::Cue(handle),
+                    remaining_wait_secs: 5.0,
+                });
+                None
+            }
         } else {
             let handle = server
                 .load_str::<AudioClipAsset>(path)
                 .map_err(|e| AudioError::Backend(e.to_string()))?;
-            Some(self.play_clip_handle(
-                server,
-                &handle,
-                group,
-                AudioBusId::UI,
-                VoiceParams::default(),
-                false,
-                250,
-            )?)
+            if server.get(handle.id()).is_some() {
+                Some(self.play_clip_handle(
+                    server,
+                    &handle,
+                    group,
+                    AudioBusId::UI,
+                    VoiceParams::default(),
+                    false,
+                    250,
+                )?)
+            } else {
+                self.pending_editor_preview = Some(PendingEditorPreview {
+                    kind: PendingEditorPreviewKind::Clip(handle),
+                    remaining_wait_secs: 5.0,
+                });
+                None
+            }
         };
         self.active_preview_request = req;
         Ok(req)
@@ -657,6 +693,7 @@ impl AudioSystem {
 
     /// Stops any active `EditorPreview` audition voice without affecting gameplay audio.
     pub fn stop_editor_preview(&mut self) {
+        self.pending_editor_preview = None;
         if let Some(req_id) = self.active_preview_request.take() {
             let _ = self
                 .backend
@@ -665,6 +702,13 @@ impl AudioSystem {
                 .control_mut()
                 .stop_request(req_id);
         }
+    }
+
+    /// Returns `true` if an `EditorPreview` audition voice is currently queued or playing.
+    #[inline]
+    #[must_use]
+    pub fn is_editor_preview_active(&self) -> bool {
+        self.active_preview_request.is_some() || self.pending_editor_preview.is_some()
     }
 
     /// Stops all active gameplay groups (leaving `EditorPreview` untouched).
@@ -925,6 +969,9 @@ impl AudioSystem {
                         });
                     }
                     self.clear_entity_request(request_id);
+                    if self.active_preview_request == Some(request_id) {
+                        self.active_preview_request = None;
+                    }
                     out_events.push(AudioEvent::PlayRejected { request_id, reason });
                 }
                 AudioControlEvent::VoiceFinished {
@@ -937,6 +984,9 @@ impl AudioSystem {
                         out_script_events.push(ScriptAudioEvent::VoiceFinished { voice: sv });
                     }
                     self.clear_entity_request(request_id);
+                    if self.active_preview_request == Some(request_id) {
+                        self.active_preview_request = None;
+                    }
                     out_events.push(AudioEvent::VoiceFinished {
                         request_id,
                         voice_id,
@@ -944,6 +994,9 @@ impl AudioSystem {
                     });
                 }
                 AudioControlEvent::GroupStopped(group) => {
+                    if group == self.editor_preview_group {
+                        self.active_preview_request = None;
+                    }
                     out_events.push(AudioEvent::GroupStopped(group));
                 }
                 AudioControlEvent::GraphRetired { .. } => {}
@@ -1022,8 +1075,9 @@ impl AudioSystem {
             let _ = self.ensure_asset_published(server, asset_id);
         }
 
-        // 4. Advance pending script plays waiting on async asset load.
+        // 4. Advance pending script plays and deferred editor preview waiting on async asset load.
         self.tick_pending_script_plays(server, dt_secs);
+        self.tick_pending_editor_preview(server, dt_secs);
 
         // 5. Sync AudioWorldSettings & single active AudioListener.
         let world_settings = world
@@ -1166,6 +1220,59 @@ impl AudioSystem {
             } else {
                 i += 1;
             }
+        }
+    }
+
+    fn tick_pending_editor_preview(&mut self, server: &AssetServer, dt_secs: f32) {
+        let Some(pending) = self.pending_editor_preview.as_mut() else {
+            return;
+        };
+        let ready = match &pending.kind {
+            PendingEditorPreviewKind::Clip(handle) => server.get(handle.id()).is_some(),
+            PendingEditorPreviewKind::Cue(handle) => server.get(handle.id()).is_some_and(|cue| {
+                cue.clips.is_empty() || cue.clips.iter().all(|c| server.get(c.id()).is_some())
+            }),
+        };
+        if ready {
+            let pending = self.pending_editor_preview.take().unwrap();
+            let group = self.editor_preview_group;
+            match pending.kind {
+                PendingEditorPreviewKind::Clip(handle) => {
+                    match self.play_clip_handle(
+                        server,
+                        &handle,
+                        group,
+                        AudioBusId::UI,
+                        VoiceParams::default(),
+                        false,
+                        250,
+                    ) {
+                        Ok(req_id) => self.active_preview_request = Some(req_id),
+                        Err(err) => {
+                            log::warn!("[audio] failed to play editor preview clip: {err}");
+                        }
+                    }
+                }
+                PendingEditorPreviewKind::Cue(handle) => {
+                    match self.play_cue_handle(
+                        server,
+                        &handle,
+                        group,
+                        SpatialSourceState::default(),
+                        250,
+                    ) {
+                        Ok(req_id) => self.active_preview_request = req_id,
+                        Err(err) => {
+                            log::warn!("[audio] failed to play editor preview cue: {err}");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        pending.remaining_wait_secs -= dt_secs.max(0.0);
+        if pending.remaining_wait_secs <= 0.0 {
+            self.pending_editor_preview = None;
         }
     }
 

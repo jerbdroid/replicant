@@ -10,10 +10,11 @@ use gpui::{
     ClipboardItem, ClipboardKind, Context, CursorStyle, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
     PathPromptOptions, Pixels, Point, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Window, div, px, rgb,
+    Window, div, px, rgb, svg,
 };
 
 use crate::host::{AssetKind, EngineHost};
+use crate::ui::assets::{ICON_PLAY, ICON_STOP};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 use crate::ui::{
     EditorChanged, OpenInputMapFile, OpenScriptFile, OpenSvgAnimFile, ScriptFileRenamed,
@@ -43,6 +44,7 @@ pub struct AssetBrowserPanel {
     scroll_handle: ScrollHandle,
     rename_focus_handle: FocusHandle,
     rename_state: Option<RenameState>,
+    previewing_path: Option<PathBuf>,
 }
 
 /// GPUI event emitted when right-clicking inside the Scripts view of the Asset Browser panel.
@@ -67,6 +69,7 @@ impl AssetBrowserPanel {
             scroll_handle: ScrollHandle::new(),
             rename_focus_handle: cx.focus_handle(),
             rename_state: None,
+            previewing_path: None,
         }
     }
 
@@ -80,6 +83,9 @@ impl AssetBrowserPanel {
         self.browse_root = BrowseRoot::Assets;
         self.current_dir.clear();
         self.rename_state = None;
+        if self.previewing_path.take().is_some() {
+            self.host.borrow_mut().audio_preview_stop();
+        }
         cx.notify();
     }
 
@@ -198,8 +204,10 @@ impl AssetBrowserPanel {
 impl Render for AssetBrowserPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let in_scripts_root = self.browse_root == BrowseRoot::Scripts;
-        let (has_root, root_label, entries) = {
+        let (has_root, root_label, entries, has_selected_entity, preview_active) = {
             let h = self.host.borrow();
+            let has_sel = h.selected_entity().is_some();
+            let preview_active = h.is_audio_preview_active();
             if in_scripts_root {
                 let root = h.scripts_root();
                 let label = root
@@ -207,16 +215,31 @@ impl Render for AssetBrowserPanel {
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "scripts".to_string());
-                (root.is_some(), label, h.list_scripts_dir(&self.current_dir))
+                (
+                    root.is_some(),
+                    label,
+                    h.list_scripts_dir(&self.current_dir),
+                    has_sel,
+                    preview_active,
+                )
             } else {
                 let root = h.assets_root();
                 let label = root
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "assets".to_string());
-                (root.is_some(), label, h.list_assets_dir(&self.current_dir))
+                (
+                    root.is_some(),
+                    label,
+                    h.list_assets_dir(&self.current_dir),
+                    has_sel,
+                    preview_active,
+                )
             }
         };
+        if !preview_active {
+            self.previewing_path = None;
+        }
 
         let rel_display = if !has_root {
             "No project open".to_string()
@@ -373,7 +396,7 @@ impl Render for AssetBrowserPanel {
                 div()
                     .text_xs()
                     .text_color(rgb(0x64748b))
-                    .child("Click DIR to enter | SCN to open | INP to edit | TEX/SVG to spawn (Anim to animate) | .rs to edit | .wasm to load"),
+                    .child("Click DIR to enter | SCN to open | INP to edit | TEX/SVG/AUD/CUE to spawn (Play to audition) | .rs to edit | .wasm to load"),
             );
 
         let mut grid = div()
@@ -414,6 +437,8 @@ impl Render for AssetBrowserPanel {
                     AssetKind::Gltf => rgb(0xd97706),
                     AssetKind::Shader => rgb(0xdb2777),
                     AssetKind::Script => rgb(0x0891b2),
+                    AssetKind::Audio => rgb(0xea580c),
+                    AssetKind::SoundCue => rgb(0xc026d3),
                     AssetKind::Other => rgb(0x334155),
                 };
                 let rel_path = entry.rel_path.clone();
@@ -555,6 +580,17 @@ impl Render for AssetBrowserPanel {
                                 cx.emit(EditorChanged);
                                 cx.notify();
                             }
+                            AssetKind::Audio | AssetKind::SoundCue => {
+                                if let Err(err) = this
+                                    .host
+                                    .borrow_mut()
+                                    .spawn_audio_source_from_asset(&rel_path)
+                                {
+                                    log::error!("Failed to spawn AudioSource from asset: {err}");
+                                }
+                                cx.emit(EditorChanged);
+                                cx.notify();
+                            }
                             AssetKind::Script => {
                                 let is_rust_source = rel_path
                                     .extension()
@@ -682,6 +718,88 @@ impl Render for AssetBrowserPanel {
                                 }))
                                 .child("Anim"),
                         );
+                    }
+
+                    if matches!(kind, AssetKind::Audio | AssetKind::SoundCue) && !in_scripts_root {
+                        let rel_audio = entry.rel_path.clone();
+                        let rel_assign = entry.rel_path.clone();
+                        let is_previewing =
+                            preview_active && self.previewing_path.as_ref() == Some(&entry.rel_path);
+                        chip = chip.child(
+                            div()
+                                .id(("asset-audio-play", idx))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .bg(if is_previewing {
+                                    rgb(0xb45309)
+                                } else {
+                                    rgb(0x9a3412)
+                                })
+                                .hover(|s| {
+                                    s.bg(if is_previewing {
+                                        rgb(0xd97706)
+                                    } else {
+                                        rgb(0xc2410c)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.previewing_path.as_ref() == Some(&rel_audio) {
+                                        this.host.borrow_mut().audio_preview_stop();
+                                        this.previewing_path = None;
+                                    } else {
+                                        let vfs_str =
+                                            rel_audio.to_string_lossy().replace('\\', "/");
+                                        match this.host.borrow_mut().audio_preview_play(&vfs_str) {
+                                            Ok(()) => {
+                                                this.previewing_path = Some(rel_audio.clone());
+                                            }
+                                            Err(err) => {
+                                                log::error!("Failed to preview audio '{vfs_str}': {err}");
+                                                this.previewing_path = None;
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if is_previewing { ICON_STOP } else { ICON_PLAY })
+                                        .size(px(11.0))
+                                        .text_color(rgb(0xffedd5)),
+                                ),
+                        );
+                        if has_selected_entity {
+                            chip = chip.child(
+                                div()
+                                    .id(("asset-audio-assign", idx))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(2.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(rgb(0x334155))
+                                    .text_color(rgb(0xe2e8f0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Err(err) = this
+                                            .host
+                                            .borrow_mut()
+                                            .assign_audio_source_to_selected(&rel_assign)
+                                        {
+                                            log::error!("Failed to assign audio asset: {err}");
+                                        }
+                                        cx.emit(EditorChanged);
+                                        cx.notify();
+                                    }))
+                                    .child("Assign"),
+                            );
+                        }
                     }
 
                     if can_delete {
