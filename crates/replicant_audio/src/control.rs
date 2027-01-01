@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::bus_graph::{BusGraphConfig, SharedBusGraphSwap};
 use crate::mixer::RealTimeMixer;
 use crate::resource::{AudioResourceTable, PcmBuffer, ResourceReader, ResourceSlotMetadata};
 use crate::rt_core::RtProtocolCore;
@@ -291,8 +292,11 @@ pub struct AudioControlStats {
 /// Single-producer main-thread audio control layer implementing Protocols 1–3.
 pub struct AudioControl {
     config: AudioEngineConfig,
+    mixer_sample_rate: u32,
     resources: AudioResourceTable,
     stream_scheduler: StreamScheduler,
+    graph_swap: std::sync::Arc<SharedBusGraphSwap>,
+    next_graph_generation: u64,
     transport: MainTransportEndpoints,
     requests: RequestTable,
     groups: HashMap<AudioGroupId, GroupLifecycleState>,
@@ -329,6 +333,7 @@ impl AudioControl {
             SharedStreamSlots::new(config.max_streams.max(1), config.stream_buffer_config);
         let stream_scheduler =
             StreamScheduler::new(shared_streams, DEFAULT_DECODE_QUANTUM_FRAMES);
+        let graph_swap = SharedBusGraphSwap::new();
 
         let rt = RtProtocolCore::new(&config, resource_reader, rt_rx);
         let control = Self {
@@ -339,8 +344,11 @@ impl AudioControl {
             shutting_down: false,
             stats: AudioControlStats::default(),
             config,
+            mixer_sample_rate: sample_rate,
             resources,
             stream_scheduler,
+            graph_swap,
+            next_graph_generation: 2,
             transport: main_tx,
         };
         (control, rt)
@@ -362,6 +370,7 @@ impl AudioControl {
             std::sync::Arc::clone(&shared_streams),
             DEFAULT_DECODE_QUANTUM_FRAMES,
         );
+        let graph_swap = SharedBusGraphSwap::new();
 
         let (main_tx, rt_rx) = create_transports(
             config.critical_command_capacity,
@@ -378,6 +387,7 @@ impl AudioControl {
             mixer_sample_rate,
             resource_reader,
             shared_streams,
+            std::sync::Arc::clone(&graph_swap),
             rt_rx,
         );
         let control = Self {
@@ -388,8 +398,11 @@ impl AudioControl {
             shutting_down: false,
             stats: AudioControlStats::default(),
             config,
+            mixer_sample_rate,
             resources,
             stream_scheduler,
+            graph_swap,
+            next_graph_generation: 2,
             transport: main_tx,
         };
         (control, mixer)
@@ -450,6 +463,13 @@ impl AudioControl {
     #[must_use]
     pub fn open_stream_count(&self) -> usize {
         self.stream_scheduler.open_stream_count()
+    }
+
+    /// Returns the latest RT peak level (`>= 0.0`) for `bus` (for editor mixer meters).
+    #[inline]
+    #[must_use]
+    pub fn bus_peak(&self, bus: AudioBusId) -> f32 {
+        self.transport.telemetry.bus_peak(bus)
     }
 
     pub fn start_stream_worker(&mut self) {
@@ -948,9 +968,28 @@ impl AudioControl {
         Ok(())
     }
 
-    /// Enqueues an immutable bus graph swap on the critical control ring.
+    /// Enqueues an immutable bus graph swap on the critical control ring (Phase 1A protocol hook).
     pub fn swap_bus_graph(&mut self, graph_generation: u64) {
         self.send_critical(CriticalControlCmd::SwapBusGraph { graph_generation });
+    }
+
+    /// Validates, compiles, and stages a new [`BusGraphConfig`] for O(1) atomic swap on the
+    /// RT mixer (Phase 5). Returns the new graph generation ID.
+    pub fn apply_bus_graph_config(&mut self, graph: &BusGraphConfig) -> Result<u64, AudioError> {
+        let gen_id = self.next_graph_generation;
+        self.next_graph_generation = self.next_graph_generation.wrapping_add(1).max(1);
+        let compiled = graph.compile(
+            gen_id,
+            self.mixer_sample_rate,
+            self.config.max_buses,
+            self.config.max_dsp_nodes_per_bus,
+        )?;
+        // Drop any unconsumed previously staged graph safely on main thread.
+        drop(self.graph_swap.main_stage_graph(Box::new(compiled)));
+        self.send_critical(CriticalControlCmd::SwapBusGraph {
+            graph_generation: gen_id,
+        });
+        Ok(gen_id)
     }
 
     /// Initiates engine shutdown (idempotent; supersedes pending group transitions).
@@ -1070,6 +1109,8 @@ impl AudioControl {
                     out_events.push(AudioControlEvent::GroupStopped(group));
                 }
                 CriticalFeedback::GraphRetired { graph_generation } => {
+                    // Drop the retired CompiledBusGraph safely on the main thread (zero RT drop!).
+                    drop(self.graph_swap.main_take_retired());
                     out_events.push(AudioControlEvent::GraphRetired { graph_generation });
                 }
             }

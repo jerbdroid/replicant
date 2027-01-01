@@ -3,6 +3,7 @@
 
 pub mod asset;
 pub mod components;
+pub mod cue;
 pub mod system;
 
 pub use asset::{
@@ -12,6 +13,9 @@ pub use asset::{
 pub use components::{
     AudioListener, AudioSource, AudioTimeDomain, TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE,
     TYPE_NAME_AUDIO_WORLD_SETTINGS,
+};
+pub use cue::{
+    CueSelectionMode, DecodedSoundCue, SoundCueAsset, SoundCueAssetLoader, SoundCueFile,
 };
 pub use system::{
     AudioBackendMode, AudioEvent, AudioSystem, apply_script_audio_command,

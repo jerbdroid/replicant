@@ -6,6 +6,8 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::bus_graph::{BusGraphConfig, CompiledBusGraph, SharedBusGraphSwap};
+use crate::dsp::{AudioBuffer, DspContext};
 use crate::resource::ResourceReader;
 use crate::spatial::{AudioWorldSettings, SpatialSourceState, evaluate_spatial};
 use crate::stream::{
@@ -284,6 +286,8 @@ pub struct RealTimeMixer {
     reserved_ui_physical_voices: usize,
     resources: ResourceReader,
     streams: Arc<SharedStreamSlots>,
+    graph_swap: Arc<SharedBusGraphSwap>,
+    bus_graph: Box<CompiledBusGraph>,
     transport: RtTransportEndpoints,
     voices: Box<[MixerVoiceSlot]>,
     buses: Box<[BusParams]>,
@@ -313,6 +317,7 @@ impl RealTimeMixer {
         mixer_sample_rate: u32,
         resources: ResourceReader,
         streams: Arc<SharedStreamSlots>,
+        graph_swap: Arc<SharedBusGraphSwap>,
         transport: RtTransportEndpoints,
     ) -> Self {
         let max_logical = config.max_logical_voices.max(1);
@@ -320,12 +325,18 @@ impl RealTimeMixer {
         let reserved_ui = config
             .reserved_ui_physical_voices
             .min(max_physical.saturating_sub(1));
+        let sr = mixer_sample_rate.max(1);
+        let initial_graph = BusGraphConfig::default_tree()
+            .compile(1, sr, config.max_buses, config.max_dsp_nodes_per_bus)
+            .expect("default bus tree is always valid");
         Self {
             work_budget: config.work_budget,
             max_physical_voices: max_physical,
             reserved_ui_physical_voices: reserved_ui,
             resources,
             streams,
+            graph_swap,
+            bus_graph: Box::new(initial_graph),
             transport,
             voices: vec![MixerVoiceSlot::empty(); max_logical].into_boxed_slice(),
             buses: vec![BusParams::default(); config.max_buses.max(1)].into_boxed_slice(),
@@ -339,12 +350,12 @@ impl RealTimeMixer {
             pending_graph_acks: vec![None; 16].into_boxed_slice(),
             sub_block_buf: vec![0.0_f32; MIXER_SUB_BLOCK_FRAMES * 2].into_boxed_slice(),
             output_resampler: OutputResampler::new(),
-            mixer_sample_rate: mixer_sample_rate.max(1),
+            mixer_sample_rate: sr,
             master_volume: 1.0,
             smoothed_master_volume: 1.0,
             listener: ListenerState::default(),
             world_settings: AudioWorldSettings::default(),
-            current_graph_generation: 0,
+            current_graph_generation: 1,
             shutting_down: false,
             shutdown_fade_remaining_frames: 0,
             shutdown_fade_total_frames: 0,
@@ -615,10 +626,23 @@ impl RealTimeMixer {
                     }
                 }
                 CriticalControlCmd::SwapBusGraph { graph_generation } => {
-                    let old_gen = self.current_graph_generation;
-                    self.current_graph_generation = graph_generation;
-                    if old_gen != 0 {
+                    if let Some(old_gen) = self.graph_swap.rt_try_swap(&mut self.bus_graph) {
+                        self.current_graph_generation = self.bus_graph.generation;
+                        // Apply initial bus params from the newly swapped graph.
+                        for (idx, node_opt) in self.bus_graph.nodes.iter().enumerate() {
+                            if let Some(node) = node_opt
+                                && let Some(dst) = self.buses.get_mut(idx)
+                            {
+                                *dst = node.initial_params;
+                            }
+                        }
                         self.queue_graph_retired_ack(old_gen);
+                    } else {
+                        let old_gen = self.current_graph_generation;
+                        self.current_graph_generation = graph_generation;
+                        if old_gen != 0 {
+                            self.queue_graph_retired_ack(old_gen);
+                        }
                     }
                     graph_ops += 1;
                     if graph_ops >= self.work_budget.max_graph_operations {
@@ -1112,6 +1136,9 @@ impl RealTimeMixer {
     fn render_internal_sub_block_into_scratch(&mut self, frames: usize, produce_samples: bool) {
         if produce_samples {
             self.sub_block_buf[..frames * 2].fill(0.0);
+            for node in self.bus_graph.nodes.iter_mut().flatten() {
+                node.sub_block[..frames * 2].fill(0.0);
+            }
         }
 
         let smooth_alpha = 1.0 - (-1.0 / (PARAM_SMOOTH_SECS * self.mixer_sample_rate as f32)).exp();
@@ -1134,9 +1161,17 @@ impl RealTimeMixer {
                 continue;
             }
 
+            let target_bus_idx = if (voice.bus.0 as usize) < self.bus_graph.nodes.len()
+                && self.bus_graph.nodes[voice.bus.0 as usize].is_some()
+            {
+                voice.bus.0 as usize
+            } else {
+                0
+            };
+
             let bus = self
                 .buses
-                .get(voice.bus.0 as usize)
+                .get(target_bus_idx)
                 .copied()
                 .unwrap_or_default();
             if !matches!(voice.state, MixerVoiceState::FadingOut(_))
@@ -1152,12 +1187,7 @@ impl RealTimeMixer {
 
             let is_stream = voice.stream.is_valid();
             let is_virtual = voice.state == MixerVoiceState::Virtualized;
-            let muted = bus.muted || master_bus.muted;
-            let bus_gain = if muted || is_virtual {
-                0.0
-            } else {
-                bus.gain * master_bus.gain * spatial_gain
-            };
+            let voice_bus_scale = if is_virtual { 0.0 } else { spatial_gain };
 
             let mut cursor = voice.cursor_frames;
             let mut sm_vol = voice.smoothed_volume;
@@ -1251,6 +1281,9 @@ impl RealTimeMixer {
                 let mut frac = voice.stream_frac;
                 let mut primed = voice.stream_primed;
                 let mut starved_now = false;
+                let mut bus_buf = self.bus_graph.nodes[target_bus_idx]
+                    .as_mut()
+                    .map(|n| &mut n.sub_block[..frames * 2]);
 
                 for f in 0..frames {
                     sm_vol += (voice.target_params.volume - sm_vol) * smooth_alpha;
@@ -1303,14 +1336,17 @@ impl RealTimeMixer {
                         break;
                     }
 
-                    if produce_samples && bus_gain > 0.0 {
+                    if produce_samples
+                        && voice_bus_scale > 0.0
+                        && let Some(ref mut dst) = bus_buf
+                    {
                         let t = frac as f32;
                         let s_l = prev_f[0] + (curr_f[0] - prev_f[0]) * t;
                         let s_r = prev_f[1] + (curr_f[1] - prev_f[1]) * t;
                         let (pan_l, pan_r) = equal_power_pan(sm_pan, 2);
-                        let g = sm_vol * fade_gain * bus_gain;
-                        self.sub_block_buf[f * 2] += s_l * pan_l * g;
-                        self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
+                        let g = sm_vol * fade_gain * voice_bus_scale;
+                        dst[f * 2] += s_l * pan_l * g;
+                        dst[f * 2 + 1] += s_r * pan_r * g;
                     }
 
                     frac += step;
@@ -1347,6 +1383,10 @@ impl RealTimeMixer {
                 } else {
                     None
                 };
+                let mut bus_buf = self.bus_graph.nodes[target_bus_idx]
+                    .as_mut()
+                    .map(|n| &mut n.sub_block[..frames * 2]);
+
                 for f in 0..frames {
                     if total_frames == 0 {
                         finished_reason = Some(VoiceFinishReason::Completed);
@@ -1370,8 +1410,9 @@ impl RealTimeMixer {
                     }
 
                     if produce_samples
-                        && bus_gain > 0.0
+                        && voice_bus_scale > 0.0
                         && let Some(ref view) = pcm_view
+                        && let Some(ref mut dst) = bus_buf
                     {
                         let (s_l, s_r) = sample_linear(
                             view.samples,
@@ -1381,9 +1422,9 @@ impl RealTimeMixer {
                             voice.looping,
                         );
                         let (pan_l, pan_r) = equal_power_pan(sm_pan, view.channels);
-                        let g = sm_vol * fade_gain * bus_gain;
-                        self.sub_block_buf[f * 2] += s_l * pan_l * g;
-                        self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
+                        let g = sm_vol * fade_gain * voice_bus_scale;
+                        dst[f * 2] += s_l * pan_l * g;
+                        dst[f * 2 + 1] += s_r * pan_r * g;
                     }
 
                     cursor += step;
@@ -1414,8 +1455,71 @@ impl RealTimeMixer {
             }
         }
 
-        // Apply master volume smoothing, shutdown fade, and bounded `-0.5 dBFS` soft clipper.
+        // Traverse compiled bus graph leaf-to-root: run pre-fader DSP effects (preserving
+        // reverb/delay tails independently of voice lifetimes), apply bus gain/mute, record
+        // peak meters, and accumulate into parent bus.
         if produce_samples {
+            let dsp_ctx = DspContext {
+                sample_rate: self.mixer_sample_rate,
+                channels: 2,
+                frames,
+            };
+            let topo_len = self.bus_graph.topo_order.len();
+            for t_idx in 0..topo_len {
+                let bus_idx = self.bus_graph.topo_order[t_idx];
+                let bus_params = self.buses.get(bus_idx).copied().unwrap_or_default();
+                let bus_gain = if bus_params.muted {
+                    0.0
+                } else {
+                    bus_params.gain
+                };
+
+                let (parent_opt, peak) = {
+                    let Some(node) = self.bus_graph.nodes[bus_idx].as_mut() else {
+                        continue;
+                    };
+                    let slice = &mut node.sub_block[..frames * 2];
+                    for eff in &mut node.effects {
+                        let mut buf = AudioBuffer::new_interleaved(slice, 2);
+                        eff.process(&mut buf, &dsp_ctx);
+                    }
+                    let mut p = 0.0_f32;
+                    for s in slice.iter_mut() {
+                        *s *= bus_gain;
+                        p = p.max(s.abs());
+                    }
+                    node.peak_level = p;
+                    (node.parent, p)
+                };
+                self.transport.telemetry.set_bus_peak(bus_idx, peak);
+
+                if let Some(parent_idx) = parent_opt {
+                    // Copy into temporary stack/sub_block? `bus_idx != parent_idx` (DAG invariant),
+                    // so `split_at_mut` gives disjoint mutable access with zero allocations!
+                    if parent_idx != bus_idx {
+                        let (src_opt, dst_opt) = if bus_idx < parent_idx {
+                            let (left, right) = self.bus_graph.nodes.split_at_mut(parent_idx);
+                            (left[bus_idx].as_ref(), right[0].as_mut())
+                        } else {
+                            let (left, right) = self.bus_graph.nodes.split_at_mut(bus_idx);
+                            (right[0].as_ref(), left[parent_idx].as_mut())
+                        };
+                        if let (Some(src), Some(dst)) = (src_opt, dst_opt) {
+                            for i in 0..frames * 2 {
+                                dst.sub_block[i] += src.sub_block[i];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Copy Master (bus 0) into `sub_block_buf`, apply master volume & shutdown fade,
+            // then run LookaheadLimiter (if enabled) or bounded soft clipper.
+            if let Some(master_node) = self.bus_graph.nodes[0].as_ref() {
+                self.sub_block_buf[..frames * 2]
+                    .copy_from_slice(&master_node.sub_block[..frames * 2]);
+            }
+
             for f in 0..frames {
                 self.smoothed_master_volume +=
                     (self.master_volume - self.smoothed_master_volume) * smooth_alpha;
@@ -1433,9 +1537,16 @@ impl RealTimeMixer {
                 };
 
                 let mg = self.smoothed_master_volume * shutdown_gain;
-                self.sub_block_buf[f * 2] = soft_clip_master(self.sub_block_buf[f * 2] * mg);
-                self.sub_block_buf[f * 2 + 1] =
-                    soft_clip_master(self.sub_block_buf[f * 2 + 1] * mg);
+                self.sub_block_buf[f * 2] *= mg;
+                self.sub_block_buf[f * 2 + 1] *= mg;
+            }
+
+            if let Some(limiter) = self.bus_graph.limiter.as_mut() {
+                limiter.process_interleaved(&mut self.sub_block_buf[..frames * 2]);
+            } else {
+                for s in &mut self.sub_block_buf[..frames * 2] {
+                    *s = soft_clip_master(*s);
+                }
             }
         } else if self.shutting_down && self.shutdown_fade_remaining_frames > 0 {
             self.shutdown_fade_remaining_frames = self

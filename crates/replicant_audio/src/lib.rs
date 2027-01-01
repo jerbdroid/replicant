@@ -21,8 +21,10 @@
 //!     bounded shutdown, [`OfflineAudioEngine`], and [`NullAudioEngine`].
 
 pub mod backend;
+pub mod bus_graph;
 pub mod control;
 pub mod decode;
+pub mod dsp;
 pub mod engine;
 pub mod mixer;
 pub mod resource;
@@ -38,6 +40,9 @@ pub use backend::{
     AudioBackend, NegotiatedDeviceInfo, NullBackend, OfflineBackend, OutputFormatAdapter,
     OutputSampleFormat,
 };
+pub use bus_graph::{
+    BusGraphConfig, BusNodeConfig, CompiledBusGraph, CompiledBusNode, SharedBusGraphSwap,
+};
 pub use control::{
     AudioControl, AudioControlEvent, AudioControlStats, GroupLifecycleState, RequestLifecycleState,
     RequestTable,
@@ -45,6 +50,10 @@ pub use control::{
 #[cfg(any(feature = "ogg", feature = "flac", feature = "mp3"))]
 pub use decode::decode_with_symphonia;
 pub use decode::{AudioDecodeError, decode_audio, decode_wav, downmix_to_stereo_if_needed};
+pub use dsp::{
+    AudioBuffer, BiquadFilter, BiquadMode, DspContext, DspEffect, DspEffectSpec, LookaheadLimiter,
+    SchroederReverb, StereoDelay,
+};
 pub use engine::{
     AudioEngine, BackendFactory, DeviceSupervisor, NullAudioEngine, OfflineAudioEngine,
 };

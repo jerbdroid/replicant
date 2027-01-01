@@ -299,7 +299,7 @@ impl VoiceParams {
 }
 
 /// Runtime parameters applied to a mixer bus.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BusParams {
     pub gain: f32,
     pub muted: bool,

@@ -9,10 +9,10 @@ use replicant_assets::{AssetId, AssetServer, Handle};
 use replicant_audio::{
     AudioBackend, AudioBusId, AudioClock, AudioControl, AudioControlEvent, AudioControlStats,
     AudioEngine, AudioEngineConfig, AudioError, AudioGroupId, AudioGroupKind, AudioRequestId,
-    AudioResourceHandle, AudioSceneKey, AudioWorldSettings, BusParams, ListenerState, LoopRegion,
-    NegotiatedDeviceInfo, NullAudioEngine, OfflineAudioEngine, PlayRequest, RejectReason,
-    Spatial3dSettings, SpatialMode, SpatialSourceState, UnderrunPolicy, VoiceFinishReason, VoiceId,
-    VoiceParams,
+    AudioResourceHandle, AudioSceneKey, AudioWorldSettings, BusGraphConfig, BusParams,
+    ListenerState, LoopRegion, NegotiatedDeviceInfo, NullAudioEngine, OfflineAudioEngine,
+    PlayRequest, RejectReason, Spatial3dSettings, SpatialMode, SpatialSourceState, UnderrunPolicy,
+    VoiceFinishReason, VoiceId, VoiceParams,
 };
 use replicant_script_sdk::{
     AUDIO_EVENT_CHANNEL, ScriptAudioBus, ScriptAudioCommand, ScriptAudioEvent,
@@ -22,6 +22,7 @@ use replicant_scripting::ScriptHost;
 
 use crate::audio::asset::{AudioClipAsset, AudioStreamAsset};
 use crate::audio::components::{AudioListener, AudioSource, AudioTimeDomain};
+use crate::audio::cue::{CueSelectionMode, SoundCueAsset};
 use crate::scene::{
     ActivePlaySession, GlobalTransform, LayerMask, Parent, SceneEvent, SceneId, SceneManager,
     SceneMember, SceneState,
@@ -217,12 +218,26 @@ struct PendingScriptPlay {
     remaining_wait_secs: f32,
 }
 
+#[derive(Default)]
+struct CueRuntimeState {
+    last_index: Option<usize>,
+    next_rr_index: usize,
+    last_trigger_time_secs: f64,
+    active_requests: Vec<AudioRequestId>,
+}
+
 /// ECS Resource owning Replicant's live audio engine, asset resource mappings, scene/session
 /// ownership groups, entity emitter runtime state, and script voice handle mappings.
 pub struct AudioSystem {
     backend: Mutex<EngineBackend>,
     /// Maps `AssetId<AudioClipAsset>` -> `(published_asset_generation, AudioResourceHandle)`.
     asset_resources: HashMap<AssetId<AudioClipAsset>, (u64, AudioResourceHandle)>,
+    /// Per-cue runtime variation state, cooldown timestamps, and active polyphony tracking.
+    cue_states: HashMap<AssetId<SoundCueAsset>, CueRuntimeState>,
+    /// Monotonic elapsed audio control time in seconds (for cue cooldowns).
+    elapsed_secs: f64,
+    /// Deterministic xorshift64 PRNG for cue variation & pitch/volume randomization.
+    cue_rng_state: u64,
     /// Application-wide `SystemUi` group (never paused by scene pause).
     ui_group: AudioGroupId,
     /// Application-wide `EditorPreview` group (isolated from gameplay mute/stop).
@@ -288,6 +303,9 @@ impl AudioSystem {
         let mut sys = Self {
             backend: Mutex::new(backend),
             asset_resources: HashMap::new(),
+            cue_states: HashMap::new(),
+            elapsed_secs: 0.0,
+            cue_rng_state: 0x9E37_79B9_7F4A_7C15,
             ui_group,
             editor_preview_group,
             scene_groups: HashMap::new(),
@@ -378,6 +396,106 @@ impl AudioSystem {
     /// Deterministically pumps the streaming scheduler once (useful for `Offline` tests).
     pub fn pump_streams(&mut self) -> usize {
         self.backend.get_mut().unwrap().control().pump_streams()
+    }
+
+    /// Returns the latest RT peak level (`>= 0.0`) for `bus` (for editor mixer meters).
+    #[inline]
+    #[must_use]
+    pub fn bus_peak(&self, bus: AudioBusId) -> f32 {
+        self.backend.lock().unwrap().control().bus_peak(bus)
+    }
+
+    /// Compiles and atomically swaps a new [`BusGraphConfig`] on the RT mixer.
+    pub fn apply_bus_graph_config(&mut self, graph: &BusGraphConfig) -> Result<u64, AudioError> {
+        self.backend
+            .get_mut()
+            .unwrap()
+            .control_mut()
+            .apply_bus_graph_config(graph)
+    }
+
+    /// Triggers a loaded [`SoundCueAsset`], enforcing variation selection, pitch/volume
+    /// randomization, retrigger cooldown, and max polyphony.
+    ///
+    /// Returns `Ok(None)` if suppressed by cooldown or max polyphony, or `Ok(Some(req_id))`
+    /// if a variation voice was started.
+    pub fn play_cue_handle(
+        &mut self,
+        server: &AssetServer,
+        handle: &Handle<SoundCueAsset>,
+        group: AudioGroupId,
+        spatial: SpatialSourceState,
+        priority: u8,
+    ) -> Result<Option<AudioRequestId>, AudioError> {
+        let cue = server
+            .get(handle.id())
+            .ok_or(AudioError::InvalidResource(AudioResourceHandle::INVALID))?;
+        if cue.clips.is_empty() {
+            return Ok(None);
+        }
+
+        let now = self.elapsed_secs;
+        let state = self.cue_states.entry(handle.id()).or_default();
+
+        // Enforce retrigger cooldown.
+        if cue.cooldown_secs > 0.0
+            && state.last_trigger_time_secs > 0.0
+            && (now - state.last_trigger_time_secs) < cue.cooldown_secs as f64
+        {
+            return Ok(None);
+        }
+
+        // Enforce max polyphony.
+        if cue.max_polyphony > 0 && state.active_requests.len() >= cue.max_polyphony as usize {
+            return Ok(None);
+        }
+
+        let n = cue.clips.len();
+        let chosen_idx = match cue.selection {
+            CueSelectionMode::Sequential | CueSelectionMode::RoundRobin => {
+                let idx = state.next_rr_index % n;
+                state.next_rr_index = (idx + 1) % n;
+                idx
+            }
+            CueSelectionMode::Random => (next_u64(&mut self.cue_rng_state) as usize) % n,
+            CueSelectionMode::RandomNoRepeat => {
+                if n <= 1 {
+                    0
+                } else {
+                    let mut idx = (next_u64(&mut self.cue_rng_state) as usize) % n;
+                    if Some(idx) == state.last_index {
+                        idx = (idx + 1) % n;
+                    }
+                    idx
+                }
+            }
+        };
+
+        let vol = lerp_rng(cue.volume_range.0, cue.volume_range.1, &mut self.cue_rng_state);
+        let pitch = lerp_rng(cue.pitch_range.0, cue.pitch_range.1, &mut self.cue_rng_state);
+        let clip_handle = cue.clips[chosen_idx].clone();
+        let bus = cue.bus;
+
+        let req_id = self.play_clip_handle_spatial(
+            server,
+            &clip_handle,
+            group,
+            bus,
+            VoiceParams {
+                volume: vol,
+                pitch,
+                pan: 0.0,
+            },
+            spatial,
+            false,
+            priority,
+        )?;
+
+        let state = self.cue_states.entry(handle.id()).or_default();
+        state.last_index = Some(chosen_idx);
+        state.last_trigger_time_secs = now;
+        state.active_requests.push(req_id);
+        Ok(Some(req_id))
     }
 
     #[inline]
@@ -700,6 +818,7 @@ impl AudioSystem {
         out_script_events: &mut Vec<ScriptAudioEvent>,
     ) {
         self.script_commands_this_tick = 0;
+        self.elapsed_secs += dt_secs.max(0.0);
         self.backend.get_mut().unwrap().step_null_if_headless(dt_secs);
 
         let mut raw = Vec::new();
@@ -758,6 +877,9 @@ impl AudioSystem {
             if rt.request_id == Some(request_id) {
                 rt.request_id = None;
             }
+        }
+        for cue_state in self.cue_states.values_mut() {
+            cue_state.active_requests.retain(|&id| id != request_id);
         }
     }
 
@@ -1506,4 +1628,23 @@ pub fn forward_script_audio_events(host: &mut ScriptHost, events: &[ScriptAudioE
             host.send_event(AUDIO_EVENT_CHANNEL, val);
         }
     }
+}
+
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[inline]
+fn lerp_rng(lo: f32, hi: f32, state: &mut u64) -> f32 {
+    if (hi - lo).abs() < 1e-6 {
+        return lo;
+    }
+    let unit = (next_u64(state) >> 40) as f32 / ((1u64 << 24) as f32);
+    lo + (hi - lo) * unit
 }

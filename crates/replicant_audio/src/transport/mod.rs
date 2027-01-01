@@ -399,11 +399,17 @@ pub struct SharedTelemetry {
     pub callback_last_us: AtomicU32,
     pub callback_peak_us: AtomicU32,
     pub shutdown_ack: AtomicBool,
+    /// Per-bus peak amplitude (`f32::to_bits`) for live editor mixer meters.
+    pub bus_peaks: Box<[AtomicU32]>,
 }
 
 impl SharedTelemetry {
     #[must_use]
-    pub fn new(mixer_sample_rate: u32, output_sample_rate: u32) -> Arc<Self> {
+    pub fn new(mixer_sample_rate: u32, output_sample_rate: u32, max_buses: usize) -> Arc<Self> {
+        let mut peaks = Vec::with_capacity(max_buses.max(1));
+        for _ in 0..max_buses.max(1) {
+            peaks.push(AtomicU32::new(0));
+        }
         Arc::new(Self {
             mixer_frames: AtomicU64::new(0),
             mixer_sample_rate: AtomicU32::new(mixer_sample_rate),
@@ -415,7 +421,23 @@ impl SharedTelemetry {
             callback_last_us: AtomicU32::new(0),
             callback_peak_us: AtomicU32::new(0),
             shutdown_ack: AtomicBool::new(false),
+            bus_peaks: peaks.into_boxed_slice(),
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn bus_peak(&self, bus: AudioBusId) -> f32 {
+        self.bus_peaks
+            .get(bus.0 as usize)
+            .map_or(0.0, |a| f32::from_bits(a.load(Ordering::Acquire)))
+    }
+
+    #[inline]
+    pub fn set_bus_peak(&self, bus_idx: usize, peak: f32) {
+        if let Some(slot) = self.bus_peaks.get(bus_idx) {
+            slot.store(peak.to_bits(), Ordering::Release);
+        }
     }
 
     #[inline]
@@ -470,7 +492,7 @@ pub fn create_transports(
     let (feedback_tx, feedback_rx) = spsc_channel(critical_feedback_capacity);
     let coalesced = SharedCoalescedState::new(max_buses, max_logical_voices);
     let voice_slots = SharedVoiceSlots::new(max_logical_voices);
-    let telemetry = SharedTelemetry::new(mixer_sample_rate, output_sample_rate);
+    let telemetry = SharedTelemetry::new(mixer_sample_rate, output_sample_rate, max_buses);
 
     (
         MainTransportEndpoints {

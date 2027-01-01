@@ -15,7 +15,7 @@ use replicant_scripting::ScriptHost;
 
 use crate::audio::{
     AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource,
-    AudioStreamAssetLoader, AudioSystem, forward_script_audio_events,
+    AudioStreamAssetLoader, AudioSystem, SoundCueAssetLoader, forward_script_audio_events,
 };
 use crate::console::{CVarRegistry, CVarValue, CommandRegistry};
 use crate::plugins::debug_draw::DebugDraw;
@@ -83,6 +83,7 @@ impl Plugin for AudioPlugin {
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(AudioClipAssetLoader::default());
             server.register_loader(AudioStreamAssetLoader::default());
+            server.register_loader(SoundCueAssetLoader::default());
         }
 
         app.add_systems(
@@ -102,6 +103,7 @@ impl Plugin for AudioPlugin {
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(AudioClipAssetLoader::default());
             server.register_loader(AudioStreamAssetLoader::default());
+            server.register_loader(SoundCueAssetLoader::default());
         }
 
         // Register audio CVars and console commands if `ConsolePlugin` is present.

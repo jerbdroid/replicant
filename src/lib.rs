@@ -118,14 +118,16 @@ pub use platform::{
 };
 pub use crate::audio::{
     AudioBackendMode, AudioClipAsset, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource,
-    AudioStreamAsset, AudioStreamAssetLoader, AudioSystem, AudioTimeDomain,
-    DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip, DecodedAudioStream,
-    TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE, TYPE_NAME_AUDIO_WORLD_SETTINGS,
-    apply_script_audio_command, forward_script_audio_events,
+    AudioStreamAsset, AudioStreamAssetLoader, AudioSystem, AudioTimeDomain, CueSelectionMode,
+    DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip, DecodedAudioStream, DecodedSoundCue,
+    SoundCueAsset, SoundCueAssetLoader, SoundCueFile, TYPE_NAME_AUDIO_LISTENER,
+    TYPE_NAME_AUDIO_SOURCE, TYPE_NAME_AUDIO_WORLD_SETTINGS, apply_script_audio_command,
+    forward_script_audio_events,
 };
 pub use replicant_audio::{
-    AttenuationModel, AudioWorldSettings, BeyondMaxDistancePolicy, DirectionalCone, LoopRegion,
-    Spatial2dSettings, Spatial3dSettings, SpatialMode, UnderrunPolicy,
+    AttenuationModel, AudioWorldSettings, BeyondMaxDistancePolicy, BiquadMode, BusGraphConfig,
+    BusNodeConfig, DirectionalCone, DspEffectSpec, LoopRegion, Spatial2dSettings,
+    Spatial3dSettings, SpatialMode, UnderrunPolicy,
 };
 pub use crate::collision::{
     Collider2d, Collider3d, CollisionBridge2d, CollisionBridge3d, CollisionDebugConfig,
