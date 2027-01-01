@@ -14,6 +14,7 @@
 //! )
 //! ```
 
+pub mod audio;
 pub mod console;
 pub mod core;
 pub mod debug_draw;
@@ -25,6 +26,7 @@ pub mod scripting;
 pub mod text;
 pub mod window;
 
+pub use audio::{AudioPlugin, audio_poll_feedback_system, audio_sync_system};
 pub use console::{
     CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin, FPS_HUD_OVERLAY_LAYER,
     console_drain_log_system, console_execute_system, console_input_system, console_render_system,
@@ -101,6 +103,7 @@ impl PluginGroup for DefaultPlugins {
             .add(WindowPlugin::default())
             .add(GraphicsPlugin::default())
             .add(ScenePlugin)
+            .add(AudioPlugin::default())
             .add(RenderCorePlugin::default())
             .add(ViewportRenderPlugin::default())
             .add(GltfPlugin::default())

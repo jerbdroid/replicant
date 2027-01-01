@@ -1,0 +1,15 @@
+//! Engine-level ECS audio subsystem integrating `replicant_audio` with `AssetServer`,
+//! Cerberus scenes, Play-In-Editor isolation, and Wasm/Native scripting.
+
+pub mod asset;
+pub mod components;
+pub mod system;
+
+pub use asset::{
+    AudioClipAsset, AudioClipAssetLoader, DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip,
+};
+pub use components::{AudioSource, AudioTimeDomain, TYPE_NAME_AUDIO_SOURCE};
+pub use system::{
+    AudioBackendMode, AudioEvent, AudioSystem, apply_script_audio_command,
+    forward_script_audio_events,
+};

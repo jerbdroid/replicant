@@ -9,6 +9,7 @@
 extern crate self as replicant_script_sdk;
 
 pub mod app;
+pub mod audio;
 pub mod behavior;
 pub mod collision;
 pub mod query;
@@ -21,6 +22,10 @@ pub mod wasm_abi;
 pub mod world;
 
 pub use app::{ScriptApp, ScriptModuleInstance, ScriptStage};
+pub use audio::{
+    AUDIO_COMMAND_CHANNEL, AUDIO_EVENT_CHANNEL, ScriptAudioBus, ScriptAudioCommand,
+    ScriptAudioEvent, ScriptUnloadedAssetPolicy, ScriptVoiceId,
+};
 pub use behavior::{ScriptBehavior, ScriptContext};
 pub use collision::{
     COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,
@@ -58,6 +63,10 @@ pub use world::ScriptWorld;
 /// Convenient prelude for user script crates.
 pub mod prelude {
     pub use crate::app::{ScriptApp, ScriptStage};
+    pub use crate::audio::{
+        AUDIO_COMMAND_CHANNEL, AUDIO_EVENT_CHANNEL, ScriptAudioBus, ScriptAudioCommand,
+        ScriptAudioEvent, ScriptUnloadedAssetPolicy, ScriptVoiceId,
+    };
     pub use crate::behavior::{ScriptBehavior, ScriptContext};
     pub use crate::collision::{
         COLLISION_EVENT_2D_ENTER, COLLISION_EVENT_2D_EXIT, COLLISION_EVENT_2D_STAY,

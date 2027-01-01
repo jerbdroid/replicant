@@ -8,6 +8,7 @@
 //!   and Slang shader assets.
 //! - `rhi` (`replicant_rhi`): Runtime-selectable `Vulkan`, `DirectX 12`, and `Metal` Device API.
 
+pub mod audio;
 pub mod collision;
 pub mod console;
 pub mod input_map;
@@ -22,6 +23,7 @@ pub use glam;
 pub use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 pub use replicant_app as app;
 pub use replicant_assets as assets;
+pub use replicant_audio as audio_core;
 pub use replicant_collision as collision_core;
 pub use replicant_gfx as gfx;
 pub use replicant_gltf as gltf;
@@ -114,6 +116,11 @@ pub use platform::{
     KeyCode, LogicalSize, MouseButton, PhysicalExtent, Platform, PlatformBackendKind,
     PlatformEvents, PumpStatus, WindowDesc, WindowEvent, WindowId,
 };
+pub use crate::audio::{
+    AudioBackendMode, AudioClipAsset, AudioClipAssetLoader, AudioEvent, AudioSource, AudioSystem,
+    AudioTimeDomain, DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip, TYPE_NAME_AUDIO_SOURCE,
+    apply_script_audio_command, forward_script_audio_events,
+};
 pub use crate::collision::{
     Collider2d, Collider3d, CollisionBridge2d, CollisionBridge3d, CollisionDebugConfig,
     CollisionDebugPlugin, CollisionEvent2d, CollisionEvent3d, CollisionPlugin, PreviousTransform,
@@ -125,7 +132,8 @@ pub use console::{
     ConsoleLine, ConsoleOutput, IntoCVarValue, LineEditor, PendingConsoleCommands,
 };
 pub use plugins::{
-    ActiveTraceSink, AssetPlugin, CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin, DebugDraw,
+    ActiveTraceSink, AssetPlugin, AudioPlugin, CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin,
+    DebugDraw,
     DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle, DebugText, DefaultPlugins,
     FPS_HUD_OVERLAY_LAYER, GltfPlugin, GraphicsPlugin, HdrForwardPlugin, HdrProceduralSkyConfig,
     IoPlugin, MinimalPlugins, OwnedIblEnvironment, Render2dPlugin, RenderCorePlugin, ScenePlugin,

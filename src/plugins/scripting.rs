@@ -16,9 +16,9 @@ use replicant_app::{
 use replicant_assets::{AssetEvent, AssetId, AssetPath, AssetServer, LoadState};
 use replicant_platform::{ActionMap, InputState};
 use replicant_script_sdk::{
-    SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
+    AUDIO_COMMAND_CHANNEL, SCENE_EVENT_TRANSITION_CANCELLED, SCENE_EVENT_TRANSITION_COMPLETED,
     SCENE_EVENT_TRANSITION_FAILED, SCENE_EVENT_TRANSITION_STARTED, SVG_ANIM_COMMAND_CHANNEL,
-    ScriptSceneState, ScriptSceneTransition, ScriptSceneTransitionEvent,
+    ScriptAudioCommand, ScriptSceneState, ScriptSceneTransition, ScriptSceneTransitionEvent,
     ScriptSceneTransitionStatus, ScriptSvgAnimCommand, from_script_value, to_script_value,
 };
 use replicant_scripting::{
@@ -31,6 +31,7 @@ use replicant_scripting::ScriptValue;
 #[cfg(feature = "wasm-scripting")]
 use replicant_scripting::{ScriptModuleAsset, ScriptModuleAssetLoader, WasmRuntime};
 
+use crate::audio::apply_script_audio_command;
 use crate::console::{Console, ConsoleLevel};
 use crate::scene::{
     ActivePlaySession, Name, SceneError, SceneEvent, SceneId, SceneLoadOptions, SceneManager,
@@ -818,6 +819,32 @@ fn apply_frame_output(
                         Err(err) => {
                             log::warn!(
                                 "[script] failed to decode {SVG_ANIM_COMMAND_CHANNEL} payload: {err}"
+                            );
+                        }
+                    }
+                } else if channel == AUDIO_COMMAND_CHANNEL {
+                    match from_script_value::<ScriptAudioCommand>(&payload) {
+                        Ok(audio_cmd) => {
+                            let resolved_entity = match &audio_cmd {
+                                ScriptAudioCommand::PlayEntity { entity }
+                                | ScriptAudioCommand::StopEntity { entity } => host
+                                    .resolve_entity(*entity)
+                                    .or_else(|| temp_to_real.get(entity).copied())
+                                    .or_else(|| unpack_raw_script_entity(world, *entity)),
+                                _ => None,
+                            };
+                            let source_scene = resolved_entity
+                                .and_then(|e| world.get::<SceneMember>(e).map(|m| m.scene));
+                            apply_script_audio_command(
+                                world,
+                                &audio_cmd,
+                                source_scene,
+                                resolved_entity,
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[script] failed to decode {AUDIO_COMMAND_CHANNEL} payload: {err}"
                             );
                         }
                     }

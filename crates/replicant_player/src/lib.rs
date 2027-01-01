@@ -15,7 +15,8 @@ use replicant::cerberus::ecs::{Entity, World};
 use replicant::cerberus::events::EventReader;
 use replicant::cerberus::scheduler::{Res, ResMut};
 use replicant::{
-    ActionMapAsset, ActiveActionMap, App, AppError, AssetPlugin, AssetServer, Camera, Camera2d,
+    ActionMapAsset, ActiveActionMap, App, AppError, AssetPlugin, AssetServer, AudioPlugin, Camera,
+    Camera2d,
     CollisionPlugin, ConsolePlugin, DefaultPlugins, DesktopStoragePaths, FileSystem,
     HdrForwardPlugin, IntoSystemConfigs, IsolationLayer, LogicalSize, MinimalPlugins, Name,
     NativeFsBackend, PakBackend, PluginGroup, PostUpdateSet, Render2dPlugin, ScalingMode2d,
@@ -294,6 +295,7 @@ fn run_headless(
 ) -> Result<(), PlayerError> {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins.set(AssetPlugin::inline()))
+        .add_plugins(AudioPlugin::headless())
         .add_plugins(SvgAnim2dPlugin)
         .add_plugins(CollisionPlugin)
         .add_plugins(ScriptPlugin::new().with_static_module("game_scripts", register_scripts));

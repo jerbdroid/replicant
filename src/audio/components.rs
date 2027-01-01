@@ -1,0 +1,153 @@
+//! ECS audio components and scene-serializable authoring types.
+
+use replicant_audio::{AudioBusId, VoiceParams};
+use serde::{Deserialize, Serialize};
+
+pub const TYPE_NAME_AUDIO_SOURCE: &str = "replicant::AudioSource";
+
+/// Time & pause domain governing how an [`AudioSource`] responds to scene pause and time scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AudioTimeDomain {
+    /// Pauses when the owning scene pauses and scales playback rate with `SceneTime::scale`.
+    #[default]
+    Scene,
+    /// Pauses when the owning scene pauses, ignoring `SceneTime::scale`.
+    Unscaled,
+    /// Never pauses or scales with scene time (e.g. UI clicks, editor preview).
+    Ui,
+}
+
+const fn default_one() -> f32 {
+    1.0
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_sfx_bus() -> AudioBusId {
+    AudioBusId::SFX
+}
+
+const fn default_priority() -> u8 {
+    128
+}
+
+/// Authored ECS component representing an audio emitter bound to a logical asset path.
+///
+/// Serializes cleanly in `.rscene.ron` and `.rprefab.ron` using logical `AssetPath` strings
+/// (never raw handles or runtime `VoiceId`s). Runtime voice tracking and dirty-only parameter
+/// synchronization are managed by [`crate::audio::AudioSystem`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioSource {
+    /// Logical asset path (e.g. `"audio/jump.wav"` or `"assets://audio/bgm.ogg"`).
+    pub path: String,
+    #[serde(default = "default_sfx_bus")]
+    pub bus: AudioBusId,
+    #[serde(default)]
+    pub time_domain: AudioTimeDomain,
+    #[serde(default = "default_one")]
+    pub volume: f32,
+    #[serde(default = "default_one")]
+    pub pitch: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub looping: bool,
+    #[serde(default = "default_true")]
+    pub play_on_spawn: bool,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+}
+
+impl Default for AudioSource {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            bus: AudioBusId::SFX,
+            time_domain: AudioTimeDomain::Scene,
+            volume: 1.0,
+            pitch: 1.0,
+            pan: 0.0,
+            looping: false,
+            play_on_spawn: true,
+            priority: default_priority(),
+        }
+    }
+}
+
+impl AudioSource {
+    #[must_use]
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn with_bus(mut self, bus: AudioBusId) -> Self {
+        self.bus = bus;
+        self
+    }
+
+    #[must_use]
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    #[must_use]
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_play_on_spawn(mut self, play_on_spawn: bool) -> Self {
+        self.play_on_spawn = play_on_spawn;
+        self
+    }
+
+    #[must_use]
+    pub fn with_time_domain(mut self, domain: AudioTimeDomain) -> Self {
+        self.time_domain = domain;
+        self
+    }
+
+    /// Computes clamped, finite [`VoiceParams`] applying an optional scene time scale.
+    #[must_use]
+    pub fn effective_voice_params(&self, scene_time_scale: f32) -> VoiceParams {
+        let vol = if self.volume.is_finite() {
+            self.volume.max(0.0)
+        } else {
+            0.0
+        };
+        let base_pitch = if self.pitch.is_finite() && self.pitch > 0.0 {
+            self.pitch
+        } else {
+            1.0
+        };
+        let scaled_pitch = match self.time_domain {
+            AudioTimeDomain::Scene => {
+                let s = if scene_time_scale.is_finite() && scene_time_scale > 0.0 {
+                    scene_time_scale
+                } else {
+                    1.0
+                };
+                (base_pitch * s).clamp(0.05, 8.0)
+            }
+            AudioTimeDomain::Unscaled | AudioTimeDomain::Ui => base_pitch.clamp(0.05, 8.0),
+        };
+        let pan = if self.pan.is_finite() {
+            self.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        VoiceParams {
+            volume: vol,
+            pitch: scaled_pitch,
+            pan,
+        }
+    }
+}

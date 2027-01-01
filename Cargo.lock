@@ -4519,6 +4519,7 @@ dependencies = [
  "log",
  "replicant_app",
  "replicant_assets",
+ "replicant_audio",
  "replicant_collision",
  "replicant_gfx",
  "replicant_gltf",

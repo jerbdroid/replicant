@@ -58,6 +58,7 @@ windows-link = "0.2"
 replicant = { path = "." }
 replicant_app = { path = "crates/replicant_app" }
 replicant_assets = { path = "crates/replicant_assets" }
+replicant_audio = { path = "crates/replicant_audio" }
 replicant_collision = { path = "crates/replicant_collision" }
 replicant_gfx = { path = "crates/replicant_gfx" }
 replicant_gltf = { path = "crates/replicant_gltf" }
@@ -93,6 +94,7 @@ ron.workspace = true
 serde.workspace = true
 replicant_app.workspace = true
 replicant_assets.workspace = true
+replicant_audio.workspace = true
 replicant_collision.workspace = true
 replicant_gfx.workspace = true
 replicant_gltf.workspace = true

@@ -117,6 +117,7 @@ pub struct ScriptWorld {
     incoming_events: Vec<ScriptEventEnvelope>,
     commands: Vec<ScriptCommand>,
     next_temp_entity: u64,
+    next_script_voice_id: u64,
     collision_host: Option<Arc<dyn ScriptCollisionHost>>,
 }
 
@@ -143,8 +144,103 @@ impl ScriptWorld {
             commands: Vec::new(),
             // High bit distinguishes temporary guest-spawned handles from host entities.
             next_temp_entity: (1u64 << 63) | 1,
+            next_script_voice_id: 1,
             collision_host: None,
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Audio Helpers
+    // -------------------------------------------------------------------------
+
+    /// Allocates a monotonic, opaque [`crate::ScriptVoiceId`] and queues a one-shot sound.
+    pub fn play_sound(&mut self, path: impl Into<String>) -> crate::ScriptVoiceId {
+        self.play_sound_ex(
+            path,
+            crate::ScriptAudioBus::Sfx,
+            1.0,
+            1.0,
+            0.0,
+            false,
+            crate::ScriptUnloadedAssetPolicy::default(),
+        )
+    }
+
+    /// Allocates a [`crate::ScriptVoiceId`] and queues playback with explicit bus/params/policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_sound_ex(
+        &mut self,
+        path: impl Into<String>,
+        bus: crate::ScriptAudioBus,
+        volume: f32,
+        pitch: f32,
+        pan: f32,
+        looping: bool,
+        policy: crate::ScriptUnloadedAssetPolicy,
+    ) -> crate::ScriptVoiceId {
+        let id = self.next_script_voice_id;
+        self.next_script_voice_id = self.next_script_voice_id.wrapping_add(1).max(1);
+        let voice = crate::ScriptVoiceId(id);
+        crate::ScriptAudioCommand::PlayOneShot {
+            voice,
+            path: path.into(),
+            bus,
+            volume,
+            pitch,
+            pan,
+            looping,
+            policy,
+        }
+        .emit(self);
+        voice
+    }
+
+    /// Stops a voice previously started by [`Self::play_sound`] or [`Self::play_sound_ex`].
+    pub fn stop_sound(&mut self, voice: crate::ScriptVoiceId) {
+        if voice.is_valid() {
+            crate::ScriptAudioCommand::StopVoice { voice }.emit(self);
+        }
+    }
+
+    /// Pauses or resumes a voice previously started by this script.
+    pub fn pause_sound(&mut self, voice: crate::ScriptVoiceId, paused: bool) {
+        if voice.is_valid() {
+            crate::ScriptAudioCommand::PauseVoice { voice, paused }.emit(self);
+        }
+    }
+
+    /// Updates volume (with default pitch 1.0, pan 0.0) on a playing or pending voice.
+    pub fn set_sound_volume(&mut self, voice: crate::ScriptVoiceId, volume: f32) {
+        self.set_sound_params(voice, volume, 1.0, 0.0);
+    }
+
+    /// Updates volume, pitch, and pan on a playing or pending voice.
+    pub fn set_sound_params(
+        &mut self,
+        voice: crate::ScriptVoiceId,
+        volume: f32,
+        pitch: f32,
+        pan: f32,
+    ) {
+        if voice.is_valid() {
+            crate::ScriptAudioCommand::SetVoiceParams {
+                voice,
+                volume,
+                pitch,
+                pan,
+            }
+            .emit(self);
+        }
+    }
+
+    /// Sets a mixer bus gain (`>= 0.0`).
+    pub fn set_bus_volume(&mut self, bus: crate::ScriptAudioBus, volume: f32) {
+        crate::ScriptAudioCommand::SetBusVolume { bus, volume }.emit(self);
+    }
+
+    /// Mutes or unmutes a mixer bus.
+    pub fn set_bus_muted(&mut self, bus: crate::ScriptAudioBus, muted: bool) {
+        crate::ScriptAudioCommand::SetBusMuted { bus, muted }.emit(self);
     }
 
     /// Registers a typed column for user component `C`.

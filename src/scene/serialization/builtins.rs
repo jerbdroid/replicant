@@ -91,6 +91,7 @@ pub fn register_builtin_scene_types(registry: &mut SceneTypeRegistry) -> Result<
     registry.register::<DirectionalLight>(TYPE_NAME_DIRECTIONAL_LIGHT)?;
     registry.register::<crate::collision::Collider2d>(crate::collision::TYPE_NAME_COLLIDER_2D)?;
     registry.register::<crate::collision::Collider3d>(crate::collision::TYPE_NAME_COLLIDER_3D)?;
+    registry.register::<crate::audio::AudioSource>(crate::audio::TYPE_NAME_AUDIO_SOURCE)?;
     registry.register::<PointLight>(TYPE_NAME_POINT_LIGHT)?;
     registry.register::<SpotLight>(TYPE_NAME_SPOT_LIGHT)?;
     registry.register_custom(ComponentRegistration {
