@@ -46,7 +46,7 @@ use crate::ui::title_bar::{
     FILE_MENU_WIDTH, MENU_BAR_GAP, REPLICANT_MENU_WIDTH, SCENE_MENU_WIDTH, VIEW_MENU_WIDTH,
 };
 use crate::ui::{
-    ActionMapEditorPanel, AssetBrowserPanel, ConsolePanel, EditorChanged,
+    ActionMapEditorPanel, AssetBrowserPanel, AudioMixerPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
     OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
     ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimAssetsSaved,
@@ -134,6 +134,7 @@ impl LeftDockPanel {
 enum BottomDockPanel {
     Assets,
     Console,
+    AudioMixer,
     Dopesheet,
 }
 
@@ -142,6 +143,7 @@ impl BottomDockPanel {
         match panel {
             Some(Self::Assets) => "assets",
             Some(Self::Console) => "console",
+            Some(Self::AudioMixer) => "audio_mixer",
             Some(Self::Dopesheet) => "dopesheet",
             None => "hidden",
         }
@@ -150,6 +152,7 @@ impl BottomDockPanel {
     fn from_str_lossy(s: &str) -> Option<Self> {
         match s {
             "console" => Some(Self::Console),
+            "audio_mixer" => Some(Self::AudioMixer),
             "dopesheet" => Some(Self::Dopesheet),
             "hidden" => None,
             _ => Some(Self::Assets),
@@ -249,6 +252,7 @@ pub struct EditorWorkspace {
     inspector: Entity<InspectorPanel>,
     asset_browser: Entity<AssetBrowserPanel>,
     console: Entity<ConsolePanel>,
+    audio_mixer: Entity<AudioMixerPanel>,
     quick_input: Entity<QuickInputPanel>,
     quick_input_prev_focus: Option<FocusHandle>,
     pending_restore_focus: Option<FocusHandle>,
@@ -326,6 +330,7 @@ impl EditorWorkspace {
         let inspector = cx.new(|cx| InspectorPanel::new(Rc::clone(&host), cx));
         let asset_browser = cx.new(|cx| AssetBrowserPanel::new(Rc::clone(&host), cx));
         let console = cx.new(|cx| ConsolePanel::new(Rc::clone(&host), cx));
+        let audio_mixer = cx.new(|cx| AudioMixerPanel::new(Rc::clone(&host), cx));
         let quick_input = cx.new(QuickInputPanel::new);
 
         let sub_t = cx.subscribe(&title_bar, |this, _, _: &EditorChanged, cx| {
@@ -576,6 +581,7 @@ impl EditorWorkspace {
             inspector,
             asset_browser,
             console,
+            audio_mixer,
             quick_input,
             quick_input_prev_focus: None,
             pending_restore_focus: None,
@@ -2833,6 +2839,7 @@ impl Render for EditorWorkspace {
             is_anim_mode && self.left_panel == Some(LeftDockPanel::SvgComponents);
         let assets_open = self.bottom_panel == Some(BottomDockPanel::Assets);
         let console_open = self.bottom_panel == Some(BottomDockPanel::Console);
+        let audio_mixer_open = self.bottom_panel == Some(BottomDockPanel::AudioMixer);
         let dopesheet_open = is_anim_mode && self.bottom_panel == Some(BottomDockPanel::Dopesheet);
         let inspector_open = self.right_panel == Some(RightDockPanel::Inspector);
         let comp_inspector_open =
@@ -3007,6 +3014,17 @@ impl Render for EditorWorkspace {
                         true,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_bottom_panel(BottomDockPanel::Console, cx);
+                        }),
+                    ))
+                    .child(dock_icon_btn(
+                        "dock-bottom-audio-mixer",
+                        ICON_GIZMOS,
+                        "Audio Mixer",
+                        "",
+                        audio_mixer_open,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_bottom_panel(BottomDockPanel::AudioMixer, cx);
                         }),
                     ))
                     .child(dock_icon_btn(
@@ -3452,6 +3470,15 @@ impl Render for EditorWorkspace {
                                             .border_color(rgb(0x2e3340))
                                             .overflow_hidden()
                                             .child(self.console.clone()),
+                                        BottomDockPanel::AudioMixer => div()
+                                            .h(px(self.bottom_height))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(0x191c23))
+                                            .border_t_1()
+                                            .border_color(rgb(0x2e3340))
+                                            .overflow_hidden()
+                                            .child(self.audio_mixer.clone()),
                                         BottomDockPanel::Dopesheet => div()
                                             .h(px(self.bottom_height))
                                             .w_full()

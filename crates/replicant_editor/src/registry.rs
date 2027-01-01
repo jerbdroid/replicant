@@ -17,9 +17,10 @@ use replicant::scene::{
     TYPE_NAME_SVG_NODE_OVERRIDES, TYPE_NAME_SVG_RIG_INSTANCE, TYPE_NAME_SVG_SOCKET_ATTACHMENT,
 };
 use replicant::{
-    Camera2d, Collider2d, Collider3d, Color, LightOccluder2d, ParticleEmitter2d, PointLight2d,
-    SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, Svg2d, SvgAnimator, SvgNodeOverrides,
-    SvgRig, SvgRigInstance, SvgSocketAttachment, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
+    AudioListener, AudioSource, Camera2d, Collider2d, Collider3d, Color, LightOccluder2d,
+    ParticleEmitter2d, PointLight2d, SortOrder2d, Sprite, SpriteSheetAnimation, SpriteSlice, Svg2d,
+    SvgAnimator, SvgNodeOverrides, SvgRig, SvgRigInstance, SvgSocketAttachment,
+    TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE, TYPE_NAME_COLLIDER_2D, TYPE_NAME_COLLIDER_3D,
 };
 use replicant_svg_anim::SocketId;
 
@@ -461,6 +462,34 @@ impl EditorComponentRegistry {
                 Box::new(
                     SetComponentCommand::new(e, None, Some(SpotLight::default()))
                         .with_label("Add SpotLight"),
+                )
+            },
+        });
+
+        // Audio (Shared 2D/3D)
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_AUDIO_SOURCE,
+            display_name: "AudioSource",
+            category: "Audio",
+            domain: ComponentDomain::Shared,
+            is_present: |w, e| w.has::<AudioSource>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(AudioSource::default()))
+                        .with_label("Add AudioSource"),
+                )
+            },
+        });
+        reg.register(EditorComponentDesc {
+            type_name: TYPE_NAME_AUDIO_LISTENER,
+            display_name: "AudioListener",
+            category: "Audio",
+            domain: ComponentDomain::Shared,
+            is_present: |w, e| w.has::<AudioListener>(e),
+            add_default_cmd: |e, _| {
+                Box::new(
+                    SetComponentCommand::new(e, None, Some(AudioListener::default()))
+                        .with_label("Add AudioListener"),
                 )
             },
         });

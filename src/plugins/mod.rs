@@ -26,7 +26,10 @@ pub mod scripting;
 pub mod text;
 pub mod window;
 
-pub use audio::{AudioPlugin, audio_poll_feedback_system, audio_sync_system};
+pub use audio::{
+    AudioAnimEventMap, AudioPlugin, audio_debug_draw_system, audio_poll_feedback_system,
+    audio_scene_events_system, audio_svg_anim_event_bridge_system, audio_sync_system,
+};
 pub use console::{
     CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin, FPS_HUD_OVERLAY_LAYER,
     console_drain_log_system, console_execute_system, console_input_system, console_render_system,

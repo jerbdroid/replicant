@@ -1,6 +1,8 @@
 //! Audio engine plugin ([`AudioPlugin`]) wiring `replicant_audio` into Cerberus schedules,
 //! `AssetServer`, `ConsolePlugin` CVars/commands, and bounded shutdown.
 
+use std::collections::HashMap;
+
 use cerberus::ecs::World;
 use cerberus::events::{EventReader, Events};
 use cerberus::scheduler::ResMut;
@@ -9,17 +11,43 @@ use replicant_app::{
     App, AppError, IntoSystemConfigs, Plugin, PostUpdateSet, PreUpdateSet, ScheduleLabel, Time,
 };
 use replicant_assets::AssetServer;
-use replicant_audio::{AudioEngineConfig, AudioWorldSettings, SpatialMode};
+use replicant_audio::{
+    AudioBusId, AudioEngineConfig, AudioWorldSettings, SpatialMode, SpatialSourceState, VoiceParams,
+};
 use replicant_gfx::Color;
 use replicant_scripting::ScriptHost;
 
 use crate::audio::{
-    AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource,
-    AudioStreamAssetLoader, AudioSystem, SoundCueAssetLoader, forward_script_audio_events,
+    AudioBackendMode, AudioClipAsset, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource,
+    AudioStreamAssetLoader, AudioSystem, SoundCueAsset, SoundCueAssetLoader,
+    forward_script_audio_events,
 };
 use crate::console::{CVarRegistry, CVarValue, CommandRegistry};
 use crate::plugins::debug_draw::DebugDraw;
-use crate::scene::{GlobalTransform, SceneEvent};
+use crate::scene::{GlobalTransform, SceneEvent, SceneId, SceneMember, SvgAnimEventQueue};
+
+/// Optional resource mapping semantic SVG animation event names (e.g. `"footstep"`) to
+/// audio clip or `.rcue.ron` cue paths (e.g. `"audio/footstep.rcue.ron"`).
+///
+/// Events named `"audio"` (with path in `payload`) or `"audio:<path>"` / `"sfx:<path>"`
+/// are also bridged automatically without needing an entry in this map.
+#[derive(Debug, Default, Clone)]
+pub struct AudioAnimEventMap {
+    pub event_to_asset: HashMap<String, String>,
+}
+
+impl AudioAnimEventMap {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind(&mut self, event_name: impl Into<String>, asset_path: impl Into<String>) -> &mut Self {
+        self.event_to_asset
+            .insert(event_name.into(), asset_path.into());
+        self
+    }
+}
 
 /// Registers [`AudioSystem`], [`AudioClipAssetLoader`], [`AudioEvent`], audio CVars/commands,
 /// and `PreUpdate`/`PostUpdate` synchronization systems.
@@ -64,7 +92,8 @@ impl AudioPlugin {
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.add_event::<AudioEvent>()
-            .init_resource::<AudioWorldSettings>();
+            .init_resource::<AudioWorldSettings>()
+            .init_resource::<AudioAnimEventMap>();
 
         if !app.world().contains_resource::<AudioSystem>() {
             match AudioSystem::new(self.mode, self.config.clone()) {
@@ -92,7 +121,12 @@ impl Plugin for AudioPlugin {
         )
         .add_systems(
             ScheduleLabel::PostUpdate,
-            (audio_scene_events_system, audio_sync_system, audio_debug_draw_system)
+            (
+                audio_scene_events_system,
+                audio_svg_anim_event_bridge_system,
+                audio_sync_system,
+                audio_debug_draw_system,
+            )
                 .chain()
                 .after(PostUpdateSet::TransformPropagate),
         );
@@ -252,6 +286,89 @@ pub fn audio_scene_events_system(
             _ => {}
         }
     }
+}
+
+/// Bridges [`SvgAnimEventQueue`] animation events to [`SoundCueAsset`] / [`AudioClipAsset`]
+/// playback (Phase 6).
+///
+/// Triggers audio for events matching:
+/// - `event.name` present in [`AudioAnimEventMap`]
+/// - `event.name == "audio"` or `"sfx"` with asset path in `event.payload`
+/// - `event.name` prefixed with `"audio:"` or `"sfx:"`
+pub fn audio_svg_anim_event_bridge_system(world: &mut World) {
+    let triggered: Vec<(cerberus::ecs::Entity, String)> = {
+        let Some(queue) = world.resource::<SvgAnimEventQueue>() else {
+            return;
+        };
+        if queue.events.is_empty() {
+            return;
+        }
+        let map = world.resource::<AudioAnimEventMap>();
+        let mut out = Vec::new();
+        for dispatched in &queue.events {
+            let name = dispatched.event.name.as_str();
+            let resolved_path = if let Some(mapped) = map.and_then(|m| m.event_to_asset.get(name)) {
+                Some(mapped.clone())
+            } else if let Some(rest) = name.strip_prefix("audio:").or_else(|| name.strip_prefix("sfx:")) {
+                if !rest.is_empty() {
+                    Some(rest.to_string())
+                } else {
+                    dispatched.event.payload.clone()
+                }
+            } else if matches!(name, "audio" | "sfx") {
+                dispatched.event.payload.clone()
+            } else {
+                None
+            };
+            if let Some(path) = resolved_path
+                && !path.is_empty()
+            {
+                out.push((dispatched.entity, path));
+            }
+        }
+        out
+    };
+
+    if triggered.is_empty() {
+        return;
+    }
+
+    let Some(mut audio) = world.remove_resource::<AudioSystem>() else {
+        return;
+    };
+    if let Some(server) = world.resource::<AssetServer>() {
+        for (entity, path) in triggered {
+            let scene_id = world
+                .get::<SceneMember>(entity)
+                .map_or(SceneId::PERSISTENT, |m| m.scene);
+            let Ok(group) = audio.ensure_scene_group(scene_id) else {
+                continue;
+            };
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".rcue.ron") || lower.ends_with(".rcue") {
+                if let Ok(handle) = server.load_str::<SoundCueAsset>(&path) {
+                    let _ = audio.play_cue_handle(
+                        server,
+                        &handle,
+                        group,
+                        SpatialSourceState::default(),
+                        128,
+                    );
+                }
+            } else if let Ok(handle) = server.load_str::<AudioClipAsset>(&path) {
+                let _ = audio.play_clip_handle(
+                    server,
+                    &handle,
+                    group,
+                    AudioBusId::SFX,
+                    VoiceParams::default(),
+                    false,
+                    128,
+                );
+            }
+        }
+    }
+    world.insert_resource(audio);
 }
 
 /// Exclusive `PostUpdate` system synchronizing Play-In-Editor lifecycle, asset hot-reloads,

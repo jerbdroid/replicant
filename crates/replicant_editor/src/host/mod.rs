@@ -22,6 +22,7 @@ use replicant::gfx::{
     ViewportDrawConfig, record_2d_pass, record_debug_draw_pass, record_overlay_pass,
     record_viewport_draw_lists_pass_with_depth,
 };
+use replicant::audio_core::AudioBusId;
 use replicant::console::{
     CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line, set_cvar_in_world,
 };
@@ -34,8 +35,7 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
-    AppError, AssetLoadProgress, AssetPath,
-    AssetServer, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
+    AppError, AssetLoadProgress, AssetPath, AssetServer, AudioSystem, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
     SpriteColliderFit,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
@@ -97,6 +97,33 @@ pub use viewport_sink::{
     ActiveViewportSink, ReadbackFrameSink, SharedSurfaceCapabilities, SharedSurfaceFrameSink,
     ViewportFrame, ViewportFrameSink, ViewportSinkKind,
 };
+
+/// Live mixer bus snapshot displayed in the Audio Mixer panel.
+#[derive(Debug, Clone)]
+pub struct AudioBusSnapshot {
+    pub id: AudioBusId,
+    pub label: &'static str,
+    pub gain: f32,
+    pub muted: bool,
+    pub peak: f32,
+}
+
+/// Live audio engine & bus diagnostics snapshot for the Audio Mixer panel.
+#[derive(Debug, Clone, Default)]
+pub struct AudioMixerSnapshot {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub physical_voices: u32,
+    pub virtual_voices: u32,
+    pub open_streams: usize,
+    pub stream_underruns: u64,
+    pub dropped_play_commands: u64,
+    pub mixer_frames: u64,
+    pub output_frames: u64,
+    pub gameplay_muted: bool,
+    pub buses: Vec<AudioBusSnapshot>,
+}
 
 /// File category displayed in the Asset Browser panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6883,6 +6910,152 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         }
         execute_command_line(world, trimmed);
         self.last_status = Some(format!("Ran `{trimmed}`"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Audio Mixer, Diagnostics & Isolated EditorPreview Auditioning (Phase 6)
+    // -------------------------------------------------------------------------
+
+    /// Returns a live snapshot of bus gains/mutes/peaks and RT audio diagnostics for the
+    /// Audio Mixer panel.
+    #[must_use]
+    pub fn audio_mixer_snapshot(&self) -> AudioMixerSnapshot {
+        let Some(app) = self.app.as_ref() else {
+            return AudioMixerSnapshot::default();
+        };
+        let Some(audio) = app.world().resource::<AudioSystem>() else {
+            return AudioMixerSnapshot::default();
+        };
+        let info = audio.device_info();
+        let stats = audio.stats();
+        let clock = audio.clock();
+
+        let bus_defs = [
+            (AudioBusId::MASTER, "Master"),
+            (AudioBusId::MUSIC, "Music"),
+            (AudioBusId::SFX, "SFX"),
+            (AudioBusId::AMBIENCE, "Ambience"),
+            (AudioBusId::VOICE, "Voice"),
+            (AudioBusId::UI, "UI"),
+        ];
+        let mut buses = Vec::with_capacity(bus_defs.len());
+        for (id, label) in bus_defs {
+            let params = audio.bus_params(id);
+            let gain = if id == AudioBusId::MASTER {
+                audio.master_volume()
+            } else {
+                params.gain
+            };
+            let muted = if id == AudioBusId::MASTER {
+                audio.is_muted()
+            } else {
+                params.muted
+            };
+            buses.push(AudioBusSnapshot {
+                id,
+                label,
+                gain,
+                muted,
+                peak: audio.bus_peak(id),
+            });
+        }
+
+        AudioMixerSnapshot {
+            device_name: info.device_name,
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            physical_voices: audio.active_physical_voices(),
+            virtual_voices: audio.active_virtual_voices(),
+            open_streams: audio.open_stream_count(),
+            stream_underruns: audio.stream_underruns(),
+            dropped_play_commands: stats.dropped_play_commands,
+            mixer_frames: clock.mixer_frames,
+            output_frames: clock.output_frames,
+            gameplay_muted: audio.is_gameplay_muted(),
+            buses,
+        }
+    }
+
+    #[must_use]
+    pub fn audio_is_gameplay_muted(&self) -> bool {
+        self.app
+            .as_ref()
+            .and_then(|app| app.world().resource::<AudioSystem>())
+            .is_some_and(AudioSystem::is_gameplay_muted)
+    }
+
+    pub fn audio_toggle_gameplay_mute(&mut self) -> bool {
+        let Some(app) = self.app.as_mut() else {
+            return false;
+        };
+        let Some(audio) = app.world_mut().resource_mut::<AudioSystem>() else {
+            return false;
+        };
+        let next = !audio.is_gameplay_muted();
+        audio.set_gameplay_muted(next);
+        self.last_status = Some(if next {
+            "Muted Play-In-Editor gameplay audio".to_string()
+        } else {
+            "Unmuted Play-In-Editor gameplay audio".to_string()
+        });
+        next
+    }
+
+    pub fn audio_set_bus_volume(&mut self, bus: AudioBusId, volume: f32) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(audio) = app.world_mut().resource_mut::<AudioSystem>()
+        {
+            if bus == AudioBusId::MASTER {
+                let _ = audio.set_master_volume(volume.clamp(0.0, 2.0));
+            } else {
+                let _ = audio.set_bus_volume(bus, volume.clamp(0.0, 2.0));
+            }
+        }
+    }
+
+    pub fn audio_set_bus_muted(&mut self, bus: AudioBusId, muted: bool) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(audio) = app.world_mut().resource_mut::<AudioSystem>()
+        {
+            if bus == AudioBusId::MASTER {
+                let _ = audio.set_muted(muted);
+            } else {
+                let _ = audio.set_bus_muted(bus, muted);
+            }
+        }
+    }
+
+    /// Auditions an audio asset in the isolated `EditorPreview` group.
+    pub fn audio_preview_play(&mut self, asset_path: &str) -> Result<(), String> {
+        let Some(app) = self.app.as_mut() else {
+            return Err("engine host is not initialized".to_string());
+        };
+        let world = app.world_mut();
+        let Some(mut audio) = world.remove_resource::<AudioSystem>() else {
+            return Err("AudioSystem is not registered".to_string());
+        };
+        let res = if let Some(server) = world.resource::<AssetServer>() {
+            audio
+                .play_editor_preview(server, asset_path)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            Err("AssetServer is not registered".to_string())
+        };
+        world.insert_resource(audio);
+        if res.is_ok() {
+            self.last_status = Some(format!("Previewing audio '{asset_path}'"));
+        }
+        res
+    }
+
+    /// Stops any active `EditorPreview` audition voice.
+    pub fn audio_preview_stop(&mut self) {
+        if let Some(app) = self.app.as_mut()
+            && let Some(audio) = app.world_mut().resource_mut::<AudioSystem>()
+        {
+            audio.stop_editor_preview();
+        }
     }
 
     /// Returns a sorted snapshot of all registered CVars from [`CVarRegistry`].

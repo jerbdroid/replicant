@@ -140,8 +140,8 @@ pub use console::{
     ConsoleLine, ConsoleOutput, IntoCVarValue, LineEditor, PendingConsoleCommands,
 };
 pub use plugins::{
-    ActiveTraceSink, AssetPlugin, AudioPlugin, CONSOLE_OVERLAY_LAYER, ConsoleConfig, ConsolePlugin,
-    DebugDraw,
+    ActiveTraceSink, AssetPlugin, AudioAnimEventMap, AudioPlugin, CONSOLE_OVERLAY_LAYER,
+    ConsoleConfig, ConsolePlugin, DebugDraw,
     DebugDrawConfig, DebugDrawPlugin, DebugLifetime, DebugStyle, DebugText, DefaultPlugins,
     FPS_HUD_OVERLAY_LAYER, GltfPlugin, GraphicsPlugin, HdrForwardPlugin, HdrProceduralSkyConfig,
     IoPlugin, MinimalPlugins, OwnedIblEnvironment, Render2dPlugin, RenderCorePlugin, ScenePlugin,

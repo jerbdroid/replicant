@@ -261,6 +261,10 @@ pub struct AudioSystem {
     script_commands_this_tick: usize,
     /// Cached bus parameters (for CVar / script queries & dirty checks).
     bus_params: HashMap<AudioBusId, BusParams>,
+    /// Active preview voice handle inside `EditorPreview` group (isolated from gameplay).
+    active_preview_request: Option<AudioRequestId>,
+    /// Cached gameplay mute toggle (mutes gameplay buses while keeping `EditorPreview` audible).
+    gameplay_muted: bool,
     /// Cached master volume and mute state (synced with CVars).
     master_volume: f32,
     muted: bool,
@@ -318,6 +322,8 @@ impl AudioSystem {
             pending_script_stops: HashSet::new(),
             script_commands_this_tick: 0,
             bus_params: HashMap::new(),
+            active_preview_request: None,
+            gameplay_muted: false,
             master_volume: 1.0,
             muted: false,
             active_listener_entity: None,
@@ -586,6 +592,79 @@ impl AudioSystem {
             .unwrap()
             .control_mut()
             .set_bus_params(bus, params)
+    }
+
+    /// Returns cached [`BusParams`] for `bus`.
+    #[inline]
+    #[must_use]
+    pub fn bus_params(&self, bus: AudioBusId) -> BusParams {
+        self.bus_params.get(&bus).copied().unwrap_or_default()
+    }
+
+    /// Returns `true` if Play-In-Editor gameplay buses are muted (independent of `EditorPreview`).
+    #[inline]
+    #[must_use]
+    pub fn is_gameplay_muted(&self) -> bool {
+        self.gameplay_muted
+    }
+
+    /// Mutes or unmutes gameplay buses (`Music`, `Sfx`, `Ambience`, `Voice`) while leaving
+    /// `Ui` and `EditorPreview` auditioning unaffected.
+    pub fn set_gameplay_muted(&mut self, muted: bool) {
+        self.gameplay_muted = muted;
+        for bus in [
+            AudioBusId::MUSIC,
+            AudioBusId::SFX,
+            AudioBusId::AMBIENCE,
+            AudioBusId::VOICE,
+        ] {
+            let _ = self.set_bus_muted(bus, muted);
+        }
+    }
+
+    /// Auditions an audio asset path (`.wav`/`.ogg`/`.flac`/`.mp3` or `.rcue.ron`) in the
+    /// isolated `EditorPreview` group routed to `AudioBusId::UI`.
+    pub fn play_editor_preview(
+        &mut self,
+        server: &AssetServer,
+        path: &str,
+    ) -> Result<Option<AudioRequestId>, AudioError> {
+        self.stop_editor_preview();
+        let lower = path.to_ascii_lowercase();
+        let group = self.editor_preview_group;
+        let req = if lower.ends_with(".rcue.ron") || lower.ends_with(".rcue") {
+            let handle = server
+                .load_str::<SoundCueAsset>(path)
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            self.play_cue_handle(server, &handle, group, SpatialSourceState::default(), 250)?
+        } else {
+            let handle = server
+                .load_str::<AudioClipAsset>(path)
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            Some(self.play_clip_handle(
+                server,
+                &handle,
+                group,
+                AudioBusId::UI,
+                VoiceParams::default(),
+                false,
+                250,
+            )?)
+        };
+        self.active_preview_request = req;
+        Ok(req)
+    }
+
+    /// Stops any active `EditorPreview` audition voice without affecting gameplay audio.
+    pub fn stop_editor_preview(&mut self) {
+        if let Some(req_id) = self.active_preview_request.take() {
+            let _ = self
+                .backend
+                .get_mut()
+                .unwrap()
+                .control_mut()
+                .stop_request(req_id);
+        }
     }
 
     /// Stops all active gameplay groups (leaving `EditorPreview` untouched).

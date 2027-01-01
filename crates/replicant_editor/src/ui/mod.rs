@@ -1,6 +1,7 @@
 pub mod action_map_editor_panel;
 pub mod asset_browser;
 pub mod assets;
+pub mod audio_mixer_panel;
 pub mod color_util;
 pub mod console_panel;
 pub mod cursor;
@@ -47,6 +48,7 @@ pub struct ScriptFileRenamed {
 
 pub use action_map_editor_panel::ActionMapEditorPanel;
 pub use asset_browser::{AssetBrowserPanel, ScriptsContextMenuRequest};
+pub use audio_mixer_panel::AudioMixerPanel;
 pub use console_panel::ConsolePanel;
 pub use hierarchy_panel::{HierarchyContextMenuRequest, HierarchyPanel};
 pub use inspector_panel::InspectorPanel;
