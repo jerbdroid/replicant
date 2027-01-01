@@ -16,9 +16,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::spatial::{AudioWorldSettings, SpatialSourceState};
+use crate::stream::StreamHandle;
 use crate::types::{
     AudioBusId, AudioClock, AudioGroupId, AudioRequestId, AudioResourceHandle, BusParams,
-    ListenerState, PlayRequest, RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
+    ListenerState, PlayRequest, PlayStreamRequest, RejectReason, VoiceFinishReason, VoiceId,
+    VoiceParams,
 };
 use spsc::{SpscConsumer, SpscProducer, spsc_channel};
 
@@ -46,6 +48,10 @@ pub enum PlayCmd {
     PlayClip {
         request_id: AudioRequestId,
         request: PlayRequest,
+    },
+    PlayStream {
+        request_id: AudioRequestId,
+        request: PlayStreamRequest,
     },
 }
 
@@ -207,6 +213,7 @@ pub struct VoiceCompletionRecord {
     pub voice_id: VoiceId,
     pub request_id: AudioRequestId,
     pub resource: AudioResourceHandle,
+    pub stream: StreamHandle,
     pub group: AudioGroupId,
     pub reason: VoiceFinishReason,
 }
@@ -216,6 +223,7 @@ impl VoiceCompletionRecord {
         voice_id: VoiceId::INVALID,
         request_id: AudioRequestId::INVALID,
         resource: AudioResourceHandle::INVALID,
+        stream: StreamHandle::INVALID,
         group: AudioGroupId::application(crate::types::AudioGroupKind::Gameplay, 0),
         reason: VoiceFinishReason::Completed,
     };

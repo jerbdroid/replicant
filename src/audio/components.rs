@@ -1,6 +1,6 @@
 //! ECS audio components and scene-serializable authoring types.
 
-use replicant_audio::{AudioBusId, SpatialMode, VoiceParams};
+use replicant_audio::{AudioBusId, LoopRegion, SpatialMode, UnderrunPolicy, VoiceParams};
 use serde::{Deserialize, Serialize};
 
 use crate::scene::LayerMask;
@@ -110,6 +110,16 @@ pub struct AudioSource {
     pub pan: f32,
     #[serde(default)]
     pub looping: bool,
+    /// When `true`, streams compressed audio via `AudioStreamAsset` + `StreamScheduler`
+    /// instead of decoding the full file into resident PCM RAM.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Optional frame-accurate loop region (`[start_frame, end_frame)`) for streaming sources.
+    #[serde(default)]
+    pub loop_region: Option<LoopRegion>,
+    /// Underrun cursor policy for streaming sources.
+    #[serde(default)]
+    pub underrun_policy: UnderrunPolicy,
     #[serde(default = "default_true")]
     pub play_on_spawn: bool,
     #[serde(default = "default_priority")]
@@ -127,6 +137,9 @@ impl Default for AudioSource {
             pitch: 1.0,
             pan: 0.0,
             looping: false,
+            streaming: false,
+            loop_region: None,
+            underrun_policy: UnderrunPolicy::FreezeCursor,
             play_on_spawn: true,
             priority: default_priority(),
         }
@@ -175,6 +188,18 @@ impl AudioSource {
     #[must_use]
     pub fn with_spatial(mut self, spatial: SpatialMode) -> Self {
         self.spatial = spatial;
+        self
+    }
+
+    #[must_use]
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
+        self
+    }
+
+    #[must_use]
+    pub fn with_loop_region(mut self, region: LoopRegion) -> Self {
+        self.loop_region = Some(region);
         self
     }
 

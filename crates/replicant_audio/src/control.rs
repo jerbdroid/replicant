@@ -7,6 +7,10 @@ use crate::mixer::RealTimeMixer;
 use crate::resource::{AudioResourceTable, PcmBuffer, ResourceReader, ResourceSlotMetadata};
 use crate::rt_core::RtProtocolCore;
 use crate::spatial::{AudioWorldSettings, SpatialSourceState};
+use crate::stream::{
+    AudioDecoder, DEFAULT_DECODE_QUANTUM_FRAMES, LoopRegion, SharedStreamSlots, StreamHandle,
+    StreamScheduler, UnderrunPolicy,
+};
 use crate::transport::{
     CriticalControlCmd, CriticalFeedback, MainTransportEndpoints, PlayCmd, VoiceCompletionRecord,
     create_transports,
@@ -14,7 +18,7 @@ use crate::transport::{
 use crate::types::{
     AudioBusId, AudioClock, AudioEngineConfig, AudioError, AudioGroupId, AudioGroupScope,
     AudioRequestId, AudioResourceHandle, AudioSceneKey, BusParams, ListenerState, PlayRequest,
-    RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
+    PlayStreamRequest, RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
 };
 
 /// Lifecycle events emitted by [`AudioControl::poll_feedback`] for ECS / script consumers.
@@ -53,6 +57,7 @@ pub enum GroupLifecycleState {
 pub enum RequestLifecycleState {
     Pending {
         resource: AudioResourceHandle,
+        stream: StreamHandle,
         group: AudioGroupId,
         pending_stop: bool,
         pending_pause: Option<bool>,
@@ -62,6 +67,7 @@ pub enum RequestLifecycleState {
     Resolved {
         voice_id: VoiceId,
         resource: AudioResourceHandle,
+        stream: StreamHandle,
         group: AudioGroupId,
     },
 }
@@ -92,6 +98,7 @@ impl RequestTable {
     pub fn allocate(
         &mut self,
         resource: AudioResourceHandle,
+        stream: StreamHandle,
         group: AudioGroupId,
     ) -> Result<AudioRequestId, AudioError> {
         let idx = self
@@ -103,6 +110,7 @@ impl RequestTable {
         self.slots[idx].generation = next_gen;
         self.slots[idx].state = Some(RequestLifecycleState::Pending {
             resource,
+            stream,
             group,
             pending_stop: false,
             pending_pause: None,
@@ -284,6 +292,7 @@ pub struct AudioControlStats {
 pub struct AudioControl {
     config: AudioEngineConfig,
     resources: AudioResourceTable,
+    stream_scheduler: StreamScheduler,
     transport: MainTransportEndpoints,
     requests: RequestTable,
     groups: HashMap<AudioGroupId, GroupLifecycleState>,
@@ -316,6 +325,11 @@ impl AudioControl {
             sample_rate,
         );
 
+        let shared_streams =
+            SharedStreamSlots::new(config.max_streams.max(1), config.stream_buffer_config);
+        let stream_scheduler =
+            StreamScheduler::new(shared_streams, DEFAULT_DECODE_QUANTUM_FRAMES);
+
         let rt = RtProtocolCore::new(&config, resource_reader, rt_rx);
         let control = Self {
             requests: RequestTable::new(config.max_pending_requests),
@@ -326,12 +340,13 @@ impl AudioControl {
             stats: AudioControlStats::default(),
             config,
             resources,
+            stream_scheduler,
             transport: main_tx,
         };
         (control, rt)
     }
 
-    /// Constructs a paired `(AudioControl, RealTimeMixer)` for Phase 1B audio rendering.
+    /// Constructs a paired `(AudioControl, RealTimeMixer)` for Phase 1B+ audio rendering.
     #[must_use]
     pub fn new_mixer_pair(
         config: AudioEngineConfig,
@@ -340,6 +355,13 @@ impl AudioControl {
     ) -> (Self, RealTimeMixer) {
         let (resources, resource_reader): (AudioResourceTable, ResourceReader) =
             AudioResourceTable::new(config.max_resource_slots, config.pcm_memory_budget_bytes);
+
+        let shared_streams =
+            SharedStreamSlots::new(config.max_streams.max(1), config.stream_buffer_config);
+        let stream_scheduler = StreamScheduler::new(
+            std::sync::Arc::clone(&shared_streams),
+            DEFAULT_DECODE_QUANTUM_FRAMES,
+        );
 
         let (main_tx, rt_rx) = create_transports(
             config.critical_command_capacity,
@@ -351,7 +373,13 @@ impl AudioControl {
             output_sample_rate,
         );
 
-        let mixer = RealTimeMixer::new(&config, mixer_sample_rate, resource_reader, rt_rx);
+        let mixer = RealTimeMixer::new(
+            &config,
+            mixer_sample_rate,
+            resource_reader,
+            shared_streams,
+            rt_rx,
+        );
         let control = Self {
             requests: RequestTable::new(config.max_pending_requests),
             groups: HashMap::with_capacity(config.max_groups),
@@ -361,6 +389,7 @@ impl AudioControl {
             stats: AudioControlStats::default(),
             config,
             resources,
+            stream_scheduler,
             transport: main_tx,
         };
         (control, mixer)
@@ -400,6 +429,40 @@ impl AudioControl {
             .telemetry
             .active_virtual_voices
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stream_underruns(&self) -> u64 {
+        self.transport
+            .telemetry
+            .stream_underruns
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stream_ring_bytes(&self) -> usize {
+        self.stream_scheduler.shared_slots().total_ring_bytes()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn open_stream_count(&self) -> usize {
+        self.stream_scheduler.open_stream_count()
+    }
+
+    pub fn start_stream_worker(&mut self) {
+        self.stream_scheduler.start_worker();
+    }
+
+    pub fn stop_stream_worker(&mut self) {
+        self.stream_scheduler.stop_worker();
+    }
+
+    /// Deterministically runs one round-robin decode quantum across all open streams.
+    pub fn pump_streams(&self) -> usize {
+        self.stream_scheduler.pump_once()
     }
 
     #[inline]
@@ -513,7 +576,9 @@ impl AudioControl {
         }
 
         // Allocate synchronous request handle first.
-        let request_id = self.requests.allocate(request.resource, request.group)?;
+        let request_id =
+            self.requests
+                .allocate(request.resource, StreamHandle::INVALID, request.group)?;
 
         // Protocol 1: Pin resource BEFORE making PlayClip visible to RT.
         if let Err(err) = self.resources.pin_for_play(request.resource) {
@@ -532,6 +597,84 @@ impl AudioControl {
             .is_err()
         {
             self.resources.unpin_pending(request.resource);
+            self.requests.release(request_id);
+            self.stats.dropped_play_commands += 1;
+            return Err(AudioError::CommandQueueFull);
+        }
+
+        self.stats.total_requests_submitted += 1;
+        Ok(request_id)
+    }
+
+    /// Opens a streaming [`AudioDecoder`] in [`StreamScheduler`], prebuffers, and submits a
+    /// [`PlayStreamRequest`] to the RT mixer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_stream(
+        &mut self,
+        decoder: Box<dyn AudioDecoder>,
+        group: AudioGroupId,
+        bus: AudioBusId,
+        params: VoiceParams,
+        spatial: SpatialSourceState,
+        looping: bool,
+        loop_region: Option<LoopRegion>,
+        underrun_policy: UnderrunPolicy,
+        priority: u8,
+    ) -> Result<AudioRequestId, AudioError> {
+        if self.shutting_down {
+            return Err(AudioError::EngineShuttingDown);
+        }
+        if !params.is_valid() {
+            return Err(AudioError::InvalidParameters(
+                "voice parameters must be finite and within valid ranges",
+            ));
+        }
+        spatial.validate()?;
+        if (bus.0 as usize) >= self.config.max_buses {
+            return Err(AudioError::InvalidBus(bus));
+        }
+        match self.groups.get(&group).copied() {
+            Some(GroupLifecycleState::Active | GroupLifecycleState::Paused) => {}
+            Some(GroupLifecycleState::Stopping | GroupLifecycleState::Stopped) => {
+                return Err(AudioError::GroupStopped(group));
+            }
+            None => return Err(AudioError::InvalidGroup(group)),
+        }
+
+        let stream =
+            self.stream_scheduler
+                .open_stream(decoder, looping, loop_region, underrun_policy)?;
+        let request_id = match self
+            .requests
+            .allocate(AudioResourceHandle::INVALID, stream, group)
+        {
+            Ok(id) => id,
+            Err(err) => {
+                self.stream_scheduler.close_stream(stream);
+                return Err(err);
+            }
+        };
+
+        let req = PlayStreamRequest {
+            stream,
+            group,
+            bus,
+            params,
+            spatial,
+            looping,
+            loop_region,
+            priority,
+        };
+        if self
+            .transport
+            .play_tx
+            .try_push(PlayCmd::PlayStream {
+                request_id,
+                request: req,
+            })
+            .is_err()
+        {
+            self.stream_scheduler.close_stream(stream);
             self.requests.release(request_id);
             self.stats.dropped_play_commands += 1;
             return Err(AudioError::CommandQueueFull);
@@ -851,6 +994,7 @@ impl AudioControl {
 
                     if let Some(entry) = self.requests.get_mut(request_id)
                         && let RequestLifecycleState::Pending {
+                            stream,
                             group,
                             pending_stop,
                             pending_pause,
@@ -866,6 +1010,7 @@ impl AudioControl {
                         *entry = RequestLifecycleState::Resolved {
                             voice_id,
                             resource,
+                            stream,
                             group,
                         };
                     }
@@ -901,8 +1046,15 @@ impl AudioControl {
                     reason,
                 } => {
                     self.stats.total_requests_rejected += 1;
-                    self.resources.unpin_pending(resource);
-                    self.requests.release(request_id);
+                    if resource.is_valid() {
+                        self.resources.unpin_pending(resource);
+                    }
+                    if let Some(RequestLifecycleState::Pending { stream, .. }) =
+                        self.requests.release(request_id)
+                        && stream.is_valid()
+                    {
+                        self.stream_scheduler.close_stream(stream);
+                    }
                     out_events.push(AudioControlEvent::PlayRejected { request_id, reason });
                 }
                 CriticalFeedback::VoiceFinishedSlot(slot_idx) => {
@@ -943,7 +1095,12 @@ impl AudioControl {
         out_events: &mut Vec<AudioControlEvent>,
     ) {
         self.stats.total_voices_finished += 1;
-        self.resources.release_active(rec.resource);
+        if rec.resource.is_valid() {
+            self.resources.release_active(rec.resource);
+        }
+        if rec.stream.is_valid() {
+            self.stream_scheduler.close_stream(rec.stream);
+        }
         self.requests.release(rec.request_id);
         out_events.push(AudioControlEvent::VoiceFinished {
             request_id: rec.request_id,

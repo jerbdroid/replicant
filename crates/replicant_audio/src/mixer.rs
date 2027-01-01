@@ -3,10 +3,14 @@
 //! soft clipper, and arbitrary callback frame-count handling.
 
 use std::f32::consts::FRAC_PI_4;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::resource::ResourceReader;
 use crate::spatial::{AudioWorldSettings, SpatialSourceState, evaluate_spatial};
+use crate::stream::{
+    LoopRegion, NO_SEEK_REQUESTED, SharedStreamSlots, StreamHandle, UnderrunPolicy,
+};
 use crate::transport::{
     CriticalControlCmd, CriticalFeedback, PlayCmd, RtTransportEndpoints, VoiceCompletionRecord,
 };
@@ -47,6 +51,8 @@ pub enum MixerVoiceState {
     Free,
     Playing,
     Virtualized,
+    Seeking,
+    Starved,
     Paused,
     FadingOut(VoiceFinishReason),
 }
@@ -57,6 +63,12 @@ struct MixerVoiceSlot {
     state: MixerVoiceState,
     request_id: AudioRequestId,
     resource: AudioResourceHandle,
+    stream: StreamHandle,
+    loop_region: Option<LoopRegion>,
+    stream_prev_frame: [f32; 2],
+    stream_curr_frame: [f32; 2],
+    stream_frac: f64,
+    stream_primed: bool,
     group: AudioGroupId,
     bus: AudioBusId,
     target_params: VoiceParams,
@@ -83,6 +95,12 @@ impl MixerVoiceSlot {
             state: MixerVoiceState::Free,
             request_id: AudioRequestId::INVALID,
             resource: AudioResourceHandle::INVALID,
+            stream: StreamHandle::INVALID,
+            loop_region: None,
+            stream_prev_frame: [0.0, 0.0],
+            stream_curr_frame: [0.0, 0.0],
+            stream_frac: 0.0,
+            stream_primed: false,
             group: AudioGroupId::application(AudioGroupKind::Gameplay, 0),
             bus: AudioBusId::MASTER,
             target_params: VoiceParams {
@@ -265,6 +283,7 @@ pub struct RealTimeMixer {
     max_physical_voices: usize,
     reserved_ui_physical_voices: usize,
     resources: ResourceReader,
+    streams: Arc<SharedStreamSlots>,
     transport: RtTransportEndpoints,
     voices: Box<[MixerVoiceSlot]>,
     buses: Box<[BusParams]>,
@@ -293,6 +312,7 @@ impl RealTimeMixer {
         config: &AudioEngineConfig,
         mixer_sample_rate: u32,
         resources: ResourceReader,
+        streams: Arc<SharedStreamSlots>,
         transport: RtTransportEndpoints,
     ) -> Self {
         let max_logical = config.max_logical_voices.max(1);
@@ -305,6 +325,7 @@ impl RealTimeMixer {
             max_physical_voices: max_physical,
             reserved_ui_physical_voices: reserved_ui,
             resources,
+            streams,
             transport,
             voices: vec![MixerVoiceSlot::empty(); max_logical].into_boxed_slice(),
             buses: vec![BusParams::default(); config.max_buses.max(1)].into_boxed_slice(),
@@ -358,7 +379,15 @@ impl RealTimeMixer {
     pub fn physical_voice_count(&self) -> usize {
         self.voices
             .iter()
-            .filter(|v| matches!(v.state, MixerVoiceState::Playing | MixerVoiceState::FadingOut(_)))
+            .filter(|v| {
+                matches!(
+                    v.state,
+                    MixerVoiceState::Playing
+                        | MixerVoiceState::Seeking
+                        | MixerVoiceState::Starved
+                        | MixerVoiceState::FadingOut(_)
+                )
+            })
             .count()
     }
 
@@ -566,7 +595,10 @@ impl RealTimeMixer {
                         && let Some(slot) = self.voices.get_mut(voice_id.index as usize)
                         && matches!(
                             slot.state,
-                            MixerVoiceState::Playing | MixerVoiceState::Virtualized
+                            MixerVoiceState::Playing
+                                | MixerVoiceState::Virtualized
+                                | MixerVoiceState::Seeking
+                                | MixerVoiceState::Starved
                         )
                         && slot.generation == voice_id.generation
                     {
@@ -735,6 +767,12 @@ impl RealTimeMixer {
                         state: MixerVoiceState::Virtualized, // Rebalance promotes to Playing if eligible
                         request_id,
                         resource: request.resource,
+                        stream: StreamHandle::INVALID,
+                        loop_region: None,
+                        stream_prev_frame: [0.0, 0.0],
+                        stream_curr_frame: [0.0, 0.0],
+                        stream_frac: 0.0,
+                        stream_primed: false,
                         group: request.group,
                         bus: request.bus,
                         target_params: request.params,
@@ -788,6 +826,124 @@ impl RealTimeMixer {
                             resource: request.resource,
                         });
                 }
+                PlayCmd::PlayStream {
+                    request_id,
+                    request,
+                } => {
+                    if self.shutting_down {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: AudioResourceHandle::INVALID,
+                                reason: RejectReason::EngineShuttingDown,
+                            },
+                        );
+                        continue;
+                    }
+                    if self.cancel_tombstones.take_if_cancelled(request_id) {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: AudioResourceHandle::INVALID,
+                                reason: RejectReason::RequestCancelled,
+                            },
+                        );
+                        continue;
+                    }
+                    if self.group_tombstones.is_stopped(request.group) {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: AudioResourceHandle::INVALID,
+                                reason: RejectReason::GroupStopped,
+                            },
+                        );
+                        continue;
+                    }
+                    let Some(stream_slot) = self.streams.get(request.stream) else {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: AudioResourceHandle::INVALID,
+                                reason: RejectReason::InvalidResource,
+                            },
+                        );
+                        continue;
+                    };
+
+                    let mut acquired_idx = None;
+                    for idx in 0..self.voices.len() {
+                        if self.voices[idx].state == MixerVoiceState::Free
+                            && self.transport.voice_slots.rt_try_acquire(idx)
+                        {
+                            acquired_idx = Some(idx);
+                            break;
+                        }
+                    }
+
+                    let Some(slot_idx) = acquired_idx else {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: AudioResourceHandle::INVALID,
+                                reason: RejectReason::VoicePoolExhausted,
+                            },
+                        );
+                        continue;
+                    };
+
+                    let next_gen = next_nonzero_gen(self.voices[slot_idx].generation);
+                    let init_eval =
+                        evaluate_spatial(self.world_settings, self.listener, request.spatial);
+                    let init_pan = init_eval.pan_override.unwrap_or(request.params.pan);
+                    let sr = stream_slot.sample_rate.load(Ordering::Acquire).max(1);
+                    let total = stream_slot.total_frames.load(Ordering::Acquire);
+
+                    self.voices[slot_idx] = MixerVoiceSlot {
+                        generation: next_gen,
+                        state: MixerVoiceState::Seeking,
+                        request_id,
+                        resource: AudioResourceHandle::INVALID,
+                        stream: request.stream,
+                        loop_region: request.loop_region,
+                        stream_prev_frame: [0.0, 0.0],
+                        stream_curr_frame: [0.0, 0.0],
+                        stream_frac: 0.0,
+                        stream_primed: false,
+                        group: request.group,
+                        bus: request.bus,
+                        target_params: request.params,
+                        spatial: request.spatial,
+                        smoothed_volume: request.params.volume,
+                        smoothed_pan: init_pan,
+                        fade_gain: 1.0,
+                        fade_step_per_frame: 0.0,
+                        fading_in: false,
+                        physical_residency_frames: 0,
+                        last_effective_gain: 0.0,
+                        last_virtualize_hint: init_eval.virtualize_hint,
+                        looping: request.looping,
+                        priority: request.priority,
+                        cursor_frames: 0.0,
+                        total_frames: total,
+                        source_sample_rate: sr,
+                    };
+
+                    if init_eval.virtualize_hint {
+                        self.voices[slot_idx].state = MixerVoiceState::Virtualized;
+                        stream_slot.decode_enabled.store(false, Ordering::Release);
+                    }
+
+                    let voice_id = VoiceId::new(slot_idx as u32, next_gen);
+                    let _ = self
+                        .transport
+                        .feedback_tx
+                        .try_push(CriticalFeedback::RequestResolved {
+                            request_id,
+                            voice_id,
+                            resource: AudioResourceHandle::INVALID,
+                        });
+                }
             }
         }
     }
@@ -821,9 +977,12 @@ impl RealTimeMixer {
             self.voices[idx].last_effective_gain = if eff.is_finite() { eff.max(0.0) } else { 0.0 };
             self.voices[idx].last_virtualize_hint = eval.virtualize_hint;
 
-            if v.state == MixerVoiceState::Playing && eval.virtualize_hint {
-                self.voices[idx].state = MixerVoiceState::Virtualized;
-                self.voices[idx].physical_residency_frames = 0;
+            if matches!(
+                v.state,
+                MixerVoiceState::Playing | MixerVoiceState::Seeking | MixerVoiceState::Starved
+            ) && eval.virtualize_hint
+            {
+                self.demote_voice_slot(idx);
             }
         }
 
@@ -907,8 +1066,7 @@ impl RealTimeMixer {
                 && c.last_effective_gain >= v.last_effective_gain * VIRTUAL_PROMOTE_HYSTERESIS;
 
             if strictly_higher_tier || same_tier_hysteresis {
-                self.voices[v_idx].state = MixerVoiceState::Virtualized;
-                self.voices[v_idx].physical_residency_frames = 0;
+                self.demote_voice_slot(v_idx);
                 self.promote_voice_slot(c_idx, promote_fade_frames);
             } else {
                 break;
@@ -916,13 +1074,39 @@ impl RealTimeMixer {
         }
     }
 
+    fn demote_voice_slot(&mut self, idx: usize) {
+        let slot = &mut self.voices[idx];
+        slot.state = MixerVoiceState::Virtualized;
+        slot.physical_residency_frames = 0;
+        slot.stream_primed = false;
+        // Stop decoding for virtualized streams (Rev 3 §4: 3-position model).
+        if slot.stream.is_valid()
+            && let Some(s) = self.streams.get(slot.stream)
+        {
+            s.decode_enabled.store(false, Ordering::Release);
+        }
+    }
+
     fn promote_voice_slot(&mut self, idx: usize, fade_frames: f32) {
         let slot = &mut self.voices[idx];
-        slot.state = MixerVoiceState::Playing;
         slot.physical_residency_frames = 0;
         slot.fade_gain = 0.0;
         slot.fade_step_per_frame = 1.0 / fade_frames;
         slot.fading_in = true;
+
+        if slot.stream.is_valid() {
+            // Stream promotion: enter Seeking, request decoder seek to current logical_cursor!
+            slot.state = MixerVoiceState::Seeking;
+            slot.stream_primed = false;
+            slot.stream_frac = 0.0;
+            if let Some(s) = self.streams.get(slot.stream) {
+                s.seek_requested_frame
+                    .store(slot.cursor_frames as u64, Ordering::Release);
+                s.decode_enabled.store(true, Ordering::Release);
+            }
+        } else {
+            slot.state = MixerVoiceState::Playing;
+        }
     }
 
     fn render_internal_sub_block_into_scratch(&mut self, frames: usize, produce_samples: bool) {
@@ -939,13 +1123,13 @@ impl RealTimeMixer {
                 MixerVoiceState::Free | MixerVoiceState::Paused => continue,
                 MixerVoiceState::Playing
                 | MixerVoiceState::Virtualized
+                | MixerVoiceState::Seeking
+                | MixerVoiceState::Starved
                 | MixerVoiceState::FadingOut(_) => {}
             }
 
-            if matches!(
-                voice.state,
-                MixerVoiceState::Playing | MixerVoiceState::Virtualized
-            ) && self.is_group_paused(voice.group)
+            if !matches!(voice.state, MixerVoiceState::FadingOut(_))
+                && self.is_group_paused(voice.group)
             {
                 continue;
             }
@@ -955,10 +1139,8 @@ impl RealTimeMixer {
                 .get(voice.bus.0 as usize)
                 .copied()
                 .unwrap_or_default();
-            if matches!(
-                voice.state,
-                MixerVoiceState::Playing | MixerVoiceState::Virtualized
-            ) && (bus.paused || master_bus.paused)
+            if !matches!(voice.state, MixerVoiceState::FadingOut(_))
+                && (bus.paused || master_bus.paused)
             {
                 continue;
             }
@@ -968,18 +1150,13 @@ impl RealTimeMixer {
             let target_pan = spatial_eval.pan_override.unwrap_or(voice.target_params.pan);
             let spatial_gain = spatial_eval.distance_gain * spatial_eval.cone_gain;
 
+            let is_stream = voice.stream.is_valid();
             let is_virtual = voice.state == MixerVoiceState::Virtualized;
             let muted = bus.muted || master_bus.muted;
             let bus_gain = if muted || is_virtual {
                 0.0
             } else {
                 bus.gain * master_bus.gain * spatial_gain
-            };
-
-            let pcm_view = if produce_samples && !is_virtual {
-                self.resources.get(voice.resource)
-            } else {
-                None
             };
 
             let mut cursor = voice.cursor_frames;
@@ -996,20 +1173,180 @@ impl RealTimeMixer {
             let mut finished_reason: Option<VoiceFinishReason> = None;
 
             if is_virtual {
-                // Virtualized voice: zero PCM reads or DSP; advance logical cursor in O(1)!
-                if total_frames == 0 {
+                // Virtualized voice (resident OR stream): zero PCM reads or DSP; advance logical cursor!
+                if total_frames == 0 && !is_stream {
                     finished_reason = Some(VoiceFinishReason::Completed);
                 } else {
                     cursor += step * (frames as f64);
-                    if cursor >= total_frames as f64 {
+                    if total_frames > 0 && cursor >= total_frames as f64 {
                         if voice.looping {
-                            cursor %= total_frames as f64;
+                            if let Some(region) = voice.loop_region
+                                && region.end_frame > region.start_frame
+                            {
+                                let span = (region.end_frame - region.start_frame) as f64;
+                                cursor = region.start_frame as f64
+                                    + ((cursor - region.start_frame as f64) % span);
+                            } else {
+                                cursor %= total_frames as f64;
+                            }
                         } else {
                             finished_reason = Some(VoiceFinishReason::Completed);
                         }
                     }
                 }
+            } else if is_stream {
+                let Some(s_slot) = self.streams.get(voice.stream) else {
+                    self.finish_voice_slot(idx, VoiceFinishReason::Completed);
+                    continue;
+                };
+
+                // Check Seeking / Starved readiness before consuming frames.
+                let mut cur_state = voice.state;
+                if matches!(cur_state, MixerVoiceState::Seeking | MixerVoiceState::Starved) {
+                    let seek_done =
+                        s_slot.seek_requested_frame.load(Ordering::Acquire) == NO_SEEK_REQUESTED;
+                    let avail = s_slot.ring.available_frames();
+                    let low_wm = s_slot.low_watermark_frames.load(Ordering::Acquire);
+                    let eof = s_slot.eof_reached.load(Ordering::Acquire);
+
+                    if seek_done && (avail >= low_wm || eof) {
+                        let fade_frames = ((DEFAULT_STOP_FADE_MS / 1000.0)
+                            * self.mixer_sample_rate as f32)
+                            .max(1.0);
+                        cur_state = MixerVoiceState::Playing;
+                        if voice.state == MixerVoiceState::Starved {
+                            fade_gain = 0.0;
+                            fading_in = true;
+                            self.voices[idx].fade_step_per_frame = 1.0 / fade_frames;
+                        }
+                        self.voices[idx].state = MixerVoiceState::Playing;
+                    } else {
+                        if cur_state == MixerVoiceState::Starved {
+                            self.transport
+                                .telemetry
+                                .stream_underruns
+                                .fetch_add(1, Ordering::Relaxed);
+                            if s_slot.underrun_policy() == UnderrunPolicy::AdvanceCursor {
+                                cursor += step * (frames as f64);
+                                if total_frames > 0 && cursor >= total_frames as f64 {
+                                    if voice.looping {
+                                        cursor %= total_frames as f64;
+                                    } else {
+                                        finished_reason = Some(VoiceFinishReason::Completed);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(reason) = finished_reason {
+                            self.finish_voice_slot(idx, reason);
+                        } else {
+                            self.voices[idx].cursor_frames = cursor;
+                        }
+                        continue;
+                    }
+                }
+
+                let mut prev_f = voice.stream_prev_frame;
+                let mut curr_f = voice.stream_curr_frame;
+                let mut frac = voice.stream_frac;
+                let mut primed = voice.stream_primed;
+                let mut starved_now = false;
+
+                for f in 0..frames {
+                    sm_vol += (voice.target_params.volume - sm_vol) * smooth_alpha;
+                    sm_pan += (target_pan - sm_pan) * smooth_alpha;
+
+                    if let MixerVoiceState::FadingOut(reason) = cur_state {
+                        fade_gain = (fade_gain - fade_step).max(0.0);
+                        if fade_gain <= 0.0 {
+                            finished_reason = Some(reason);
+                            break;
+                        }
+                    } else if fading_in {
+                        fade_gain = (fade_gain + self.voices[idx].fade_step_per_frame).min(1.0);
+                        if fade_gain >= 1.0 {
+                            fading_in = false;
+                        }
+                    }
+
+                    if !primed {
+                        if let Some(f0) = s_slot.ring.pop_frame() {
+                            let f1 = s_slot.ring.pop_frame().unwrap_or(f0);
+                            prev_f = f0;
+                            curr_f = f1;
+                            frac = 0.0;
+                            primed = true;
+                        } else if s_slot.eof_reached.load(Ordering::Acquire) {
+                            finished_reason = Some(VoiceFinishReason::Completed);
+                            break;
+                        } else {
+                            starved_now = true;
+                            break;
+                        }
+                    }
+
+                    while frac >= 1.0 {
+                        frac -= 1.0;
+                        prev_f = curr_f;
+                        if let Some(next_f) = s_slot.ring.pop_frame() {
+                            curr_f = next_f;
+                        } else if s_slot.eof_reached.load(Ordering::Acquire) {
+                            finished_reason = Some(VoiceFinishReason::Completed);
+                            break;
+                        } else {
+                            starved_now = true;
+                            break;
+                        }
+                    }
+
+                    if finished_reason.is_some() || starved_now {
+                        break;
+                    }
+
+                    if produce_samples && bus_gain > 0.0 {
+                        let t = frac as f32;
+                        let s_l = prev_f[0] + (curr_f[0] - prev_f[0]) * t;
+                        let s_r = prev_f[1] + (curr_f[1] - prev_f[1]) * t;
+                        let (pan_l, pan_r) = equal_power_pan(sm_pan, 2);
+                        let g = sm_vol * fade_gain * bus_gain;
+                        self.sub_block_buf[f * 2] += s_l * pan_l * g;
+                        self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
+                    }
+
+                    frac += step;
+                    cursor += step;
+                    if total_frames > 0 && voice.looping {
+                        if let Some(region) = voice.loop_region
+                            && region.end_frame > region.start_frame
+                            && cursor >= region.end_frame as f64
+                        {
+                            let span = (region.end_frame - region.start_frame) as f64;
+                            cursor = region.start_frame as f64
+                                + ((cursor - region.start_frame as f64) % span);
+                        } else if cursor >= total_frames as f64 {
+                            cursor %= total_frames as f64;
+                        }
+                    }
+                }
+
+                if starved_now {
+                    self.transport
+                        .telemetry
+                        .stream_underruns
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.voices[idx].state = MixerVoiceState::Starved;
+                }
+                let slot = &mut self.voices[idx];
+                slot.stream_prev_frame = prev_f;
+                slot.stream_curr_frame = curr_f;
+                slot.stream_frac = frac;
+                slot.stream_primed = primed;
             } else {
+                let pcm_view = if produce_samples {
+                    self.resources.get(voice.resource)
+                } else {
+                    None
+                };
                 for f in 0..frames {
                     if total_frames == 0 {
                         finished_reason = Some(VoiceFinishReason::Completed);
@@ -1143,10 +1480,16 @@ impl RealTimeMixer {
         if slot.state == MixerVoiceState::Free {
             return;
         }
+        if slot.stream.is_valid()
+            && let Some(s) = self.streams.get(slot.stream)
+        {
+            s.decode_enabled.store(false, Ordering::Release);
+        }
         let record = VoiceCompletionRecord {
             voice_id: VoiceId::new(slot_idx as u32, slot.generation),
             request_id: slot.request_id,
             resource: slot.resource,
+            stream: slot.stream,
             group: slot.group,
             reason,
         };

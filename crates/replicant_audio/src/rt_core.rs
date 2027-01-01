@@ -528,6 +528,15 @@ impl RtProtocolCore {
                             resource: request.resource,
                         });
                 }
+                PlayCmd::PlayStream { request_id, .. } => {
+                    let _ = self.transport.feedback_tx.try_push(
+                        CriticalFeedback::PlayRejected {
+                            request_id,
+                            resource: AudioResourceHandle::INVALID,
+                            reason: RejectReason::InvalidResource,
+                        },
+                    );
+                }
             }
         }
     }
@@ -591,6 +600,7 @@ impl RtProtocolCore {
             voice_id: VoiceId::new(slot_idx as u32, slot.generation),
             request_id: slot.request_id,
             resource: slot.resource,
+            stream: crate::stream::StreamHandle::INVALID,
             group: slot.group,
             reason,
         };

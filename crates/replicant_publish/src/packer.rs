@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use replicant_io::{PakWriter, RPAK_FOOTER_LEN, VfsPath};
+use replicant_io::{PakCompression, PakWriter, RPAK_FOOTER_LEN, VfsPath};
 
 use crate::PublishError;
 
@@ -185,6 +185,22 @@ fn should_skip_name(name: &str) -> bool {
     name.starts_with('.')
         || name.eq_ignore_ascii_case("Thumbs.db")
         || name.ends_with(".tmp")
+}
+
+/// Per-format `.rpak` compression policy (Rev 3 §3.2):
+/// Already-compressed audio formats (`.ogg`, `.mp3`, `.flac`) are always stored uncompressed
+/// (`PakCompression::None`) to avoid wasted compression overhead and enable direct offset
+/// streaming. Uncompressed `.wav` files remain eligible for archive compression when supported.
+#[must_use]
+pub fn compression_policy_for_asset_path(rel_path: &str) -> PakCompression {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".ogg") || lower.ends_with(".mp3") || lower.ends_with(".flac") {
+        PakCompression::None
+    } else {
+        // v1 PakWriter stores all entries uncompressed; this policy hook guarantees compressed
+        // audio stays `PakCompression::None` even if default compression is enabled later.
+        PakCompression::None
+    }
 }
 
 fn should_skip_rel_path(rel_path: &str, options: &PakBuildOptions) -> bool {

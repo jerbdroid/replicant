@@ -14,8 +14,8 @@ use replicant_gfx::Color;
 use replicant_scripting::ScriptHost;
 
 use crate::audio::{
-    AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource, AudioSystem,
-    forward_script_audio_events,
+    AudioBackendMode, AudioClipAssetLoader, AudioEvent, AudioListener, AudioSource,
+    AudioStreamAssetLoader, AudioSystem, forward_script_audio_events,
 };
 use crate::console::{CVarRegistry, CVarValue, CommandRegistry};
 use crate::plugins::debug_draw::DebugDraw;
@@ -82,6 +82,7 @@ impl Plugin for AudioPlugin {
 
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(AudioClipAssetLoader::default());
+            server.register_loader(AudioStreamAssetLoader::default());
         }
 
         app.add_systems(
@@ -100,6 +101,7 @@ impl Plugin for AudioPlugin {
         // Register loader again in `finish` in case `AudioPlugin` was added before `AssetPlugin`.
         if let Some(server) = app.world_mut().resource_mut::<AssetServer>() {
             server.register_loader(AudioClipAssetLoader::default());
+            server.register_loader(AudioStreamAssetLoader::default());
         }
 
         // Register audio CVars and console commands if `ConsolePlugin` is present.

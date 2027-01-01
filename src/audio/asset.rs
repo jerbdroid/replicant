@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use replicant_assets::{Asset, AssetError, AssetLoader, GpuUploadContext, LoadContext, LoadedDependencies};
-use replicant_audio::{PcmBuffer, decode_audio};
+use replicant_audio::{AudioDecoder, PcmBuffer, decode_audio, open_stream_decoder};
 
 /// Default maximum decoded PCM bytes allowed per resident clip (16 MiB ≈ 44 s stereo 48 kHz).
 pub const DEFAULT_MAX_RESIDENT_CLIP_BYTES: usize = 16 * 1024 * 1024;
@@ -119,5 +119,110 @@ impl AssetLoader for AudioClipAssetLoader {
         let pcm = decode_audio(bytes, ext, self.max_decoded_bytes)
             .map_err(|e| AssetError::Decode(format!("audio decode failed for '{}': {e}", ctx.path())))?;
         Ok(DecodedAudioClip { pcm })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AudioStreamAsset (Phase 4 — compressed storage, zero full-file PCM decode)
+// ---------------------------------------------------------------------------
+
+/// Decoded header metadata + compressed bytes produced off-thread by [`AudioStreamAssetLoader`].
+pub struct DecodedAudioStream {
+    pub bytes: Arc<[u8]>,
+    pub extension_hint: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub total_frames: Option<u64>,
+}
+
+/// Streaming audio asset keeping compressed bytes in memory without decoding full-file PCM.
+///
+/// Each playing stream voice opens an independent [`AudioDecoder`] via [`Self::open_decoder`]
+/// fed through `StreamScheduler` into a per-voice SPSC PCM ring.
+pub struct AudioStreamAsset {
+    pub bytes: Arc<[u8]>,
+    pub extension_hint: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub total_frames: Option<u64>,
+    pub generation: u64,
+}
+
+impl AudioStreamAsset {
+    /// Opens a fresh streaming [`AudioDecoder`] for playback.
+    pub fn open_decoder(&self) -> Result<Box<dyn AudioDecoder>, replicant_audio::AudioDecodeError> {
+        open_stream_decoder(Arc::clone(&self.bytes), self.extension_hint.as_deref())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.total_frames
+            .map(|f| f as f64 / self.sample_rate.max(1) as f64)
+    }
+}
+
+impl Asset for AudioStreamAsset {
+    type Decoded = DecodedAudioStream;
+
+    fn upload_gpu(
+        decoded: Self::Decoded,
+        existing: Option<&mut Self>,
+        _ctx: &mut GpuUploadContext<'_>,
+    ) -> Result<Self, AssetError> {
+        let next_gen = existing.map_or(1, |prev| prev.generation.wrapping_add(1).max(1));
+        Ok(Self {
+            bytes: decoded.bytes,
+            extension_hint: decoded.extension_hint,
+            sample_rate: decoded.sample_rate,
+            channels: decoded.channels,
+            total_frames: decoded.total_frames,
+            generation: next_gen,
+        })
+    }
+}
+
+/// [`AssetLoader`] validating headers and storing compressed bytes for [`AudioStreamAsset`].
+#[derive(Debug, Clone, Default)]
+pub struct AudioStreamAssetLoader;
+
+impl AudioStreamAssetLoader {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AssetLoader for AudioStreamAssetLoader {
+    type Asset = AudioStreamAsset;
+
+    fn extensions(&self) -> &[&str] {
+        &["wav", "ogg", "flac", "mp3"]
+    }
+
+    fn decode(
+        &self,
+        bytes: &[u8],
+        _deps: &LoadedDependencies,
+        ctx: &LoadContext,
+    ) -> Result<DecodedAudioStream, AssetError> {
+        let ext = ctx
+            .uri()
+            .path
+            .as_str()
+            .rsplit('.')
+            .next()
+            .map(ToOwned::to_owned);
+        let shared: Arc<[u8]> = bytes.into();
+        let probe = open_stream_decoder(Arc::clone(&shared), ext.as_deref()).map_err(|e| {
+            AssetError::Decode(format!("audio stream header probe failed for '{}': {e}", ctx.path()))
+        })?;
+        Ok(DecodedAudioStream {
+            bytes: shared,
+            extension_hint: ext,
+            sample_rate: probe.sample_rate(),
+            channels: probe.channels(),
+            total_frames: probe.total_frames(),
+        })
     }
 }

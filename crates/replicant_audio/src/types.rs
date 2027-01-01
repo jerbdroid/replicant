@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::spatial::SpatialSourceState;
+use crate::stream::{LoopRegion, StreamBufferConfig, StreamHandle};
 
 /// Pure-Rust scene identity mirroring `SceneId` (`index`, `generation`) without coupling
 /// `replicant_audio` to the engine's ECS crate.
@@ -210,6 +211,7 @@ pub struct AudioEngineConfig {
     pub max_buses: usize,
     pub max_dsp_nodes_per_bus: usize,
     pub max_streams: usize,
+    pub stream_buffer_config: StreamBufferConfig,
     pub max_resource_slots: usize,
     pub max_pending_requests: usize,
     pub max_groups: usize,
@@ -237,6 +239,7 @@ impl Default for AudioEngineConfig {
             max_buses: 16,
             max_dsp_nodes_per_bus: 4,
             max_streams: 16,
+            stream_buffer_config: StreamBufferConfig::default(),
             max_resource_slots: 512,
             max_pending_requests: 512,
             max_groups: 64,
@@ -344,6 +347,19 @@ pub struct PlayRequest {
     pub params: VoiceParams,
     pub spatial: SpatialSourceState,
     pub looping: bool,
+    pub priority: u8,
+}
+
+/// Request to start playback of a streaming audio slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayStreamRequest {
+    pub stream: StreamHandle,
+    pub group: AudioGroupId,
+    pub bus: AudioBusId,
+    pub params: VoiceParams,
+    pub spatial: SpatialSourceState,
+    pub looping: bool,
+    pub loop_region: Option<LoopRegion>,
     pub priority: u8,
 }
 

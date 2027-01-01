@@ -9,9 +9,10 @@ use replicant_assets::{AssetId, AssetServer, Handle};
 use replicant_audio::{
     AudioBackend, AudioBusId, AudioClock, AudioControl, AudioControlEvent, AudioControlStats,
     AudioEngine, AudioEngineConfig, AudioError, AudioGroupId, AudioGroupKind, AudioRequestId,
-    AudioResourceHandle, AudioSceneKey, AudioWorldSettings, BusParams, ListenerState,
+    AudioResourceHandle, AudioSceneKey, AudioWorldSettings, BusParams, ListenerState, LoopRegion,
     NegotiatedDeviceInfo, NullAudioEngine, OfflineAudioEngine, PlayRequest, RejectReason,
-    Spatial3dSettings, SpatialMode, SpatialSourceState, VoiceFinishReason, VoiceId, VoiceParams,
+    Spatial3dSettings, SpatialMode, SpatialSourceState, UnderrunPolicy, VoiceFinishReason, VoiceId,
+    VoiceParams,
 };
 use replicant_script_sdk::{
     AUDIO_EVENT_CHANNEL, ScriptAudioBus, ScriptAudioCommand, ScriptAudioEvent,
@@ -19,7 +20,7 @@ use replicant_script_sdk::{
 };
 use replicant_scripting::ScriptHost;
 
-use crate::audio::asset::AudioClipAsset;
+use crate::audio::asset::{AudioClipAsset, AudioStreamAsset};
 use crate::audio::components::{AudioListener, AudioSource, AudioTimeDomain};
 use crate::scene::{
     ActivePlaySession, GlobalTransform, LayerMask, Parent, SceneEvent, SceneId, SceneManager,
@@ -108,10 +109,17 @@ impl EngineBackend {
     }
 
     fn step_null_if_headless(&mut self, dt_secs: f64) {
-        if let Self::Null(e) = self {
-            let sr = e.backend.device_info().sample_rate as f64;
-            let frames = (dt_secs.max(0.0) * sr).round() as usize;
-            e.step_frames(frames.max(1));
+        match self {
+            Self::Null(e) => {
+                e.pump_streams();
+                let sr = e.backend.device_info().sample_rate as f64;
+                let frames = (dt_secs.max(0.0) * sr).round() as usize;
+                e.step_frames(frames.max(1));
+            }
+            Self::Offline(e) => {
+                e.pump_streams();
+            }
+            Self::Live(_) => {}
         }
     }
 
@@ -181,9 +189,15 @@ impl VelocityTracker {
     }
 }
 
+enum EntityAssetHandle {
+    Clip(Handle<AudioClipAsset>),
+    Stream(Handle<AudioStreamAsset>),
+}
+
 struct EntitySourceRuntime {
     path: String,
-    handle: Handle<AudioClipAsset>,
+    streaming: bool,
+    asset: EntityAssetHandle,
     request_id: Option<AudioRequestId>,
     started_on_spawn: bool,
     last_params: VoiceParams,
@@ -351,6 +365,23 @@ impl AudioSystem {
 
     #[inline]
     #[must_use]
+    pub fn stream_underruns(&self) -> u64 {
+        self.backend.lock().unwrap().control().stream_underruns()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn open_stream_count(&self) -> usize {
+        self.backend.lock().unwrap().control().open_stream_count()
+    }
+
+    /// Deterministically pumps the streaming scheduler once (useful for `Offline` tests).
+    pub fn pump_streams(&mut self) -> usize {
+        self.backend.get_mut().unwrap().control().pump_streams()
+    }
+
+    #[inline]
+    #[must_use]
     pub fn ui_group(&self) -> AudioGroupId {
         self.ui_group
     }
@@ -502,6 +533,44 @@ impl AudioSystem {
                 looping,
                 priority,
             })
+    }
+
+    /// Opens a decoder from a loaded [`AudioStreamAsset`] and starts streaming playback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_stream_handle(
+        &mut self,
+        server: &AssetServer,
+        handle: &Handle<AudioStreamAsset>,
+        group: AudioGroupId,
+        bus: AudioBusId,
+        params: VoiceParams,
+        spatial: SpatialSourceState,
+        looping: bool,
+        loop_region: Option<LoopRegion>,
+        underrun_policy: UnderrunPolicy,
+        priority: u8,
+    ) -> Result<AudioRequestId, AudioError> {
+        let stream_asset = server
+            .get(handle.id())
+            .ok_or(AudioError::InvalidResource(AudioResourceHandle::INVALID))?;
+        let decoder = stream_asset
+            .open_decoder()
+            .map_err(|e| AudioError::Backend(e.to_string()))?;
+        let ctrl = self.backend.get_mut().unwrap().control_mut();
+        let req_id = ctrl.play_stream(
+            decoder,
+            group,
+            bus,
+            params,
+            spatial,
+            looping,
+            loop_region,
+            underrun_policy,
+            priority,
+        )?;
+        // Prime initial frames immediately for low-latency startup and offline determinism.
+        ctrl.pump_streams();
+        Ok(req_id)
     }
 
     /// Triggers manual playback on an entity with an [`AudioSource`] component.
@@ -943,9 +1012,9 @@ impl AudioSystem {
                     .to_array();
                 let parent = world.get::<Parent>(entity).map(|p| p.0);
 
-                // Ensure runtime entry exists and reload handle if path changed.
+                // Ensure runtime entry exists and reload handle if path or streaming mode changed.
                 let needs_init = match self.entity_sources.get(&entity) {
-                    Some(rt) => rt.path != source.path,
+                    Some(rt) => rt.path != source.path || rt.streaming != source.streaming,
                     None => true,
                 };
                 if needs_init {
@@ -959,29 +1028,37 @@ impl AudioSystem {
                             .control_mut()
                             .stop_request(req_id);
                     }
-                    if let Ok(handle) = server.load_str::<AudioClipAsset>(&source.path) {
-                        let init_spatial = SpatialSourceState {
-                            mode: source.spatial,
-                            position: pos,
-                            forward,
-                            velocity: [0.0, 0.0, 0.0],
-                        };
-                        self.entity_sources.insert(
-                            entity,
-                            EntitySourceRuntime {
-                                path: source.path.clone(),
-                                handle,
-                                request_id: None,
-                                started_on_spawn: false,
-                                last_params: source.effective_voice_params(scene_time_scale),
-                                last_spatial: init_spatial,
-                                velocity: VelocityTracker::new(pos, parent),
-                                manual_play_requested: false,
-                            },
-                        );
+                    let asset = if source.streaming {
+                        match server.load_str::<AudioStreamAsset>(&source.path) {
+                            Ok(h) => EntityAssetHandle::Stream(h),
+                            Err(_) => continue,
+                        }
                     } else {
-                        continue;
-                    }
+                        match server.load_str::<AudioClipAsset>(&source.path) {
+                            Ok(h) => EntityAssetHandle::Clip(h),
+                            Err(_) => continue,
+                        }
+                    };
+                    let init_spatial = SpatialSourceState {
+                        mode: source.spatial,
+                        position: pos,
+                        forward,
+                        velocity: [0.0, 0.0, 0.0],
+                    };
+                    self.entity_sources.insert(
+                        entity,
+                        EntitySourceRuntime {
+                            path: source.path.clone(),
+                            streaming: source.streaming,
+                            asset,
+                            request_id: None,
+                            started_on_spawn: false,
+                            last_params: source.effective_voice_params(scene_time_scale),
+                            last_spatial: init_spatial,
+                            velocity: VelocityTracker::new(pos, parent),
+                            manual_play_requested: false,
+                        },
+                    );
                 }
 
                 let params = source.effective_voice_params(scene_time_scale);
@@ -1020,14 +1097,18 @@ impl AudioSystem {
                     }
                 };
 
-                let (should_start, handle_clone, existing_req, last_params, last_spatial) = {
+                let (should_start, asset_clone, existing_req, last_params, last_spatial) = {
                     let rt = self.entity_sources.get(&entity).unwrap();
                     let should_start = rt.request_id.is_none()
                         && (rt.manual_play_requested
                             || (source.play_on_spawn && !rt.started_on_spawn));
+                    let asset_clone = match &rt.asset {
+                        EntityAssetHandle::Clip(h) => EntityAssetHandle::Clip(h.clone()),
+                        EntityAssetHandle::Stream(h) => EntityAssetHandle::Stream(h.clone()),
+                    };
                     (
                         should_start,
-                        rt.handle.clone(),
+                        asset_clone,
                         rt.request_id,
                         rt.last_params,
                         rt.last_spatial,
@@ -1035,16 +1116,32 @@ impl AudioSystem {
                 };
 
                 if should_start {
-                    if let Ok(req_id) = self.play_clip_handle_spatial(
-                        server,
-                        &handle_clone,
-                        group,
-                        source.bus,
-                        params,
-                        spatial,
-                        source.looping,
-                        source.priority,
-                    ) && let Some(rt) = self.entity_sources.get_mut(&entity)
+                    let start_res = match &asset_clone {
+                        EntityAssetHandle::Clip(h) => self.play_clip_handle_spatial(
+                            server,
+                            h,
+                            group,
+                            source.bus,
+                            params,
+                            spatial,
+                            source.looping,
+                            source.priority,
+                        ),
+                        EntityAssetHandle::Stream(h) => self.play_stream_handle(
+                            server,
+                            h,
+                            group,
+                            source.bus,
+                            params,
+                            spatial,
+                            source.looping,
+                            source.loop_region,
+                            source.underrun_policy,
+                            source.priority,
+                        ),
+                    };
+                    if let Ok(req_id) = start_res
+                        && let Some(rt) = self.entity_sources.get_mut(&entity)
                     {
                         rt.request_id = Some(req_id);
                         rt.started_on_spawn = true;

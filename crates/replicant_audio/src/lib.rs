@@ -28,6 +28,7 @@ pub mod mixer;
 pub mod resource;
 pub mod rt_core;
 pub mod spatial;
+pub mod stream;
 pub mod transport;
 pub mod types;
 
@@ -61,6 +62,13 @@ pub use spatial::{
     Spatial2dSettings, Spatial3dSettings, SpatialEvaluation, SpatialMode, SpatialSourceState,
     evaluate_spatial,
 };
+#[cfg(any(feature = "ogg", feature = "flac", feature = "mp3"))]
+pub use stream::SymphoniaStreamDecoder;
+pub use stream::{
+    AudioDecoder, DEFAULT_DECODE_QUANTUM_FRAMES, LoopRegion, NO_SEEK_REQUESTED, SharedStreamSlot,
+    SharedStreamSlots, StreamBufferConfig, StreamHandle, StreamPcmRing, StreamScheduler,
+    UnderrunPolicy, WavStreamDecoder, open_stream_decoder,
+};
 pub use transport::{
     CoalescedSlot, CoalescedVoiceUpdate, CriticalControlCmd, CriticalFeedback,
     MainTransportEndpoints, PlayCmd, RtTransportEndpoints, SharedCoalescedState, SharedTelemetry,
@@ -70,5 +78,6 @@ pub use transport::{
 pub use types::{
     AudioBusId, AudioClock, AudioEngineConfig, AudioError, AudioGroupId, AudioGroupKind,
     AudioGroupScope, AudioRequestId, AudioResourceHandle, AudioSceneKey, AudioWorkBudget,
-    BusParams, ListenerState, PlayRequest, RejectReason, VoiceFinishReason, VoiceId, VoiceParams,
+    BusParams, ListenerState, PlayRequest, PlayStreamRequest, RejectReason, VoiceFinishReason,
+    VoiceId, VoiceParams,
 };

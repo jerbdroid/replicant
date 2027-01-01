@@ -117,7 +117,9 @@ impl AudioEngine {
     ) -> Result<Self, AudioError> {
         let negotiated_rate = backend.device_info().sample_rate;
         let mixer_rate = config.internal_sample_rate.unwrap_or(negotiated_rate);
-        let (control, mixer) = AudioControl::new_mixer_pair(config, mixer_rate, negotiated_rate);
+        let (mut control, mixer) =
+            AudioControl::new_mixer_pair(config, mixer_rate, negotiated_rate);
+        control.start_stream_worker();
 
         let error_flag = Arc::new(AtomicBool::new(false));
         backend.start(mixer, Arc::clone(&error_flag))?;
@@ -220,6 +222,7 @@ impl AudioEngine {
         }
 
         self.supervisor.stop();
+        self.control.stop_stream_worker();
         self.control.poll_feedback(&mut scratch_events);
     }
 }
@@ -258,6 +261,10 @@ impl OfflineAudioEngine {
         self.backend.render_frames(out_interleaved_stereo);
     }
 
+    pub fn pump_streams(&self) -> usize {
+        self.control.pump_streams()
+    }
+
     pub fn poll_feedback(&mut self, out_events: &mut Vec<AudioControlEvent>) {
         self.control.poll_feedback(out_events);
     }
@@ -283,6 +290,10 @@ impl NullAudioEngine {
 
     pub fn step_frames(&mut self, frames: usize) {
         self.backend.step_frames(frames);
+    }
+
+    pub fn pump_streams(&self) -> usize {
+        self.control.pump_streams()
     }
 
     pub fn poll_feedback(&mut self, out_events: &mut Vec<AudioControlEvent>) {

@@ -6,7 +6,8 @@ pub mod components;
 pub mod system;
 
 pub use asset::{
-    AudioClipAsset, AudioClipAssetLoader, DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip,
+    AudioClipAsset, AudioClipAssetLoader, AudioStreamAsset, AudioStreamAssetLoader,
+    DEFAULT_MAX_RESIDENT_CLIP_BYTES, DecodedAudioClip, DecodedAudioStream,
 };
 pub use components::{
     AudioListener, AudioSource, AudioTimeDomain, TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE,
