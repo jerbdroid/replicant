@@ -25,6 +25,7 @@ pub struct CommandContext {
     pub debug_occluders_enabled: bool,
     pub debug_lights_enabled: bool,
     pub debug_cameras_enabled: bool,
+    pub debug_audio_enabled: bool,
     pub format_on_save: bool,
     pub is_3d_viewport: bool,
     pub hierarchy_open: bool,
@@ -295,6 +296,13 @@ const COMMANDS: &[PaletteCommand] = &[
         label: "Toggle Camera Frame Gizmos",
         shortcut: None,
         when: CommandWhen::ProjectEditMode,
+    },
+    PaletteCommand {
+        id: "viewport.toggle_audio_gizmos",
+        category: "Viewport",
+        label: "Toggle Audio Debug Gizmos",
+        shortcut: None,
+        when: CommandWhen::HasProject,
     },
     PaletteCommand {
         id: "viewport.reset_camera",
@@ -617,6 +625,11 @@ fn command_detail(cmd: &PaletteCommand, ctx: &CommandContext) -> Option<String> 
             "Currently: Hidden".to_string()
         }),
         "viewport.toggle_camera_gizmos" => Some(if ctx.debug_cameras_enabled {
+            "Currently: Shown".to_string()
+        } else {
+            "Currently: Hidden".to_string()
+        }),
+        "viewport.toggle_audio_gizmos" => Some(if ctx.debug_audio_enabled {
             "Currently: Shown".to_string()
         } else {
             "Currently: Hidden".to_string()

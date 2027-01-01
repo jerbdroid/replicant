@@ -138,6 +138,7 @@ pub enum DebugGizmoCategory {
     LightOccluders,
     Lights,
     Cameras,
+    Audio,
 }
 
 /// Scope for debug gizmo settings (Edit or Play override targeting).
@@ -161,6 +162,8 @@ pub struct DebugGizmoOverrides {
     /// Edit-mode-only (`Camera2d` frame previews are never shown in Play mode).
     #[serde(default)]
     pub cameras: Option<bool>,
+    #[serde(default)]
+    pub audio: Option<bool>,
 }
 
 impl DebugGizmoOverrides {
@@ -171,6 +174,7 @@ impl DebugGizmoOverrides {
             && self.light_occluders.is_none()
             && self.lights.is_none()
             && self.cameras.is_none()
+            && self.audio.is_none()
     }
 
     #[must_use]
@@ -181,6 +185,7 @@ impl DebugGizmoOverrides {
             DebugGizmoCategory::LightOccluders => self.light_occluders,
             DebugGizmoCategory::Lights => self.lights,
             DebugGizmoCategory::Cameras => self.cameras,
+            DebugGizmoCategory::Audio => self.audio,
         }
     }
 
@@ -191,6 +196,7 @@ impl DebugGizmoOverrides {
             DebugGizmoCategory::LightOccluders => self.light_occluders = value,
             DebugGizmoCategory::Lights => self.lights = value,
             DebugGizmoCategory::Cameras => self.cameras = value,
+            DebugGizmoCategory::Audio => self.audio = value,
         }
     }
 }
@@ -203,6 +209,7 @@ pub struct ResolvedDebugGizmos {
     pub light_occluders: bool,
     pub lights: bool,
     pub cameras: bool,
+    pub audio: bool,
 }
 
 /// Shared debug gizmo preferences with optional independent Edit / Play overrides.
@@ -223,6 +230,9 @@ pub struct DebugGizmoPrefs {
     /// `Camera2d` viewport frame preview toggle (Edit mode only).
     #[serde(default = "default_true")]
     pub cameras: bool,
+    /// Shared spatial `AudioSource` / `AudioListener` gizmo toggle.
+    #[serde(default)]
+    pub audio: bool,
     /// Optional Edit-mode overrides (`None` inherits the shared value).
     #[serde(default)]
     pub edit_overrides: DebugGizmoOverrides,
@@ -243,6 +253,7 @@ impl Default for DebugGizmoPrefs {
             light_occluders: true,
             lights: true,
             cameras: true,
+            audio: false,
             edit_overrides: DebugGizmoOverrides::default(),
             play_overrides: DebugGizmoOverrides::default(),
         }
@@ -258,6 +269,7 @@ impl DebugGizmoPrefs {
             DebugGizmoCategory::LightOccluders => self.light_occluders,
             DebugGizmoCategory::Lights => self.lights,
             DebugGizmoCategory::Cameras => self.cameras,
+            DebugGizmoCategory::Audio => self.audio,
         }
     }
 
@@ -268,6 +280,7 @@ impl DebugGizmoPrefs {
             DebugGizmoCategory::LightOccluders => self.light_occluders = enabled,
             DebugGizmoCategory::Lights => self.lights = enabled,
             DebugGizmoCategory::Cameras => self.cameras = enabled,
+            DebugGizmoCategory::Audio => self.audio = enabled,
         }
     }
 
@@ -320,12 +333,18 @@ impl DebugGizmoPrefs {
             }
             DebugGizmoMode::Play => false,
         };
+        let audio = master
+            && match ov.audio {
+                Some(v) => v,
+                None => self.audio,
+            };
         ResolvedDebugGizmos {
             enabled: master,
             colliders,
             light_occluders,
             lights,
             cameras,
+            audio,
         }
     }
 
@@ -792,11 +811,17 @@ mod tests {
         let mut prefs = DebugGizmoPrefs::default();
         assert_eq!(prefs.resolve(DebugGizmoMode::Edit).cameras, true);
         assert_eq!(prefs.resolve(DebugGizmoMode::Play).cameras, false);
+        assert_eq!(prefs.resolve(DebugGizmoMode::Edit).audio, false);
+        assert_eq!(prefs.resolve(DebugGizmoMode::Play).audio, false);
 
         // Shared toggle affects both modes unless overridden.
         prefs.set_shared(DebugGizmoCategory::LightOccluders, false);
         assert!(!prefs.resolve(DebugGizmoMode::Edit).light_occluders);
         assert!(!prefs.resolve(DebugGizmoMode::Play).light_occluders);
+
+        prefs.set_shared(DebugGizmoCategory::Audio, true);
+        assert!(prefs.resolve(DebugGizmoMode::Edit).audio);
+        assert!(prefs.resolve(DebugGizmoMode::Play).audio);
 
         // Override turns occluders back on in Play only.
         prefs
@@ -812,7 +837,13 @@ mod tests {
             .overrides_mut(DebugGizmoMode::Play)
             .set(DebugGizmoCategory::Master, Some(false));
         let play = prefs.resolve(DebugGizmoMode::Play);
-        assert!(!play.enabled && !play.colliders && !play.light_occluders && !play.lights);
+        assert!(
+            !play.enabled
+                && !play.colliders
+                && !play.light_occluders
+                && !play.lights
+                && !play.audio
+        );
 
         // Legacy session JSON with `show_colliders_in_play: false` migrates into play override.
         let dir = temp_dir("legacy_gizmos");

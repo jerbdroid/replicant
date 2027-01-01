@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use cerberus::ecs::World;
+use cerberus::ecs::{Entity, World};
 use cerberus::events::{EventReader, Events};
 use cerberus::scheduler::ResMut;
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use replicant_app::{
     App, AppError, IntoSystemConfigs, Plugin, PostUpdateSet, PreUpdateSet, ScheduleLabel, Time,
 };
@@ -24,7 +24,12 @@ use crate::audio::{
 };
 use crate::console::{CVarRegistry, CVarValue, CommandRegistry};
 use crate::plugins::debug_draw::DebugDraw;
-use crate::scene::{GlobalTransform, SceneEvent, SceneId, SceneMember, SvgAnimEventQueue};
+use crate::plugins::ViewportScale;
+use crate::scene::scene_2d::prefer_active_camera_2d;
+use crate::scene::{
+    Camera2d, EditorVisibilityFilter, GlobalTransform, SceneEvent, SceneId, SceneMember,
+    SvgAnimEventQueue, camera_is_visible, entity_visible_to_view,
+};
 
 /// Optional resource mapping semantic SVG animation event names (e.g. `"footstep"`) to
 /// audio clip or `.rcue.ron` cue paths (e.g. `"audio/footstep.rcue.ron"`).
@@ -385,8 +390,53 @@ pub fn audio_sync_system(world: &mut World) {
     world.insert_resource(audio);
 }
 
-/// Renders spatial attenuation gizmos (`ref_distance` green, `max_distance` orange) and
-/// active [`AudioListener`] orientation via [`DebugDraw`] when `audio.debug_draw` is enabled.
+fn find_active_camera_2d_in_world(world: &World) -> Option<(Entity, Camera2d, GlobalTransform)> {
+    let mut active_cam: Option<(Entity, Camera2d, GlobalTransform)> = None;
+    for combo in world.combos() {
+        if combo.entities.is_empty()
+            || !world.combo_has::<Camera2d>(combo.combo_id)
+            || !world.combo_has::<GlobalTransform>(combo.combo_id)
+        {
+            continue;
+        }
+        for &entity in &combo.entities {
+            let Some(cam) = world.get::<Camera2d>(entity) else {
+                continue;
+            };
+            let member = world.get::<SceneMember>(entity);
+            if !cam.active || !camera_is_visible(member) {
+                continue;
+            }
+            let Some(tf) = world.get::<GlobalTransform>(entity) else {
+                continue;
+            };
+            let current = active_cam.as_ref().map(|(e, c, _)| (*e, c));
+            if prefer_active_camera_2d(current, (entity, cam)) {
+                active_cam = Some((entity, cam.clone(), *tf));
+            }
+        }
+    }
+    active_cam
+}
+
+fn draw_diamond_2d(dd: &mut DebugDraw, center: Vec2, half: f32, color: Color) {
+    let top = center + Vec2::new(0.0, -half);
+    let right = center + Vec2::new(half, 0.0);
+    let bottom = center + Vec2::new(0.0, half);
+    let left = center + Vec2::new(-half, 0.0);
+    dd.line_2d(top, right, color);
+    dd.line_2d(right, bottom, color);
+    dd.line_2d(bottom, left, color);
+    dd.line_2d(left, top, color);
+}
+
+/// Renders spatial attenuation gizmos (`ref_distance` green, `max_distance` orange),
+/// non-spatial source markers, and active [`AudioListener`] orientation via [`DebugDraw`]
+/// when `audio.debug_draw` is enabled.
+///
+/// When an active [`Camera2d`] is present (2D viewport / 2D game), gizmos are projected
+/// into logical screen space (`DebugSpace::Screen`) so they render without a 3D `Camera`.
+/// Otherwise, gizmos are emitted in 3D world space (`DebugSpace::World`).
 pub fn audio_debug_draw_system(world: &mut World) {
     let enabled = world
         .resource::<AudioSystem>()
@@ -402,9 +452,23 @@ pub fn audio_debug_draw_system(world: &mut World) {
         .sanitized()
         .units_per_meter;
 
-    let mut circles_2d: Vec<(Vec3, f32, Color)> = Vec::new();
+    let active_cam_2d = find_active_camera_2d_in_world(world);
+    let inv_dpi = 1.0
+        / world
+            .resource::<ViewportScale>()
+            .map_or(1.0, |s| s.scale_factor.max(0.001));
+    let vis_filter = world.resource::<EditorVisibilityFilter>().cloned();
+
+    let max_color = Color::rgba(255, 153, 25, 255);
+    let non_spatial_color = Color::rgba(255, 153, 25, 220);
+
+    let mut markers_2d: Vec<(Vec2, f32, Color)> = Vec::new();
+    let mut circles_screen: Vec<(Vec2, f32, Color)> = Vec::new();
+    let mut lines_screen: Vec<(Vec2, Vec2, Color)> = Vec::new();
+
+    let mut circles_3d_flat: Vec<(Vec3, f32, Color)> = Vec::new();
     let mut spheres_3d: Vec<(Vec3, f32, Color)> = Vec::new();
-    let mut arrows: Vec<(Vec3, Vec3, Color)> = Vec::new();
+    let mut arrows_3d: Vec<(Vec3, Vec3, Color)> = Vec::new();
 
     for combo in world.combos() {
         if combo.entities.is_empty() {
@@ -415,26 +479,64 @@ pub fn audio_debug_draw_system(world: &mut World) {
                 let Some(src) = world.get::<AudioSource>(entity) else {
                     continue;
                 };
+                let member = world.get::<SceneMember>(entity);
+                if let Some((_, ref cam, _)) = active_cam_2d
+                    && !entity_visible_to_view(entity, member, cam.render_layers, vis_filter.as_ref())
+                {
+                    continue;
+                }
                 let pos = world
                     .get::<GlobalTransform>(entity)
                     .map_or(Vec3::ZERO, GlobalTransform::translation);
-                match src.spatial {
-                    SpatialMode::NonSpatial => {}
-                    SpatialMode::Spatial2d(s) => {
-                        circles_2d.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
-                        circles_2d.push((
-                            pos,
-                            s.max_distance * units_per_meter,
-                            Color::rgba(255, 153, 25, 255),
-                        ));
+
+                if let Some((_, ref cam, ref cam_tf)) = active_cam_2d {
+                    let logical_ppu = cam.effective_ppu() * inv_dpi;
+                    let center = cam.world_to_screen(cam_tf, pos.truncate()) * inv_dpi;
+                    match src.spatial {
+                        SpatialMode::NonSpatial => {
+                            markers_2d.push((center, 6.0, non_spatial_color));
+                            circles_screen.push((center, 10.0, non_spatial_color));
+                        }
+                        SpatialMode::Spatial2d(s) => {
+                            markers_2d.push((center, 5.0, Color::GREEN));
+                            circles_screen.push((
+                                center,
+                                s.ref_distance * units_per_meter * logical_ppu,
+                                Color::GREEN,
+                            ));
+                            circles_screen.push((
+                                center,
+                                s.max_distance * units_per_meter * logical_ppu,
+                                max_color,
+                            ));
+                        }
+                        SpatialMode::Spatial3d(s) => {
+                            markers_2d.push((center, 5.0, Color::GREEN));
+                            circles_screen.push((
+                                center,
+                                s.ref_distance * units_per_meter * logical_ppu,
+                                Color::GREEN,
+                            ));
+                            circles_screen.push((
+                                center,
+                                s.max_distance * units_per_meter * logical_ppu,
+                                max_color,
+                            ));
+                        }
                     }
-                    SpatialMode::Spatial3d(s) => {
-                        spheres_3d.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
-                        spheres_3d.push((
-                            pos,
-                            s.max_distance * units_per_meter,
-                            Color::rgba(255, 153, 25, 255),
-                        ));
+                } else {
+                    match src.spatial {
+                        SpatialMode::NonSpatial => {
+                            spheres_3d.push((pos, 0.15 * units_per_meter, non_spatial_color));
+                        }
+                        SpatialMode::Spatial2d(s) => {
+                            circles_3d_flat.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
+                            circles_3d_flat.push((pos, s.max_distance * units_per_meter, max_color));
+                        }
+                        SpatialMode::Spatial3d(s) => {
+                            spheres_3d.push((pos, s.ref_distance * units_per_meter, Color::GREEN));
+                            spheres_3d.push((pos, s.max_distance * units_per_meter, max_color));
+                        }
                     }
                 }
             }
@@ -447,6 +549,12 @@ pub fn audio_debug_draw_system(world: &mut World) {
                 if !listener.enabled {
                     continue;
                 }
+                let member = world.get::<SceneMember>(entity);
+                if let Some((_, ref cam, _)) = active_cam_2d
+                    && !entity_visible_to_view(entity, member, cam.render_layers, vis_filter.as_ref())
+                {
+                    continue;
+                }
                 let tf = world
                     .get::<GlobalTransform>(entity)
                     .copied()
@@ -455,20 +563,46 @@ pub fn audio_debug_draw_system(world: &mut World) {
                 let mat = tf.to_mat4();
                 let fwd = (-mat.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
                 let right = mat.x_axis.truncate().normalize_or(Vec3::X);
-                arrows.push((pos, pos + fwd * (1.5 * units_per_meter), Color::CYAN));
-                arrows.push((pos, pos + right * (1.0 * units_per_meter), Color::YELLOW));
+
+                if let Some((_, ref cam, ref cam_tf)) = active_cam_2d {
+                    let project = |p: Vec2| cam.world_to_screen(cam_tf, p) * inv_dpi;
+                    let center = project(pos.truncate());
+                    markers_2d.push((center, 6.0, Color::CYAN));
+                    let fwd_end = project((pos + fwd * (1.5 * units_per_meter)).truncate());
+                    if (fwd_end - center).length() > 1.0 {
+                        lines_screen.push((center, fwd_end, Color::CYAN));
+                    }
+                    let right_end = project((pos + right * (1.0 * units_per_meter)).truncate());
+                    if (right_end - center).length() > 1.0 {
+                        lines_screen.push((center, right_end, Color::YELLOW));
+                    }
+                } else {
+                    arrows_3d.push((pos, pos + fwd * (1.5 * units_per_meter), Color::CYAN));
+                    arrows_3d.push((pos, pos + right * (1.0 * units_per_meter), Color::YELLOW));
+                }
             }
         }
     }
 
     if let Some(dd) = world.resource_mut::<DebugDraw>() {
-        for (center, radius, color) in circles_2d {
+        for (center, half, color) in markers_2d {
+            draw_diamond_2d(dd, center, half, color);
+        }
+        for (center, radius, color) in circles_screen {
+            if radius > 1.0 {
+                dd.circle_2d(center, radius, color);
+            }
+        }
+        for (start, end, color) in lines_screen {
+            dd.line_2d(start, end, color);
+        }
+        for (center, radius, color) in circles_3d_flat {
             dd.circle(center, Vec3::Z, radius, color);
         }
         for (center, radius, color) in spheres_3d {
             dd.sphere(center, radius, color);
         }
-        for (start, end, color) in arrows {
+        for (start, end, color) in arrows_3d {
             dd.arrow(start, end, color);
         }
     }

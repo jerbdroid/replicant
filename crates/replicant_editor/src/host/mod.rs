@@ -2825,6 +2825,10 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(cfg) = world.resource_mut::<PointLightDebugConfig>() {
             cfg.enabled = resolved.lights;
         }
+        Self::apply_bool_cvar(world, "audio.debug_draw", resolved.audio);
+        if let Some(audio) = world.resource_mut::<AudioSystem>() {
+            audio.debug_draw_enabled = resolved.audio;
+        }
         if let Some(gizmo) = world.resource_mut::<EditorGizmoState>() {
             gizmo.show_camera_gizmos = resolved.cameras;
             gizmo.show_selected_occluder_highlight = resolved.light_occluders;
@@ -9256,28 +9260,33 @@ mod tests {
                 w.resource::<LightOccluderDebugConfig>().unwrap().enabled,
                 w.resource::<PointLightDebugConfig>().unwrap().enabled,
                 w.resource::<EditorGizmoState>().unwrap().show_camera_gizmos,
+                w.resource::<AudioSystem>().unwrap().debug_draw_enabled,
             )
         };
 
-        assert_eq!(flags(&host), (true, true, true, true));
+        assert_eq!(flags(&host), (true, true, true, true, false));
 
         // Shared toggle updates current mode immediately and propagates to Play mode.
         host.set_debug_gizmo_shared(DebugGizmoCategory::LightOccluders, false);
-        assert_eq!(flags(&host), (true, false, true, true));
+        assert_eq!(flags(&host), (true, false, true, true, false));
 
-        // Play override turns lights off in Play only.
+        host.set_debug_gizmo_shared(DebugGizmoCategory::Audio, true);
+        assert_eq!(flags(&host), (true, false, true, true, true));
+
+        // Play override turns lights and audio off in Play only.
         host.set_debug_gizmo_override(DebugGizmoMode::Play, DebugGizmoCategory::Lights, Some(false));
-        assert_eq!(flags(&host), (true, false, true, true));
+        host.set_debug_gizmo_override(DebugGizmoMode::Play, DebugGizmoCategory::Audio, Some(false));
+        assert_eq!(flags(&host), (true, false, true, true, true));
 
         host.enter_play_mode().expect("enter_play_mode");
-        assert_eq!(flags(&host), (true, false, false, false));
+        assert_eq!(flags(&host), (true, false, false, false, false));
 
-        // Clearing Play overrides restores inheritance from Shared (lights back on, occluders still off).
+        // Clearing Play overrides restores inheritance from Shared (lights & audio back on, occluders still off).
         host.clear_debug_gizmo_overrides(DebugGizmoMode::Play);
-        assert_eq!(flags(&host), (true, false, true, false));
+        assert_eq!(flags(&host), (true, false, true, false, true));
 
         host.stop_play_mode().expect("stop_play_mode");
-        assert_eq!(flags(&host), (true, false, true, true));
+        assert_eq!(flags(&host), (true, false, true, true, true));
 
         host.shutdown();
     }

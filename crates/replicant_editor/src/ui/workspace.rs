@@ -1617,6 +1617,7 @@ impl EditorWorkspace {
             debug_occluders_enabled: eff_gizmos.light_occluders,
             debug_lights_enabled: eff_gizmos.lights,
             debug_cameras_enabled: eff_gizmos.cameras,
+            debug_audio_enabled: eff_gizmos.audio,
             format_on_save,
             is_3d_viewport: h.viewport_mode() == ViewportMode::Mode3D,
             hierarchy_open: self.left_panel == Some(LeftDockPanel::Hierarchy),
@@ -1761,6 +1762,9 @@ impl EditorWorkspace {
             }
             "viewport.toggle_camera_gizmos" => {
                 self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Cameras, cx);
+            }
+            "viewport.toggle_audio_gizmos" => {
+                self.toggle_debug_gizmo_in_active_mode(DebugGizmoCategory::Audio, cx);
             }
             "viewport.reset_camera" => {
                 self.host.borrow_mut().reset_camera();
@@ -4072,6 +4076,14 @@ impl EditorWorkspace {
                 DebugGizmoCategory::Lights,
                 cx,
             ))
+            .child(render_row(
+                "gizmo-row-audio",
+                "gizmo-reset-audio",
+                "Audio",
+                Some(0xff9919),
+                DebugGizmoCategory::Audio,
+                cx,
+            ))
             .when(show_cameras_row, |el| {
                 el.child(render_row(
                     "gizmo-row-cameras",
@@ -4111,10 +4123,20 @@ impl EditorWorkspace {
     }
 
     fn render_play_config_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (show_colliders_in_play, show_light_occluders_in_play, show_lights_in_play) = {
+        let (
+            show_colliders_in_play,
+            show_light_occluders_in_play,
+            show_lights_in_play,
+            show_audio_in_play,
+        ) = {
             let h = self.host.borrow();
             let resolved = h.debug_gizmo_prefs().resolve(DebugGizmoMode::Play);
-            (resolved.colliders, resolved.light_occluders, resolved.lights)
+            (
+                resolved.colliders,
+                resolved.light_occluders,
+                resolved.lights,
+                resolved.audio,
+            )
         };
         let right_offset = if cfg!(target_os = "windows") || cfg!(target_os = "linux") {
             px(144.0)
@@ -4232,6 +4254,26 @@ impl EditorWorkspace {
                     this.host.borrow_mut().set_debug_gizmo_override(
                         DebugGizmoMode::Play,
                         DebugGizmoCategory::Lights,
+                        Some(!current),
+                    );
+                    this.sync_debug_gizmos_session();
+                    this.notify_all(cx);
+                }),
+                cx,
+            ))
+            .child(render_toggle_row(
+                "play-config-show-audio",
+                "Show Audio Debug",
+                show_audio_in_play,
+                Box::new(|this, cx| {
+                    let current = this
+                        .host
+                        .borrow()
+                        .debug_gizmo_prefs()
+                        .resolve_raw(DebugGizmoMode::Play, DebugGizmoCategory::Audio);
+                    this.host.borrow_mut().set_debug_gizmo_override(
+                        DebugGizmoMode::Play,
+                        DebugGizmoCategory::Audio,
                         Some(!current),
                     );
                     this.sync_debug_gizmos_session();

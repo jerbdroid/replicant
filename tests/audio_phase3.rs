@@ -193,6 +193,62 @@ fn audio_debug_draw_cvar_draws_spatial_gizmos() {
             .debug_draw_enabled
     );
     assert!(built.world().contains_resource::<DebugDraw>());
+    replicant::plugins::audio_debug_draw_system(built.world_mut());
+    assert!(built.world().resource::<DebugDraw>().unwrap().segment_count() > 0);
+    built.shutdown().unwrap();
+}
+
+#[test]
+fn audio_debug_draw_2d_projects_to_screen_space_for_spatial_and_non_spatial() {
+    use replicant::audio_core::Spatial2dSettings;
+    use replicant::scene::Camera2d;
+
+    let mut app = App::new();
+    app.add_plugins(
+        MinimalPlugins
+            .set(TaskPoolPlugin::with_threads(Some(1)))
+            .set(AssetPlugin::inline())
+            .add(ConsolePlugin {
+                install_logger: false,
+                ..ConsolePlugin::default()
+            })
+            .add(DebugDrawPlugin::default())
+            .add(AudioPlugin::headless()),
+    );
+
+    let cam = spawn_spatial(app.world_mut(), Transform::IDENTITY);
+    app.world_mut().add_component(cam, Camera2d::default()).unwrap();
+
+    let non_spatial = spawn_spatial(app.world_mut(), Transform::from_xyz(0.0, 0.0, 0.0));
+    app.world_mut()
+        .add_component(
+            non_spatial,
+            AudioSource::new("audio/ui.wav").with_play_on_spawn(false),
+        )
+        .unwrap();
+
+    let spatial = spawn_spatial(app.world_mut(), Transform::from_xyz(2.0, 1.0, 0.0));
+    app.world_mut()
+        .add_component(
+            spatial,
+            AudioSource::new("audio/sfx.wav")
+                .with_play_on_spawn(false)
+                .with_spatial(SpatialMode::Spatial2d(Spatial2dSettings::default())),
+        )
+        .unwrap();
+
+    let listener = spawn_spatial(app.world_mut(), Transform::IDENTITY);
+    app.world_mut()
+        .add_component(listener, AudioListener::new_2d())
+        .unwrap();
+
+    let mut built = app.build().unwrap();
+    built.run_startup().unwrap();
+    execute_command_line(built.world_mut(), "audio.debug_draw true");
+    built.update_with_delta(Duration::from_millis(16)).unwrap();
+    replicant::plugins::audio_debug_draw_system(built.world_mut());
+
+    assert!(built.world().resource::<DebugDraw>().unwrap().segment_count() > 0);
     built.shutdown().unwrap();
 }
 
