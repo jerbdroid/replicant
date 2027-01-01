@@ -226,6 +226,7 @@ enum PendingEditorPreviewKind {
 
 struct PendingEditorPreview {
     kind: PendingEditorPreviewKind,
+    params: VoiceParams,
     remaining_wait_secs: f32,
 }
 
@@ -447,6 +448,27 @@ impl AudioSystem {
         spatial: SpatialSourceState,
         priority: u8,
     ) -> Result<Option<AudioRequestId>, AudioError> {
+        self.play_cue_handle_with_params(
+            server,
+            handle,
+            group,
+            VoiceParams::default(),
+            spatial,
+            priority,
+        )
+    }
+
+    /// Triggers a loaded [`SoundCueAsset`] while applying caller [`VoiceParams`] (volume and
+    /// pitch scale the cue's randomized roll; `pan` applies when non-spatial).
+    pub fn play_cue_handle_with_params(
+        &mut self,
+        server: &AssetServer,
+        handle: &Handle<SoundCueAsset>,
+        group: AudioGroupId,
+        params: VoiceParams,
+        spatial: SpatialSourceState,
+        priority: u8,
+    ) -> Result<Option<AudioRequestId>, AudioError> {
         let cue = server
             .get(handle.id())
             .ok_or(AudioError::InvalidResource(AudioResourceHandle::INVALID))?;
@@ -491,8 +513,25 @@ impl AudioSystem {
             }
         };
 
-        let vol = lerp_rng(cue.volume_range.0, cue.volume_range.1, &mut self.cue_rng_state);
-        let pitch = lerp_rng(cue.pitch_range.0, cue.pitch_range.1, &mut self.cue_rng_state);
+        let base_vol = if params.volume.is_finite() {
+            params.volume.max(0.0)
+        } else {
+            1.0
+        };
+        let base_pitch = if params.pitch.is_finite() && params.pitch > 0.0 {
+            params.pitch
+        } else {
+            1.0
+        };
+        let pan = if params.pan.is_finite() {
+            params.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let vol = lerp_rng(cue.volume_range.0, cue.volume_range.1, &mut self.cue_rng_state) * base_vol;
+        let pitch = (lerp_rng(cue.pitch_range.0, cue.pitch_range.1, &mut self.cue_rng_state)
+            * base_pitch)
+            .clamp(0.05, 8.0);
         let clip_handle = cue.clips[chosen_idx].clone();
         let bus = cue.bus;
 
@@ -504,7 +543,7 @@ impl AudioSystem {
             VoiceParams {
                 volume: vol,
                 pitch,
-                pan: 0.0,
+                pan,
             },
             spatial,
             false,
@@ -647,6 +686,17 @@ impl AudioSystem {
         server: &AssetServer,
         path: &str,
     ) -> Result<Option<AudioRequestId>, AudioError> {
+        self.play_editor_preview_with_params(server, path, VoiceParams::default())
+    }
+
+    /// Auditions an audio asset (clip or `.rcue.ron` cue) with explicit [`VoiceParams`] in the
+    /// isolated `EditorPreview` group routed to `AudioBusId::UI`.
+    pub fn play_editor_preview_with_params(
+        &mut self,
+        server: &AssetServer,
+        path: &str,
+        params: VoiceParams,
+    ) -> Result<Option<AudioRequestId>, AudioError> {
         self.stop_editor_preview();
         let lower = path.to_ascii_lowercase();
         let group = self.editor_preview_group;
@@ -663,10 +713,11 @@ impl AudioSystem {
                 {
                     log::warn!("[audio] editor preview cue '{path}' has no clips");
                 }
-                let played = self.play_cue_handle(
+                let played = self.play_cue_handle_with_params(
                     server,
                     &handle,
                     group,
+                    params,
                     SpatialSourceState::default(),
                     250,
                 )?;
@@ -679,6 +730,7 @@ impl AudioSystem {
             } else {
                 self.pending_editor_preview = Some(PendingEditorPreview {
                     kind: PendingEditorPreviewKind::Cue(handle),
+                    params,
                     remaining_wait_secs: 5.0,
                 });
                 None
@@ -693,13 +745,14 @@ impl AudioSystem {
                     &handle,
                     group,
                     AudioBusId::UI,
-                    VoiceParams::default(),
+                    params,
                     false,
                     250,
                 )?)
             } else {
                 self.pending_editor_preview = Some(PendingEditorPreview {
                     kind: PendingEditorPreviewKind::Clip(handle),
+                    params,
                     remaining_wait_secs: 5.0,
                 });
                 None
@@ -1274,7 +1327,7 @@ impl AudioSystem {
                         &handle,
                         group,
                         AudioBusId::UI,
-                        VoiceParams::default(),
+                        pending.params,
                         false,
                         250,
                     ) {
@@ -1285,10 +1338,11 @@ impl AudioSystem {
                     }
                 }
                 PendingEditorPreviewKind::Cue(handle) => {
-                    match self.play_cue_handle(
+                    match self.play_cue_handle_with_params(
                         server,
                         &handle,
                         group,
+                        pending.params,
                         SpatialSourceState::default(),
                         250,
                     ) {
@@ -1518,10 +1572,11 @@ impl AudioSystem {
                             if !cue.clips.iter().all(|c| server.get(c.id()).is_some()) {
                                 continue;
                             }
-                            if let Ok(Some(req_id)) = self.play_cue_handle(
+                            if let Ok(Some(req_id)) = self.play_cue_handle_with_params(
                                 server,
                                 h,
                                 group,
+                                params,
                                 spatial,
                                 source.priority,
                             ) && let Some(rt) = self.entity_sources.get_mut(&entity)

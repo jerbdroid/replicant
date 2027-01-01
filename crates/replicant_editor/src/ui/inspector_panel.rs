@@ -9238,6 +9238,7 @@ impl InspectorPanel {
         // --- Inline Play / Stop preview controls ---
         let preview_active = self.host.borrow().is_audio_preview_active();
         let play_path = source.path.clone();
+        let preview_params = source.effective_voice_params(1.0);
         let can_play = !play_path.trim().is_empty();
         card = card.child(
             div()
@@ -9260,7 +9261,11 @@ impl InspectorPanel {
                         if trimmed.is_empty() {
                             return;
                         }
-                        if let Err(err) = this.host.borrow_mut().audio_preview_play(trimmed) {
+                        if let Err(err) = this
+                            .host
+                            .borrow_mut()
+                            .audio_preview_play_with_params(trimmed, preview_params)
+                        {
                             log::error!("Failed to preview audio '{trimmed}': {err}");
                         }
                         cx.emit(EditorChanged);

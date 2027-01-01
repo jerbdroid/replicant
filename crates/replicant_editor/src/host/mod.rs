@@ -7219,6 +7219,16 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
 
     /// Auditions an audio asset in the isolated `EditorPreview` group.
     pub fn audio_preview_play(&mut self, asset_path: &str) -> Result<(), String> {
+        self.audio_preview_play_with_params(asset_path, replicant::audio_core::VoiceParams::default())
+    }
+
+    /// Auditions an audio asset with explicit [`replicant::audio_core::VoiceParams`] in the
+    /// isolated `EditorPreview` group.
+    pub fn audio_preview_play_with_params(
+        &mut self,
+        asset_path: &str,
+        params: replicant::audio_core::VoiceParams,
+    ) -> Result<(), String> {
         let Some(app) = self.app.as_mut() else {
             return Err("engine host is not initialized".to_string());
         };
@@ -7228,7 +7238,7 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         };
         let res = if let Some(server) = world.resource::<AssetServer>() {
             audio
-                .play_editor_preview(server, asset_path)
+                .play_editor_preview_with_params(server, asset_path, params)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         } else {
