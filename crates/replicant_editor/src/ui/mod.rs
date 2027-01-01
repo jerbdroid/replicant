@@ -11,6 +11,7 @@ pub mod inspector_panel;
 pub mod key_map;
 pub mod quick_input;
 pub mod script_editor_panel;
+pub mod sound_cue_editor_panel;
 pub mod svg_anim_panel;
 pub mod title_bar;
 pub mod viewport_panel;
@@ -39,6 +40,14 @@ pub struct OpenSvgAnimFile(pub PathBuf);
 #[derive(Debug, Clone)]
 pub struct SvgAnimAssetsSaved(pub Vec<PathBuf>);
 
+/// GPUI event emitted when a panel requests opening a `.rcue.ron` or `.rcue` file in the Sound Cue editor.
+#[derive(Debug, Clone)]
+pub struct OpenSoundCueFile(pub PathBuf);
+
+/// GPUI event emitted when the Sound Cue editor creates or saves `.rcue.ron` files to disk.
+#[derive(Debug, Clone)]
+pub struct SoundCueAssetsSaved(pub Vec<PathBuf>);
+
 /// GPUI event emitted when a script file is renamed on disk.
 #[derive(Debug, Clone)]
 pub struct ScriptFileRenamed {
@@ -56,6 +65,7 @@ pub use quick_input::{
     QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
 };
 pub use script_editor_panel::ScriptEditorPanel;
+pub use sound_cue_editor_panel::SoundCueEditorPanel;
 pub use svg_anim_panel::{
     SvgAnimStudioPanel, SvgComponentInspectorPanel, SvgComponentsPanel, SvgDopesheetPanel,
 };

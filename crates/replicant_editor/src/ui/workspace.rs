@@ -32,7 +32,8 @@ use crate::project::{
 use crate::ui::assets::{
     ICON_ASSETS, ICON_CODE, ICON_CONSOLE, ICON_GIZMOS, ICON_GRID, ICON_HIERARCHY, ICON_INPUT,
     ICON_INSPECTOR, ICON_LOCAL, ICON_MODE_2D, ICON_MODE_3D, ICON_MOVE, ICON_REPLICANT_LOGO,
-    ICON_ROTATE, ICON_SCALE, ICON_SCENE, ICON_SELECT, ICON_SIZE, ICON_SPLIT, ICON_WORLD,
+    ICON_ROTATE, ICON_SCALE, ICON_SCENE, ICON_SELECT, ICON_SIZE, ICON_SLIDERS, ICON_SPLIT,
+    ICON_WORLD,
 };
 use crate::ui::cursor::{CursorBlink, render_block_cursor};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
@@ -48,8 +49,9 @@ use crate::ui::title_bar::{
 use crate::ui::{
     ActionMapEditorPanel, AssetBrowserPanel, AudioMixerPanel, ConsolePanel, EditorChanged,
     HierarchyContextMenuRequest, HierarchyPanel, InspectorPanel, OpenInputMapFile, OpenScriptFile,
-    OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel, QuickPickBadge, QuickPickItem, QuickPickRow,
-    ScriptEditorPanel, ScriptFileRenamed, ScriptsContextMenuRequest, SvgAnimAssetsSaved,
+    OpenSoundCueFile, OpenSvgAnimFile, QuickInputEvent, QuickInputMode, QuickInputPanel,
+    QuickPickBadge, QuickPickItem, QuickPickRow, ScriptEditorPanel, ScriptFileRenamed,
+    ScriptsContextMenuRequest, SoundCueAssetsSaved, SoundCueEditorPanel, SvgAnimAssetsSaved,
     SvgAnimStudioPanel,
     SvgComponentInspectorPanel, SvgComponentsPanel, SvgDopesheetPanel,
     TitleBar, TitleBarAction, TopMenu, ViewportPanel,
@@ -83,6 +85,7 @@ enum CenterViewMode {
     Split,
     InputMap,
     SvgAnim,
+    SoundCue,
 }
 
 impl CenterViewMode {
@@ -93,6 +96,7 @@ impl CenterViewMode {
             Self::Split => "split",
             Self::InputMap => "input_map",
             Self::SvgAnim => "svg_anim",
+            Self::SoundCue => "sound_cue",
         }
     }
 
@@ -102,6 +106,7 @@ impl CenterViewMode {
             "split" => Self::Split,
             "input_map" => Self::InputMap,
             "svg_anim" => Self::SvgAnim,
+            "sound_cue" => Self::SoundCue,
             _ => Self::Scene,
         }
     }
@@ -245,6 +250,7 @@ pub struct EditorWorkspace {
     viewport: Entity<ViewportPanel>,
     script_editor: Entity<ScriptEditorPanel>,
     action_map_editor: Entity<ActionMapEditorPanel>,
+    sound_cue_editor: Entity<SoundCueEditorPanel>,
     svg_anim_studio: Entity<SvgAnimStudioPanel>,
     svg_components: Entity<SvgComponentsPanel>,
     svg_component_inspector: Entity<SvgComponentInspectorPanel>,
@@ -319,6 +325,7 @@ impl EditorWorkspace {
             panel
         });
         let action_map_editor = cx.new(|cx| ActionMapEditorPanel::new(Rc::clone(&host), cx));
+        let sound_cue_editor = cx.new(|cx| SoundCueEditorPanel::new(Rc::clone(&host), cx));
         let svg_anim_studio = cx.new(|_| {
             let mut studio = SvgAnimStudioPanel::empty();
             studio.set_embedded_docks(true);
@@ -451,6 +458,31 @@ impl EditorWorkspace {
                 this.notify_all(cx);
             }
         });
+        let sub_open_cue = cx.subscribe(&asset_browser, |this, _, event: &OpenSoundCueFile, cx| {
+            let path = event.0.clone();
+            let res = cx.update_entity(&this.sound_cue_editor, |ed, cx| ed.open_file(&path, cx));
+            if let Err(err) = res {
+                log::error!("Failed to open sound cue '{}': {err}", path.display());
+            } else {
+                this.set_center_mode(CenterViewMode::SoundCue, cx);
+                this.save_active_project_session(cx);
+                this.notify_all(cx);
+            }
+        });
+        let sub_save_cue =
+            cx.subscribe(&sound_cue_editor, |this, _, event: &SoundCueAssetsSaved, cx| {
+                let reloaded = this.host.borrow_mut().notify_asset_files_changed(&event.0);
+                if reloaded > 0 {
+                    log::info!(
+                        "Hot-reloaded {reloaded} SoundCue asset(s) after saving in Sound Cue Editor"
+                    );
+                }
+                this.refresh_workspace_files(cx);
+                this.notify_all(cx);
+            });
+        let sub_cue = cx.subscribe(&sound_cue_editor, |this, _, _: &EditorChanged, cx| {
+            this.notify_all(cx);
+        });
         let sub_open_svg = cx.subscribe(&asset_browser, |this, _, event: &OpenSvgAnimFile, cx| {
             let path = event.0.clone();
             let res = cx.update_entity(&this.svg_anim_studio, |ed, cx| ed.open_file(&path, cx));
@@ -534,9 +566,15 @@ impl EditorWorkspace {
                         if this.host.borrow_mut().poll_publish_job() {
                             changed = true;
                         }
-                        if this.center_mode == CenterViewMode::Code
-                            && this.host.borrow().has_pending_script_reload()
-                        {
+                        let needs_poll_step = {
+                            let h = this.host.borrow();
+                            h.is_audio_preview_active()
+                                || (!matches!(
+                                    this.center_mode,
+                                    CenterViewMode::Scene | CenterViewMode::Split
+                                ) && (h.has_pending_script_reload() || h.is_assets_loading()))
+                        };
+                        if needs_poll_step {
                             let _ = this.host.borrow_mut().step_frame();
                         }
                         if this.host.borrow_mut().take_ui_dirty() {
@@ -580,6 +618,7 @@ impl EditorWorkspace {
             viewport,
             script_editor,
             action_map_editor,
+            sound_cue_editor,
             svg_anim_studio,
             svg_components,
             svg_component_inspector,
@@ -633,6 +672,9 @@ impl EditorWorkspace {
                 sub_a_ctx,
                 sub_open,
                 sub_open_inp,
+                sub_open_cue,
+                sub_save_cue,
+                sub_cue,
                 sub_open_svg,
                 sub_save_svg,
                 sub_ren_a,
@@ -895,6 +937,7 @@ impl EditorWorkspace {
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
         cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.sound_cue_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
 
@@ -940,6 +983,7 @@ impl EditorWorkspace {
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
         cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.sound_cue_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
 
@@ -982,6 +1026,7 @@ impl EditorWorkspace {
         cx.update_entity(&self.script_editor, |ed, cx| ed.reset_for_project(cx));
         cx.update_entity(&self.asset_browser, |ab, cx| ab.reset_for_project(cx));
         cx.update_entity(&self.action_map_editor, |ed, cx| ed.reset_for_project(cx));
+        cx.update_entity(&self.sound_cue_editor, |ed, cx| ed.reset_for_project(cx));
         self.reset_workspace_file_index();
         self.recent_files.clear();
         let close_res = self.host.borrow_mut().close_project();
@@ -1303,6 +1348,7 @@ impl EditorWorkspace {
         cx.update_entity(&self.inspector, |_, cx| cx.notify());
         cx.update_entity(&self.asset_browser, |_, cx| cx.notify());
         cx.update_entity(&self.action_map_editor, |_, cx| cx.notify());
+        cx.update_entity(&self.sound_cue_editor, |_, cx| cx.notify());
         cx.update_entity(&self.console, |_, cx| cx.notify());
         cx.notify();
     }
@@ -2390,6 +2436,7 @@ impl EditorWorkspace {
             || self.script_editor.read(cx).is_text_input_focused(window)
             || self.asset_browser.read(cx).is_text_input_focused(window)
             || self.action_map_editor.read(cx).is_text_input_focused(window)
+            || self.sound_cue_editor.read(cx).is_text_input_focused(window)
             || self.svg_anim_studio.read(cx).is_text_input_focused(window)
     }
 
@@ -2809,6 +2856,23 @@ impl Render for EditorWorkspace {
                         true,
                         cx.listener(|this, _, _, cx| {
                             this.set_center_mode(CenterViewMode::SvgAnim, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_icon_btn(
+                        "view-sound-cue-btn",
+                        ICON_SLIDERS,
+                        "Cue",
+                        "Sound Cue Editor",
+                        self.center_mode == CenterViewMode::SoundCue,
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            this.set_center_mode(CenterViewMode::SoundCue, cx);
+                            cx.update_entity(&this.sound_cue_editor, |ed, _| {
+                                ed.refresh_available_clips();
+                            });
+                            let fh = this.sound_cue_editor.read(cx).focus_handle();
+                            window.focus(&fh, cx);
                             cx.notify();
                         }),
                     )),
@@ -3396,6 +3460,12 @@ impl Render for EditorWorkspace {
                                     .w_full()
                                     .overflow_hidden()
                                     .child(self.svg_anim_studio.clone()),
+                                CenterViewMode::SoundCue => div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(self.sound_cue_editor.clone()),
                                 CenterViewMode::Split => {
                                     let left_pct = self.split_ratio;
                                     let right_pct = 1.0 - self.split_ratio;

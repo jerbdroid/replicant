@@ -193,6 +193,7 @@ impl VelocityTracker {
 enum EntityAssetHandle {
     Clip(Handle<AudioClipAsset>),
     Stream(Handle<AudioStreamAsset>),
+    Cue(Handle<SoundCueAsset>),
 }
 
 struct EntitySourceRuntime {
@@ -657,7 +658,24 @@ impl AudioSystem {
                 cue.clips.is_empty() || cue.clips.iter().all(|c| server.get(c.id()).is_some())
             });
             if ready {
-                self.play_cue_handle(server, &handle, group, SpatialSourceState::default(), 250)?
+                if let Some(cue) = server.get(handle.id())
+                    && cue.clips.is_empty()
+                {
+                    log::warn!("[audio] editor preview cue '{path}' has no clips");
+                }
+                let played = self.play_cue_handle(
+                    server,
+                    &handle,
+                    group,
+                    SpatialSourceState::default(),
+                    250,
+                )?;
+                if played.is_none() {
+                    log::warn!(
+                        "[audio] editor preview cue '{path}' did not start (empty clips, cooldown, or max polyphony)"
+                    );
+                }
+                played
             } else {
                 self.pending_editor_preview = Some(PendingEditorPreview {
                     kind: PendingEditorPreviewKind::Cue(handle),
@@ -695,6 +713,7 @@ impl AudioSystem {
     pub fn stop_editor_preview(&mut self) {
         self.pending_editor_preview = None;
         if let Some(req_id) = self.active_preview_request.take() {
+            self.clear_entity_request(req_id);
             let _ = self
                 .backend
                 .get_mut()
@@ -717,8 +736,20 @@ impl AudioSystem {
         for scene_id in scenes {
             self.stop_scene_group(scene_id);
         }
+        let _ = self
+            .backend
+            .get_mut()
+            .unwrap()
+            .control_mut()
+            .stop_group(self.ui_group);
         self.pending_script_plays.clear();
         self.pending_script_stops.clear();
+        self.cue_states.clear();
+        for rt in self.entity_sources.values_mut() {
+            rt.request_id = None;
+            rt.started_on_spawn = true;
+            rt.manual_play_requested = false;
+        }
     }
 
     /// Plays a loaded [`AudioClipAsset`] directly as a non-spatial one-shot in the given group.
@@ -1272,6 +1303,7 @@ impl AudioSystem {
         }
         pending.remaining_wait_secs -= dt_secs.max(0.0);
         if pending.remaining_wait_secs <= 0.0 {
+            log::warn!("[audio] editor preview timed out waiting for asset/dependencies to load");
             self.pending_editor_preview = None;
         }
     }
@@ -1336,7 +1368,13 @@ impl AudioSystem {
                             .control_mut()
                             .stop_request(req_id);
                     }
-                    let asset = if source.streaming {
+                    let lower = source.path.to_ascii_lowercase();
+                    let asset = if lower.ends_with(".rcue.ron") || lower.ends_with(".rcue") {
+                        match server.load_str::<SoundCueAsset>(&source.path) {
+                            Ok(h) => EntityAssetHandle::Cue(h),
+                            Err(_) => continue,
+                        }
+                    } else if source.streaming {
                         match server.load_str::<AudioStreamAsset>(&source.path) {
                             Ok(h) => EntityAssetHandle::Stream(h),
                             Err(_) => continue,
@@ -1413,6 +1451,7 @@ impl AudioSystem {
                     let asset_clone = match &rt.asset {
                         EntityAssetHandle::Clip(h) => EntityAssetHandle::Clip(h.clone()),
                         EntityAssetHandle::Stream(h) => EntityAssetHandle::Stream(h.clone()),
+                        EntityAssetHandle::Cue(h) => EntityAssetHandle::Cue(h.clone()),
                     };
                     (
                         should_start,
@@ -1424,38 +1463,76 @@ impl AudioSystem {
                 };
 
                 if should_start {
-                    let start_res = match &asset_clone {
-                        EntityAssetHandle::Clip(h) => self.play_clip_handle_spatial(
-                            server,
-                            h,
-                            group,
-                            source.bus,
-                            params,
-                            spatial,
-                            source.looping,
-                            source.priority,
-                        ),
-                        EntityAssetHandle::Stream(h) => self.play_stream_handle(
-                            server,
-                            h,
-                            group,
-                            source.bus,
-                            params,
-                            spatial,
-                            source.looping,
-                            source.loop_region,
-                            source.underrun_policy,
-                            source.priority,
-                        ),
-                    };
-                    if let Ok(req_id) = start_res
-                        && let Some(rt) = self.entity_sources.get_mut(&entity)
-                    {
-                        rt.request_id = Some(req_id);
-                        rt.started_on_spawn = true;
-                        rt.manual_play_requested = false;
-                        rt.last_params = params;
-                        rt.last_spatial = spatial;
+                    match &asset_clone {
+                        EntityAssetHandle::Clip(h) => {
+                            if let Ok(req_id) = self.play_clip_handle_spatial(
+                                server,
+                                h,
+                                group,
+                                source.bus,
+                                params,
+                                spatial,
+                                source.looping,
+                                source.priority,
+                            ) && let Some(rt) = self.entity_sources.get_mut(&entity)
+                            {
+                                rt.request_id = Some(req_id);
+                                rt.started_on_spawn = true;
+                                rt.manual_play_requested = false;
+                                rt.last_params = params;
+                                rt.last_spatial = spatial;
+                            }
+                        }
+                        EntityAssetHandle::Stream(h) => {
+                            if let Ok(req_id) = self.play_stream_handle(
+                                server,
+                                h,
+                                group,
+                                source.bus,
+                                params,
+                                spatial,
+                                source.looping,
+                                source.loop_region,
+                                source.underrun_policy,
+                                source.priority,
+                            ) && let Some(rt) = self.entity_sources.get_mut(&entity)
+                            {
+                                rt.request_id = Some(req_id);
+                                rt.started_on_spawn = true;
+                                rt.manual_play_requested = false;
+                                rt.last_params = params;
+                                rt.last_spatial = spatial;
+                            }
+                        }
+                        EntityAssetHandle::Cue(h) => {
+                            let Some(cue) = server.get(h.id()) else {
+                                continue;
+                            };
+                            if cue.clips.is_empty() {
+                                if let Some(rt) = self.entity_sources.get_mut(&entity) {
+                                    rt.started_on_spawn = true;
+                                    rt.manual_play_requested = false;
+                                }
+                                continue;
+                            }
+                            if !cue.clips.iter().all(|c| server.get(c.id()).is_some()) {
+                                continue;
+                            }
+                            if let Ok(Some(req_id)) = self.play_cue_handle(
+                                server,
+                                h,
+                                group,
+                                spatial,
+                                source.priority,
+                            ) && let Some(rt) = self.entity_sources.get_mut(&entity)
+                            {
+                                rt.request_id = Some(req_id);
+                                rt.started_on_spawn = !source.looping;
+                                rt.manual_play_requested = false;
+                                rt.last_params = params;
+                                rt.last_spatial = spatial;
+                            }
+                        }
                     }
                 } else if let Some(req_id) = existing_req {
                     let params_dirty = params != last_params;

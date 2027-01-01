@@ -9263,6 +9263,7 @@ impl InspectorPanel {
                         if let Err(err) = this.host.borrow_mut().audio_preview_play(trimmed) {
                             log::error!("Failed to preview audio '{trimmed}': {err}");
                         }
+                        cx.emit(EditorChanged);
                         cx.notify();
                     }),
                 ))
@@ -9272,6 +9273,7 @@ impl InspectorPanel {
                     false,
                     cx.listener(|this, _, _, cx| {
                         this.host.borrow_mut().audio_preview_stop();
+                        cx.emit(EditorChanged);
                         cx.notify();
                     }),
                 ))

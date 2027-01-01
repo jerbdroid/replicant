@@ -4636,6 +4636,9 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         if let Some(mgr) = app.world_mut().resource_mut::<SceneManager>() {
             mgr.activate(edit_scene);
         }
+        if let Some(audio) = app.world_mut().resource_mut::<AudioSystem>() {
+            audio.stop_all_gameplay();
+        }
         scene_manager_lifecycle_system(app.world_mut());
 
         if let Some(b2) = app.world_mut().resource_mut::<CollisionBridge2d>() {
@@ -5970,6 +5973,87 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
         self.assets_root.as_deref()
     }
 
+    /// Lists all audio clip assets (`.wav`, `.ogg`, `.flac`, `.mp3`) under `assets_root`
+    /// as sorted forward-slash-normalized relative paths.
+    #[must_use]
+    pub fn list_audio_clip_assets(&self) -> Vec<String> {
+        let Some(ref root) = self.assets_root else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_audio_clip_files(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Converts an absolute path inside `assets_root` into a forward-slash-normalized
+    /// relative VFS path string.
+    #[must_use]
+    pub fn asset_vfs_rel_path(&self, abs_path: &Path) -> Option<String> {
+        let assets_root = self.assets_root.as_ref()?;
+        let rel = abs_path
+            .strip_prefix(assets_root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_root = std::fs::canonicalize(assets_root).ok()?;
+                let canon_path = std::fs::canonicalize(abs_path).ok()?;
+                canon_path.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+            })?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Creates a new default `.rcue.ron` sound cue file inside `assets_root / rel_dir`.
+    ///
+    /// Automatically appends `.rcue.ron` if missing and picks a unique numbered filename
+    /// (e.g. `new_cue_2.rcue.ron`) if a file with the requested name already exists.
+    pub fn create_sound_cue_file(&self, rel_dir: &Path, stem: &str) -> Result<PathBuf, String> {
+        let Some(ref assets_root) = self.assets_root else {
+            return Err("No project is open".to_string());
+        };
+        let target_dir = if rel_dir.as_os_str().is_empty() {
+            assets_root.clone()
+        } else {
+            assets_root.join(rel_dir)
+        };
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", target_dir.display()))?;
+
+        let raw_stem = stem.trim();
+        let clean_stem = raw_stem
+            .strip_suffix(".rcue.ron")
+            .or_else(|| raw_stem.strip_suffix(".rcue"))
+            .unwrap_or(raw_stem)
+            .trim();
+        let base_stem = if clean_stem.is_empty() {
+            "new_cue"
+        } else {
+            clean_stem
+        };
+
+        let mut candidate = target_dir.join(format!("{base_stem}.rcue.ron"));
+        let mut suffix = 2usize;
+        while candidate.exists() {
+            candidate = target_dir.join(format!("{base_stem}_{suffix}.rcue.ron"));
+            suffix += 1;
+        }
+
+        let default_cue = replicant::SoundCueFile {
+            clips: Vec::new(),
+            selection: replicant::CueSelectionMode::RandomNoRepeat,
+            volume_range: (1.0, 1.0),
+            pitch_range: (1.0, 1.0),
+            bus: AudioBusId::SFX,
+            cooldown_secs: 0.0,
+            max_polyphony: 0,
+        };
+        let ron_text = ron::ser::to_string_pretty(&default_cue, ron::ser::PrettyConfig::default())
+            .map_err(|e| format!("Failed to serialize default SoundCue RON: {e}"))?;
+        std::fs::write(&candidate, ron_text)
+            .map_err(|e| format!("Failed to write '{}': {e}", candidate.display()))?;
+        Ok(candidate)
+    }
+
     /// Lists entries inside `assets_root / rel_dir`, sorted with directories first.
     #[must_use]
     pub fn list_assets_dir(&self, rel_dir: &Path) -> Vec<AssetEntry> {
@@ -7250,6 +7334,26 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn collect_audio_clip_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_audio_clip_files(&path, root, out);
+        } else if AssetKind::from_path(&path, false) == AssetKind::Audio
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 fn collect_scene_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
@@ -7320,8 +7424,10 @@ fn collect_audio_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
         let path = entry.path();
         if path.is_dir() {
             collect_audio_files(&path, root, out);
-        } else if AssetKind::from_path(&path, false) == AssetKind::Audio
-            && let Ok(rel) = path.strip_prefix(root)
+        } else if matches!(
+            AssetKind::from_path(&path, false),
+            AssetKind::Audio | AssetKind::SoundCue
+        ) && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
@@ -11754,5 +11860,54 @@ mod tests {
         );
 
         host.shutdown();
+    }
+
+    #[test]
+    fn create_list_and_resolve_sound_cue_helpers() {
+        let base = std::env::temp_dir().join(format!(
+            "replicant_editor_cue_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sfx")).expect("create sfx dir");
+        std::fs::write(base.join("sfx/step.wav"), b"RIFF").expect("write wav");
+        std::fs::write(base.join("sfx/note.txt"), b"ignored").expect("write txt");
+
+        let mut host = EngineHost::new(EditorConfig {
+            spawn_demo_scene: false,
+            ..Default::default()
+        })
+        .expect("EngineHost::new");
+        host.assets_root = Some(base.clone());
+
+        let clips = host.list_audio_clip_assets();
+        assert_eq!(clips, vec!["sfx/step.wav".to_string()]);
+
+        let first = host
+            .create_sound_cue_file(Path::new("cues"), "footstep")
+            .expect("create first cue");
+        assert!(first.ends_with("cues/footstep.rcue.ron"));
+        let second = host
+            .create_sound_cue_file(Path::new("cues"), "footstep.rcue.ron")
+            .expect("create second cue");
+        assert!(second.ends_with("cues/footstep_2.rcue.ron"));
+
+        assert_eq!(
+            host.asset_vfs_rel_path(&first).as_deref(),
+            Some("cues/footstep.rcue.ron")
+        );
+
+        let raw = std::fs::read_to_string(&first).expect("read cue");
+        let parsed: replicant::SoundCueFile = ron::from_str(&raw).expect("parse default cue");
+        assert!(parsed.clips.is_empty());
+        assert_eq!(parsed.selection, replicant::CueSelectionMode::RandomNoRepeat);
+        assert_eq!(parsed.volume_range, (1.0, 1.0));
+        assert_eq!(parsed.pitch_range, (1.0, 1.0));
+        assert_eq!(parsed.bus, AudioBusId::SFX);
+        assert_eq!(parsed.cooldown_secs, 0.0);
+        assert_eq!(parsed.max_polyphony, 0);
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

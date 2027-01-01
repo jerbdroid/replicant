@@ -17,7 +17,8 @@ use crate::host::{AssetKind, EngineHost};
 use crate::ui::assets::{ICON_PLAY, ICON_STOP};
 use crate::ui::inline_text_input::{InlineInputAction, InlineTextInput};
 use crate::ui::{
-    EditorChanged, OpenInputMapFile, OpenScriptFile, OpenSvgAnimFile, ScriptFileRenamed,
+    EditorChanged, OpenInputMapFile, OpenScriptFile, OpenSoundCueFile, OpenSvgAnimFile,
+    ScriptFileRenamed,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +57,7 @@ pub struct ScriptsContextMenuRequest {
 impl EventEmitter<EditorChanged> for AssetBrowserPanel {}
 impl EventEmitter<OpenScriptFile> for AssetBrowserPanel {}
 impl EventEmitter<OpenInputMapFile> for AssetBrowserPanel {}
+impl EventEmitter<OpenSoundCueFile> for AssetBrowserPanel {}
 impl EventEmitter<OpenSvgAnimFile> for AssetBrowserPanel {}
 impl EventEmitter<ScriptFileRenamed> for AssetBrowserPanel {}
 impl EventEmitter<ScriptsContextMenuRequest> for AssetBrowserPanel {}
@@ -390,6 +392,36 @@ impl Render for AssetBrowserPanel {
                                 }))
                                 .child("Import..."),
                         )
+                        .child(
+                            div()
+                                .id("assets-new-cue-btn")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .text_xs()
+                                .bg(rgb(0x86198f))
+                                .hover(|s| s.bg(rgb(0xc026d3)))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let target_dir = this.current_dir.clone();
+                                    match this
+                                        .host
+                                        .borrow()
+                                        .create_sound_cue_file(&target_dir, "new_cue")
+                                    {
+                                        Ok(path) => {
+                                            cx.emit(OpenSoundCueFile(path));
+                                            cx.emit(EditorChanged);
+                                        }
+                                        Err(err) => {
+                                            log::error!("Failed to create sound cue: {err}");
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+ Cue"),
+                        )
                     }),
             )
             .child(
@@ -717,6 +749,32 @@ impl Render for AssetBrowserPanel {
                                     cx.notify();
                                 }))
                                 .child("Anim"),
+                        );
+                    }
+
+                    if kind == AssetKind::SoundCue && !in_scripts_root {
+                        let rel_edit_cue = entry.rel_path.clone();
+                        chip = chip.child(
+                            div()
+                                .id(("asset-cue-edit", idx))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(2.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(rgb(0x86198f))
+                                .hover(|s| s.bg(rgb(0xc026d3)))
+                                .text_color(rgb(0xf5d0fe))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(full_path) =
+                                        this.host.borrow().resolve_asset_path(&rel_edit_cue)
+                                    {
+                                        cx.emit(OpenSoundCueFile(full_path));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Edit"),
                         );
                     }
 

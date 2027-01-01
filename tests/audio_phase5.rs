@@ -162,3 +162,90 @@ fn sound_cue_asset_loads_dependencies_and_enforces_cooldown_and_polyphony() {
 
     built.shutdown().unwrap();
 }
+
+#[test]
+fn audio_source_entity_plays_sound_cue_on_spawn_and_loops() {
+    let wav_a = build_wav_16bit_mono(48_000, &vec![12_000_i16; 2400]); // 50 ms
+    let cue_ron = r#"(
+        clips: ["step_a.wav"],
+        selection: RandomNoRepeat,
+        volume_range: (0.8, 1.0),
+        pitch_range: (1.0, 1.0),
+        bus: AudioBusId(2),
+        cooldown_secs: 0.0,
+        max_polyphony: 0,
+    )"#;
+
+    let mem = Arc::new(
+        MemoryBackend::new_read_only()
+            .with_file("audio/step_a.wav", wav_a)
+            .unwrap()
+            .with_file("audio/footstep.rcue.ron", cue_ron.as_bytes().to_vec())
+            .unwrap(),
+    );
+
+    let mut app = App::new();
+    app.add_plugins(
+        MinimalPlugins
+            .set(TaskPoolPlugin::with_threads(Some(1)))
+            .set(AssetPlugin::inline())
+            .add(replicant::AudioPlugin::offline(48_000)),
+    );
+    app.world()
+        .resource::<FileSystem>()
+        .unwrap()
+        .mount(StorageDomain::Assets, 0, mem);
+
+    let entity = replicant::spawn_spatial(app.world_mut(), replicant::Transform::IDENTITY);
+    app.world_mut()
+        .add_component(
+            entity,
+            replicant::AudioSource::new("audio/footstep.rcue.ron")
+                .with_play_on_spawn(true)
+                .with_looping(true),
+        )
+        .unwrap();
+
+    let mut built = app.build().unwrap();
+    built.run_startup().unwrap();
+    let mut started_any = false;
+    for _ in 0..8 {
+        built.update_with_delta(Duration::from_millis(16)).unwrap();
+        let audio = built.world().resource::<AudioSystem>().unwrap();
+        if audio.stats().total_requests_submitted > 0 {
+            started_any = true;
+            break;
+        }
+    }
+    assert!(
+        started_any,
+        "AudioSource with .rcue.ron path and play_on_spawn should start playing"
+    );
+
+    let submitted_before_stop = built
+        .world()
+        .resource::<AudioSystem>()
+        .unwrap()
+        .stats()
+        .total_requests_submitted;
+    built
+        .world_mut()
+        .resource_mut::<AudioSystem>()
+        .unwrap()
+        .stop_all_gameplay();
+    for _ in 0..8 {
+        built.update_with_delta(Duration::from_millis(20)).unwrap();
+    }
+    let submitted_after_stop = built
+        .world()
+        .resource::<AudioSystem>()
+        .unwrap()
+        .stats()
+        .total_requests_submitted;
+    assert_eq!(
+        submitted_after_stop, submitted_before_stop,
+        "looping SoundCue should not restart after stop_all_gameplay()"
+    );
+
+    built.shutdown().unwrap();
+}
