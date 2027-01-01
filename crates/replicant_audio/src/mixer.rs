@@ -1,0 +1,1039 @@
+//! Phase 1B Real-Time Mixer: zero-allocation stereo `f32` rendering, linear resampling,
+//! equal-power stereo panning, bus gain/mute/pause, anti-click fades, `-0.5 dBFS` bounded
+//! soft clipper, and arbitrary callback frame-count handling.
+
+use std::f32::consts::FRAC_PI_4;
+use std::sync::atomic::Ordering;
+
+use crate::resource::ResourceReader;
+use crate::transport::{
+    CriticalControlCmd, CriticalFeedback, PlayCmd, RtTransportEndpoints, VoiceCompletionRecord,
+};
+use crate::types::{
+    AudioBusId, AudioEngineConfig, AudioGroupId, AudioGroupScope, AudioRequestId,
+    AudioResourceHandle, AudioSceneKey, AudioWorkBudget, BusParams, ListenerState, RejectReason,
+    VoiceFinishReason, VoiceId, VoiceParams,
+};
+
+/// Internal fixed sub-block size (frames) used to keep stack/scratch buffers bounded
+/// regardless of arbitrary OS callback lengths.
+pub const MIXER_SUB_BLOCK_FRAMES: usize = 64;
+
+/// `-0.5 dBFS` master limiter ceiling (`10^(-0.5 / 20)`).
+pub const MASTER_CEILING_LINEAR: f32 = 0.944_060_86;
+
+/// Soft-clipper knee threshold (`0.85 * ceiling`); signals below this pass linearly.
+const SOFT_CLIP_KNEE: f32 = MASTER_CEILING_LINEAR * 0.85;
+
+/// Default anti-click stop fade duration in milliseconds.
+const DEFAULT_STOP_FADE_MS: f32 = 5.0;
+
+/// Parameter smoothing time constant (~10 ms exponential ramp).
+const PARAM_SMOOTH_SECS: f32 = 0.010;
+
+/// Logical runtime state of a mixer voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixerVoiceState {
+    Free,
+    Playing,
+    Paused,
+    FadingOut(VoiceFinishReason),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MixerVoiceSlot {
+    generation: u32,
+    state: MixerVoiceState,
+    request_id: AudioRequestId,
+    resource: AudioResourceHandle,
+    group: AudioGroupId,
+    bus: AudioBusId,
+    target_params: VoiceParams,
+    smoothed_volume: f32,
+    smoothed_pan: f32,
+    fade_gain: f32,
+    fade_step_per_frame: f32,
+    looping: bool,
+    #[allow(dead_code)] // Consumed by Phase 3 voice virtualization & stealing
+    priority: u8,
+    cursor_frames: f64,
+    total_frames: u64,
+    source_sample_rate: u32,
+}
+
+impl MixerVoiceSlot {
+    const fn empty() -> Self {
+        Self {
+            generation: 0,
+            state: MixerVoiceState::Free,
+            request_id: AudioRequestId::INVALID,
+            resource: AudioResourceHandle::INVALID,
+            group: AudioGroupId::application(crate::types::AudioGroupKind::Gameplay, 0),
+            bus: AudioBusId::MASTER,
+            target_params: VoiceParams {
+                volume: 1.0,
+                pitch: 1.0,
+                pan: 0.0,
+            },
+            smoothed_volume: 1.0,
+            smoothed_pan: 0.0,
+            fade_gain: 1.0,
+            fade_step_per_frame: 0.0,
+            looping: false,
+            priority: 0,
+            cursor_frames: 0.0,
+            total_frames: 0,
+            source_sample_rate: 48_000,
+        }
+    }
+}
+
+/// Fixed-capacity group tombstone ring + per-scene monotonic session floors.
+struct MixerGroupTombstones {
+    stopped_ring: Box<[Option<AudioGroupId>]>,
+    ring_cursor: usize,
+    scene_floors: Box<[Option<(AudioSceneKey, u64)>]>,
+}
+
+impl MixerGroupTombstones {
+    fn new(ring_cap: usize, max_scenes: usize) -> Self {
+        Self {
+            stopped_ring: vec![None; ring_cap.max(1)].into_boxed_slice(),
+            ring_cursor: 0,
+            scene_floors: vec![None; max_scenes.max(1)].into_boxed_slice(),
+        }
+    }
+
+    fn record_stopped(&mut self, group: AudioGroupId) {
+        self.stopped_ring[self.ring_cursor] = Some(group);
+        self.ring_cursor = (self.ring_cursor + 1) % self.stopped_ring.len();
+
+        if let AudioGroupScope::Scene {
+            scene,
+            session_generation,
+        } = group.scope
+        {
+            let next_floor = session_generation.saturating_add(1);
+            let mut empty_idx = None;
+            for (idx, entry) in self.scene_floors.iter_mut().enumerate() {
+                match entry {
+                    Some((k, floor)) if *k == scene => {
+                        if next_floor > *floor {
+                            *floor = next_floor;
+                        }
+                        return;
+                    }
+                    None if empty_idx.is_none() => empty_idx = Some(idx),
+                    _ => {}
+                }
+            }
+            if let Some(idx) = empty_idx {
+                self.scene_floors[idx] = Some((scene, next_floor));
+            }
+        }
+    }
+
+    fn is_stopped(&self, group: AudioGroupId) -> bool {
+        if let AudioGroupScope::Scene {
+            scene,
+            session_generation,
+        } = group.scope
+        {
+            for entry in &self.scene_floors {
+                if let Some((k, floor)) = *entry
+                    && k == scene
+                    && session_generation < floor
+                {
+                    return true;
+                }
+            }
+        }
+        self.stopped_ring.contains(&Some(group))
+    }
+}
+
+struct MixerCancelTombstones {
+    ring: Box<[Option<AudioRequestId>]>,
+    cursor: usize,
+}
+
+impl MixerCancelTombstones {
+    fn new(cap: usize) -> Self {
+        Self {
+            ring: vec![None; cap.max(1)].into_boxed_slice(),
+            cursor: 0,
+        }
+    }
+
+    fn record(&mut self, id: AudioRequestId) {
+        self.ring[self.cursor] = Some(id);
+        self.cursor = (self.cursor + 1) % self.ring.len();
+    }
+
+    fn take_if_cancelled(&mut self, id: AudioRequestId) -> bool {
+        for slot in &mut self.ring {
+            if *slot == Some(id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Preallocated linear stereo output resampler used when `mixer_sample_rate != output_sample_rate`.
+struct OutputResampler {
+    prev_frame: [f32; 2],
+    curr_frame: [f32; 2],
+    phase: f64,
+    initialized: bool,
+    scratch: Box<[f32]>,
+    scratch_frames: usize,
+    scratch_pos: usize,
+}
+
+impl OutputResampler {
+    fn new() -> Self {
+        Self {
+            prev_frame: [0.0, 0.0],
+            curr_frame: [0.0, 0.0],
+            phase: 0.0,
+            initialized: false,
+            scratch: vec![0.0_f32; MIXER_SUB_BLOCK_FRAMES * 2].into_boxed_slice(),
+            scratch_frames: 0,
+            scratch_pos: 0,
+        }
+    }
+}
+
+/// Bounded `-0.5 dBFS` soft clipper with linear passthrough below the knee.
+/// Guarantees finite output strictly within `[-MASTER_CEILING_LINEAR, MASTER_CEILING_LINEAR]`.
+#[inline]
+#[must_use]
+pub fn soft_clip_master(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= SOFT_CLIP_KNEE {
+        return x;
+    }
+    let headroom = MASTER_CEILING_LINEAR - SOFT_CLIP_KNEE;
+    let excess = (ax - SOFT_CLIP_KNEE) / headroom;
+    let shaped = SOFT_CLIP_KNEE + headroom * excess.tanh();
+    shaped.copysign(x)
+}
+
+/// Real-time-safe stereo `f32` audio mixer owned exclusively by the audio backend callback.
+///
+/// Preallocates all buffers at construction; [`Self::render_stereo_f32`] and
+/// [`Self::step_null`] perform zero heap allocations, zero locks, and zero panics.
+pub struct RealTimeMixer {
+    work_budget: AudioWorkBudget,
+    resources: ResourceReader,
+    transport: RtTransportEndpoints,
+    voices: Box<[MixerVoiceSlot]>,
+    buses: Box<[BusParams]>,
+    group_tombstones: MixerGroupTombstones,
+    paused_groups: Box<[Option<AudioGroupId>]>,
+    cancel_tombstones: MixerCancelTombstones,
+    pending_group_acks: Box<[Option<AudioGroupId>]>,
+    pending_graph_acks: Box<[Option<u64>]>,
+    sub_block_buf: Box<[f32]>,
+    output_resampler: OutputResampler,
+    mixer_sample_rate: u32,
+    master_volume: f32,
+    smoothed_master_volume: f32,
+    listener: ListenerState,
+    current_graph_generation: u64,
+    shutting_down: bool,
+    shutdown_fade_remaining_frames: u32,
+    shutdown_fade_total_frames: u32,
+    voice_scan_cursor: usize,
+}
+
+impl RealTimeMixer {
+    #[must_use]
+    pub fn new(
+        config: &AudioEngineConfig,
+        mixer_sample_rate: u32,
+        resources: ResourceReader,
+        transport: RtTransportEndpoints,
+    ) -> Self {
+        Self {
+            work_budget: config.work_budget,
+            resources,
+            transport,
+            voices: vec![MixerVoiceSlot::empty(); config.max_logical_voices.max(1)]
+                .into_boxed_slice(),
+            buses: vec![BusParams::default(); config.max_buses.max(1)].into_boxed_slice(),
+            group_tombstones: MixerGroupTombstones::new(
+                config.max_group_tombstones,
+                config.max_groups,
+            ),
+            paused_groups: vec![None; config.max_groups.max(1)].into_boxed_slice(),
+            cancel_tombstones: MixerCancelTombstones::new(config.max_cancel_tombstones),
+            pending_group_acks: vec![None; config.max_groups.max(1)].into_boxed_slice(),
+            pending_graph_acks: vec![None; 16].into_boxed_slice(),
+            sub_block_buf: vec![0.0_f32; MIXER_SUB_BLOCK_FRAMES * 2].into_boxed_slice(),
+            output_resampler: OutputResampler::new(),
+            mixer_sample_rate: mixer_sample_rate.max(1),
+            master_volume: 1.0,
+            smoothed_master_volume: 1.0,
+            listener: ListenerState::default(),
+            current_graph_generation: 0,
+            shutting_down: false,
+            shutdown_fade_remaining_frames: 0,
+            shutdown_fade_total_frames: 0,
+            voice_scan_cursor: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mixer_sample_rate(&self) -> u32 {
+        self.mixer_sample_rate
+    }
+
+    /// Updates internal mixer sample rate (used when `internal_sample_rate == None` and the
+    /// OS device changes rate; existing voice cursors preserve elapsed playback time).
+    #[inline]
+    pub fn set_mixer_sample_rate(&mut self, sample_rate: u32) {
+        self.mixer_sample_rate = sample_rate.max(1);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|v| v.state != MixerVoiceState::Free)
+            .count()
+    }
+
+    /// Advances the exact same logical voice lifecycle & `AudioClock` without producing
+    /// audible output (used by [`crate::backend::NullBackend`]).
+    pub fn step_null(&mut self, frames: usize, output_sample_rate: u32) {
+        let out_rate = output_sample_rate.max(1);
+        self.process_control_and_plays();
+
+        let mut remaining = frames;
+        while remaining > 0 {
+            let chunk = remaining.min(MIXER_SUB_BLOCK_FRAMES);
+            self.render_internal_sub_block_into_scratch(chunk, false);
+            remaining -= chunk;
+        }
+
+        self.flush_pending_acks();
+        self.publish_telemetry(frames as u64, frames as u64, out_rate);
+    }
+
+    /// Renders `out_interleaved_stereo.len() / 2` stereo frames at `output_sample_rate`.
+    /// Handles arbitrary callback buffer lengths and optional output resampling with zero
+    /// heap allocations.
+    pub fn render_stereo_f32(&mut self, out_interleaved_stereo: &mut [f32], output_sample_rate: u32) {
+        let out_frames = out_interleaved_stereo.len() / 2;
+        if out_frames == 0 {
+            self.process_control_and_plays();
+            self.flush_pending_acks();
+            return;
+        }
+        let out_rate = output_sample_rate.max(1);
+
+        self.process_control_and_plays();
+
+        let rendered_mixer_frames: u64 = if self.mixer_sample_rate == out_rate {
+            let mut offset = 0;
+            while offset < out_frames {
+                let chunk = (out_frames - offset).min(MIXER_SUB_BLOCK_FRAMES);
+                self.render_internal_sub_block_into_scratch(chunk, true);
+                let dst = &mut out_interleaved_stereo[offset * 2..(offset + chunk) * 2];
+                dst.copy_from_slice(&self.sub_block_buf[..chunk * 2]);
+                offset += chunk;
+            }
+            out_frames as u64
+        } else {
+            self.render_resampled(out_interleaved_stereo, out_frames, out_rate)
+        };
+
+        self.flush_pending_acks();
+        self.publish_telemetry(rendered_mixer_frames, out_frames as u64, out_rate);
+    }
+
+    fn render_resampled(
+        &mut self,
+        out_interleaved_stereo: &mut [f32],
+        out_frames: usize,
+        output_sample_rate: u32,
+    ) -> u64 {
+        let ratio = self.mixer_sample_rate as f64 / output_sample_rate as f64;
+        let mut mixer_frames_rendered = 0u64;
+
+        if !self.output_resampler.initialized {
+            let f0 = self.pull_one_mixer_frame(&mut mixer_frames_rendered);
+            let f1 = self.pull_one_mixer_frame(&mut mixer_frames_rendered);
+            self.output_resampler.prev_frame = f0;
+            self.output_resampler.curr_frame = f1;
+            self.output_resampler.phase = 0.0;
+            self.output_resampler.initialized = true;
+        }
+
+        for i in 0..out_frames {
+            while self.output_resampler.phase >= 1.0 {
+                self.output_resampler.phase -= 1.0;
+                self.output_resampler.prev_frame = self.output_resampler.curr_frame;
+                self.output_resampler.curr_frame =
+                    self.pull_one_mixer_frame(&mut mixer_frames_rendered);
+            }
+            let t = self.output_resampler.phase as f32;
+            let p = self.output_resampler.prev_frame;
+            let c = self.output_resampler.curr_frame;
+            out_interleaved_stereo[i * 2] = p[0] + (c[0] - p[0]) * t;
+            out_interleaved_stereo[i * 2 + 1] = p[1] + (c[1] - p[1]) * t;
+            self.output_resampler.phase += ratio;
+        }
+
+        mixer_frames_rendered
+    }
+
+    fn pull_one_mixer_frame(&mut self, rendered_counter: &mut u64) -> [f32; 2] {
+        if self.output_resampler.scratch_pos >= self.output_resampler.scratch_frames {
+            self.render_internal_sub_block_into_scratch(MIXER_SUB_BLOCK_FRAMES, true);
+            self.output_resampler
+                .scratch
+                .copy_from_slice(&self.sub_block_buf);
+            self.output_resampler.scratch_frames = MIXER_SUB_BLOCK_FRAMES;
+            self.output_resampler.scratch_pos = 0;
+            *rendered_counter += MIXER_SUB_BLOCK_FRAMES as u64;
+        }
+        let p = self.output_resampler.scratch_pos;
+        self.output_resampler.scratch_pos += 1;
+        [
+            self.output_resampler.scratch[p * 2],
+            self.output_resampler.scratch[p * 2 + 1],
+        ]
+    }
+
+    fn process_control_and_plays(&mut self) {
+        self.flush_pending_acks();
+        self.process_critical_commands();
+        self.process_coalesced_state();
+        self.process_play_commands();
+    }
+
+    fn process_critical_commands(&mut self) {
+        let mut processed = 0;
+        let mut graph_ops = 0;
+
+        while processed < self.work_budget.max_critical_commands {
+            let Some(cmd) = self.transport.critical_rx.try_pop() else {
+                break;
+            };
+            processed += 1;
+
+            match cmd {
+                CriticalControlCmd::Shutdown { fade_ms } => {
+                    self.shutting_down = true;
+                    let fade_frames = ((fade_ms as f64 / 1000.0) * self.mixer_sample_rate as f64)
+                        .round() as u32;
+                    if fade_frames == 0 || self.active_voice_count() == 0 {
+                        for idx in 0..self.voices.len() {
+                            if self.voices[idx].state != MixerVoiceState::Free {
+                                self.finish_voice_slot(idx, VoiceFinishReason::Shutdown);
+                            }
+                        }
+                        self.shutdown_fade_remaining_frames = 0;
+                        self.shutdown_fade_total_frames = 0;
+                        self.transport
+                            .telemetry
+                            .shutdown_ack
+                            .store(true, Ordering::Release);
+                    } else {
+                        self.shutdown_fade_total_frames = fade_frames;
+                        self.shutdown_fade_remaining_frames = fade_frames;
+                    }
+                }
+                CriticalControlCmd::StopGroup(group) => {
+                    self.group_tombstones.record_stopped(group);
+                    self.set_group_paused_flag(group, false);
+                    for idx in 0..self.voices.len() {
+                        if self.voices[idx].state != MixerVoiceState::Free
+                            && self.voices[idx].group == group
+                        {
+                            self.begin_voice_fade_out(idx, VoiceFinishReason::GroupStopped);
+                        }
+                    }
+                    self.queue_group_stopped_ack(group);
+                }
+                CriticalControlCmd::PauseGroup(group) => {
+                    if !self.group_tombstones.is_stopped(group) {
+                        self.set_group_paused_flag(group, true);
+                    }
+                }
+                CriticalControlCmd::ResumeGroup(group) => {
+                    self.set_group_paused_flag(group, false);
+                }
+                CriticalControlCmd::CancelRequest(req_id) => {
+                    let mut stopped = false;
+                    for idx in 0..self.voices.len() {
+                        if self.voices[idx].state != MixerVoiceState::Free
+                            && self.voices[idx].request_id == req_id
+                        {
+                            self.begin_voice_fade_out(idx, VoiceFinishReason::Stopped);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if !stopped {
+                        self.cancel_tombstones.record(req_id);
+                    }
+                }
+                CriticalControlCmd::StopVoice(voice_id) => {
+                    if voice_id.is_valid()
+                        && let Some(slot) = self.voices.get(voice_id.index as usize)
+                        && slot.state != MixerVoiceState::Free
+                        && slot.generation == voice_id.generation
+                    {
+                        self.begin_voice_fade_out(
+                            voice_id.index as usize,
+                            VoiceFinishReason::Stopped,
+                        );
+                    }
+                }
+                CriticalControlCmd::PauseVoice(voice_id) => {
+                    if voice_id.is_valid()
+                        && let Some(slot) = self.voices.get_mut(voice_id.index as usize)
+                        && slot.state == MixerVoiceState::Playing
+                        && slot.generation == voice_id.generation
+                    {
+                        slot.state = MixerVoiceState::Paused;
+                    }
+                }
+                CriticalControlCmd::ResumeVoice(voice_id) => {
+                    if voice_id.is_valid()
+                        && let Some(slot) = self.voices.get_mut(voice_id.index as usize)
+                        && slot.state == MixerVoiceState::Paused
+                        && slot.generation == voice_id.generation
+                    {
+                        slot.state = MixerVoiceState::Playing;
+                    }
+                }
+                CriticalControlCmd::SwapBusGraph { graph_generation } => {
+                    let old_gen = self.current_graph_generation;
+                    self.current_graph_generation = graph_generation;
+                    if old_gen != 0 {
+                        self.queue_graph_retired_ack(old_gen);
+                    }
+                    graph_ops += 1;
+                    if graph_ops >= self.work_budget.max_graph_operations {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_coalesced_state(&mut self) {
+        if let Some(vol) = self.transport.coalesced.master_volume.try_read_dirty() {
+            self.master_volume = vol;
+        }
+        if let Some(listener) = self.transport.coalesced.listener.try_read_dirty() {
+            self.listener = listener;
+        }
+        for (idx, bus_slot) in self.transport.coalesced.buses.iter().enumerate() {
+            if let Some(params) = bus_slot.try_read_dirty()
+                && let Some(dst) = self.buses.get_mut(idx)
+            {
+                *dst = params;
+            }
+        }
+
+        let n = self.voices.len().min(self.transport.coalesced.voices.len());
+        let mut updates = 0;
+        for _ in 0..n {
+            if updates >= self.work_budget.max_state_updates {
+                break;
+            }
+            let idx = self.voice_scan_cursor % n;
+            self.voice_scan_cursor = (idx + 1) % n;
+
+            if let Some(upd) = self.transport.coalesced.voices[idx].try_read_dirty() {
+                updates += 1;
+                let slot = &mut self.voices[idx];
+                if matches!(slot.state, MixerVoiceState::Playing | MixerVoiceState::Paused)
+                    && slot.generation == upd.generation
+                    && upd.params.is_valid()
+                {
+                    slot.target_params = upd.params;
+                }
+            }
+        }
+    }
+
+    fn process_play_commands(&mut self) {
+        let mut processed = 0;
+        while processed < self.work_budget.max_play_commands {
+            if self.transport.feedback_tx.available_space() == 0 {
+                break;
+            }
+            let Some(cmd) = self.transport.play_rx.try_pop() else {
+                break;
+            };
+            processed += 1;
+
+            match cmd {
+                PlayCmd::PlayClip {
+                    request_id,
+                    request,
+                } => {
+                    if self.shutting_down {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: request.resource,
+                                reason: RejectReason::EngineShuttingDown,
+                            },
+                        );
+                        continue;
+                    }
+                    if self.cancel_tombstones.take_if_cancelled(request_id) {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: request.resource,
+                                reason: RejectReason::RequestCancelled,
+                            },
+                        );
+                        continue;
+                    }
+                    if self.group_tombstones.is_stopped(request.group) {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: request.resource,
+                                reason: RejectReason::GroupStopped,
+                            },
+                        );
+                        continue;
+                    }
+                    let Some(pcm) = self.resources.get(request.resource) else {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: request.resource,
+                                reason: RejectReason::InvalidResource,
+                            },
+                        );
+                        continue;
+                    };
+
+                    let mut acquired_idx = None;
+                    for idx in 0..self.voices.len() {
+                        if self.voices[idx].state == MixerVoiceState::Free
+                            && self.transport.voice_slots.rt_try_acquire(idx)
+                        {
+                            acquired_idx = Some(idx);
+                            break;
+                        }
+                    }
+
+                    let Some(slot_idx) = acquired_idx else {
+                        let _ = self.transport.feedback_tx.try_push(
+                            CriticalFeedback::PlayRejected {
+                                request_id,
+                                resource: request.resource,
+                                reason: RejectReason::VoicePoolExhausted,
+                            },
+                        );
+                        continue;
+                    };
+
+                    let next_gen = next_nonzero_gen(self.voices[slot_idx].generation);
+                    self.voices[slot_idx] = MixerVoiceSlot {
+                        generation: next_gen,
+                        state: MixerVoiceState::Playing,
+                        request_id,
+                        resource: request.resource,
+                        group: request.group,
+                        bus: request.bus,
+                        target_params: request.params,
+                        smoothed_volume: request.params.volume,
+                        smoothed_pan: request.params.pan,
+                        fade_gain: 1.0,
+                        fade_step_per_frame: 0.0,
+                        looping: request.looping,
+                        priority: request.priority,
+                        cursor_frames: 0.0,
+                        total_frames: pcm.frame_count,
+                        source_sample_rate: pcm.sample_rate,
+                    };
+
+                    let voice_id = VoiceId::new(slot_idx as u32, next_gen);
+                    let _ = self
+                        .transport
+                        .feedback_tx
+                        .try_push(CriticalFeedback::RequestResolved {
+                            request_id,
+                            voice_id,
+                            resource: request.resource,
+                        });
+                }
+            }
+        }
+    }
+
+    fn render_internal_sub_block_into_scratch(&mut self, frames: usize, produce_samples: bool) {
+        if produce_samples {
+            self.sub_block_buf[..frames * 2].fill(0.0);
+        }
+
+        let smooth_alpha = 1.0 - (-1.0 / (PARAM_SMOOTH_SECS * self.mixer_sample_rate as f32)).exp();
+        let master_bus = self.buses.first().copied().unwrap_or_default();
+
+        for idx in 0..self.voices.len() {
+            let voice = self.voices[idx];
+            match voice.state {
+                MixerVoiceState::Free | MixerVoiceState::Paused => continue,
+                MixerVoiceState::Playing | MixerVoiceState::FadingOut(_) => {}
+            }
+
+            if matches!(voice.state, MixerVoiceState::Playing) && self.is_group_paused(voice.group)
+            {
+                continue;
+            }
+
+            let bus = self
+                .buses
+                .get(voice.bus.0 as usize)
+                .copied()
+                .unwrap_or_default();
+            if matches!(voice.state, MixerVoiceState::Playing) && (bus.paused || master_bus.paused)
+            {
+                continue;
+            }
+
+            let muted = bus.muted || master_bus.muted;
+            let bus_gain = if muted { 0.0 } else { bus.gain * master_bus.gain };
+
+            let pcm_view = if produce_samples {
+                self.resources.get(voice.resource)
+            } else {
+                None
+            };
+
+            let mut cursor = voice.cursor_frames;
+            let mut sm_vol = voice.smoothed_volume;
+            let mut sm_pan = voice.smoothed_pan;
+            let mut fade_gain = voice.fade_gain;
+            let fade_step = voice.fade_step_per_frame;
+            let total_frames = voice.total_frames;
+            let step = (voice.source_sample_rate as f64 / self.mixer_sample_rate as f64)
+                * (voice.target_params.pitch as f64);
+
+            let mut finished_reason: Option<VoiceFinishReason> = None;
+
+            for f in 0..frames {
+                if total_frames == 0 {
+                    finished_reason = Some(VoiceFinishReason::Completed);
+                    break;
+                }
+
+                sm_vol += (voice.target_params.volume - sm_vol) * smooth_alpha;
+                sm_pan += (voice.target_params.pan - sm_pan) * smooth_alpha;
+
+                if let MixerVoiceState::FadingOut(reason) = voice.state {
+                    fade_gain = (fade_gain - fade_step).max(0.0);
+                    if fade_gain <= 0.0 {
+                        finished_reason = Some(reason);
+                        break;
+                    }
+                }
+
+                if produce_samples
+                    && bus_gain > 0.0
+                    && let Some(ref view) = pcm_view
+                {
+                    let (s_l, s_r) = sample_linear(
+                        view.samples,
+                        view.frame_count,
+                        view.channels,
+                        cursor,
+                        voice.looping,
+                    );
+                    let (pan_l, pan_r) = equal_power_pan(sm_pan, view.channels);
+                    let g = sm_vol * fade_gain * bus_gain;
+                    self.sub_block_buf[f * 2] += s_l * pan_l * g;
+                    self.sub_block_buf[f * 2 + 1] += s_r * pan_r * g;
+                }
+
+                cursor += step;
+                if cursor >= total_frames as f64 {
+                    if voice.looping {
+                        cursor %= total_frames as f64;
+                    } else {
+                        finished_reason = Some(VoiceFinishReason::Completed);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(reason) = finished_reason {
+                self.finish_voice_slot(idx, reason);
+            } else {
+                let slot = &mut self.voices[idx];
+                slot.cursor_frames = cursor;
+                slot.smoothed_volume = sm_vol;
+                slot.smoothed_pan = sm_pan;
+                slot.fade_gain = fade_gain;
+            }
+        }
+
+        // Apply master volume smoothing, shutdown fade, and bounded `-0.5 dBFS` soft clipper.
+        if produce_samples {
+            for f in 0..frames {
+                self.smoothed_master_volume +=
+                    (self.master_volume - self.smoothed_master_volume) * smooth_alpha;
+
+                let shutdown_gain = if self.shutting_down && self.shutdown_fade_total_frames > 0 {
+                    let g = self.shutdown_fade_remaining_frames as f32
+                        / self.shutdown_fade_total_frames as f32;
+                    self.shutdown_fade_remaining_frames =
+                        self.shutdown_fade_remaining_frames.saturating_sub(1);
+                    g
+                } else if self.shutting_down {
+                    0.0
+                } else {
+                    1.0
+                };
+
+                let mg = self.smoothed_master_volume * shutdown_gain;
+                self.sub_block_buf[f * 2] = soft_clip_master(self.sub_block_buf[f * 2] * mg);
+                self.sub_block_buf[f * 2 + 1] =
+                    soft_clip_master(self.sub_block_buf[f * 2 + 1] * mg);
+            }
+        } else if self.shutting_down && self.shutdown_fade_remaining_frames > 0 {
+            self.shutdown_fade_remaining_frames = self
+                .shutdown_fade_remaining_frames
+                .saturating_sub(frames as u32);
+        }
+
+        if self.shutting_down && self.shutdown_fade_remaining_frames == 0 {
+            for idx in 0..self.voices.len() {
+                if self.voices[idx].state != MixerVoiceState::Free {
+                    self.finish_voice_slot(idx, VoiceFinishReason::Shutdown);
+                }
+            }
+            self.transport
+                .telemetry
+                .shutdown_ack
+                .store(true, Ordering::Release);
+        }
+    }
+
+    fn begin_voice_fade_out(&mut self, slot_idx: usize, reason: VoiceFinishReason) {
+        let slot = &mut self.voices[slot_idx];
+        if slot.state == MixerVoiceState::Free {
+            return;
+        }
+        // Paused voices are already silent; retire immediately.
+        if slot.state == MixerVoiceState::Paused {
+            self.finish_voice_slot(slot_idx, reason);
+            return;
+        }
+        let fade_frames = ((DEFAULT_STOP_FADE_MS / 1000.0) * self.mixer_sample_rate as f32).max(1.0);
+        slot.fade_step_per_frame = slot.fade_gain / fade_frames;
+        slot.state = MixerVoiceState::FadingOut(reason);
+    }
+
+    fn finish_voice_slot(&mut self, slot_idx: usize, reason: VoiceFinishReason) {
+        let slot = &mut self.voices[slot_idx];
+        if slot.state == MixerVoiceState::Free {
+            return;
+        }
+        let record = VoiceCompletionRecord {
+            voice_id: VoiceId::new(slot_idx as u32, slot.generation),
+            request_id: slot.request_id,
+            resource: slot.resource,
+            group: slot.group,
+            reason,
+        };
+        slot.state = MixerVoiceState::Free;
+
+        let ring_full = self
+            .transport
+            .feedback_tx
+            .try_push(CriticalFeedback::VoiceFinishedSlot(slot_idx as u32))
+            .is_err();
+        self.transport
+            .voice_slots
+            .rt_publish_finished(slot_idx, record, ring_full);
+    }
+
+    fn queue_group_stopped_ack(&mut self, group: AudioGroupId) {
+        if self
+            .transport
+            .feedback_tx
+            .try_push(CriticalFeedback::GroupStopped(group))
+            .is_ok()
+        {
+            return;
+        }
+        for slot in &mut self.pending_group_acks {
+            if *slot == Some(group) {
+                return;
+            }
+            if slot.is_none() {
+                *slot = Some(group);
+                return;
+            }
+        }
+    }
+
+    fn queue_graph_retired_ack(&mut self, graph_generation: u64) {
+        if self
+            .transport
+            .feedback_tx
+            .try_push(CriticalFeedback::GraphRetired { graph_generation })
+            .is_ok()
+        {
+            return;
+        }
+        for slot in &mut self.pending_graph_acks {
+            if slot.is_none() {
+                *slot = Some(graph_generation);
+                return;
+            }
+        }
+    }
+
+    fn flush_pending_acks(&mut self) {
+        for slot in &mut self.pending_group_acks {
+            if let Some(group) = *slot {
+                if self
+                    .transport
+                    .feedback_tx
+                    .try_push(CriticalFeedback::GroupStopped(group))
+                    .is_ok()
+                {
+                    *slot = None;
+                } else {
+                    break;
+                }
+            }
+        }
+        for slot in &mut self.pending_graph_acks {
+            if let Some(graph_generation) = *slot {
+                if self
+                    .transport
+                    .feedback_tx
+                    .try_push(CriticalFeedback::GraphRetired { graph_generation })
+                    .is_ok()
+                {
+                    *slot = None;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn set_group_paused_flag(&mut self, group: AudioGroupId, paused: bool) {
+        if paused {
+            let mut empty = None;
+            for (idx, slot) in self.paused_groups.iter().enumerate() {
+                if *slot == Some(group) {
+                    return;
+                }
+                if slot.is_none() && empty.is_none() {
+                    empty = Some(idx);
+                }
+            }
+            if let Some(idx) = empty {
+                self.paused_groups[idx] = Some(group);
+            }
+        } else {
+            for slot in &mut self.paused_groups {
+                if *slot == Some(group) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn is_group_paused(&self, group: AudioGroupId) -> bool {
+        self.paused_groups.contains(&Some(group))
+    }
+
+    fn publish_telemetry(&self, mixer_frames: u64, output_frames: u64, output_sample_rate: u32) {
+        let t = &self.transport.telemetry;
+        t.mixer_sample_rate
+            .store(self.mixer_sample_rate, Ordering::Relaxed);
+        t.output_sample_rate
+            .store(output_sample_rate, Ordering::Relaxed);
+        t.mixer_frames.fetch_add(mixer_frames, Ordering::Release);
+        t.output_frames.fetch_add(output_frames, Ordering::Release);
+        t.active_physical_voices
+            .store(self.active_voice_count() as u32, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn sample_linear(
+    samples: &[f32],
+    frame_count: u64,
+    channels: u16,
+    cursor: f64,
+    looping: bool,
+) -> (f32, f32) {
+    let max_idx = (frame_count as usize).saturating_sub(1);
+    let idx0 = (cursor as usize).min(max_idx);
+    let idx1 = if idx0 < max_idx {
+        idx0 + 1
+    } else if looping {
+        0
+    } else {
+        max_idx
+    };
+    let frac = (cursor - cursor.floor()) as f32;
+
+    if channels == 1 {
+        let s0 = samples.get(idx0).copied().unwrap_or(0.0);
+        let s1 = samples.get(idx1).copied().unwrap_or(0.0);
+        let s = s0 + (s1 - s0) * frac;
+        (s, s)
+    } else {
+        let ch = channels as usize;
+        let l0 = samples.get(idx0 * ch).copied().unwrap_or(0.0);
+        let r0 = samples.get(idx0 * ch + 1).copied().unwrap_or(0.0);
+        let l1 = samples.get(idx1 * ch).copied().unwrap_or(0.0);
+        let r1 = samples.get(idx1 * ch + 1).copied().unwrap_or(0.0);
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+}
+
+/// Equal-power stereo panning law (`pan in [-1.0, 1.0]`).
+/// - For mono sources: `L = cos(pi/4 * (pan + 1))`, `R = sin(pi/4 * (pan + 1))` (constant power: `L^2 + R^2 = 1`).
+/// - For stereo sources: at center (`pan == 0`), `(1.0, 1.0)`; panning attenuates the opposite channel smoothly.
+#[inline]
+#[must_use]
+pub fn equal_power_pan(pan: f32, source_channels: u16) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    if source_channels <= 1 {
+        let angle = FRAC_PI_4 * (p + 1.0);
+        (angle.cos(), angle.sin())
+    } else if p < 0.0 {
+        // Pan left: keep L at 1.0, attenuate R smoothly to 0.0.
+        (1.0, ((1.0 + p) * std::f32::consts::FRAC_PI_2).sin())
+    } else if p > 0.0 {
+        // Pan right: attenuate L smoothly to 0.0, keep R at 1.0.
+        (((1.0 - p) * std::f32::consts::FRAC_PI_2).sin(), 1.0)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+#[inline]
+const fn next_nonzero_gen(current: u32) -> u32 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}

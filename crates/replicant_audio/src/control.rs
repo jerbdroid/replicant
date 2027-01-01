@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::mixer::RealTimeMixer;
 use crate::resource::{AudioResourceTable, PcmBuffer, ResourceReader, ResourceSlotMetadata};
 use crate::rt_core::RtProtocolCore;
 use crate::transport::{
@@ -325,6 +326,41 @@ impl AudioControl {
             transport: main_tx,
         };
         (control, rt)
+    }
+
+    /// Constructs a paired `(AudioControl, RealTimeMixer)` for Phase 1B audio rendering.
+    #[must_use]
+    pub fn new_mixer_pair(
+        config: AudioEngineConfig,
+        mixer_sample_rate: u32,
+        output_sample_rate: u32,
+    ) -> (Self, RealTimeMixer) {
+        let (resources, resource_reader): (AudioResourceTable, ResourceReader) =
+            AudioResourceTable::new(config.max_resource_slots, config.pcm_memory_budget_bytes);
+
+        let (main_tx, rt_rx) = create_transports(
+            config.critical_command_capacity,
+            config.play_command_capacity,
+            config.critical_feedback_capacity,
+            config.max_buses,
+            config.max_logical_voices,
+            mixer_sample_rate,
+            output_sample_rate,
+        );
+
+        let mixer = RealTimeMixer::new(&config, mixer_sample_rate, resource_reader, rt_rx);
+        let control = Self {
+            requests: RequestTable::new(config.max_pending_requests),
+            groups: HashMap::with_capacity(config.max_groups),
+            scene_session_floors: HashMap::new(),
+            retry_queue: CriticalRetryQueue::default(),
+            shutting_down: false,
+            stats: AudioControlStats::default(),
+            config,
+            resources,
+            transport: main_tx,
+        };
+        (control, mixer)
     }
 
     #[inline]
