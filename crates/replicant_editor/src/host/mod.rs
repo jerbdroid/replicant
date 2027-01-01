@@ -22,6 +22,7 @@ use replicant::gfx::{
     ViewportDrawConfig, record_2d_pass, record_debug_draw_pass, record_overlay_pass,
     record_viewport_draw_lists_pass_with_depth,
 };
+use replicant::audio::{TYPE_NAME_AUDIO_LISTENER, TYPE_NAME_AUDIO_SOURCE};
 use replicant::audio_core::AudioBusId;
 use replicant::console::{
     CVarRegistry, Console, ConsoleLevel, ConsoleLine, execute_command_line, set_cvar_in_world,
@@ -35,7 +36,7 @@ use replicant::scene::{
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptLogLevel, ScriptTypeKind, ScriptValue};
 use replicant::{
     ActionMap, ActionMapDocument, ActiveActionMap, ActivePlaySession, AmbientLight2d, App,
-    AppError, AssetLoadProgress, AssetPath, AssetServer, AudioSource, AudioSystem, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
+    AppError, AssetLoadProgress, AssetPath, AssetServer, AudioListener, AudioSource, AudioSystem, BuiltApp, Camera2d, Children, Collider2d, Collider3d, CollisionBridge2d,
     SpriteColliderFit,
     CollisionBridge3d, CollisionDebugConfig, CollisionDebugPlugin,
     CollisionPlugin, Color, ConsolePlugin, DebugDrawPlugin, TYPE_NAME_COLLIDER_2D,
@@ -380,6 +381,8 @@ pub struct InspectedEntity {
     pub light_occluder_2d: Option<LightOccluder2d>,
     pub collider_2d: Option<Collider2d>,
     pub collider_3d: Option<Collider3d>,
+    pub audio_source: Option<AudioSource>,
+    pub audio_listener: Option<AudioListener>,
     pub svg_rig_instance: Option<InspectedSvgRig>,
     pub svg_animator: Option<InspectedSvgAnimator>,
     pub svg_node_overrides: Option<SvgNodeOverrides>,
@@ -5609,6 +5612,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             )
         });
         let collider_3d = world.get::<Collider3d>(entity).cloned();
+        let audio_source = world.get::<AudioSource>(entity).cloned();
+        let audio_listener = world.get::<AudioListener>(entity).copied();
         let svg_rig_instance = world.get::<SvgRigInstance>(entity).cloned().map(|instance| {
             let srv = world.resource::<AssetServer>();
             let rig_path = instance
@@ -5804,6 +5809,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
                             | TYPE_NAME_LIGHT_OCCLUDER_2D
                             | TYPE_NAME_COLLIDER_2D
                             | TYPE_NAME_COLLIDER_3D
+                            | TYPE_NAME_AUDIO_SOURCE
+                            | TYPE_NAME_AUDIO_LISTENER
                             | TYPE_NAME_SVG_2D
                             | TYPE_NAME_SVG_RIG_INSTANCE
                             | TYPE_NAME_SVG_ANIMATOR
@@ -5872,6 +5879,8 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
             light_occluder_2d,
             collider_2d,
             collider_3d,
+            audio_source,
+            audio_listener,
             svg_rig_instance,
             svg_animator,
             svg_node_overrides,
@@ -6458,6 +6467,19 @@ pub fn {snake}_system(world: &mut ScriptWorld) {{\n\
     pub fn list_sprite_assets(&self) -> Vec<String> {
         let mut out = self.list_texture_assets();
         out.extend(self.list_svg_assets());
+        out.sort();
+        out
+    }
+
+    /// Lists all audio assets (`.wav`, `.ogg`, `.flac`, `.mp3`, etc.) under the active
+    /// `assets_root` as sorted VFS-relative paths using forward slashes.
+    #[must_use]
+    pub fn list_audio_assets(&self) -> Vec<String> {
+        let Some(root) = self.assets_root.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_audio_files(root, root, &mut out);
         out.sort();
         out
     }
@@ -7275,6 +7297,26 @@ fn collect_svg_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
         if path.is_dir() {
             collect_svg_files(&path, root, out);
         } else if AssetKind::from_path(&path, false) == AssetKind::Svg
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn collect_audio_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "target" || name.starts_with("bazel-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_audio_files(&path, root, out);
+        } else if AssetKind::from_path(&path, false) == AssetKind::Audio
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(rel.to_string_lossy().replace('\\', "/"));

@@ -16,6 +16,10 @@ use gpui::{
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, px,
     rgb, size,
 };
+use replicant::audio_core::{
+    AttenuationModel, AudioBusId, BeyondMaxDistancePolicy, DirectionalCone, LoopRegion,
+    Spatial2dSettings, Spatial3dSettings, SpatialMode, UnderrunPolicy,
+};
 use replicant::collision_core::{
     ColliderMobility, ColliderRole, OneWayPolicy2d, OneWayPolicy3d, Pose2d, Shape2d, Shape3d,
     ShapeSource2d, ShapeSource3d,
@@ -23,7 +27,8 @@ use replicant::collision_core::{
 use replicant::scene::{SvgAspectMode, SvgBoundsMode};
 use replicant::script_sdk::{PropertyKind, PropertySchema, ScriptTypeKind, ScriptValue};
 use replicant::{
-    ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, Camera2d, Collider2d, Collider3d, Color,
+    ANALYTICAL_MAX_OCCLUDERS_2D, AmbientLight2d, AudioListener, AudioSource, AudioTimeDomain,
+    Camera2d, Collider2d, Collider3d, Color, LayerMask,
     LightOccluder2d, LightingDebugView2d, LightingMode2d, Name, PointLight2d,
     RayTracedLighting2dSettings, RayTracedQualityPreset2d, ScalingMode2d, SceneValue, ScriptData,
     ShadowCullMode2d, SortOrder2d, SortingLayer, Sprite, SpriteColliderFit, SpriteShape,
@@ -143,6 +148,27 @@ struct ActiveColorDrag {
     channel: ColorChannel,
     track_left: f32,
     track_width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioDropdown {
+    PathPicker,
+    Bus,
+    Spatial,
+    Domain,
+    Attenuation,
+    BeyondMax,
+    UnderrunPolicy,
+}
+
+#[derive(Clone)]
+struct ActiveScalarDrag {
+    entity: Entity,
+    track_left: f32,
+    track_width: f32,
+    min: f32,
+    max: f32,
+    apply: Rc<dyn Fn(&mut InspectorPanel, f32, &mut Context<InspectorPanel>)>,
 }
 
 struct ActiveEdit {
@@ -294,6 +320,9 @@ pub struct InspectorPanel {
     svg_clip_picker_entity: Option<Entity>,
     svg_graph_picker_entity: Option<Entity>,
     svg_socket_picker_entity: Option<Entity>,
+    open_audio_dropdown: Option<(Entity, AudioDropdown)>,
+    scalar_slider_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    active_scalar_drag: Option<ActiveScalarDrag>,
 }
 
 impl EventEmitter<EditorChanged> for InspectorPanel {}
@@ -322,6 +351,9 @@ impl InspectorPanel {
             svg_clip_picker_entity: None,
             svg_graph_picker_entity: None,
             svg_socket_picker_entity: None,
+            open_audio_dropdown: None,
+            scalar_slider_bounds: Rc::new(RefCell::new(HashMap::new())),
+            active_scalar_drag: None,
         }
     }
 
@@ -1092,6 +1124,15 @@ impl InspectorPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.active_scalar_drag.clone() {
+            if drag.track_width > 1.0 {
+                let mouse_x: f32 = event.position.x.into();
+                let t = ((mouse_x - drag.track_left) / drag.track_width).clamp(0.0, 1.0);
+                let val = drag.min + t * (drag.max - drag.min);
+                (drag.apply)(self, val, cx);
+            }
+            return;
+        }
         let Some(drag) = self.active_color_drag else {
             return;
         };
@@ -1109,7 +1150,14 @@ impl InspectorPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut changed = false;
+        if self.active_scalar_drag.take().is_some() {
+            changed = true;
+        }
         if self.active_color_drag.take().is_some() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -8767,6 +8815,1707 @@ impl InspectorPanel {
         card.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_scalar_slider(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        entity: Entity,
+        field: FieldKey,
+        value: f32,
+        min: f32,
+        max: f32,
+        is_integer: bool,
+        display_text: String,
+        edit_text: String,
+        apply: Rc<dyn Fn(&mut InspectorPanel, f32, &mut Context<InspectorPanel>)>,
+        on_text_commit: CommitFn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let range = (max - min).max(f32::EPSILON);
+        let t = ((value - min) / range).clamp(0.0, 1.0);
+        let bounds_map = Rc::clone(&self.scalar_slider_bounds);
+        let bounds_for_down = Rc::clone(&self.scalar_slider_bounds);
+        let apply_down = Rc::clone(&apply);
+
+        let track_canvas = canvas(
+            move |bounds, _window, _cx| {
+                bounds_map.borrow_mut().insert(id, bounds);
+            },
+            move |bounds, _state, window, _cx| {
+                let left: f32 = bounds.origin.x.into();
+                let top: f32 = bounds.origin.y.into();
+                let width: f32 = bounds.size.width.into();
+                let height: f32 = bounds.size.height.into();
+                if width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                window.paint_quad(fill(bounds, rgb(0x181b22)));
+                let fill_w = (width * t).clamp(0.0, width);
+                if fill_w > 0.0 {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(left), px(top)), size(px(fill_w), px(height))),
+                        rgb(0x2563eb),
+                    ));
+                }
+                let thumb_x = left + fill_w;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(
+                            px((thumb_x - 2.0).clamp(left, (left + width - 4.0).max(left))),
+                            px(top),
+                        ),
+                        size(px(4.0), px(height)),
+                    ),
+                    rgb(0xe2e8f0),
+                ));
+            },
+        )
+        .size_full();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .min_w(px(40.0))
+                    .h(px(14.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(rgb(0x2e3340))
+                    .overflow_hidden()
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.commit_active_edit(cx);
+                            if let Some(bounds) = bounds_for_down.borrow().get(id).copied() {
+                                let track_left: f32 = bounds.origin.x.into();
+                                let track_width: f32 = bounds.size.width.into();
+                                if track_width > 1.0 {
+                                    this.active_scalar_drag = Some(ActiveScalarDrag {
+                                        entity,
+                                        track_left,
+                                        track_width,
+                                        min,
+                                        max,
+                                        apply: Rc::clone(&apply_down),
+                                    });
+                                    let mouse_x: f32 = event.position.x.into();
+                                    let click_t = ((mouse_x - track_left) / track_width).clamp(0.0, 1.0);
+                                    let next_val = min + click_t * (max - min);
+                                    apply_down(this, next_val, cx);
+                                }
+                            }
+                        }),
+                    )
+                    .child(track_canvas),
+            )
+            .child(self.render_value_box(
+                (id, 1usize),
+                52.0,
+                entity,
+                field,
+                display_text,
+                edit_text,
+                is_integer,
+                on_text_commit,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_audio_dropdown_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        entity: Entity,
+        dropdown: AudioDropdown,
+        current_label: &'static str,
+        options: Vec<(&'static str, bool, Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_open = self.open_audio_dropdown == Some((entity, dropdown));
+        let mut container = div().flex().flex_col().gap(px(2.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(if is_open {
+                            rgb(0x1d4ed8)
+                        } else {
+                            rgb(0x181b22)
+                        })
+                        .border_1()
+                        .border_color(if is_open {
+                            rgb(0x3b82f6)
+                        } else {
+                            rgb(0x2e3340)
+                        })
+                        .hover(|s| s.border_color(rgb(0x475569)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(rgb(0xe2e8f0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_audio_dropdown =
+                                if this.open_audio_dropdown == Some((entity, dropdown)) {
+                                    None
+                                } else {
+                                    Some((entity, dropdown))
+                                };
+                            cx.notify();
+                        }))
+                        .child(current_label)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x94a3b8))
+                                .child(if is_open { "▴" } else { "▾" }),
+                        ),
+                ),
+        );
+
+        if is_open {
+            let mut list = div()
+                .ml(px(60.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            for (idx, (opt_label, is_selected, on_select)) in options.into_iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id((id, idx + 10))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(if is_selected {
+                            rgb(0x1e3a8a)
+                        } else {
+                            rgb(0x1e2430)
+                        })
+                        .hover(|s| s.bg(rgb(0x334155)))
+                        .text_xs()
+                        .text_color(rgb(0xe2e8f0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_audio_dropdown = None;
+                            on_select(this, cx);
+                        }))
+                        .child(opt_label),
+                );
+            }
+            container = container.child(list);
+        }
+
+        container.into_any_element()
+    }
+
+    fn render_audio_source_card(
+        &self,
+        entity: Entity,
+        source: AudioSource,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("AudioSource");
+        let remove_source = source.clone();
+        let remove_btn = small_chip(
+            "audio-source-remove",
+            "Remove",
+            false,
+            cx.listener(move |this, _, _, cx| {
+                this.open_audio_dropdown = None;
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::<AudioSource>::new(
+                            entity,
+                            Some(remove_source.clone()),
+                            None,
+                        )
+                        .with_label("Remove AudioSource"),
+                    ),
+                    cx,
+                );
+            }),
+        )
+        .into_any_element();
+
+        let mut card = section_card(
+            "audio-source-toggle",
+            "AudioSource",
+            collapsed,
+            Some(remove_btn),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("AudioSource", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        // Helper closure builder for undoable AudioSource updates.
+        let update_source = move |this: &mut InspectorPanel,
+                                  prev: AudioSource,
+                                  next: AudioSource,
+                                  label: &'static str,
+                                  cx: &mut Context<InspectorPanel>| {
+            if prev == next {
+                return;
+            }
+            this.run_cmd(
+                Box::new(
+                    SetComponentCommand::<AudioSource>::new(entity, Some(prev), Some(next))
+                        .with_label(label),
+                ),
+                cx,
+            );
+        };
+
+        // --- Path picker / editable input ---
+        let picker_open = self.open_audio_dropdown == Some((entity, AudioDropdown::PathPicker));
+        let path_display = if source.path.is_empty() {
+            "None (audio path)".to_string()
+        } else {
+            source.path.clone()
+        };
+        let path_edit_initial = source.path.clone();
+        let prev_path = source.clone();
+        let path_commit: CommitFn = Rc::new(move |this, text, cx| {
+            let mut next = prev_path.clone();
+            next.path = text.to_string();
+            update_source(this, prev_path.clone(), next, "Set AudioSource Path", cx);
+        });
+
+        let mut path_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .text_xs()
+                    .text_color(rgb(0x94a3b8))
+                    .child("Path"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.render_value_box_with_mode(
+                        "audio-source-path-edit",
+                        150.0,
+                        entity,
+                        FieldKey::Static("audio-source-path"),
+                        path_display,
+                        path_edit_initial,
+                        EditMode::Text,
+                        path_commit,
+                        cx,
+                    )),
+            )
+            .child(small_chip(
+                "audio-source-browse",
+                if picker_open { "Close" } else { "Browse" },
+                picker_open,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_audio_dropdown =
+                        if this.open_audio_dropdown == Some((entity, AudioDropdown::PathPicker)) {
+                            None
+                        } else {
+                            Some((entity, AudioDropdown::PathPicker))
+                        };
+                    cx.notify();
+                }),
+            ));
+
+        if !source.path.is_empty() {
+            let prev_clear = source.clone();
+            path_row = path_row.child(small_chip(
+                "audio-source-path-clear",
+                "Clear",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_audio_dropdown = None;
+                    let mut next = prev_clear.clone();
+                    next.path.clear();
+                    update_source(this, prev_clear.clone(), next, "Clear AudioSource Path", cx);
+                }),
+            ));
+        }
+        card = card.child(path_row);
+
+        if picker_open {
+            let candidates = self.host.borrow().list_audio_assets();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(4.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x151922))
+                .border_1()
+                .border_color(rgb(0x334155));
+            if candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("No audio files in assets/"),
+                );
+            } else {
+                for (idx, rel_path) in candidates.into_iter().enumerate() {
+                    let is_selected = source.path == rel_path;
+                    let path_for_click = rel_path.clone();
+                    let prev_pick = source.clone();
+                    list = list.child(
+                        div()
+                            .id(("audio-source-opt", idx))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                rgb(0x1e3a8a)
+                            } else {
+                                rgb(0x1e2430)
+                            })
+                            .hover(|s| s.bg(rgb(0x334155)))
+                            .text_xs()
+                            .text_color(rgb(0xe2e8f0))
+                            .child(rel_path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_audio_dropdown = None;
+                                let mut next = prev_pick.clone();
+                                next.path = path_for_click.clone();
+                                update_source(
+                                    this,
+                                    prev_pick.clone(),
+                                    next,
+                                    "Assign AudioSource Path",
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+            }
+            card = card.child(list);
+        }
+
+        // --- Inline Play / Stop preview controls ---
+        let preview_active = self.host.borrow().is_audio_preview_active();
+        let play_path = source.path.clone();
+        let can_play = !play_path.trim().is_empty();
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Preview"),
+                )
+                .child(small_chip(
+                    "audio-source-preview-play",
+                    if preview_active { "Replay" } else { "Play" },
+                    preview_active && can_play,
+                    cx.listener(move |this, _, _, cx| {
+                        let trimmed = play_path.trim();
+                        if trimmed.is_empty() {
+                            return;
+                        }
+                        if let Err(err) = this.host.borrow_mut().audio_preview_play(trimmed) {
+                            log::error!("Failed to preview audio '{trimmed}': {err}");
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(small_chip(
+                    "audio-source-preview-stop",
+                    "Stop",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.host.borrow_mut().audio_preview_stop();
+                        cx.notify();
+                    }),
+                ))
+                .when(!can_play, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child("(no path)"),
+                    )
+                }),
+        );
+
+        // --- Bus dropdown ---
+        let bus_options = AUDIO_BUS_OPTIONS
+            .iter()
+            .map(|&(bus_id, bus_label)| {
+                let prev = source.clone();
+                let is_sel = source.bus == bus_id;
+                let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                    Rc::new(move |this, cx| {
+                        let mut next = prev.clone();
+                        next.bus = bus_id;
+                        update_source(this, prev.clone(), next, "Set AudioSource Bus", cx);
+                    });
+                (bus_label, is_sel, on_sel)
+            })
+            .collect();
+        card = card.child(self.render_audio_dropdown_row(
+            "audio-source-bus",
+            "Bus",
+            entity,
+            AudioDropdown::Bus,
+            audio_bus_label(source.bus),
+            bus_options,
+            cx,
+        ));
+
+        // --- Time domain dropdown ---
+        let domain_options = [
+            (AudioTimeDomain::Scene, "Scene"),
+            (AudioTimeDomain::Unscaled, "Unscaled"),
+            (AudioTimeDomain::Ui, "Ui"),
+        ]
+        .into_iter()
+        .map(|(domain, dom_label)| {
+            let prev = source.clone();
+            let is_sel = source.time_domain == domain;
+            let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                Rc::new(move |this, cx| {
+                    let mut next = prev.clone();
+                    next.time_domain = domain;
+                    update_source(this, prev.clone(), next, "Set AudioSource Time Domain", cx);
+                });
+            (dom_label, is_sel, on_sel)
+        })
+        .collect();
+        card = card.child(self.render_audio_dropdown_row(
+            "audio-source-domain",
+            "Domain",
+            entity,
+            AudioDropdown::Domain,
+            audio_time_domain_label(source.time_domain),
+            domain_options,
+            cx,
+        ));
+
+        // --- Volume / Pitch / Pan / Priority sliders ---
+        let prev_vol_s = source.clone();
+        let prev_vol_t = source.clone();
+        card = card.child(self.render_scalar_slider(
+            "audio-source-volume",
+            "Volume",
+            entity,
+            FieldKey::Static("audio-source-volume"),
+            clamp_audio_volume(source.volume),
+            0.0,
+            2.0,
+            false,
+            format!("{:.2}", source.volume),
+            format_float_edit(source.volume as f64),
+            Rc::new(move |this, val, cx| {
+                let mut next = prev_vol_s.clone();
+                next.volume = clamp_audio_volume(val);
+                update_source(this, prev_vol_s.clone(), next, "Set AudioSource Volume", cx);
+            }),
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let mut next = prev_vol_t.clone();
+                    next.volume = parsed.max(0.0);
+                    update_source(this, prev_vol_t.clone(), next, "Set AudioSource Volume", cx);
+                }
+            }),
+            cx,
+        ));
+
+        let prev_pitch_s = source.clone();
+        let prev_pitch_t = source.clone();
+        card = card.child(self.render_scalar_slider(
+            "audio-source-pitch",
+            "Pitch",
+            entity,
+            FieldKey::Static("audio-source-pitch"),
+            clamp_audio_pitch(source.pitch),
+            0.05,
+            8.0,
+            false,
+            format!("{:.2}", source.pitch),
+            format_float_edit(source.pitch as f64),
+            Rc::new(move |this, val, cx| {
+                let mut next = prev_pitch_s.clone();
+                next.pitch = clamp_audio_pitch(val);
+                update_source(this, prev_pitch_s.clone(), next, "Set AudioSource Pitch", cx);
+            }),
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let mut next = prev_pitch_t.clone();
+                    next.pitch = clamp_audio_pitch(parsed);
+                    update_source(this, prev_pitch_t.clone(), next, "Set AudioSource Pitch", cx);
+                }
+            }),
+            cx,
+        ));
+
+        let prev_pan_s = source.clone();
+        let prev_pan_t = source.clone();
+        card = card.child(self.render_scalar_slider(
+            "audio-source-pan",
+            "Pan",
+            entity,
+            FieldKey::Static("audio-source-pan"),
+            clamp_audio_pan(source.pan),
+            -1.0,
+            1.0,
+            false,
+            format!("{:.2}", source.pan),
+            format_float_edit(source.pan as f64),
+            Rc::new(move |this, val, cx| {
+                let mut next = prev_pan_s.clone();
+                next.pan = clamp_audio_pan(val);
+                update_source(this, prev_pan_s.clone(), next, "Set AudioSource Pan", cx);
+            }),
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    let mut next = prev_pan_t.clone();
+                    next.pan = clamp_audio_pan(parsed);
+                    update_source(this, prev_pan_t.clone(), next, "Set AudioSource Pan", cx);
+                }
+            }),
+            cx,
+        ));
+
+        let prev_prio_s = source.clone();
+        let prev_prio_t = source.clone();
+        card = card.child(self.render_scalar_slider(
+            "audio-source-priority",
+            "Priority",
+            entity,
+            FieldKey::Static("audio-source-priority"),
+            source.priority as f32,
+            0.0,
+            255.0,
+            true,
+            source.priority.to_string(),
+            source.priority.to_string(),
+            Rc::new(move |this, val, cx| {
+                let mut next = prev_prio_s.clone();
+                next.priority = clamp_audio_priority(val);
+                update_source(this, prev_prio_s.clone(), next, "Set AudioSource Priority", cx);
+            }),
+            Rc::new(move |this, text, cx| {
+                if let Ok(parsed) = text.parse::<i64>() {
+                    let mut next = prev_prio_t.clone();
+                    next.priority = parsed.clamp(0, 255) as u8;
+                    update_source(this, prev_prio_t.clone(), next, "Set AudioSource Priority", cx);
+                }
+            }),
+            cx,
+        ));
+
+        // --- Playback toggles ---
+        let prev_pos = source.clone();
+        let prev_loop = source.clone();
+        let prev_stream = source.clone();
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "audio-source-play-on-spawn",
+                    if source.play_on_spawn {
+                        "Play On Spawn: On"
+                    } else {
+                        "Play On Spawn: Off"
+                    },
+                    source.play_on_spawn,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_pos.clone();
+                        next.play_on_spawn = !next.play_on_spawn;
+                        update_source(
+                            this,
+                            prev_pos.clone(),
+                            next,
+                            "Toggle AudioSource Play On Spawn",
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "audio-source-looping",
+                    if source.looping {
+                        "Looping: On"
+                    } else {
+                        "Looping: Off"
+                    },
+                    source.looping,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_loop.clone();
+                        next.looping = !next.looping;
+                        update_source(
+                            this,
+                            prev_loop.clone(),
+                            next,
+                            "Toggle AudioSource Looping",
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "audio-source-streaming",
+                    if source.streaming {
+                        "Streaming: On"
+                    } else {
+                        "Streaming: Off"
+                    },
+                    source.streaming,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_stream.clone();
+                        next.streaming = !next.streaming;
+                        update_source(
+                            this,
+                            prev_stream.clone(),
+                            next,
+                            "Toggle AudioSource Streaming",
+                            cx,
+                        );
+                    }),
+                )),
+        );
+
+        // --- Underrun policy dropdown ---
+        let underrun_options = [
+            (UnderrunPolicy::FreezeCursor, "FreezeCursor"),
+            (UnderrunPolicy::AdvanceCursor, "AdvanceCursor"),
+        ]
+        .into_iter()
+        .map(|(policy, pol_label)| {
+            let prev = source.clone();
+            let is_sel = source.underrun_policy == policy;
+            let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                Rc::new(move |this, cx| {
+                    let mut next = prev.clone();
+                    next.underrun_policy = policy;
+                    update_source(
+                        this,
+                        prev.clone(),
+                        next,
+                        "Set AudioSource Underrun Policy",
+                        cx,
+                    );
+                });
+            (pol_label, is_sel, on_sel)
+        })
+        .collect();
+        card = card.child(self.render_audio_dropdown_row(
+            "audio-source-underrun",
+            "Underrun",
+            entity,
+            AudioDropdown::UnderrunPolicy,
+            underrun_policy_label(source.underrun_policy),
+            underrun_options,
+            cx,
+        ));
+
+        // --- Optional loop_region ---
+        let prev_lr_toggle = source.clone();
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("Loop Reg"),
+                )
+                .child(small_chip(
+                    "audio-source-loop-region-toggle",
+                    if source.loop_region.is_some() {
+                        "Enabled"
+                    } else {
+                        "None"
+                    },
+                    source.loop_region.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_lr_toggle.clone();
+                        next.loop_region = if next.loop_region.is_some() {
+                            None
+                        } else {
+                            Some(LoopRegion {
+                                start_frame: 0,
+                                end_frame: 48_000,
+                            })
+                        };
+                        update_source(
+                            this,
+                            prev_lr_toggle.clone(),
+                            next,
+                            "Toggle AudioSource Loop Region",
+                            cx,
+                        );
+                    }),
+                )),
+        );
+        if let Some(region) = source.loop_region {
+            let prev_lr_start = source.clone();
+            let prev_lr_end = source.clone();
+            card = card.child(
+                div()
+                    .pl(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("Start"))
+                            .child(self.render_value_box(
+                                "audio-source-loop-start",
+                                68.0,
+                                entity,
+                                FieldKey::Static("audio-source-loop-start"),
+                                region.start_frame.to_string(),
+                                region.start_frame.to_string(),
+                                true,
+                                Rc::new(move |this, text, cx| {
+                                    if let Ok(parsed) = text.parse::<u64>() {
+                                        let mut next = prev_lr_start.clone();
+                                        let end = next
+                                            .loop_region
+                                            .map_or(parsed, |r| r.end_frame.max(parsed));
+                                        next.loop_region = Some(LoopRegion {
+                                            start_frame: parsed,
+                                            end_frame: end,
+                                        });
+                                        update_source(
+                                            this,
+                                            prev_lr_start.clone(),
+                                            next,
+                                            "Set Loop Region Start",
+                                            cx,
+                                        );
+                                    }
+                                }),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().text_xs().text_color(rgb(0x94a3b8)).child("End"))
+                            .child(self.render_value_box(
+                                "audio-source-loop-end",
+                                68.0,
+                                entity,
+                                FieldKey::Static("audio-source-loop-end"),
+                                region.end_frame.to_string(),
+                                region.end_frame.to_string(),
+                                true,
+                                Rc::new(move |this, text, cx| {
+                                    if let Ok(parsed) = text.parse::<u64>() {
+                                        let mut next = prev_lr_end.clone();
+                                        let start = next.loop_region.map_or(0, |r| r.start_frame);
+                                        next.loop_region = Some(LoopRegion {
+                                            start_frame: start,
+                                            end_frame: parsed.max(start),
+                                        });
+                                        update_source(
+                                            this,
+                                            prev_lr_end.clone(),
+                                            next,
+                                            "Set Loop Region End",
+                                            cx,
+                                        );
+                                    }
+                                }),
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        // --- SpatialMode switcher ---
+        let current_spatial_kind = match source.spatial {
+            SpatialMode::NonSpatial => 0u8,
+            SpatialMode::Spatial2d(_) => 1u8,
+            SpatialMode::Spatial3d(_) => 2u8,
+        };
+        let spatial_options = [
+            (0u8, "NonSpatial"),
+            (1u8, "Spatial2d"),
+            (2u8, "Spatial3d"),
+        ]
+        .into_iter()
+        .map(|(kind, sp_label)| {
+            let prev = source.clone();
+            let is_sel = current_spatial_kind == kind;
+            let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                Rc::new(move |this, cx| {
+                    let mut next = prev.clone();
+                    next.spatial = switch_spatial_mode(prev.spatial, kind);
+                    update_source(this, prev.clone(), next, "Set AudioSource Spatial Mode", cx);
+                });
+            (sp_label, is_sel, on_sel)
+        })
+        .collect();
+        card = card.child(self.render_audio_dropdown_row(
+            "audio-source-spatial",
+            "Spatial",
+            entity,
+            AudioDropdown::Spatial,
+            spatial_mode_label(source.spatial),
+            spatial_options,
+            cx,
+        ));
+
+        // --- Spatial attenuation parameters ---
+        match source.spatial {
+            SpatialMode::NonSpatial => {}
+            SpatialMode::Spatial2d(s) => {
+                let mut spatial_box = div()
+                    .pl(px(8.0))
+                    .border_l_1()
+                    .border_color(rgb(0x334155))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+
+                let atten_opts = [
+                    (AttenuationModel::InverseDistance, "InverseDistance"),
+                    (AttenuationModel::Linear, "Linear"),
+                    (AttenuationModel::Exponential, "Exponential"),
+                ]
+                .into_iter()
+                .map(|(model, m_label)| {
+                    let prev = source.clone();
+                    let is_sel = s.attenuation == model;
+                    let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                        Rc::new(move |this, cx| {
+                            let mut next = prev.clone();
+                            let mut ns = s;
+                            ns.attenuation = model;
+                            next.spatial = SpatialMode::Spatial2d(ns);
+                            update_source(this, prev.clone(), next, "Set Attenuation Model", cx);
+                        });
+                    (m_label, is_sel, on_sel)
+                })
+                .collect();
+                spatial_box = spatial_box.child(self.render_audio_dropdown_row(
+                    "audio-s2d-atten",
+                    "Curve",
+                    entity,
+                    AudioDropdown::Attenuation,
+                    attenuation_model_label(s.attenuation),
+                    atten_opts,
+                    cx,
+                ));
+
+                let prev_ref = source.clone();
+                let prev_ref_dec = source.clone();
+                let prev_ref_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s2d-ref",
+                    "Ref Dist",
+                    entity,
+                    s.ref_distance,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_ref_dec.clone();
+                        let mut ns = s;
+                        ns.ref_distance = (ns.ref_distance - 0.5).max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_ref_dec.clone(), next, "Set Ref Distance", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_ref_inc.clone();
+                        let mut ns = s;
+                        ns.ref_distance = (ns.ref_distance + 0.5).max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_ref_inc.clone(), next, "Set Ref Distance", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_ref.clone();
+                        let mut ns = s;
+                        ns.ref_distance = val.max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_ref.clone(), next, "Set Ref Distance", cx);
+                    },
+                    cx,
+                ));
+
+                let prev_max = source.clone();
+                let prev_max_dec = source.clone();
+                let prev_max_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s2d-max",
+                    "Max Dist",
+                    entity,
+                    s.max_distance,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_max_dec.clone();
+                        let mut ns = s;
+                        ns.max_distance = (ns.max_distance - 1.0).max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_max_dec.clone(), next, "Set Max Distance", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_max_inc.clone();
+                        let mut ns = s;
+                        ns.max_distance = (ns.max_distance + 1.0).max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_max_inc.clone(), next, "Set Max Distance", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_max.clone();
+                        let mut ns = s;
+                        ns.max_distance = val.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_max.clone(), next, "Set Max Distance", cx);
+                    },
+                    cx,
+                ));
+
+                let prev_rol = source.clone();
+                let prev_rol_dec = source.clone();
+                let prev_rol_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s2d-rolloff",
+                    "Rolloff",
+                    entity,
+                    s.rolloff,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_rol_dec.clone();
+                        let mut ns = s;
+                        ns.rolloff = (ns.rolloff - 0.1).max(0.0);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_rol_dec.clone(), next, "Set Rolloff", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_rol_inc.clone();
+                        let mut ns = s;
+                        ns.rolloff = (ns.rolloff + 0.1).max(0.0);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_rol_inc.clone(), next, "Set Rolloff", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_rol.clone();
+                        let mut ns = s;
+                        ns.rolloff = val.max(0.0);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_rol.clone(), next, "Set Rolloff", cx);
+                    },
+                    cx,
+                ));
+
+                let prev_pan_d = source.clone();
+                let prev_pan_d_dec = source.clone();
+                let prev_pan_d_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s2d-pandist",
+                    "Pan Dist",
+                    entity,
+                    s.pan_distance,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_pan_d_dec.clone();
+                        let mut ns = s;
+                        ns.pan_distance = (ns.pan_distance - 0.5).max(0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_pan_d_dec.clone(), next, "Set Pan Distance", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_pan_d_inc.clone();
+                        let mut ns = s;
+                        ns.pan_distance = (ns.pan_distance + 0.5).max(0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_pan_d_inc.clone(), next, "Set Pan Distance", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_pan_d.clone();
+                        let mut ns = s;
+                        ns.pan_distance = val.max(0.01);
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_pan_d.clone(), next, "Set Pan Distance", cx);
+                    },
+                    cx,
+                ));
+
+                let beyond_opts = [
+                    (BeyondMaxDistancePolicy::Mute, "Mute"),
+                    (BeyondMaxDistancePolicy::ClampMinGain(0.1), "ClampMinGain"),
+                    (BeyondMaxDistancePolicy::Virtualize, "Virtualize"),
+                ]
+                .into_iter()
+                .map(|(pol, p_label)| {
+                    let prev = source.clone();
+                    let is_sel = std::mem::discriminant(&s.beyond_max)
+                        == std::mem::discriminant(&pol);
+                    let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                        Rc::new(move |this, cx| {
+                            let mut next = prev.clone();
+                            let mut ns = s;
+                            ns.beyond_max = pol;
+                            next.spatial = SpatialMode::Spatial2d(ns);
+                            update_source(
+                                this,
+                                prev.clone(),
+                                next,
+                                "Set Beyond Max Policy",
+                                cx,
+                            );
+                        });
+                    (p_label, is_sel, on_sel)
+                })
+                .collect();
+                spatial_box = spatial_box.child(self.render_audio_dropdown_row(
+                    "audio-s2d-beyond",
+                    "Beyond",
+                    entity,
+                    AudioDropdown::BeyondMax,
+                    beyond_max_label(s.beyond_max),
+                    beyond_opts,
+                    cx,
+                ));
+                if let BeyondMaxDistancePolicy::ClampMinGain(min_gain) = s.beyond_max {
+                    let prev_mg = source.clone();
+                    let prev_mg_dec = source.clone();
+                    let prev_mg_inc = source.clone();
+                    spatial_box = spatial_box.child(self.float_stepper_row(
+                        "audio-s2d-mingain",
+                        "Min Gain",
+                        entity,
+                        min_gain,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_mg_dec.clone();
+                            let mut ns = s;
+                            ns.beyond_max = BeyondMaxDistancePolicy::ClampMinGain(
+                                (min_gain - 0.05).clamp(0.0, 1.0),
+                            );
+                            next.spatial = SpatialMode::Spatial2d(ns);
+                            update_source(this, prev_mg_dec.clone(), next, "Set Min Gain", cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_mg_inc.clone();
+                            let mut ns = s;
+                            ns.beyond_max = BeyondMaxDistancePolicy::ClampMinGain(
+                                (min_gain + 0.05).clamp(0.0, 1.0),
+                            );
+                            next.spatial = SpatialMode::Spatial2d(ns);
+                            update_source(this, prev_mg_inc.clone(), next, "Set Min Gain", cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = prev_mg.clone();
+                            let mut ns = s;
+                            ns.beyond_max =
+                                BeyondMaxDistancePolicy::ClampMinGain(val.clamp(0.0, 1.0));
+                            next.spatial = SpatialMode::Spatial2d(ns);
+                            update_source(this, prev_mg.clone(), next, "Set Min Gain", cx);
+                        },
+                        cx,
+                    ));
+                }
+
+                let prev_dop = source.clone();
+                spatial_box = spatial_box.child(small_chip(
+                    "audio-s2d-doppler",
+                    if s.doppler_enabled {
+                        "Doppler: On"
+                    } else {
+                        "Doppler: Off"
+                    },
+                    s.doppler_enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_dop.clone();
+                        let mut ns = s;
+                        ns.doppler_enabled = !ns.doppler_enabled;
+                        next.spatial = SpatialMode::Spatial2d(ns);
+                        update_source(this, prev_dop.clone(), next, "Toggle Doppler", cx);
+                    }),
+                ));
+
+                card = card.child(spatial_box);
+            }
+            SpatialMode::Spatial3d(s) => {
+                let mut spatial_box = div()
+                    .pl(px(8.0))
+                    .border_l_1()
+                    .border_color(rgb(0x334155))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+
+                let atten_opts = [
+                    (AttenuationModel::InverseDistance, "InverseDistance"),
+                    (AttenuationModel::Linear, "Linear"),
+                    (AttenuationModel::Exponential, "Exponential"),
+                ]
+                .into_iter()
+                .map(|(model, m_label)| {
+                    let prev = source.clone();
+                    let is_sel = s.attenuation == model;
+                    let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                        Rc::new(move |this, cx| {
+                            let mut next = prev.clone();
+                            let mut ns = s;
+                            ns.attenuation = model;
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev.clone(), next, "Set Attenuation Model", cx);
+                        });
+                    (m_label, is_sel, on_sel)
+                })
+                .collect();
+                spatial_box = spatial_box.child(self.render_audio_dropdown_row(
+                    "audio-s3d-atten",
+                    "Curve",
+                    entity,
+                    AudioDropdown::Attenuation,
+                    attenuation_model_label(s.attenuation),
+                    atten_opts,
+                    cx,
+                ));
+
+                let prev_ref = source.clone();
+                let prev_ref_dec = source.clone();
+                let prev_ref_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s3d-ref",
+                    "Ref Dist",
+                    entity,
+                    s.ref_distance,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_ref_dec.clone();
+                        let mut ns = s;
+                        ns.ref_distance = (ns.ref_distance - 0.5).max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_ref_dec.clone(), next, "Set Ref Distance", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_ref_inc.clone();
+                        let mut ns = s;
+                        ns.ref_distance = (ns.ref_distance + 0.5).max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_ref_inc.clone(), next, "Set Ref Distance", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_ref.clone();
+                        let mut ns = s;
+                        ns.ref_distance = val.max(0.01);
+                        ns.max_distance = ns.max_distance.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_ref.clone(), next, "Set Ref Distance", cx);
+                    },
+                    cx,
+                ));
+
+                let prev_max = source.clone();
+                let prev_max_dec = source.clone();
+                let prev_max_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s3d-max",
+                    "Max Dist",
+                    entity,
+                    s.max_distance,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_max_dec.clone();
+                        let mut ns = s;
+                        ns.max_distance = (ns.max_distance - 1.0).max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_max_dec.clone(), next, "Set Max Distance", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_max_inc.clone();
+                        let mut ns = s;
+                        ns.max_distance = (ns.max_distance + 1.0).max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_max_inc.clone(), next, "Set Max Distance", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_max.clone();
+                        let mut ns = s;
+                        ns.max_distance = val.max(ns.ref_distance + 0.01);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_max.clone(), next, "Set Max Distance", cx);
+                    },
+                    cx,
+                ));
+
+                let prev_rol = source.clone();
+                let prev_rol_dec = source.clone();
+                let prev_rol_inc = source.clone();
+                spatial_box = spatial_box.child(self.float_stepper_row(
+                    "audio-s3d-rolloff",
+                    "Rolloff",
+                    entity,
+                    s.rolloff,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_rol_dec.clone();
+                        let mut ns = s;
+                        ns.rolloff = (ns.rolloff - 0.1).max(0.0);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_rol_dec.clone(), next, "Set Rolloff", cx);
+                    }),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = prev_rol_inc.clone();
+                        let mut ns = s;
+                        ns.rolloff = (ns.rolloff + 0.1).max(0.0);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_rol_inc.clone(), next, "Set Rolloff", cx);
+                    }),
+                    move |this, val, cx| {
+                        let mut next = prev_rol.clone();
+                        let mut ns = s;
+                        ns.rolloff = val.max(0.0);
+                        next.spatial = SpatialMode::Spatial3d(ns);
+                        update_source(this, prev_rol.clone(), next, "Set Rolloff", cx);
+                    },
+                    cx,
+                ));
+
+                let beyond_opts = [
+                    (BeyondMaxDistancePolicy::Mute, "Mute"),
+                    (BeyondMaxDistancePolicy::ClampMinGain(0.1), "ClampMinGain"),
+                    (BeyondMaxDistancePolicy::Virtualize, "Virtualize"),
+                ]
+                .into_iter()
+                .map(|(pol, p_label)| {
+                    let prev = source.clone();
+                    let is_sel = std::mem::discriminant(&s.beyond_max)
+                        == std::mem::discriminant(&pol);
+                    let on_sel: Rc<dyn Fn(&mut InspectorPanel, &mut Context<InspectorPanel>)> =
+                        Rc::new(move |this, cx| {
+                            let mut next = prev.clone();
+                            let mut ns = s;
+                            ns.beyond_max = pol;
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(
+                                this,
+                                prev.clone(),
+                                next,
+                                "Set Beyond Max Policy",
+                                cx,
+                            );
+                        });
+                    (p_label, is_sel, on_sel)
+                })
+                .collect();
+                spatial_box = spatial_box.child(self.render_audio_dropdown_row(
+                    "audio-s3d-beyond",
+                    "Beyond",
+                    entity,
+                    AudioDropdown::BeyondMax,
+                    beyond_max_label(s.beyond_max),
+                    beyond_opts,
+                    cx,
+                ));
+                if let BeyondMaxDistancePolicy::ClampMinGain(min_gain) = s.beyond_max {
+                    let prev_mg = source.clone();
+                    let prev_mg_dec = source.clone();
+                    let prev_mg_inc = source.clone();
+                    spatial_box = spatial_box.child(self.float_stepper_row(
+                        "audio-s3d-mingain",
+                        "Min Gain",
+                        entity,
+                        min_gain,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_mg_dec.clone();
+                            let mut ns = s;
+                            ns.beyond_max = BeyondMaxDistancePolicy::ClampMinGain(
+                                (min_gain - 0.05).clamp(0.0, 1.0),
+                            );
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_mg_dec.clone(), next, "Set Min Gain", cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_mg_inc.clone();
+                            let mut ns = s;
+                            ns.beyond_max = BeyondMaxDistancePolicy::ClampMinGain(
+                                (min_gain + 0.05).clamp(0.0, 1.0),
+                            );
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_mg_inc.clone(), next, "Set Min Gain", cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = prev_mg.clone();
+                            let mut ns = s;
+                            ns.beyond_max =
+                                BeyondMaxDistancePolicy::ClampMinGain(val.clamp(0.0, 1.0));
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_mg.clone(), next, "Set Min Gain", cx);
+                        },
+                        cx,
+                    ));
+                }
+
+                let prev_cone_t = source.clone();
+                spatial_box = spatial_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(small_chip(
+                            "audio-s3d-cone-toggle",
+                            if s.cone.is_some() {
+                                "Cone: On"
+                            } else {
+                                "Cone: Off"
+                            },
+                            s.cone.is_some(),
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = prev_cone_t.clone();
+                                let mut ns = s;
+                                ns.cone = if ns.cone.is_some() {
+                                    None
+                                } else {
+                                    Some(DirectionalCone::default())
+                                };
+                                next.spatial = SpatialMode::Spatial3d(ns);
+                                update_source(
+                                    this,
+                                    prev_cone_t.clone(),
+                                    next,
+                                    "Toggle Directional Cone",
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child({
+                            let prev_dop = source.clone();
+                            small_chip(
+                                "audio-s3d-doppler",
+                                if s.doppler_enabled {
+                                    "Doppler: On"
+                                } else {
+                                    "Doppler: Off"
+                                },
+                                s.doppler_enabled,
+                                cx.listener(move |this, _, _, cx| {
+                                    let mut next = prev_dop.clone();
+                                    let mut ns = s;
+                                    ns.doppler_enabled = !ns.doppler_enabled;
+                                    next.spatial = SpatialMode::Spatial3d(ns);
+                                    update_source(
+                                        this,
+                                        prev_dop.clone(),
+                                        next,
+                                        "Toggle Doppler",
+                                        cx,
+                                    );
+                                }),
+                            )
+                        }),
+                );
+
+                if let Some(cone) = s.cone {
+                    let prev_in = source.clone();
+                    let prev_in_dec = source.clone();
+                    let prev_in_inc = source.clone();
+                    let inner_deg = cone.inner_cone_angle.to_degrees();
+                    let outer_deg = cone.outer_cone_angle.to_degrees();
+                    spatial_box = spatial_box.child(self.float_stepper_row(
+                        "audio-s3d-cone-inner",
+                        "Inner °",
+                        entity,
+                        inner_deg,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_in_dec.clone();
+                            let mut ns = s;
+                            let inner = (inner_deg - 5.0).clamp(0.0, outer_deg).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                inner_cone_angle: inner,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_in_dec.clone(), next, "Set Inner Cone", cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_in_inc.clone();
+                            let mut ns = s;
+                            let inner = (inner_deg + 5.0).clamp(0.0, outer_deg).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                inner_cone_angle: inner,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_in_inc.clone(), next, "Set Inner Cone", cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = prev_in.clone();
+                            let mut ns = s;
+                            let inner = val.clamp(0.0, outer_deg).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                inner_cone_angle: inner,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_in.clone(), next, "Set Inner Cone", cx);
+                        },
+                        cx,
+                    ));
+
+                    let prev_out = source.clone();
+                    let prev_out_dec = source.clone();
+                    let prev_out_inc = source.clone();
+                    spatial_box = spatial_box.child(self.float_stepper_row(
+                        "audio-s3d-cone-outer",
+                        "Outer °",
+                        entity,
+                        outer_deg,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_out_dec.clone();
+                            let mut ns = s;
+                            let outer = (outer_deg - 5.0).clamp(inner_deg, 360.0).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_angle: outer,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_out_dec.clone(), next, "Set Outer Cone", cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_out_inc.clone();
+                            let mut ns = s;
+                            let outer = (outer_deg + 5.0).clamp(inner_deg, 360.0).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_angle: outer,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_out_inc.clone(), next, "Set Outer Cone", cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = prev_out.clone();
+                            let mut ns = s;
+                            let outer = val.clamp(inner_deg, 360.0).to_radians();
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_angle: outer,
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_out.clone(), next, "Set Outer Cone", cx);
+                        },
+                        cx,
+                    ));
+
+                    let prev_og = source.clone();
+                    let prev_og_dec = source.clone();
+                    let prev_og_inc = source.clone();
+                    spatial_box = spatial_box.child(self.float_stepper_row(
+                        "audio-s3d-cone-gain",
+                        "Outer Gain",
+                        entity,
+                        cone.outer_cone_gain,
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_og_dec.clone();
+                            let mut ns = s;
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_gain: (cone.outer_cone_gain - 0.05).clamp(0.0, 1.0),
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_og_dec.clone(), next, "Set Outer Cone Gain", cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = prev_og_inc.clone();
+                            let mut ns = s;
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_gain: (cone.outer_cone_gain + 0.05).clamp(0.0, 1.0),
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_og_inc.clone(), next, "Set Outer Cone Gain", cx);
+                        }),
+                        move |this, val, cx| {
+                            let mut next = prev_og.clone();
+                            let mut ns = s;
+                            ns.cone = Some(DirectionalCone {
+                                outer_cone_gain: val.clamp(0.0, 1.0),
+                                ..cone
+                            });
+                            next.spatial = SpatialMode::Spatial3d(ns);
+                            update_source(this, prev_og.clone(), next, "Set Outer Cone Gain", cx);
+                        },
+                        cx,
+                    ));
+                }
+
+                card = card.child(spatial_box);
+            }
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_audio_listener_card(
+        &self,
+        entity: Entity,
+        listener: AudioListener,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_components.contains("AudioListener");
+        let remove_btn = small_chip(
+            "audio-listener-remove",
+            "Remove",
+            false,
+            cx.listener(move |this, _, _, cx| {
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::<AudioListener>::new(entity, Some(listener), None)
+                            .with_label("Remove AudioListener"),
+                    ),
+                    cx,
+                );
+            }),
+        )
+        .into_any_element();
+
+        let mut card = section_card(
+            "audio-listener-toggle",
+            "AudioListener",
+            collapsed,
+            Some(remove_btn),
+            cx.listener(|this, _, _, cx| {
+                this.toggle_component_collapsed("AudioListener", cx);
+            }),
+        );
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(small_chip(
+                    "audio-listener-enabled",
+                    if listener.enabled {
+                        "Enabled: On"
+                    } else {
+                        "Enabled: Off"
+                    },
+                    listener.enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = listener;
+                        next.enabled = !next.enabled;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<AudioListener>::new(
+                                    entity,
+                                    Some(listener),
+                                    Some(next),
+                                )
+                                .with_label("Toggle AudioListener Enabled"),
+                            ),
+                            cx,
+                        );
+                    }),
+                ))
+                .child(small_chip(
+                    "audio-listener-is-2d",
+                    if listener.is_2d { "2D: On" } else { "2D: Off" },
+                    listener.is_2d,
+                    cx.listener(move |this, _, _, cx| {
+                        let mut next = listener;
+                        next.is_2d = !next.is_2d;
+                        this.run_cmd(
+                            Box::new(
+                                SetComponentCommand::<AudioListener>::new(
+                                    entity,
+                                    Some(listener),
+                                    Some(next),
+                                )
+                                .with_label("Toggle AudioListener 2D"),
+                            ),
+                            cx,
+                        );
+                    }),
+                )),
+        );
+
+        let mask_u32 = (listener.layer_mask.0 & 0xFFFF_FFFF) as u32;
+        card = card.child(self.render_layer_mask_editor(
+            "audio-listener-layer-mask",
+            "Layer Mask",
+            Some(entity),
+            mask_u32,
+            Rc::new(move |this, next_mask, cx| {
+                let mut next = listener;
+                next.layer_mask = merge_audio_listener_layer_mask(listener.layer_mask, next_mask);
+                this.run_cmd(
+                    Box::new(
+                        SetComponentCommand::<AudioListener>::new(
+                            entity,
+                            Some(listener),
+                            Some(next),
+                        )
+                        .with_label("Set AudioListener Layer Mask"),
+                    ),
+                    cx,
+                );
+            }),
+            cx,
+        ));
+
+        card.into_any_element()
+    }
+
     fn render_camera_2d_card(
         &self,
         entity: Entity,
@@ -10410,6 +12159,18 @@ impl Render for InspectorPanel {
                 self.active_color_drag = None;
             }
         }
+        if let Some(ref drag) = self.active_scalar_drag {
+            let selected = inspected.as_ref().map(|i| i.entity);
+            if selected != Some(drag.entity) {
+                self.active_scalar_drag = None;
+            }
+        }
+        if let Some((dropdown_entity, _)) = self.open_audio_dropdown {
+            let selected = inspected.as_ref().map(|i| i.entity);
+            if selected != Some(dropdown_entity) {
+                self.open_audio_dropdown = None;
+            }
+        }
 
         let mut panel = div()
             .track_focus(&self.focus_handle)
@@ -10537,6 +12298,12 @@ impl Render for InspectorPanel {
             }
             if let Some(collider) = info.collider_3d.clone() {
                 body = body.child(self.render_collider_3d_card(entity, collider, cx));
+            }
+            if let Some(audio_source) = info.audio_source.clone() {
+                body = body.child(self.render_audio_source_card(entity, audio_source, cx));
+            }
+            if let Some(audio_listener) = info.audio_listener {
+                body = body.child(self.render_audio_listener_card(entity, audio_listener, cx));
             }
             if let Some(cam) = info.camera_2d.clone() {
                 body = body.child(self.render_camera_2d_card(entity, cam, cx));
@@ -11184,6 +12951,177 @@ mod tests {
             preset3.shape,
             ShapeSource3d::Inline(Shape3d::half_space(Vec3::NEG_Z).unwrap())
         );
+    }
+
+    #[test]
+    fn audio_inspector_helpers_clamp_switch_and_mask() {
+        assert_eq!(audio_bus_label(AudioBusId::MASTER), "Master");
+        assert_eq!(audio_bus_label(AudioBusId::MUSIC), "Music");
+        assert_eq!(audio_bus_label(AudioBusId::SFX), "SFX");
+        assert_eq!(audio_bus_label(AudioBusId::AMBIENCE), "Ambience");
+        assert_eq!(audio_bus_label(AudioBusId::VOICE), "Voice");
+        assert_eq!(audio_bus_label(AudioBusId::UI), "UI");
+
+        assert_eq!(audio_time_domain_label(AudioTimeDomain::Scene), "Scene");
+        assert_eq!(audio_time_domain_label(AudioTimeDomain::Unscaled), "Unscaled");
+        assert_eq!(audio_time_domain_label(AudioTimeDomain::Ui), "Ui");
+
+        assert!((clamp_audio_volume(-1.0) - 0.0).abs() < f32::EPSILON);
+        assert!((clamp_audio_volume(3.0) - 2.0).abs() < f32::EPSILON);
+        assert!((clamp_audio_pitch(0.01) - 0.05).abs() < f32::EPSILON);
+        assert!((clamp_audio_pitch(12.0) - 8.0).abs() < f32::EPSILON);
+        assert!((clamp_audio_pan(-2.0) - -1.0).abs() < f32::EPSILON);
+        assert!((clamp_audio_pan(2.0) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(clamp_audio_priority(-5.0), 0);
+        assert_eq!(clamp_audio_priority(300.0), 255);
+        assert_eq!(clamp_audio_priority(f32::NAN), 128);
+
+        let s2d = SpatialMode::Spatial2d(Spatial2dSettings {
+            ref_distance: 2.5,
+            max_distance: 40.0,
+            rolloff: 1.5,
+            attenuation: AttenuationModel::Linear,
+            ..Spatial2dSettings::default()
+        });
+        let s3d = switch_spatial_mode(s2d, 2);
+        match s3d {
+            SpatialMode::Spatial3d(s) => {
+                assert!((s.ref_distance - 2.5).abs() < f32::EPSILON);
+                assert!((s.max_distance - 40.0).abs() < f32::EPSILON);
+                assert!((s.rolloff - 1.5).abs() < f32::EPSILON);
+                assert_eq!(s.attenuation, AttenuationModel::Linear);
+            }
+            _ => panic!("expected Spatial3d"),
+        }
+        assert_eq!(switch_spatial_mode(s3d, 0), SpatialMode::NonSpatial);
+
+        assert_eq!(merge_audio_listener_layer_mask(LayerMask(1), u32::MAX), LayerMask::ALL);
+        assert_eq!(merge_audio_listener_layer_mask(LayerMask::ALL, 0), LayerMask::NONE);
+        assert_eq!(
+            merge_audio_listener_layer_mask(LayerMask(0xAAAA_0000_0000_0001), 0x0003),
+            LayerMask(0xAAAA_0000_0000_0003)
+        );
+    }
+}
+
+const AUDIO_BUS_OPTIONS: [(AudioBusId, &str); 6] = [
+    (AudioBusId::MASTER, "Master"),
+    (AudioBusId::MUSIC, "Music"),
+    (AudioBusId::SFX, "SFX"),
+    (AudioBusId::AMBIENCE, "Ambience"),
+    (AudioBusId::VOICE, "Voice"),
+    (AudioBusId::UI, "UI"),
+];
+
+fn audio_bus_label(bus: AudioBusId) -> &'static str {
+    AUDIO_BUS_OPTIONS
+        .iter()
+        .find(|&&(id, _)| id == bus)
+        .map_or("Custom", |&(_, label)| label)
+}
+
+fn audio_time_domain_label(domain: AudioTimeDomain) -> &'static str {
+    match domain {
+        AudioTimeDomain::Scene => "Scene",
+        AudioTimeDomain::Unscaled => "Unscaled",
+        AudioTimeDomain::Ui => "Ui",
+    }
+}
+
+fn underrun_policy_label(policy: UnderrunPolicy) -> &'static str {
+    match policy {
+        UnderrunPolicy::FreezeCursor => "FreezeCursor",
+        UnderrunPolicy::AdvanceCursor => "AdvanceCursor",
+    }
+}
+
+fn spatial_mode_label(mode: SpatialMode) -> &'static str {
+    match mode {
+        SpatialMode::NonSpatial => "NonSpatial",
+        SpatialMode::Spatial2d(_) => "Spatial2d",
+        SpatialMode::Spatial3d(_) => "Spatial3d",
+    }
+}
+
+fn attenuation_model_label(model: AttenuationModel) -> &'static str {
+    match model {
+        AttenuationModel::InverseDistance => "InverseDistance",
+        AttenuationModel::Linear => "Linear",
+        AttenuationModel::Exponential => "Exponential",
+    }
+}
+
+fn beyond_max_label(policy: BeyondMaxDistancePolicy) -> &'static str {
+    match policy {
+        BeyondMaxDistancePolicy::Mute => "Mute",
+        BeyondMaxDistancePolicy::ClampMinGain(_) => "ClampMinGain",
+        BeyondMaxDistancePolicy::Virtualize => "Virtualize",
+    }
+}
+
+fn clamp_audio_volume(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 }
+}
+
+fn clamp_audio_pitch(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.05, 8.0) } else { 1.0 }
+}
+
+fn clamp_audio_pan(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+fn clamp_audio_priority(v: f32) -> u8 {
+    if v.is_finite() {
+        v.round().clamp(0.0, 255.0) as u8
+    } else {
+        128
+    }
+}
+
+fn switch_spatial_mode(current: SpatialMode, kind: u8) -> SpatialMode {
+    match kind {
+        1 => match current {
+            SpatialMode::Spatial2d(s) => SpatialMode::Spatial2d(s),
+            SpatialMode::Spatial3d(s) => SpatialMode::Spatial2d(Spatial2dSettings {
+                ref_distance: s.ref_distance,
+                max_distance: s.max_distance,
+                rolloff: s.rolloff,
+                attenuation: s.attenuation,
+                beyond_max: s.beyond_max,
+                doppler_enabled: s.doppler_enabled,
+                min_doppler_pitch: s.min_doppler_pitch,
+                max_doppler_pitch: s.max_doppler_pitch,
+                ..Spatial2dSettings::default()
+            }),
+            SpatialMode::NonSpatial => SpatialMode::Spatial2d(Spatial2dSettings::default()),
+        },
+        2 => match current {
+            SpatialMode::Spatial3d(s) => SpatialMode::Spatial3d(s),
+            SpatialMode::Spatial2d(s) => SpatialMode::Spatial3d(Spatial3dSettings {
+                ref_distance: s.ref_distance,
+                max_distance: s.max_distance,
+                rolloff: s.rolloff,
+                attenuation: s.attenuation,
+                beyond_max: s.beyond_max,
+                doppler_enabled: s.doppler_enabled,
+                min_doppler_pitch: s.min_doppler_pitch,
+                max_doppler_pitch: s.max_doppler_pitch,
+                ..Spatial3dSettings::default()
+            }),
+            SpatialMode::NonSpatial => SpatialMode::Spatial3d(Spatial3dSettings::default()),
+        },
+        _ => SpatialMode::NonSpatial,
+    }
+}
+
+fn merge_audio_listener_layer_mask(current: LayerMask, next_low_u32: u32) -> LayerMask {
+    if next_low_u32 == u32::MAX {
+        LayerMask::ALL
+    } else if next_low_u32 == 0 {
+        LayerMask::NONE
+    } else {
+        LayerMask((current.0 & !0xFFFF_FFFF) | u64::from(next_low_u32))
     }
 }
 
