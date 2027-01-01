@@ -1,0 +1,8 @@
+[package]
+name = "replicant_audio"
+version.workspace = true
+edition.workspace = true
+description = "Real-time-safe pure-Rust audio engine core for Replicant."
+
+[dependencies]
+serde.workspace = true

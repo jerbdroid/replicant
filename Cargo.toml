@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/replicant_app",
     "crates/replicant_assets",
+    "crates/replicant_audio",
     "crates/replicant_collision",
     "crates/replicant_editor",
     "crates/replicant_gfx",

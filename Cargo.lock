@@ -4247,6 +4247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "replicant_audio"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "replicant_collision"
 version = "0.1.0"
 dependencies = [
